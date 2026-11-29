@@ -104,6 +104,12 @@ if (Vulkan_FOUND)
     )
 
     test_shader_extension_support(
+        "GL_EXT_cooperative_matrix_maintenance1"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat_maintenance1.comp"
+        "GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT"
+    )
+
+    test_shader_extension_support(
         "GL_NV_cooperative_matrix2"
         "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat2.comp"
         "GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT"

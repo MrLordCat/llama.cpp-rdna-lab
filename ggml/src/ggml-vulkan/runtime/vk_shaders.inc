@@ -1349,7 +1349,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_0], "dequant_q5_0", dequant_q5_0_len, dequant_q5_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_1], "dequant_q5_1", dequant_q5_1_len, dequant_q5_1_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_F8_E4M3], "dequant_f8_e4m3", dequant_f8_e4m3_len, dequant_f8_e4m3_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_F8_E4M3], "dequant_f8_e4m3", dequant_f8_e4m3_len, dequant_f8_e4m3_data, "main", 3, 6 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_K], "dequant_q2_k", dequant_q2_k_len, dequant_q2_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q3_K], "dequant_q3_k", dequant_q3_k_len, dequant_q3_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_K], "dequant_q4_k", dequant_q4_k_len, dequant_q4_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
@@ -1557,7 +1557,16 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_concat_f32, "concat_f32", concat_f32_len, concat_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_concat_f16, "concat_f16", concat_f16_len, concat_f16_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_concat_i32, "concat_i32", concat_i32_len, concat_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
-    if (getenv("GGML_VK_CONCAT_TRANSPOSE")) {
+    const char * concat_transpose_env = getenv("GGML_VK_CONCAT_TRANSPOSE");
+    constexpr uint32_t navi48_device_id = 0x7550;
+    const bool concat_transpose_default = device->driver_id == vk::DriverId::eAmdProprietary &&
+                                         device->properties.deviceID == navi48_device_id;
+    const bool concat_transpose = concat_transpose_env
+        ? strcmp(concat_transpose_env, "0") != 0
+        : concat_transpose_default;
+    const auto & concat_limits = device->properties.limits;
+    if (concat_transpose && concat_limits.maxComputeWorkGroupInvocations >= 32 * 32 &&
+        concat_limits.maxComputeWorkGroupSize[0] >= 32 && concat_limits.maxComputeWorkGroupSize[1] >= 32) {
         ggml_vk_create_pipeline(device, device->pipeline_concat_transpose_f32, "concat_transpose_f32", concat_transpose_f32_len, concat_transpose_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {32, 32, 1}, {}, 1);
     }
     if (getenv("GGML_VK_CONCAT_FAST")) {
@@ -1800,6 +1809,23 @@ static void ggml_vk_load_shaders(vk_device& device) {
             }
         }
     }
+
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+    // V=32 with the state mirror in global memory uses 24,832 bytes of shared memory.
+    const auto & limits = device->properties.limits;
+    const uint32_t gdn_subgroup = device->subgroup_size;
+    const uint32_t gdn_workgroup = 16 * gdn_subgroup;
+    if (device->architecture == AMD_RDNA3 && device->coopmat_support && device->coopmat_gdn_bf16 &&
+        device->coopmat_bf16_support && device->coopmat_m == 16 && device->coopmat_n == 16 && device->coopmat_k == 16 &&
+        device->bf16 && device->fp16 && device->vulkan_memory_model && device->subgroup_arithmetic &&
+        device->subgroup_shuffle && device->subgroup_require_full_support && (gdn_subgroup == 32 || gdn_subgroup == 64) &&
+        limits.maxComputeSharedMemorySize >= 24832 && limits.maxComputeWorkGroupInvocations >= gdn_workgroup &&
+        limits.maxComputeWorkGroupSize[0] >= gdn_workgroup) {
+        ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_chunked, "gated_delta_net_f32_cm1_v32_gmem",
+            gated_delta_net_f32_cm1_v32_gmem_len, gated_delta_net_f32_cm1_v32_gmem_data, "main", 8,
+            sizeof(vk_op_gated_delta_net_chunked_push_constants), {1, 1, 1}, {gdn_workgroup}, 1, true, true, gdn_subgroup);
+    }
+#endif
 
     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size}, 1, true, true);

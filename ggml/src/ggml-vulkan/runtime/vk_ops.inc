@@ -306,8 +306,17 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
     const uint32_t n_seqs   = (uint32_t)src_v->ne[3];
 
     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
+    const bool keep_intermediates = ggml_get_op_params_i32(dst, 0) != 0;
+    constexpr uint32_t tile_v = 32;
+    constexpr uint32_t mirror_stride = 128 + 8;
+    const uint32_t tiles_v = S_v / tile_v;
+    const size_t scratch_size = size_t(tiles_v) * H * n_seqs * mirror_stride * tile_v * 2 * sizeof(ggml_bf16_t);
+    const bool chunked = ctx->device->pipeline_gated_delta_net_chunked &&
+        !keep_intermediates && dst->src[3]->ne[0] == 1 && S_v == 128 && src_q->ne[0] == 128 && n_tokens >= 64 &&
+        scratch_size <= ctx->device->properties.limits.maxStorageBufferRange;
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
+    vk_pipeline pipeline = chunked ? ctx->device->pipeline_gated_delta_net_chunked :
+        ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -332,7 +341,33 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
 
     const float scale = 1.0f / sqrtf((float)S_v);
-    const uint32_t keep_intermediates = (uint32_t)(ggml_get_op_params_i32(dst, 0) != 0);
+    if (chunked) {
+        if (ctx->prealloc_size_x < scratch_size) {
+            ctx->prealloc_size_x = scratch_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const vk_subbuffer mirror = {ctx->prealloc_x, 0, scratch_size};
+        const ggml_tensor * src_k = dst->src[1];
+        const vk_op_gated_delta_net_chunked_push_constants pc = {
+            H, n_tokens, n_seqs, s_off,
+            sq1, sq2, sq3,
+            uint32_t(src_k->nb[1] / sizeof(float)),
+            uint32_t(src_k->nb[2] / sizeof(float)),
+            uint32_t(src_k->nb[3] / sizeof(float)),
+            sv1, sv2, sv3,
+            sb1, sb2, sb3,
+            neq1, rq3,
+            scale, 1,
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf, mirror},
+            pc, {tiles_v, n_seqs, H});
+        ctx->prealloc_x_need_sync = true;
+        return;
+    }
 
     const vk_op_gated_delta_net_push_constants pc = {
         H, n_tokens, n_seqs, s_off,

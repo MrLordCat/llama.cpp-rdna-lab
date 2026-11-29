@@ -7,6 +7,9 @@ layout (push_constant) uniform parameter
     uint K;
     uint stride_a;
     uint stride_b;
+#ifdef DEQUANT_F8_SCALE
+    uint batch_stride;
+#endif
     uint nel;
 } p;
 

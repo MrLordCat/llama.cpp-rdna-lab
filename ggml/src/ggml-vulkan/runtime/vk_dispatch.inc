@@ -11,7 +11,6 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     const uint32_t cores = ctx->device->shader_core_count;
     // This classifier groups RDNA3 and RDNA4 under AMD_RDNA3.
     static const bool disable_small_n_split_k = getenv("GGML_VK_MM_DISABLE_SMALL_N_SPLIT_K") != nullptr;
-    static const bool enable_large_tile_split_k = getenv("GGML_VK_MM_LARGE_TILE_SPLIT_K") != nullptr;
     const bool rdna = ctx->device->architecture == AMD_RDNA3;
     const bool rdna_small_n = rdna && !disable_small_n_split_k;
     if (cores != 0 && k >= 2048) {
@@ -23,9 +22,6 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
             if (tiles <= cores / 2) {
                 split_k = cores / tiles;
             } else if (tiles <= cores * 2 / 3) {
-                split_k = 3;
-            } else if (rdna && enable_large_tile_split_k && tiles > cores && tiles <= cores * 4 / 3) {
-                // The second wave occupies at most a third of the shader cores.
                 split_k = 3;
             }
         }
@@ -2217,8 +2213,15 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     size_t nbv2_eff = nbv2;
     size_t nbv3_eff = nbv3;
     if (fa_preconvert) {
-        fa_k16_sz = (size_t) nek0 * nek1 * nek2 * nek3 * sizeof(ggml_fp16_t);
-        fa_v16_sz = (size_t) nev0 * nev1 * nev2 * nev3 * sizeof(ggml_fp16_t);
+        const size_t quant_size = ggml_type_size(k->type);
+        const size_t block_size = ggml_blck_size(k->type);
+        const auto f16_bytes = [quant_size, block_size](size_t bytes) {
+            return bytes / quant_size * block_size * sizeof(ggml_fp16_t);
+        };
+        // Convert the physical span so token/head permutations and cache padding
+        // keep the same layout after changing the element type.
+        fa_k16_sz = f16_bytes(ggml_nbytes(k));
+        fa_v16_sz = f16_bytes(ggml_nbytes(v));
         if (fa_k16_sz > ctx->device->properties.limits.maxStorageBufferRange ||
             fa_v16_sz > ctx->device->properties.limits.maxStorageBufferRange) {
             GGML_ABORT("Requested FA pre-dequant buffer size is too large");
@@ -2239,12 +2242,12 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
             ctx->prealloc_size_fa_v16 = fa_v16_sz;
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
-        k_stride = nek0; // f16 elements per row (dense f16 copy)
-        v_stride = nev0;
-        nbk2_eff = (size_t) k_stride * sizeof(ggml_fp16_t) * nek1;
-        nbk3_eff = nbk2_eff * nek2;
-        nbv2_eff = (size_t) v_stride * sizeof(ggml_fp16_t) * nev1;
-        nbv3_eff = nbv2_eff * nev2;
+        k_stride = f16_bytes(nbk1) / sizeof(ggml_fp16_t);
+        v_stride = f16_bytes(nbv1) / sizeof(ggml_fp16_t);
+        nbk2_eff = f16_bytes(nbk2);
+        nbk3_eff = f16_bytes(nbk3);
+        nbv2_eff = f16_bytes(nbv2);
+        nbv3_eff = f16_bytes(nbv3);
     }
 
     const uint32_t alignment = tuning_params.block_cols;
@@ -2445,32 +2448,24 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         // q8_0 / f8_e4m3 -> f16 conversion passes (dequant shaders, f16 output)
         const ggml_type kv_type = k->type;
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_dequant[kv_type], 2);
-        const uint32_t k_nelem = (uint32_t)(nek0 * nek1 * nek2 * nek3);
-        const uint32_t v_nelem = (uint32_t)(nev0 * nev1 * nev2 * nev3);
+        const uint32_t k_nelem = fa_k16_sz / sizeof(ggml_fp16_t);
+        const uint32_t v_nelem = fa_v16_sz / sizeof(ggml_fp16_t);
         const vk_subbuffer k16_buf{ ctx->prealloc_fa_k16, 0, fa_k16_sz };
         const vk_subbuffer v16_buf{ ctx->prealloc_fa_v16, 0, fa_v16_sz };
-        // D131 R9: K dequant folds the block scale into the f16 copy (pc[2]=1);
-        // V has no scale (pc[2]=0). M=n_kv, K=n_head_kv drive the permuted-K
-        // scale indexing inside the f8 dequant shader.
-        const std::vector<uint32_t> pc_k = { (uint32_t)nek1, (uint32_t)nek2, k_scale != nullptr ? 1u : 0u, 0, k_nelem };
+        // Dispatch takes elements and divides by the pipeline's workgroup size.
+        auto & dequant = ctx->device->pipeline_dequant[kv_type];
         if (kv_type == GGML_TYPE_F8_E4M3) {
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_dequant[kv_type],
-                                      { k_buf, k16_buf, k_scale_buf }, pc_k,
-                                      { CEIL_DIV(k_nelem, 4096), 1, 1 });
+            const std::array<uint32_t, 6> pc_k = {
+                uint32_t(nek1), uint32_t(nek2), k_scale ? uint32_t(nbk1) : 0, uint32_t(nbk2), uint32_t(nbk3), k_nelem,
+            };
+            const std::array<uint32_t, 6> pc_v = { 0, 0, 0, 0, 0, v_nelem };
+            ggml_vk_dispatch_pipeline(ctx, subctx, dequant, { k_buf, k16_buf, k_scale_buf }, pc_k, { k_nelem, 1, 1 });
+            ggml_vk_dispatch_pipeline(ctx, subctx, dequant, { v_buf, v16_buf, q_buf }, pc_v, { v_nelem, 1, 1 });
         } else {
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_dequant[kv_type],
-                                      { k_buf, k16_buf }, pc_k,
-                                      { CEIL_DIV(k_nelem, 4096), 1, 1 });
-        }
-        const std::vector<uint32_t> pc_v = { 1, v_nelem, 0, 0, v_nelem };
-        if (kv_type == GGML_TYPE_F8_E4M3) {
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_dequant[kv_type],
-                                      { v_buf, v16_buf, q_buf }, pc_v,
-                                      { CEIL_DIV(v_nelem, 4096), 1, 1 });
-        } else {
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_dequant[kv_type],
-                                      { v_buf, v16_buf }, pc_v,
-                                      { CEIL_DIV(v_nelem, 4096), 1, 1 });
+            const std::array<uint32_t, 5> pc_k = { 0, 0, 0, 0, k_nelem };
+            const std::array<uint32_t, 5> pc_v = { 0, 0, 0, 0, v_nelem };
+            ggml_vk_dispatch_pipeline(ctx, subctx, dequant, { k_buf, k16_buf }, pc_k, { k_nelem, 1, 1 });
+            ggml_vk_dispatch_pipeline(ctx, subctx, dequant, { v_buf, v16_buf }, pc_v, { v_nelem, 1, 1 });
         }
         ggml_vk_sync_buffers(ctx, subctx);
         k_buf = k16_buf;
@@ -2498,7 +2493,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         const std::vector<uint32_t> pc_m = { 1, mask_nelem, 0, 0, mask_nelem };
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_dequant[GGML_TYPE_F32],
                                   { mask_buf, mask16_buf }, pc_m,
-                                  { CEIL_DIV(mask_nelem, 4096), 1, 1 });
+                                  { mask_nelem, 1, 1 });
         ggml_vk_sync_buffers(ctx, subctx);
         mask_buf = mask16_buf;
         ctx->prealloc_fa_mask16_need_sync = true;
