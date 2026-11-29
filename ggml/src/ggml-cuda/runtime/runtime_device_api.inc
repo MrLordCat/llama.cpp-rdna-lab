@@ -333,6 +333,24 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                         return true;
+#if defined(GGML_USE_HIP)
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_MXFP4: {
+                        // The model loader probes GET_ROWS before its output has
+                        // a name. Match the source weight so opting in also
+                        // places the full embedding table on this device.
+                        // This costs the table's full size in VRAM; keep it
+                        // experimental and disabled by default.
+                        const char * mtp_get_rows = std::getenv("GGML_HIP_MTP_GET_ROWS_GPU");
+                        const char * src_name = op->src[0]->name;
+                        const bool embedding_weight = std::strcmp(src_name, "token_embd.weight") == 0 ||
+                                                      std::strstr(src_name, "nextn.embed_tokens") != nullptr;
+                        return op->type == GGML_TYPE_F32 &&
+                               mtp_get_rows != nullptr &&
+                               (std::strcmp(mtp_get_rows, "all") == 0 ||
+                                (std::strcmp(mtp_get_rows, "1") == 0 && embedding_weight));
+                    }
+#endif
                     default:
                         return false;
                 }

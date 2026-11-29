@@ -61,8 +61,12 @@ NaN+
 - Vulkan normally uses `Vulkan1,Vulkan0`, with GPU1 first because GPU0 handles
   display/system load.
 - ROCm production and long-context benchmarks use both GPUs as
-  `-dev ROCm1,ROCm0 -sm layer`; single-GPU runs are valid only for isolated
-  kernel diagnosis because the long-prompt lane can spill into shared RAM.
+  `-dev ROCm1,ROCm0 -sm layer`.
+- User directive (2026-10-05): all GPU benchmarks, including isolated kernel
+  timing, must use both GPUs. Do not substitute single-GPU timing or two
+  separate single-device runs for a dual-GPU benchmark. For standalone
+  kernels, state the work partition and measure completion of both devices;
+  use a single GPU only if the user explicitly requests that exception.
 - Do not set `LLAMA_OUTPUT_DEVICE=ROCm1` for that ROCm order. The default output
   placement on the last device (`ROCm0`) keeps the layer pipeline monotonic;
   forcing output back to `ROCm1` adds a second cross-device boundary and can

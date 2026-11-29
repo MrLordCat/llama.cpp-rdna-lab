@@ -1,5 +1,9 @@
 /// kernels
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
+#include "ggml-cuda/d143-fp8-q4k.cuh"
+#endif
+
 typedef void (*ggml_cuda_op_mul_mat_t)(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
@@ -358,6 +362,12 @@ static void ggml_cuda_op_mul_mat_cublas(
     int64_t ldc = id == ctx.device ? ne0 : row_diff;
 
     const int cc = ggml_cuda_info().devices[id].cc;
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
+    if (ggml_cuda_d143_try_fp8(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, dst_dd_i,
+                             id, cc, row_low, row_high, src1_ncols, ldc, stream)) {
+        return;
+    }
+#endif
     const auto & split_timing_config = ggml_cuda_cublas_get_split_timing_config();
     const auto & q3k_route_trace_config = ggml_cuda_cublas_get_q3k_route_trace_config();
     const auto & src1_reuse_trace_config = ggml_cuda_cublas_get_src1_reuse_trace_config();
@@ -543,6 +553,10 @@ static void ggml_cuda_op_mul_mat_cublas(
 
         if (use_compute32)
         {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
+            ggml_cuda_d143_sync_fp16_control(ctx, src0, src1, dst, src0_dd_i, id, cc,
+                                             row_low, row_high, src1_ncols, ldc, stream);
+#endif
             const float alpha = 1.0f;
             const float beta = 0.0f;
             CUBLAS_CHECK(

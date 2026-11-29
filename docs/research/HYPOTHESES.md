@@ -12,6 +12,136 @@ The Q3_K_S P002/P003 policy below remains valid only for explicitly reopened
 Q3 work. Its D012 2.4-TPS target math, Q3 body rejection fence, and 130K Vulkan
 rows are not Q4 baseline evidence.
 
+Latest D143 (2026-10-12): requested-output completion preserves asynchronous
+no-output batch submission and reduces 896 readbacks to two. Native cold
+49K result 1716.8839 vs adjacent 1756.4341 prompt tok/s (-2.25173%), controls
+drift -0.38918% with equal hashes. The policy itself costs about 0.30%; a
+model speed win is still absent. Node/output bytes and PPL match, actual
+numeric/poison and state/capacity failures reject correctly. All diagnostics
+OFF. Next separate cold library/metadata cost from warmed uncached requests;
+remaining gates are in `major-topology/D143_REMAINING_WORK.md`.
+
+Historical Windows continuation (2026-10-09): graph completion guard
+passes finite/Inf/NaN/poison and node/graph PPL parity gates. It reduces 896
+node readbacks to 64 graph checks, but a valid fresh model repeat gives
+832.5845 vs mean 1633.99955 prompt tok/s (-49.04622%), control drift +1.89405%
+and matching hashes. Reject this successor for speed. The blocking graph
+return still prevents asynchronous split/ubatch submission; next design
+needs llama batch/output completion validation and safe failure propagation.
+WSL remains closed. All diagnostics stay OFF.
+
+Historical D143 decision (2026-10-05): reject this model hook for production
+speed; isolated point gains remain valid. Short workload PPL passes, but
+generation changes and two adjacent model series lose prefill throughput.
+The requested causal follow-up identifies the main loss as per-node CPU
+synchronization: unchanged FP16 plus 896 matching stream barriers gives
+1162.6387 vs adjacent mean 1781.3136 prompt tok/s (-34.73139%), with stable
+control drift -1.27269% and all three response hashes equal. Eleven diagnostic
+requests are retained; phase and first sync series fail comparison admission.
+Keep diagnostics OFF. A successor must preserve numeric guards while moving
+validation away from per-node host readback, then recheck model quality/speed.
+The following G0/standalone notes are historical evidence, not a production win.
+
+G0a/G0b complete (D143, 2026-10-03): Q4_K tiled FP8 GEMM for ROCm prefill.
+Investigate scaled FP8 operands with FP32 accumulation on one profiled hot
+shape, including conversion/scale costs and numerical-quality gates. GGUF
+weights stay Q4_K, but changed arithmetic is not assumed quality-neutral.
+788 CPU checks passed; four real Q4_K rows with synthetic activations show
+2.7-4.5% random-column NRMSE, not model-quality evidence. Repository FP8
+storage240 and native OCP448 require distinct compute-buffer contracts.
+Approved cold control/profile/control completed after the user closed the
+game: 33308 prompt tokens, 1776.04/1768.21 control prompt tok/s, -0.44% drift,
+identical response hashes. Serialized node shares are IQ4_XS 22.21%, Q5_K
+19.15%, Q4_K 16.01%; they are not untraced wall shares. Selected Q4_K
+17408x1024x5120 path takes 2.059/2.161 ms per device in shape-local medians;
+its hypothetical end-to-end 2x win gives only a 3.01% serialized-share proxy.
+G0c complete (2026-10-04): standalone OCP FP8 probe compiled; native WMMA,
+20 KiB LDS, zero scratch/spills; unroll-1 lowers VGPR 118 -> 102. Real Q4
+tensor and synthetic inputs are frozen. Sixteen CPU outputs checked;
+1.83% NRMSE on eight ordinary synthetic outputs is not model-quality evidence.
+G1/G2 completed with explicit approval on 2026-10-04: four sequential launches,
+4/4 small checks per device plus both full points passed sampled packing/scalar
+references. Full synthetic-output FP8-vs-FP16 NRMSE is 3.60076%, not a model
+quality pass. Five-pair total medians: baseline 1.893/1.894 ms, candidate
+60.690/37.281 ms on devices 0/1 (32.06x/19.68x slower). First grouped kernel
+rejected; no runtime integration or model benchmark. A successor requires
+a different tiled/register-scaled design. Register-v2 CPU/compile gates passed:
+12,709 scaled ownership checks and both negative controls passed; exact SDK
+layout guard corrected to RowOrthoInt; native WMMA, 72 VGPR, 12 KiB LDS, zero
+scratch/spills. All ten v1 fingerprints remain unchanged. Approved device 0
+check/point completed: five small cases and the existing full-point checks
+passed; synthetic NRMSE remains 0.0360076272. Five-pair total medians are
+FP16 1.892270 vs v2 34.339314 ms (18.147x slower), host wall 2.001100 vs
+34.444099 ms, zero paired wins. Device 1 was skipped by the continuation
+gate. One negative short activation event is retained as invalid phase timing;
+host totals confirm rejection. Both grouped prototypes are rejected, with
+standalone diagnostics retained and no runtime integration or quality claim.
+The user-authorized 2026-10-05 dual-GPU repeat row-sharded the same total
+17408x1024x5120 work into 8704 rows per device. Both correctness checks
+passed; combined NRMSE is unchanged. Five global wall pairs give FP16
+1.212700 vs FP8 17.718300 ms (14.6106x slower), 0/5 wins, no negative phases.
+Dual operation also rejects v2. All future GPU timing must use both devices
+under the user's rule. The user authorized autonomous follow-up on 2026-10-05.
+
+Plain hipBLASLt OCP E4M3 algorithms are available with zero selected workspace.
+Full-K row scales change the rounding contract from K128. Transient row
+packing was 5.51% slower; cached weights produced a local benefit even against
+cached FP16. Real first-ubatch FFN activation capture matched the frozen Q4
+export and passed finite/scalar/packing gates. A full per-device cached pilot
+gave FP16 1.7575 vs FP8 1.3609 ms; persistent FP8 weights would add 85 MiB
+per full matrix per GPU.
+
+The compact successor retains only 68 KiB GPU-prepared scales per matrix,
+packs weights inside each arm and uses 85 MiB transient FP8 workspace.
+Three fresh real full-shape dual sessions gave FP16/FP8 wall
+2.1509/1.8351, 2.1851/1.8074 and 2.1221/1.8057 ms, 15/15 wins
+(14.68-17.29% less time). Metadata preparation costs 1.8559-1.9076 ms
+dual wall, replacing 1.87 seconds of CPU construction. Full output NRMSE
+is 0.030691031349399177 for one FFN and one first ubatch.
+One-ULP normalization endpoints are explicitly counted/corrected for both
+operands, larger overshoots remain fatal, and CPU packing references pass.
+Two negative short event phases are retained as invalid attribution; global
+host-completion timing carries the speed result. This standalone result did
+not change runtime routing.
+This is a promising point candidate, not a model-quality or prompt-speed
+promotion. Production placement/workspace lifetime, adjacent lane A/B and
+generation/perplexity tolerances remain open. See
+`major-topology/D143_ROCM_FP8_GEMM_PREFILL.md`.
+
+Model-level preparation (2026-10-05): a HIP-only, default-OFF hook is compiled
+in an isolated build. Runtime mode 1 targets blk.3 gate; mode 2 targets
+eligible Q4_K FFN gate/up weights, with exact full-shape guards, compact
+metadata and transient pool workspace. CPU/default-ROCm/opt-in builds pass;
+static PE imports confirm the normal profile has no hipBLASLt dependency.
+No GPU program was launched during that preparation stage. After the user
+reported GPUs free, four workload-PPL and twelve model benchmark runs completed.
+Controls PPL 12.6064/12.6064; mode 1 12.6532 (+0.37124%), mode 2 12.5293
+(-0.61159%), both passing the short <=1% screen with zero numeric/capture
+fallbacks. Primary prompt tok/s: mode 1 1745.0215 vs adjacent 1772.85765
+(-1.57013%); mode 2 1151.5185 vs 1763.33975 (-34.69673%). A same-contract
+hash replay confirms -1.46916%/-34.66875%. Control hashes match, candidate
+hashes differ. Accepted-route counts are 32/896 in each series. Reject the
+current model hook for production speed; keep build/runtime modes default OFF.
+General generation quality remains unproven. Evidence and successor fence:
+`major-topology/D143_RESUME_PLAYBOOK.md`.
+
+Closed direction (D142, 2026-10-03): INT2-g128 draft projection with exact GPU
+top-64/Q6_K reranking passed sampled recall and cut isolated head time
+1.7133 -> 0.9582 ms, at +341 MiB weights. Stable initial 49K A/B/A gained
+only 1.19% decode/0.34% aggregate; three confirmations had 18.4% control drift
+and differing acceptance. Runtime hooks removed; standalone scout retained.
+Closed by user decision; no further INT2 draft-head trials are scheduled.
+Research focus moves to prompt evaluation. See
+`major-topology/D142_MTP_INT2_RERANK_HEAD.md`.
+
+Measured closure (D141, 2026-10-03): batched GPU argmax for stateless greedy
+MTP verification cut four-row output traffic from 3973120 to 16 bytes and
+preserved the measured response hashes. The late Q4 q8 49K pair gained only
+0.925% decode with differing acceptance and lost 0.116% aggregate throughput.
+The earlier A/B/A was confounded by 21.1% control drift. Runtime probe removed;
+reopen this sampler-only route only with fresh timing evidence and a larger
+end-to-end ceiling. See `major-topology/D141_MTP_BATCHED_GREEDY_VERIFICATION.md`.
+
 ## Core Equation Used For Screening
 
 Approximate decode speedup from speculative decoding:

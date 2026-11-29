@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Summarize default-off CUDA/HIP graph state and host timing traces."""
+"""Summarize default-off CUDA/HIP graph state and host timing traces.
+
+Accepts direct UTF-8 server logs and Windows PowerShell 5.1 Tee-Object logs.
+"""
 
 from __future__ import annotations
 
@@ -41,10 +44,33 @@ DEVICE_RE = re.compile(
 def iter_lines(paths: list[str]) -> Iterable[str]:
     for raw_path in paths:
         if raw_path == "-":
-            yield from sys.stdin
-            continue
-        with Path(raw_path).open("r", encoding="utf-8", errors="replace") as source:
-            yield from source
+            source = sys.stdin
+        else:
+            path = Path(raw_path)
+            with path.open("rb") as probe:
+                prefix = probe.read(4)
+            # Windows PowerShell 5.1 writes Tee-Object files as UTF-16 LE.
+            encoding = "utf-16" if prefix.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+            source = path.open("r", encoding=encoding, errors="replace")
+        try:
+            pending = ""
+            for line in source:
+                # Windows PowerShell's Tee-Object wraps long native-process
+                # messages before "uid=", unlike a directly redirected log.
+                if line.lstrip().startswith("uid=") and pending.startswith(
+                    ("GGML_TRACE_CUDA_GRAPH_DEVICE_TIMING:", "GGML_TRACE_CUDA_GRAPH_HOST_TIMING:")
+                ):
+                    yield pending.rstrip() + " " + line.lstrip()
+                    pending = ""
+                    continue
+                if pending:
+                    yield pending
+                pending = line
+            if pending:
+                yield pending
+        finally:
+            if source is not sys.stdin:
+                source.close()
 
 
 def parse_shape(raw: str) -> tuple[int, ...]:

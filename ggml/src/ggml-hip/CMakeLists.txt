@@ -56,6 +56,11 @@ find_package(hip     REQUIRED)
 find_package(hipblas REQUIRED)
 find_package(rocblas REQUIRED)
 
+option(GGML_HIP_D143_FP8_Q4K "Build the opt-in D143 gfx1201 Q4_K prefill diagnostic" OFF)
+if (GGML_HIP_D143_FP8_Q4K)
+    find_package(hipblaslt REQUIRED)
+endif()
+
 if (GGML_HIP_RCCL)
     find_package(rccl REQUIRED)
 endif()
@@ -270,6 +275,11 @@ if (GGML_HIP_RCCL)
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+
+if (GGML_HIP_D143_FP8_Q4K)
+    target_link_libraries(ggml-hip PRIVATE roc::hipblaslt)
+    target_compile_definitions(ggml-hip PRIVATE GGML_HIP_D143_FP8_Q4K=1)
+endif()
 
 if (WIN32)
     target_link_libraries(ggml-hip PRIVATE dxgi gdi32 pdh)

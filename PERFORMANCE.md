@@ -158,6 +158,18 @@ also gained acceptance: `50.0% -> 68.1%`, `60.3% -> 67.5%`, and MTP decode
 tracks acceptance). The other formats and all Vulkan rows are from the
 2026-09-23 pass.
 
+**Vulkan note (closed 2026-09-27).** A transient `spec=mtp` prefill collapse
+(`110-123` tok/s on L1-L3) appeared twice on 2026-09-26 without any change to
+the `server.log` load section or batch structure, and **did not reproduce** on
+2026-09-27: the identical `-dev Vulkan1,Vulkan0 -ts 1,1` command returned
+`1361.9` tok/s at L3, next to `1365.0` for `-dev Vulkan0,Vulkan1 -ts 50,50`. It is a driver/VRAM-budget state, not a
+Vulkan code issue. Headroom levers measured while it was active:
+`GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` (L1 `122.8 -> 1734.4` tok/s; the
+backend otherwise prefers the `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT`
+type) and the `-dev` order (the last device takes the output layer plus
+~1.4 GiB; `free 2749` vs `1425` on the display card). Do not poll
+`\GPU Engine\Utilization Percentage` during a run; it halves decode.
+
 **Windows Vulkan** (`Vulkan1,Vulkan0 -sm layer -ts 1,1`):
 
 | Model / format | Lane | Spec | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |

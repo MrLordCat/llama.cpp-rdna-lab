@@ -414,4 +414,17 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // D143 opt-in protocol; appended fields preserve the preceding layout.
+    using d143_check_fn = ggml_status (*)(ggml_backend_t);
+    struct d143_backend_hooks {
+        ggml_backend_t backend;
+        d143_check_fn begin;
+        d143_check_fn finish;
+    };
+    std::vector<d143_backend_hooks> d143_hooks;
+    bool d143_hooks_initialized = false;
+    bool d143_poisoned = false;
+    bool d143_begin_batch();
+    void d143_finish_batch();
 };

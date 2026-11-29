@@ -1752,19 +1752,22 @@ The program is finished. What it settled:
   doubles as that smoke test.
 - **Out of scope by decision**: f16 KV re-bracket (VRAM budget conflicts with
   the goals) and the `320`-window mechanism (low value, no L2 gain).
-- **Open issue found next to this work, not fixed here** (2026-09-26): on
-  Vulkan `--spec mtp` prompt processing collapses to `~110 tok/s` on L1-L3
-  (README baseline `1607 / 1580 / 1357`) while `spec=none` matches the baseline
-  (`1588 / 1490 / 1275`) and decode/acceptance stay normal (`36.3-38.2 tok/s`,
-  `54.9-66.7%`). The per-batch profile is a flat `~9.1 ms/token` regardless of
-  batch size, i.e. the prompt is effectively serialised;
-  `LLAMA_MTP_DEVICE_HANDOFF=0` restores L0 (`1318.5 tok/s`, `3029.9 ms` ttft)
-  but not L1 (`108.8`), so the handoff is not the only cause. No HIP file is
-  involved (`git status` shows the Vulkan tree untouched). Runs:
-  `post-d138-vk-mtp`, `vk-mtp-nodevhandoff-l0`, `post-d138-vk-mtp-nohandoff`
-  (stopped after L1). Diagnosis to try first: `LLAMA_SPEC_SERVER_PHASE_TIMING=1`
-  + `LLAMA_SPEC_SERVER_PHASE_TIMING_MAX_ROWS=8192` on VK MTP L0-L1, then the
-  same lane on the `7c49e6212` binary.
+- **Vulkan collapse observed next to this work, transient, closed 2026-09-27**:
+  on 2026-09-26 `--spec mtp` prompt processing collapsed to `~110-123 tok/s` on
+  L1-L3 (twice in a row) while `spec=none` matched the baseline. Not a code
+  issue: the `server.log` load section was byte-identical to a fast run, the
+  batch structure was identical (`phase=target`, one batch of 3739 rows) and
+  only the per-row cost differed (`9-15 ms` vs `0.65 ms`). On 2026-09-27 the
+  identical command returned `1361.9 tok/s` at L3, next to `1365.0/1378.3` for
+  the reporter's own flags (`-dev Vulkan0,Vulkan1 -ts 50,50`), so it was a
+  driver/VRAM-budget state. Headroom levers measured while it was active:
+  `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` (L1 `122.8 -> 1734.4 tok/s`; the
+  backend otherwise prefers the `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT` type,
+  `runtime/vk_pipeline.inc:755-780`) and the `-dev` order (the last device takes
+  the output layer plus ~1.4 GiB; display card `free 2749` vs `1425`). Side
+  trap: polling `\GPU Engine\Utilization Percentage` during a run halves decode
+  (`43.3 -> 21.9` tok/s). Runs: `build_logs/bench/vk-mtp-*` and
+  `vk-repro-*-l3`; full write-up in `build_logs/BASELINE-UD-L1-L3.md`.
 
 Carry-over for future performance work: decode on this lane is bounded by one
 card's bandwidth until a lane gives a layer more than one row per pass, so the

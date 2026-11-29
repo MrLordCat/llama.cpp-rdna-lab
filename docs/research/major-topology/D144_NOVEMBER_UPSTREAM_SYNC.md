@@ -22,6 +22,8 @@ follow-up also measured lower decode throughput with the flag enabled.
 [Cumulative measurements](#cumulative-49k-measurements) ·
 [Answer quality](#answer-quality-on-the-final-vulkan-build) ·
 [Split-K investigation](#large-tile-split-k-investigation) ·
+[Accumulator precision](#accumulator-precision-and-large-tile-split-k) ·
+[Tiled concat measurements](#tiled-concat-on-the-final-vulkan-build) ·
 [Follow-up priorities](#follow-up-priorities) ·
 [Candidate decisions](#candidate-decisions-for-the-november-28-snapshot)
 
@@ -565,11 +567,81 @@ Kernel latency requires phase timings or operator measurements.
 The early speedup also coincided with higher MTP acceptance.
 [Replay data](../../../build_logs/d144-answer-check/RESULTS.md)
 
-Keep large-tile split-K opt-in. An exact attribution would compare
-model tensors around the switched matmuls in the prefill graph,
-including scratch reuse and accumulator precision. A suitable
-answer-quality test needs a long-context question with a passing
-control. The Atlas question currently fails in the control.
+Keep large-tile split-K opt-in. The Atlas question failed in the control.
+A long-context quality comparison needs a question with a passing control.
+
+## Accumulator precision and large-tile split-K
+
+The diagnostic server replaces only the Vulkan runtime object in a copy of
+the existing build. It can request FP32 accumulation for the 13 traced
+type and shape combinations with `M=5120`, `N=255/256`, and
+`K=6144/10240/17408`. It keeps the normal precision on other matmuls.
+The same diagnostic binary ran both modes with split-K off and on.
+All four runs used the same 30,609-token prompt, MTP n3, 49,152
+allocated context, f8 KV, two RX 9070 XT cards, and greedy sampling.
+
+| Tail accumulation | Large-tile split-K | First token | Log p(The) − log p(Let) | 64-token response SHA-256 prefix |
+| --- | --- | --- | ---: | --- |
+| FP16 | Off | The | +0.56244 | `2fcf73de` |
+| FP16 | On | Let | −0.34728 | `9449b074` |
+| FP32 on the traced shapes | Off | The | +0.07916 | `2fcf73de` |
+| FP32 on the traced shapes | On | Let | −0.58265 | `fd46f3d3` |
+
+The diagnostic FP16 control reproduced the original first tokens and
+response fingerprints. With scoped FP32 the 13 routes used the FP32
+shader variants and the same 130 tail dispatches still switched from one
+to three K partitions. The first-token change persists, so FP16
+accumulation alone cannot explain it. This comparison leaves shared
+scratch reuse, other graph effects, and reduction order open.
+
+A separate global `GGML_VK_DISABLE_F16=1` run produced identical first-token
+probabilities and 64-token responses with split-K off and on. With that
+flag, the 130 target dispatches stayed unsplit in both arms because the
+pipeline tiling changed. Use the scoped comparison to evaluate the
+accumulation hypothesis.
+
+With Vulkan graph reordering disabled using
+`GGML_VK_DISABLE_GRAPH_OPTIMIZE=1`, the final production binary reproduced
+both FP16 rows in the table. First-token probabilities and response
+fingerprints matched their respective arms, and the same 130 dispatches
+switched. A separate A/B with `GGML_VK_DISABLE_FUSION=1` also reproduced
+the same first-token probabilities, response fingerprints and dispatch
+counts. The divergence persists with either graph optimization disabled
+individually. Keep the large-tile flag off by default.
+
+Run artifacts are `d144-probe-split-{off,on}-mtp-{32,33,34,35,36}--*` under
+`build_logs/d144-answer-check/probe-runs/`. The numeric suffixes identify
+global FP16 disabled, diagnostic default precision, scoped FP32,
+Vulkan graph reordering disabled, and Vulkan operation fusion disabled.
+[Diagnostic build script](../../../build_logs/d144-answer-check/build_tail_precision.py) ·
+[Bench2 probe](../../../build_logs/d144-answer-check/probe.py)
+
+### Split-K by projection group
+
+A separate diagnostic binary restricted only the large-tile heuristic to
+selected K dimensions at M=5120 and N=255/256. The unfiltered off/on control
+reproduced the original dispatches, first-token scores, and output hashes.
+Each run used the same 30,609-token prompt, 49,152 allocated context, two
+RX 9070 XT GPUs, f8 KV, MTP n3, and 64 greedy output tokens.
+
+| Additional split-K scope | Matmuls switched to three partitions | First token | log p(The) − log p(Let) | Output SHA-256 prefix |
+| --- | ---: | --- | ---: | --- |
+| Off | 0 | The | +0.56244 | `2fcf73de` |
+| Unfiltered | 130 | Let | −0.34728 | `9449b074` |
+| FFN down projections, K=17408 | 64 | Let | −0.04893 | `a54931a1` |
+| Attention and MTP projections, K=6144/10240 | 66 | The | +0.26324 | `2d06ee87` |
+
+The FFN down projections alone reversed the first-token ordering. The
+other group also moved the logits toward `Let` and changed the 64-token
+response. Its trace identifies 48 `ssm_out`, 17 `attn_output`, and one
+`nextn.eh_proj` matmul. One already-split FFN down projection kept its
+existing route in all four runs. These runs isolate projection groups.
+Locating the first divergent tensor value requires a comparison with
+identical weights and activations and a higher-precision reference.
+
+The controls are `d144-probe-split-{off,on}-mtp-37--*` and the scoped
+runs are `d144-probe-split-on-mtp-{38,39}--*`.
+[Dispatch and logit verification](../../../build_logs/d144-answer-check/verify_split_scope.py)
 
 ## Tiled concat on the final Vulkan build
 
@@ -594,12 +666,29 @@ remain outside this comparison.
 [Control 2](../../../build_logs/d144-answer-check/probe-runs/d144-probe-concat-off-mtp-2--20261129T070719132929Z-1f4f64c7277f412598806b4abad09cb1/metrics.csv) ·
 [Bench2 probe](../../../build_logs/d144-answer-check/probe.py)
 
+### Additional context and speculation settings
+
+One A/B pair per level used fresh servers with the same final binary and
+two RX 9070 XT cards. L1 ran off/on without MTP at 16,384 context.
+L3 ran on/off with MTP n3 at 98,304 context. Both used f8 KV.
+
+| Level (prompt / generated tokens) | Prefill tok/s | Decode tok/s | Aggregate tok/s | MTP accepted |
+| --- | ---: | ---: | ---: | ---: |
+| L1 (7,901 / 128), no MTP | 1724.01 → 1758.83 (+2.02%) | 24.64 → 24.00 (−2.61%) | 13.0921 → 13.0278 (−0.49%) | — |
+| L3 (64,287 / 256), MTP n3 | 1521.53 → 1546.20 (+1.62%) | 31.79 → 30.72 (−3.35%) | 5.0890 → 5.1292 (+0.79%) | 157/292 |
+
+Prompt and response hashes matched within each pair. Prefill improved in
+both pairs. The aggregate results are small and based on one run per arm.
+Keep tiled concat opt-in while these profiles lack paired repetitions.
+Artifacts are `d144-probe-concat-{off,on}-{none,mtp}-3--*` under
+`build_logs/d144-answer-check/probe-runs/`.
+
 ## Follow-up priorities
 
 | Priority | Candidate | Evidence and next comparison |
 | --- | --- | --- |
-| 1 | Vulkan tiled concat | Confirmed on the final binary at both prompt lengths. Enable through `GGML_VK_CONCAT_TRANSPOSE=1` for the measured profile. Broader coverage is needed for a default change. |
-| 2 | Vulkan large-tile split-K | Keep opt-in for diagnosis. An earlier +1.97% aggregate result reversed to −7.23% on the final replay, with a false missing-context answer. Start with the isolation above. |
+| 1 | Vulkan tiled concat | The repeated L0/L2 tests confirmed +5.51% and +2.25% aggregate. In the additional L1/L3 pairs, prefill improved 1.62–2.02% and aggregate changed by −0.49% and +0.79%, respectively. Keep `GGML_VK_CONCAT_TRANSPOSE=1` opt-in. |
+| 2 | Vulkan large-tile split-K | Keep opt-in for diagnosis. An earlier +1.97% aggregate result reversed to −7.23% on the final replay, with a false missing-context answer. Scoped FP32, disabled graph reordering and disabled operation fusion each preserved the divergence. Switching only the 64 FFN down projections reproduced the first-token flip. [Projection comparison](#split-k-by-projection-group) |
 | 3 | Chunked GDN | Potential prefill improvement remains unmeasured. The Vulkan GLSL capability probe is blocked on the installed SDK. A HIP version needs gfx1201 dispatch and correctness coverage before timing. |
 
 The default ports address Flash Attention synchronization and bounds,

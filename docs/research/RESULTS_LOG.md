@@ -17,6 +17,23 @@
   на L0 и +2,25% на L2. Два прогона на каждое значение флага,
   ответы и MTP acceptance совпали внутри каждого уровня.
   [Замеры D144](major-topology/D144_NOVEMBER_UPSTREAM_SYNC.md#tiled-concat-on-the-final-vulkan-build).
+- Переключение 13 затронутых типов и размеров на FP32-накопление
+  сохранило 130 изменённых маршрутов в хвосте MTP и расхождение
+  первого токена `The` → `Let`. При выключенной переупорядочивающей
+  оптимизации Vulkan-графа исходное A/B воспроизвелось с теми же
+  вероятностями первого токена и хешами ответов.
+  [Проверка точности и порядка графа](major-topology/D144_NOVEMBER_UPSTREAM_SYNC.md#accumulator-precision-and-large-tile-split-k).
+- Отключение слияния Vulkan-операций тоже сохранило расхождение.
+  Трёх K-партиций только на 64 проекциях `ffn_down` хватило, чтобы
+  первый токен сменился с `The` на `Let`. При переключении только
+  66 проекций attention и MTP первым остался `The`, а хеш ответа
+  изменился.
+  [Сравнение групп проекций](major-topology/D144_NOVEMBER_UPSTREAM_SYNC.md#split-k-by-projection-group).
+- В дополнительных одиночных парах tiled concat ускорил prefill на
+  +2,02% на L1 без MTP и на +1,62% на L3 с MTP n3. Сквозная
+  скорость изменилась на −0,49% и +0,79% соответственно. Хеши
+  ответов совпали в обеих парах.
+  [Дополнительные замеры](major-topology/D144_NOVEMBER_UPSTREAM_SYNC.md#additional-context-and-speculation-settings).
 
 ## 2026-11-28 — D144, выборочная синхронизация ROCm и Vulkan
 
@@ -38,6 +55,826 @@
   получены +1.94% prefill и +1.08% сквозной скорости с совпадающими
   ответами и MTP acceptance. Судьба остальных кандидатов и артефакты
   записаны в [отчёте D144](major-topology/D144_NOVEMBER_UPSTREAM_SYNC.md).
+
+## 2026-10-12 - D143: output guard почти восстановил throughput, выигрыша ещё нет
+
+- Native Windows, обе GPU, та же frozen 49K/33308+256 eager lane. Реализованы
+  batch и requested-output guards с begin/finish протоколом. Numeric kernels
+  не менялись; no-output batches могут оставаться queued до результата/state.
+- Batch-policy controls 1623.256/1615.364, FP8 1577.2345 prompt tok/s:
+  -2.59836% matched, сама forced-batch policy -8.01647% vs ordinary controls.
+- Output-policy controls 1759.8586/1753.0096, FP8 1716.8839:
+  **-2.25173%** vs mean 1756.4341; drift -0.38918%, control hashes равны.
+  Сама output policy около -0.30%; 896 selected calls используют два checks.
+  Обычные controls 1767.0741/1756.4239. Новый speed win не заявлен.
+- Восемь PPL arm: controls 12.6064/12.6064, node/batch/output 12.5491;
+  short screen пройден, широкая quality certification открыта. FP8 hash
+  совпал с прежним FP8 вариантом и отличается от FP16.
+- Finite output bytes равны на обеих GPU. Реальные Inf/NaN, poisoned reuse,
+  requested-output failure, provisional no-output failure, state-first query
+  и numeric failure после counter-cap fallback проверены. Decode возвращает
+  -3 при отказе выдачи результата; automatic FP16 replay отсутствует.
+- Сохранены exact measured DLLs; позднее error hardening проверено отдельно
+  без повторного speed claim. CPU/default-OFF ROCm builds проходят.
+  Десять model records сохранены отдельно от production lanes. Следующий gate:
+  cold vs warmed полная модель с cache_n=0, затем bounded optimization.
+  Полный остаток программы: `major-topology/D143_REMAINING_WORK.md`.
+
+## 2026-10-09 - D143: Windows graph guard корректен, но отклонён по скорости
+
+- WSL S001-S006 закрыты; D143 продолжен только на native Windows ROCm.
+  Прежние бинарники сохранены, production option OFF. Graph guard оставляет
+  numeric kernels неизменными и проверяет flags перед успехом графа.
+  Ошибка возвращает FAILED и блокирует контекст до пересоздания.
+- Пять untimed dual-device correctness процессов: node/graph FP8 outputs
+  побайтно равны; Inf/NaN и второй граф на poisoned context отклонены.
+  Full-output NRMSE к FP16 0.03069156699. Numeric guard не удалён.
+- Четыре PPL arm: controls 12.6064/12.6064, node/graph 12.5491/12.5491.
+  Screen пройден, 224 verified calls, graph checks 16, zero rejections.
+- Восемь fresh model runs на прежней 49K/33308+256 eager lane. Initial
+  node bracket принят: 933.3946 vs mean 1639.98475 tok/s (-43.08517%).
+  Initial graph bracket не принят: drift -7.33279% и разные control hashes.
+- Fresh graph repeat принят: controls 1618.6703/1649.3288, graph 832.5845
+  prompt tok/s (**-49.04622%** vs mean 1633.99955); drift +1.89405%, hashes
+  совпали. 896 verified FP8 calls, 64 graph checks, numeric rejection=0.
+  Все FP8 generation hashes совпали с прежним FP8 вариантом.
+- Решение: graph completion guard не ускоряет модель. Source ordering
+  блокирует постановку следующего split/ubatch до завершения текущего графа;
+  уменьшения checks недостаточно. Нового unperturbed GPU timeline нет.
+  Следующий дизайн требует проверки на существующей llama batch/output
+  completion и корректного failure до публикации state/logits.
+- Loader failures сохранены отдельно; SDK DLLs/assets staged только в
+  private overlay с SHA проверкой. Анализ выполнен стандартной библиотекой.
+  Артефакты: `build_logs/d143-model-graph-guard/`.
+
+## 2026-10-05 - D143: CPU/GPU барьер воспроизводит регрессию без FP8
+
+- По просьбе пользователя исследована причина model-level потери. Выполнены
+  11 дополнительных запросов на обеих GPU: четыре phase, четыре initial
+  barrier-control и три stable repeat. Предыдущие бинарники сохранены.
+- Phase trace: 56 samples, девять отрицательных event samples сохранены как
+  invalid. Guard copy в pageable CPU memory уже ждёт упаковку; его время
+  нельзя складывать с GPU pack как независимый overhead. Throughput этой
+  серии не принят: control drift -11.5253% и разные control hashes.
+- Первый sync-control bracket тоже не принят: drift +3.6498% выше заранее
+  заданных 3%. Все raw records сохранены отдельно от production evidence.
+- Стабильный repeat, та же 49K/33308+256 eager lane: FP16 controls
+  1792.7215/1769.9057 prompt tok/s; FP16 с теми же 896 барьерами 1162.6387.
+  FP8 calls=0, conversion/GEMM арифметика не менялась. Все три response hashes
+  совпали; drift -1.27269%, admission пройден.
+- Потеря **34.73139%** к control mean 1781.3136, дополнительные 9949.2965 ms
+  prompt evaluation. ROCm1/ROCm0: 416/480 барьеров. Host waits включают полезную
+  уже поставленную работу и перекрытие GPU, поэтому не суммируются как штраф.
+- Главная причина: per-node CPU readback/stream completion нарушает
+  асинхронную постановку работы. Standalone point не включал такой guard
+  в каждую итерацию. Локальный выигрыш FP8 не компенсирует этот model overhead.
+- Guard сохранён; build/runtime/trace/sync-control default OFF. Следующий
+  дизайн должен проверять GPU flags на границе ubatch и корректно replay/
+  восстанавливать state при ошибке; удаление проверки не является решением.
+  Generation quality FP8 остаётся отдельной задачей. Итоги и fingerprints:
+  `build_logs/d143-model-sync-control/diagnosis-summary.json` и D143.
+
+## 2026-10-05 - D143: model-level FP8 отклонён по скорости, generation hashes изменились
+
+- Пользователь сообщил, что GPU свободны. 41 frozen файл и model stat проверены;
+  четыре PPL процесса и 12 benchmark процессов завершились с exit=0 на
+  ROCm1,ROCm0. Все GPU операции последовательны; background availability
+  сообщена пользователем, отдельного utilization trace нет.
+- Frozen workload PPL, четыре ctx2048 chunks: controls 12.6064/12.6064,
+  single FFN 12.6532 (+0.37124%), FFN gate/up 12.5293 (-0.61159%). Оба
+  кандидата прошли заданный <=1% screen; это не общая quality certification.
+- Полная lane: Qwen3.8-27B-UD-Q4_K_M, ctx49152, b8192/ub1024, q8/q8,
+  FA, spec=none, layer split 1,1, 33308 prompt +256 decode, no warmup/reuse.
+  Одинаковый eager policy для candidate/соседних controls; отдельный normal
+  bracket. Normal controls: 1779.3675/1764.8927 prompt tok/s,
+  23.0388/22.8888 decode tok/s.
+- Primary single FFN: 1745.0215 против среднего соседних 1772.85765 tok/s
+  (**-1.57013%**). FFN gate/up: 1151.5185 против 1763.33975 (**-34.69673%**).
+  Дрейф соответствующих controls -0.39379%/-0.68051%.
+- Первые семь bench2 runs не сохраняли response hash. Отдельный пяти-run
+  replay через существующий hash wrapper сохранил исходный request/EOS:
+  single FFN 1747.2653 (**-1.46916%**); FFN gate/up 1152.1782 (**-34.66875%**).
+  Оригинальные результаты сохранены, replay их не заменяет.
+- Во всех трёх replay controls SHA256 совпал. Оба FP8 режима дают иной hash;
+  exact generation parity не пройдена. Число accepted calls 32/896 в каждой
+  серии, широкий режим покрывает 28 Q4_K матриц; numeric/capture fallback=0.
+- Решение: текущий model hook отклонён для production acceleration, build
+  option/runtime scope default OFF. Standalone 14.68-17.29% point выигрыш
+  не перенёсся на модель. Phase breakdown интеграции не измерялся; не
+  приписывать весь регресс одному kernel/guard без новых данных.
+- Полная сводка: `build_logs/d143-model-prepare/model-execution-summary.json`.
+  Все 12 runs добавлены в canonical history с отдельными diagnostic lanes,
+  прежние 531 записи сохранены. D143 и resume checkpoint обновлены.
+
+## 2026-10-05 - D143: model-level opt-in подготовлен, GPU проверки отложены
+
+- Добавлен HIP-only build option `GGML_HIP_D143_FP8_Q4K`, default OFF.
+  Runtime `=1` выбирает только `blk.3.ffn_gate.weight`, `=2` — подходящие
+  Q4_K FFN gate/up веса. Ограничения: gfx1201, полная contiguous матрица
+  17408x1024x5120, F32 вход/выход и неизменяемые модельные веса.
+- Подготовка GPU scales и временная FP8 упаковка используют проверенную
+  standalone арифметику. Metadata принадлежит backend context/device;
+  guard синхронизирует поток до записи результата. Capture, неподходящая
+  геометрия или числовая ошибка оставляют штатный путь.
+- CPU server/cli/bench, основной ROCm server/bench с опцией OFF и отдельный
+  opt-in server/bench/perplexity успешно собраны. Статическая PE проверка:
+  hipBLASLt импортируется только экспериментальным `ggml-hip.dll`.
+  GPU executable launches при подготовке: **0**; во время игры запусков нет.
+- Подготовлены четыре PPL arm и семь performance arm с одинаковыми eager
+  контролями и дополнительным normal-policy bracket. Допуск PPL: <=1%
+  относительного ухудшения на frozen workload fixture; дрейф controls <=0.5%.
+  Это ещё не проверка качества, не стандартный corpus score и не новый TPS.
+- Артефакты: `build_logs/d143-model-prepare/`, отдельная сборка
+  `build_logs/d143-model-probe/`. Условие продолжения и точный lane contract:
+  `major-topology/D143_RESUME_PLAYBOOK.md`. Model quality и production win
+  остаются открыты; прежде чем измерять, дождаться окончания игры.
+
+## 2026-10-05 - D143: plain hipBLASLt FP8 и компактные GPU scales проходят point gate
+
+- На обеих GPU доступны plain OCP E4M3 алгоритмы hipBLASLt, selected workspace=0.
+  Transient row packing дал 1.3107 против 1.2423 ms FP16 и отклонён.
+  Cached FP8 дал 0.8150 против текущего transient FP16 1.2348 ms;
+  matched cached control — 0.8170 против 1.0825 ms, оба с победами 5/5.
+  Кэширование весов не считается VRAM-neutral.
+- Снят реальный finite F32 вход 5120x1024 выбранного blk.3 FFN через публичный
+  callback, без runtime hook. Dual ROCm layer split использовал first 1024
+  tokens frozen prompt; Q4 веса точно совпали с экспортом. Matched-cache
+  real row-shard point: 0.8063 против 1.0069 ms. Full per-device cached pilot:
+  1.3609 против 1.7575 ms, побед 5/5. Это разные геометрии/сессии.
+- Transient successor заранее вычисляет только row scales и упаковывает Q4
+  weights внутри каждого arm, используя baseline contiguous mapping и FP8x4.
+  Исходные range guards остановили малый weight и большой activation gate
+  на endpoint overshoot; нечисловых входов нет, timing от них не принимается.
+  Exact-division probe не линкуется в Windows SDK и GPU не запускался.
+  Отдельный successor считает/исправляет только один float ULP за 448 для
+  обоих входов; большие превышения остаются fatal. Byte/scalar oracle пройден.
+- CPU scales дали 14.8-16.2% меньше wall time в трёх full-shape сессиях,
+  15/15 wins, но подготовка занимала около 1.87 s на полную матрицу.
+  GPU-only metadata kernel устранил этот cold preparation bottleneck:
+  1.8559/1.9076/1.8766 ms dual wall, 0.5327-0.5534 ms GPU event.
+- Final geometry: две независимые полные 17408x1024x5120 матрицы, по одной
+  на ROCm1 и ROCm0, одновременно. FP16 и FP8 конвертируют веса каждый вызов.
+  Три fresh session FP16/FP8 dual wall медианы:
+  2.1509/1.8351, 2.1851/1.8074, 2.1221/1.8057 ms.
+  Снижение времени 14.68-17.29%, победы 15/15; metadata prep отдельно.
+  Постоянны 68 KiB scales/GPU; 85 MiB FP8 weight workspace/GPU остаётся
+  transient. Allocation/upload/selection/reference checks не входят в point.
+- Полный real-output NRMSE 0.030691031349399177 — один FFN, first ubatch;
+  generation/PPL и full-model prompt tok/s не подтверждены. Два отрицательных
+  коротких activation event интервала session 1 сохранены; вывод скорости
+  основан на CPU wall до завершения обеих GPU, total/host guards пройдены.
+  Фоновая нагрузка отдельно не измерена, контроль соседний. Backend/default
+  не менялся; candidate сохраняется для отдельного production/quality gate.
+- Все пары, costs, ошибки, anomalies, provenance и raw-log SHA-256 записаны
+  в execution-summary.json каталогов d143-fp8-lt-cache, d143-real-activation,
+  d143-fp8-lt-full-shape, d143-fp8-lt-static-scale-endpoint и d143-fp8-lt-gpu-scales.
+  Подробный дизайн/результаты: major-topology/D143_ROCM_FP8_GEMM_PREFILL.md.
+
+## 2026-10-05 - D143: повтор на двух GPU также отклоняет register-v2
+
+- По просьбе пользователя повтор выполнен одновременно на ROCm1 и ROCm0.
+  Полный GEMM 17408x1024x5120 разделён по output rows: по 8704 строки.
+  Один процесс координирует обе GPU; общий wall timer охватывает старт и
+  завершение обеих частей. FP16/FP8 используют одинаковое разбиение.
+- Dual correctness и point завершились с exit=0. Прошли пять малых случаев
+  на каждой GPU, включая все 4 290 tail outputs. Объединённый synthetic NRMSE
+  0.036007627150226255 совпал с v2; качество модели не проверялось.
+- Пять чередующихся A/B пар: dual FP16 медиана 1.212700 ms,
+  dual FP8 17.718300 ms. Кандидат в 14.6106 раза медленнее, побед 0/5.
+  Per-device event медианы FP16/FP8: ROCm1 1.011680/16.399160 ms,
+  ROCm0 1.007470/17.585840 ms; параллельные интервалы не суммируются.
+  Отрицательных фаз и нарушений event/host guard в повторе нет.
+- Register-v2 отклонён и в dual GPU режиме. Production model layer split
+  отличается от этого row-sharded point; ускорение prompt tok/s не заявляется.
+  Фоновая нагрузка не измерена; solo/dual разных сессий не используются для
+  вывода о масштабировании. Runtime/default не менялся.
+- Требование пользователя закреплено в `AGENTS.md`: все GPU бенчмарки
+  используют обе GPU, включая standalone point timing.
+  Артефакты: `build_logs/d143-fp8-dual-v2/`; исходное ядро v2 и 29 старых
+  frozen файлов сохранены. Подробности: D143, Dual-GPU results.
+
+## 2026-10-04 - D143: register-v2 GPU gate отклонён, GPU 1 пропущен
+
+- По согласованному условному плану выполнены два последовательных запуска
+  на GPU 0: пять малых correctness случаев и пять чередующихся A/B пар.
+  Оба exit=0; packing/reference errors и saturations=0. Полностью проверены
+  все 2 145 outputs формы 33x65x512. Point NRMSE=0.0360076272, как у v1;
+  синтетическая проверка не подтверждает качество модели.
+- На 17408x1024x5120 whole-point event медианы: FP16 1.892270 ms,
+  FP8 register-v2 34.339314 ms, то есть кандидат в 18.147 раза медленнее.
+  Host wall медианы 2.001100/34.444099 ms подтверждают регрессию.
+  Побед 0/5; условие продолжения <=0.90 и >=4 побед не выполнено.
+  GPU 1 check/point не запускались.
+- В последней паре короткий activation event=-0.022120 ms: интервал
+  помечен как некорректный и сохранён. Whole-point суммы и host/event guard
+  согласованы; отрицательный интервал не используется для выводов о packing.
+- VGPR 72 и LDS 12 KiB не обеспечили конкурентный GEMM. Register-v2 G2
+  отклонён; standalone scout сохранён, runtime/default не менялся.
+  Текущая фоновая GPU нагрузка не измерена; v1/v2 разных запусков не считаются
+  контролируемым A/B. Новый dataflow/reuse анализ нужен до следующего прототипа.
+- Артефакты: `build_logs/d143-fp8-register-v2/{g1-device0.log,g2-device0.log,
+  execution-summary.json,approval.json}`. План, 19 v2 и 10 v1 frozen файлов
+  сохранены. Подробности: `major-topology/D143_ROCM_FP8_GEMM_PREFILL.md`.
+
+## 2026-10-04 - D143: register-v2 готов, GPU gate не запускался
+
+- Новый standalone probe применяет K128 масштабы к регистровым partials;
+  исходный v1 и его десять frozen файлов сохранены и проверены.
+- CPU-only oracle прошёл 256 координат фрагмента, пять форм с CTA хвостами
+  и 12 709 scaled outputs. Ошибочная строка масштаба и применение масштаба
+  только последней группы обнаруживаются на всех outputs. GPU calls=0.
+- Compile guard обнаружил фактический SDK RowOrthoInt вместо первоначального
+  предположения RowOrthoVW; проверка исправлена на точный тип, не ослаблена.
+  gfx1201 host/device сборка прошла: native FP8 WMMA, VGPR 102 -> 72,
+  LDS 20 -> 12 KiB, scratch/spill=0. Это ресурсы, не измеренное ускорение.
+- Добавлены полные scalar checks малых GPU форм, пятый all-wave/tail случай
+  33x65x512 и host wall таймер для проверки event totals. Заморожены 19 файлов.
+  Новый GPU binary не запускался; runtime/default не менялся.
+- Подготовлен план: GPU 0 check + пять A/B; GPU 1 check/point только при
+  >=10% whole-point выигрыше и четырёх победах из пяти пар на GPU 0.
+  До нового GPU запуска требуется явное согласование пользователя.
+  Артефакты: `build_logs/d143-fp8-register-v2/`; подробности: D143.
+
+## 2026-10-04 - D143: G1 прошёл, первый grouped FP8 GEMM отклонён на G2
+
+- После явного «пробуй» выполнены ровно четыре последовательных запуска:
+  check/point на GPU 0, затем check/point на GPU 1; все завершились с кодом 0.
+  Десять frozen fingerprints проверены; текущая фоновая GPU-нагрузка не измерена.
+- На каждой GPU 4/4 малых случая и full point прошли sampled packing/scalar
+  CPU references, все outputs конечны, saturation=0. На полном выходе
+  реального Q4_K FFN с синтетическими активациями NRMSE FP8-vs-FP16=3,60076%.
+  Это проверка реализации, а не качества модели.
+- Пять чередующихся A/B пар на форме 17408x1024x5120, все пары сохранены:
+  baseline total median 1,89301/1,89420 мс против FP8 60,68979/37,28088 мс
+  на GPU 0/1, то есть 32,06x/19,68x медленнее. GEMM dominates regression.
+  GPU 1 candidate range 36,936-66,404 мс; два activation intervals <1 мкс
+  требуют отдельной проверки таймеров. Суммы этапов согласуются с total.
+- Из кода: 40 K128 групп, 120 барьеров на CTA и 5,70 GB логических LDS
+  store/reload partial outputs; это не аппаратные счётчики трафика.
+  Первый kernel отклонён, isolated scout сохранён; runtime/default не менялся.
+  G3/PPL/activation capture не запускались. Продолжение требует нового
+  register-scaled/tiled дизайна и отдельного согласования GPU-фазы.
+  Все артефакты: `build_logs/d143-fp8-probe/g1-g2-summary.json` и четыре лога.
+  Подробности: `major-topology/D143_ROCM_FP8_GEMM_PREFILL.md`.
+
+## 2026-10-04 - D143: FP8 point probe собран, G1/G2 не запускались
+
+- Отдельный HIP probe и CPU exporter готовы; backend не менялся.
+  В gfx1201 ISA подтверждена native FP8 WMMA. Для CTA 32x64/K128:
+  20 KiB LDS, ноль scratch/spill; unroll-1 снизил VGPR с 118 до 102.
+  Это ресурсный результат компиляции, не прирост скорости.
+- Экспортирован Q4_K `blk.3.ffn_gate.weight` и синтетические FP16-rounded
+  активации; оба SHA-256 и исходный регион GGUF проверены.
+  CPU: 16 scalar outputs, 1,8341% NRMSE на восьми обычных синтетических
+  outputs; качество модели и GPU correctness этим не подтверждаются.
+- Сохранены compile recipe, resource report, десять fingerprints и план
+  четырёх последовательных G1/G2 запусков. Ни один GPU executable не запускался.
+  Новое согласование пользователя требуется перед correctness/point тестами.
+  Подробности: `major-topology/D143_ROCM_FP8_GEMM_PREFILL.md`.
+
+## 2026-10-03 - D143: CPU gate и согласованный профиль prompt evaluation
+
+- Оформлены гипотеза, холодный 49K spec-none контракт, ресурсная модель,
+  этапы correctness/point/wall/quality и критерии остановки.
+- CPU scout прошёл 788 проверок; четыре строки реального Q4_K FFN с
+  синтетическими активациями дали 2,7-4,5% NRMSE обычных колонок.
+  Это проверка арифметики, не качества модели. Выявлено различие между
+  repository E4M3 (240, иное округление) и native OCP E4M3 (448).
+- Подготовлены frozen prompt, конфиги и fingerprint-манифест для трёх
+  последовательных cold прогонов: контроль -> профиль -> контроль.
+  CPU-скрипты: `d143_fp8_gemm_cpu_gate.py`, `d143_prefill_profile.py`.
+  После явного разрешения выполнены все три G0b прогона; игру пользователь
+  закрыл до первого запуска. На 33308 входных токенах контроли дали
+  1776,0382 и 1768,2109 prompt tok/s (дрейф -0,44%), ответы совпали по SHA-256.
+  В синхронной выборке узлов IQ4_XS занимает 22,21%, Q5_K 19,15%, Q4_K 16,01%;
+  это диагностические доли, не доли времени обычного прогона.
+  Выбрана Q4_K форма 17408x1024x5120: 2,059/2,161 мс с конвертацией.
+  Условный двукратный выигрыш всего выбранного пути даёт лишь 3,01% по
+  диагностической модели Амдала. Прирост FP8 пока не измерен, runtime не менялся.
+  Разбор: `d143_profile_summary.py`; все серверы завершились штатно.
+  Следующие GPU correctness/point/quality фазы требуют отдельного разрешения.
+  Подробности и ограничения: D143.
+
+## 2026-10-03 - D142: INT2 draft head ускоряет point, но wall-выигрыш не подтверждён
+
+- Реальный Q6_K head: 55/55 scalar checks; на 64 MTP-векторах top-1 64/64,
+  top-10 recall 640/640, Q6_K rerank без расхождений. INT2 + GPU top-64 +
+  rerank: `0.9582` против `1.7133` мс (`1.788x`), дополнительные 341 МиБ весов.
+- Начальная 49K A/B/A: INT2 `38.6011`, контроль `38.2234 / 38.0675` ток/с,
+  `+1.19%` decode, `+0.34%` aggregate, одинаковые hash и `169/255` acceptance.
+  В трёх повторных парах контроль упал `37.8604 -> 30.8970` ток/с; acceptance
+  менялся, поэтому устойчивый существенный выигрыш не доказан.
+- Runtime и capture hooks сняты; самостоятельный HIP scout, точный probe
+  patch и все артефакты сохранены. Это gate собственного scalar-dot пути,
+  не измерение Radiance WMMA/TP2. Полный контракт и все пары: D142.
+- По решению пользователя направление INT2 MTP draft head закрыто;
+  дальнейшие прогоны не планируются. Следующий фокус — prompt evaluation.
+
+## 2026-10-03 - D141: batched GPU greedy verification не дала существенного wall-выигрыша
+
+- Прототип возвращал ID каждой verify row: `16 байт` вместо `3 973 120 байт`
+  logits для четырёх строк. ROCm0 ARGMAX прошёл `10/10` проверок против CPU,
+  включая vocabulary 248320; успешные L0/L2 ответы сохранили прежние SHA-256.
+- Qwen3.8 UD-Q4_K_M, dual ROCm, ctx49152, b8192/ub1024, q8/q8, MTP n3,
+  temperature=0, warmup отдельно: первая A/B/A серия имела дрейф контроля
+  `32.18 -> 38.98` ток/с. Повторная соседняя пара: кандидат `39.0883`, контроль
+  `38.7301` ток/с (`+0.925%`), acceptance `171/249` против `172/246`.
+  Aggregate `10.0097` против `10.0213` (`-0.116%`); существенного выигрыша нет.
+- Runtime-прототип снят. Сохранены full-vocabulary ARGMAX tests, EOS-aware
+  hash wrapper, сырые артефакты и точный probe patch. D140 правки сохранены.
+  Полный контракт, ограничения по drift/acceptance и измерения: D141.
+
+## 2026-09-30 - D104 закрыто: dual layer split не вернул скорость одиночного декода
+
+- Исследование G1-G28 закрыто без принятого ускорения. На одинаковой MXFP4 L0
+  конфигурации G22: соло ROCm0 `31.0079` ток/с, dual `ROCm1,ROCm0` 50/50
+  `27.2834` ток/с (`-12.0%`). Даже первый настоящий split 95/5 в G25
+  добавлял `1.77-1.83 мс/токен` к wall-времени, хотя сумма HIP event-окон
+  выросла лишь на `0.12-0.15 мс`. Прямая передача 20 КиБ занимает около
+  `0.5 мс`; оставшаяся разница между окнами и wall не разложена полностью.
+- Балансировка, асинхронные/peer-копии, настройки графов и pipeline,
+  MMVQ-маршрут и контроль частот не дали проверенного выигрыша. RDP на этом
+  dual-run воспроизводимо портит токены, поэтому профиль RDP не является
+  основанием для оптимизации. Модель, помещающуюся на одну карту, запускать
+  соло для интерактивного декода; dual layer split оставлять для вместимости
+  или выигрыша prefill. Пересмотр — только при новом механизме и парном
+  тесте корректности и wall TPS. Подробности: D104 §22.
+
+## 2026-09-29 - D104 G28: RDP портит dual-GPU ответ, встроенная HIP-трасса работает
+
+- A/B/A на одном MXFP4 GGUF и бинарнике: с запущенной до сервера RDP
+  двухкарточный `ROCm1,ROCm0 -sm layer -ts 1,1` отвечает только `/`
+  (`48/64` токена, пустой `content`); соло ROCm0 с RDP отвечает «четыре»;
+  без RDP тот же dual отвечает «четыре» и нормально отвечает на «привеет»;
+  повторный запуск RDP снова воспроизводит `/`. Причина ограничена сочетанием
+  RDP и этого Windows ROCm dual-run. Для нормального чата RDP нужно закрыть
+  до запуска сервера и перезапустить уже подключённый процесс.
+- Без RDP встроенные `GGML_TRACE_CUDA_GRAPH_DEVICE_TIMING`,
+  `GGML_SCHED_SPLIT_TIMING` и `GGML_TRACE_CUDA_HOST_STAGE` дали корректный
+  ответ и `206` replay-окон на каждой GPU: медианы ROCm1/ROCm0
+  `14.035/14.469 ms`; медиана измеренной передачи 20 КиБ `0.543 ms`.
+  Это безопасная диагностика стадий, не RGP per-dispatch профиль и не
+  доказательство ускорения. `wpr -start GPU -filemode` отказал с `0xc5585011`
+  из-за системной политики профилирования. Артефакты и ограничения: D104 §21,
+  `build_logs/bench/d104-g28-safe-dual-*`.
+
+## 2026-09-29 - D104 G27: установлен Radeon Developer Tool Suite
+
+- Официальный ZIP AMD RDTS 2026-05-28 распакован в
+  `%LOCALAPPDATA%\Programs\RadeonDeveloperToolSuite-2026-05-28-1806`;
+  RDP `3.5.0.18` и RGP `2.7.0.32` имеют действительные подписи AMD.
+  Добавлены ярлыки в меню «Пуск». CLI увидел обе RX 9070 XT.
+- RDP CLI создал HIP-профиль MXFP4-пробы на ROCm0. Захват с dispatch 1000
+  открылся в RGP и содержит `vecdot_mxfp4_q8_1` из replay графа, но лишь
+  одно событие — полного тайминга графа пока нет. Два CLI-захвата ROCm1
+  не завершились в лимит и не создали профиль; без RDP та же проба прошла,
+  сброса драйвера не было. При запущенном после RDP двухкарточном
+  `llama-server` статус стал **Ready**, кнопка **Capture profile** активна,
+  но единственный `HIP` **Capture target** выбран автоматически и недоступен
+  для смены: это соединение, не выбор физической карты. Для проверки ROCm1
+  нужен отдельный запуск приложения с `-dev ROCm1` и сверка GPU в RGP.
+  Код и драйвер
+  не менялись; подробности и артефакты: D104 §20, `build_logs/bench/d104-rdts-*`.
+
+## 2026-09-28 - D104 G26: интернет-исследование dual-GPU ROCm
+
+- [ROCm #5030](https://github.com/ROCm/rocm-systems/issues/5030) описывает
+  такую же Windows 11 пару RX 9070 XT: `hipDeviceCanAccessPeer=0` с ReBAR;
+  разработчики указывают на проверку совместимости в Windows PAL/KMT.
+  Это ограничение текущего драйвера, не доказанный предел RDNA4: локальный
+  Linux ROCm 10 P2P gate (2026-09-06) получил `can_access=1` на двух RX 9070 XT.
+- [llama.cpp #27825](https://github.com/ggml-org/llama.cpp/pull/27825)
+  merged HIP AllReduce ускоряет `-sm tensor`, не текущий `-sm layer`;
+  #25319 и #28874 по async/reorder ещё draft. Официальные
+  [RDP](https://gpuopen.com/manuals/rdp_manual/) и
+  [RGP](https://gpuopen.com/manuals/rgp_manual/quickstart/) поддерживают HIP
+  на RX 9000/Windows 11. Следующий тест: проверить, видят ли они HIP graph
+  replay на обоих GPU, затем сравнить dispatch timing и промежутки solo/95/5.
+  Захват пока не выполнен; runtime не менялся. Подробности: D104 §19.
+
+## 2026-09-28 - D104 G25: минимальный настоящий split стоит 1.8 мс на токен
+
+- `-ts 99,1` при `ROCm0,ROCm1` не создал двухкарточную работу: ROCm1 имел
+  ноль байтов модели и не запускал граф. При `-ts 95,5` ROCm1 получил 56-узловой
+  финальный граф и 832 MiB модели/контекста. Чередование соло/95/соло/95
+  дало decode `31.5419/29.8168/31.5576/29.8848 t/s`. Полный шаг вырос на
+  `1.77-1.83 мс`, хотя сумма HIP event-окон — лишь на `0.12-0.15 мс`.
+- В 95/5 передача `l_out-62` (20 КБ) заняла `27.466 мс` вместе с ожиданием
+  производителя; сама host-staged передача с синхронизацией — `0.481 мс`.
+  Peer copy дал `29.5228 t/s`, не восстановив скорость; корректность этого
+  диагностического режима отдельно не проверялась. Изменений runtime нет.
+  Подробности и артефакты: D104 §18, `build_logs/bench/d104-g25-*`.
+
+## 2026-09-28 - D104 G24: стен-время дуо уходит в два последовательных ожидания GPU
+
+- Временный фазовый таймер в сервере и `common_sampler_sample` не изменил
+  измеренную скорость заметно: чистый контроль `32.2593/28.2038 t/s`
+  (соло/дуо), с таймером `32.2348/27.9357`. За 61 устойчивый токен медианы
+  `llama_decode` составили `2.004/18.990 мс`, начальное ожидание GPU в
+  сэмплере `28.900/15.885 мс`, работа после ожидания `0.303/0.349 мс`,
+  промежуток между токенами `0.018/0.021 мс`. Полный медианный шаг
+  `31.244/35.421 мс`. В дуо первый этап завершается в `llama_decode`, а
+  второй — при сэмплировании; штраф не находится в CPU сэмплере.
+- Три отдельных дуо токена ждали завершения второго этапа `27.3-27.5 мс`
+  вместо обычных `~16 мс`; причина этих выбросов ещё не установлена.
+  Точный раздел времени на GPU исполнение и очередь также остаётся открытым.
+  Временные хуки удалены после замера. Подробности и артефакты: D104 §17,
+  `build_logs/bench/d104-g24-{phase,sync}-{solo,dual}*`.
+
+## 2026-09-28 - D104 G23: HIP event окна включают ожидание; 80/20 не ускорил сервер стабильно
+
+- Начальное событие, добавленное в HIP-граф, изменило внешнее окно: соло
+  `21.670 -> 31.446 мс`, дуо `14.816 + 15.409 -> 16.754 + 17.059 мс`
+  (контроль с событием только в конце против события только в начале),
+  хотя decode t/s изменился намного меньше. Внутренние event-окна
+  поэтому не измеряют исходный граф без возмущения.
+- Синтетический MXFP4 контроль с теми же 8 GB и 2112 узлами: один граф и два
+  графа подряд дали `9.469/9.458 мс` event и `15.868/15.852 мс` wall на ROCm0.
+  Барьер между двумя графами поднял event до `14.412 мс`, но wall только до
+  `16.030 мс`; ROCm1 повторил эффект. Измеренная в G22 разница сумм окон
+  `~8.5 мс` сама по себе не доказывает лишнюю работу ядер. Доля хостового
+  ожидания в реальном дуо пока не измерена.
+- Чередующийся серверный 50/80/50/80: decode `26.4798/27.4903/26.9270/26.8683`
+  t/s, prefill `1898/1419/1908/1417` t/s. 80/20 ускорил лишь первый
+  decode A/B и замедлил prefill примерно на 26%, поэтому настройка не
+  принята. Все временные runtime хуки удалены. Детали и логи: D104 §16.
+
+## 2026-09-28 - D104 G22: «дополнительная скорость» была скоростью прогрева
+
+- Перепроверены артефакты `d104-g20-catch-1..5`: числа 28.2253-28.8772 t/s,
+  сообщённые как результат, на самом деле `run.json` `warmup.decode_tps`
+  (16 токенов). `metrics.csv` и `summary.md` дают для L0 на 64 токенах
+  27.2927-27.7150 t/s. Вывод D104 §14.5 о прибавке ~1 t/s, сокращении
+  разрыва дуо/соло и «экономии хоста» ~1.4 мс/токен ОТОЗВАН.
+- Соседние G22-контроли, тот же MXFP4 `q8_0/q8_0` KV, L0, spec none:
+  соло ROCm0 31.0079 и дуо ROCm1,ROCm0 27.2834 t/s; повтор с хостовой
+  трассировкой графа 31.2731 / 27.2399. Сопоставимый G18 контроль
+  31.3527 / 27.3927. Устойчивой дополнительной скорости нет.
+- Медианы HIP event-окон G22: соло 20.981-20.995 мс, дуо
+  14.629-14.696 + 14.853-14.983 мс. Стартовое событие стоит до вызова
+  `cudaGraphLaunch`, поэтому окно может включать задержку хоста; медиана всего
+  хостового вызова `eval_ms` 1.252 мс соло и 0.640 + 0.612 мс дуо. Эта
+  погрешность не объясняет ~8.5 мс разницы сумм окон. Вычитание медиан окон
+  из стен-времени не является прямым замером времени сэмплинга/хоста.
+- Отдельная проба 20 КБ (`d104-g22-host-path.log`, 12 повторов): завершение
+  D2H/H2D 0.08-0.14 мс на каждой карте для pageable/pinned буфера. Это
+  собственная карта, а не межкарточная цепочка; результат задаёт масштаб
+  сырой копии. Строка `l_out-32` ~16.6 мс в дуо включает ожидание завершения
+  графа ROCm1, а не медленную передачу 20 КБ. Медианы планировщика за 64
+  токена: копирование входов ROCm1 1.027 мс, вызов графа 0.663 мс,
+  `l_out-32` 16.651 мс, все входы ROCm0 17.618 мс, вызов графа 0.636 мс.
+  Эти интервалы перекрываются с окнами GPU и не суммируются напрямую;
+  стоимость сэмплера отдельно ещё не выделена. Подробности: D104 §15.
+
+## 2026-09-27 - D104 G18: the duo decode loss is a serialized sampling loop, not device bandwidth
+
+- The loss flips sign with the harness, same model, same split, same cards
+  (`MXFP4-requant`, f8 KV, `b8192/ub1024`, `-sm layer`, `ts 1,1`): server lane
+  (sampling) solo `30.03-31.77` vs dual `24.52-26.09 t/s` (`0.77-0.87x`); plain
+  `llama-bench` tg64 (no sampling, `-p 512 -b 1024 -ub 512`) solo `29.88/29.62`
+  vs dual **`30.29 t/s`** (`1.01x`), and with bench2-style batch/context
+  (`-p 4000 -b 8192 -ub 1024`) solo `29.92` vs dual `28.92-30.38` (`0.97-1.02x`).
+  In the sampling loop the next token's embedding exists only after the last
+  layer ran on the second card, so the chain is strictly serial and the split
+  only adds cost (host is on the critical path: `l_out-32` 20480 B
+  `ROCm1->ROCm0` `copy=21.0 ms` median per token = source-stream drain).
+- No platform ceiling: two whole models decoded **simultaneously**, one per card:
+  `ROCm0 27.42` (solo 29.88) + `ROCm1 27.32` (solo 29.62) = **54.74 t/s = 1.83x**
+  one card. Section 9.2's "~601 GB/s aggregate for two cards" is refuted.
+- In-kernel cycle accounting at matched shapes (MMVQ dense kernel,
+  `GGML_MMVQ_CYCLES`, graphs off, one process per lane) shows the split lane
+  spending **fewer** cycles per byte than solo: `0.93x` at 5120x248320, `0.79x`
+  at 5120x17408, `0.72x` at 17408x5120, `0.81-0.83x` at the other shapes
+  (medians per shape). Kernels are not the cause. Instrument pitfall: the
+  done-flag spin must be `volatile`, otherwise the compiler hoists the load and
+  the measured span collapses to the watcher block's own runtime.
+- The per-stage GB/s "law" is a stage-length artifact: with `-ts 0.01,0.99` the
+  card holding 13.644 GB runs at **716 GB/s** and with `-ts 0.99,0.01` at
+  **774 GB/s**, both above solo's `659 GB/s`, while the 50/50 stages price at
+  `459/479 GB/s`. Context is flat (ctx 256 vs 4096: solo `30.60/30.47`, split
+  `23.10/23.00`).
+- MTP keeps the ratio: solo `30.03 -> 57.23/56.01`, dual `25.32 -> 52.35/48.55/
+  45.38 t/s` (draft n=2, acceptance 39/47-37/51) -> `0.87-0.91x`, i.e. today's
+  MTP path does not pipeline drafts across devices.
+- Verdict: for one stream, layer split is structurally `<=` solo on this fork;
+  use one card (optionally + MTP, `56-57 t/s`) and the second card for parallel
+  sequences (`1.83x` aggregate). A dual single-stream win needs drafts in flight
+  plus a scheduler that overlaps stage A of draft `k+1` with stage B of draft
+  `k`; measure that in the sampling lane, never in `llama-bench` alone. Full
+  section: `docs/research/major-topology/D104_ROCM_DUAL_GPU_EXCHANGE_DECOMPOSITION.md`
+  section 11.
+
+## 2026-09-27 - D104 G19: external research (upstream llama.cpp + official ROCm/HIP docs)
+
+- Upstream never solved the single-stream dual-GPU decode loss and does not
+  treat it as a bug: `docs/multi-gpu.md` documents layer split as pipeline
+  parallelism ("processes tokens sequentially", a batch-throughput mode);
+  canonical issue #24026 (PP on ROCm gives no uplift, closed as not planned,
+  author had no P2P); PP mechanism #6017 (merged 2024-03-13) is event-sync +
+  `GGML_SCHED_MAX_COPIES=4` for overlapping ubatches in prefill only. Our
+  `GGML_SCHED_PIPELINE_COPIES`/`ASYNC_SPLIT_COPY` are fork-only knobs.
+- The one upstream match for our mechanism is **draft PR #28874** (open
+  ~2026-09-14, no reviews): with `n_copies==1` the user-input path of
+  `compute_splits` synchronizes the whole split backend at every boundary of
+  every decode step; fix = copy user inputs before cross-device inputs. Locally
+  our 21 ms stall is the *other* branch (`ggml_backend_synchronize(input_backend)`,
+  `ggml-backend.cpp:~1814`), because HIP implements `cpy_tensor_async`
+  (`runtime_backend.inc:88`). Also watch: #25319 (async sched copies), #28676
+  (Windows multi-GPU silent corruption, gfx1100+gfx1201 — correctness only).
+- ROCm/HIP docs: cross-device `hipStreamWaitEvent` is the documented sync
+  primitive (multi_device.rst; `hipEventDisableTiming` recommended for sync
+  events); host-staged transfer is the official fallback for
+  `hipDeviceCanAccessPeer()==0`; Windows HIP SDK has no RCCL and this driver
+  reports no peer capability (G12). G26 corrects the earlier architectural
+  inference: Linux ROCm 10 reports peer capability on two RX 9070 XT.
+  Multi-device graphs are undocumented (nodes inherit capture context); Windows
+  graph capture works locally but is officially unsupported. Pinned host memory
+  up to 3x pageable for host transfers (our staging slot is already pinned).
+  AMD SMI/perf-determinism are Linux-only → clocks can only be tested by
+  keep-alive work injection.
+- Plan (non-MTP, 50/50, sampling lane): (1) trace which path
+  `GGML_ROCM_ASYNC_CROSS_DEVICE_STAGE` actually takes (cross-device wait vs
+  silent sync fallback) — zero code change; (2) event-decompose the handoff
+  (drain/D2H/H2D/launch gap); (3) A/B staging-slot variants to remove the
+  per-token `cudaEventSynchronize`; (4) port the #28874 ordering; (5) duty-cycle
+  keep-alive A/B to close the G15-vs-G9 contradiction; (6) pinned-vs-pageable
+  micro-benchmark of the 20 KB handoff; (7) explicitly not: multi-device graphs,
+  peer copy, Windows clock tooling. Details + URLs: D104 doc section 12.
+
+## 2026-09-27 - D104 G20: handoff механика + две моды дуо-лейна (бистабильность)
+
+- Шаг 1 плана G19 выполнен: `GGML_ROCM_ASYNC_CROSS_DEVICE_STAGE=1` на
+  HIP/Windows работает (302 trace-строки, 0 fallback), `l_out-32` = 0.014-0.065
+  мс. НО блок остаётся через другую дверь: следующая за async-цепочкой
+  CPU-копия `rs_s_copy` (4 B) делает `ggml_backend_synchronize(split_backend)`
+  (ggml-backend.cpp ~1818) и ждёт ВЕСЬ граф продюсера через D2H→event→H2D
+  (измерено 22.0 мс). Sync-путь платит то же ожидание явно (17 мс на
+  l_out-32) — async лишь переносит ожидание, не убирает.
+- Реордер в духе #28874 (CPU-входы раньше cross-device; сплиты с host-весами
+  без реордера) механически убрал блок (rs_s_copy 0.125 мс), но perf
+  нейтрален: блок перекрыт уже бегущим графом продюсера. Правка ОТКАЧЕНА
+  (правило: нет выигрыша — нет кода), рантайм = HEAD.
+- КЛЮЧЕВОЕ: дуо-лейн БИСТАБИЛЕН — быстрый режим ~27.5 и медленный ~24 t/s,
+  переключения между сериями без корреляции с бинарём/env/соло-прогревом
+  (хронология: 18:17 27.7 → 18:30-19:40 22.9-24.6 → 20:00-20:08 26.3-27.7 →
+  20:20+ 23.0-25.0). Соло стабилен 31.4-32.3 на ОБЕИХ картах в любом режиме;
+  prefill тоже бистабилен (1893-1940 vs 2040-2088).
+- Окна устройств в медленном режиме: растёт ТОЛЬКО окно НЕдисплейной ROCm1
+  (14.549 → 19.666 мс), ROCm0 стабильна (14.981 → 15.040). Гипотеза:
+  частота/p-state ROCm1 падает в паузе ~21 мс между её стадиями; дисплейная
+  карта иммунна (display держит частоты); согласуется с G15 duty-пробой
+  (−7.7..−12.4% при паузах 6-26 мс) и объясняет весь исторический разброс
+  дуо 22.9-27.7. Хендовер понят и ограничен: оба пути стоят одинаково.
+- Отозвано: «async staging = −3.6 t/s» (пара trace-off/trace-on была жертвой
+  переключения моды). Честные пары (быстрый режим, чередование A-B-A-B):
+  OFF 27.2-27.7 vs ON 26.3-27.3 = ~−0.5..−1.0 t/s.
+- ПРАВИЛО: A/B на дуо-лейне только чередованием A-B-A-B в одном временном
+  окне + окна устройств как индикатор моды; одиночные пары «до/после»
+  невалидны. СЛЕДУЮЩИЙ ШАГ (приоритет №1): keep-alive A/B на ROCm1
+  (G19-план №5) — env-gated фоновый поток с крошечным ядром; если медленная
+  мода исчезнет — фикс = «держать вторую карту занятой», а не «ускорить
+  хендовер». Подробно: D104 doc §13.
+
+## 2026-09-27 - D104 G21: гипотеза idle-clock ОПРОВЕРГНУТА активным воспроизведением
+
+- duty-проба на ROCm1 (8 ГБ буфер, паузы 0/6/13/26 мс, с/без keep-alive
+  2 мс/16 КБ параллельно): kernel ms/chunk ПЛОСКИЙ (6.48-6.65 мс), GB/s
+  614-619, стен юнита 12.93-13.03 — паузы НЕ замедляют ядра в обоих случаях.
+  Единственный эффект: cyc/byte при 26 мс = 0.83-0.87 (SM-часы проседают, но
+  ядро память-лимитировано и время не растёт). G15-числа (−7.7..−12.4% при
+  паузах 6-26 мс) НЕ воспроизводятся — отозваны как доказательство.
+- Два независимых аргумента против модели «idle-половина токена»: (1) соло
+  на ROCm1 имеет тот же паттерн (стадия ~14.5 мс + пауза ~17 мс) и стабилен
+  31.4-31.6 t/s даже в медленном периоде дуо (D3, 20:50); (2) подпись
+  медленного режима = prod-окно +35% (14.5→19.7 мс) — duty/частотный эффект
+  масштаба 0-3% её не даёт.
+- Медленный режим НЕ воспроизводится по требованию: 5 дуо-прогонов подряд
+  (22:11-22:13, d104-g20-catch-1..5) = 27.29-27.72 t/s по 64 токенам —
+  обычный быстрый режим. Ранее указанные 28.2-28.9 относились к прогреву на
+  16 токенах; исправление и таблица в D104 §14.5. Не
+  вызывается ни паузами, ни плотной серией, ни бинарём/env. Похоже на
+  внешний периодический фактор.
+- РЕШЕНИЕ: keep-alive направление (G19 №5) ЗАКРЫТО как опровергнутое — в
+  рантайм keep-alive не добавляем. Медленный режим ловить «в моменте»:
+  (1) дуо-прогон с GGML_TRACE_CUDA_GRAPH_DEVICE_TIMING=1 (окна), (2) сразу
+  `d104-duty-probe.exe 1 2 2 "0" 3 1` на ROCm1 — если GB/s далеко ниже ~615,
+  карта в деградированном состоянии (часы памяти); если GB/s нормальный при
+  широких окнах — деградация дуо-специфична, следующий зонд — хост/PCIe;
+  (3) Get-Process на предмет посторонних GPU-пользователей в этот момент.
+- Лейн в обычном быстром режиме (дуо 27.29-27.72). Открыта декомпозиция
+  хендовера (G19 №2); pinned-vs-pageable 20 КБ (№6) измерен в D104 §15.
+
+## 2026-09-27 - D104 G9: split penalty is not graph length, handoff or idle time
+
+- Uneven splits (`llama-bench tg32`, MXFP4, `-dev ROCm0/ROCm1 -sm layer`) lower
+  per-node cost as a stage grows, but only buy `+6.0%` wall from `50/50` to
+  `80/20` and never reach the solo `5.82 us/node`: `20/80` `6.27/23.17 ms`
+  (813/2843 nodes), `50/50` `13.90/14.57 ms` (1890/1766), `80/20`
+  `21.20/6.18 ms` (3030/626). The last device additionally pays `~1.8 ms` of
+  `lm_head` per token it carries.
+- Lengthening the work per decode step does not help: `-np 2` greedy over 64
+  tokens gives `33.19 -> 60.03` tok/s solo (`1.81x`) and `29.37 -> 52.98`
+  split (`1.80x`), so the split/solo ratio stays `0.885 -> 0.883` while the
+  per-stage window only grows `13.96 -> 14.68 ms` for twice the tokens.
+- One-card synthetic split (`scripts/research/d104_duty_probe.hip`, 8 GB of
+  real q5_K blocks through the production `ncols_dst=1` `mul_mat_vec_q` loop):
+  one stage `12.935 ms` (`618.5 GB/s`) on ROCm1 and `12.832 ms` (`623.4 GB/s`)
+  on ROCm0; two stages `+1.1% / +0.0%`; plus a real 20 KB host-staged
+  boundary `+2.7% / +2.2%`; plus a 2 ms idle `+18.2% / +18.3%` (mostly lost
+  duty cycle). Kernel rate after an idle gap loses only about `+4%`
+  (`1.689 -> 1.737 / 1.751 / 1.761 ms` per 1 GB chunk at `0 / 500 / 2000 /
+  8000 us`).
+- Instrument correction: with a drained queue, a HIP event recorded after a
+  host wait is timestamped before that wait, so `device_ms` came out as
+  `gap + kernel`. An uncorrected `sleep_for` version (Windows rounds it to
+  `~15.6 ms`) produced a fictitious `3.6x` collapse. Interpret previously
+  recorded split-stage windows with this in mind.
+- In-graph instrument surface (`scripts/research/d104_capture_probe.hip`,
+  ROCm 7.2 / gfx1201 / Windows): capture on the legacy default stream fails
+  with `operation not permitted when stream is capturing` (a dedicated
+  non-blocking stream works in all three capture modes), and
+  `hipEventRecord` inside a capture returns `no error` but leaves no
+  event-record node in the graph (2 kernel nodes only). Per-kernel in-graph
+  timing therefore needs in-kernel timestamps/byte counters or an explicitly
+  built graph (`hipGraphAddEventRecordNode`), not captured events.
+- Burst clocks (`s_memrealtime` is unavailable for gfx1201, so the clock comes
+  from in-kernel `clock64()` over a host wall outside the gap): on ROCm0 a
+  `1.7 ms` burst after `>= 6 ms` idle runs `12-14%` slower than the identical
+  burst run back-to-back, with `cycles/byte` flat (`0.976-0.995`) - a real
+  power-state ramp of about `13%` in SM clock; ROCm1 shows only `+1.0-1.7%`.
+  At real stage size (`12.9 ms` stream, `14 ms` idle) the loss is `~0-1%` on
+  both cards, so DVFS is real but explains at most `~1%` of the `~13%` `50/50`
+  deficit. A per-stage host cost of `~0.15 ms` (ROCm1) / `~1.0 ms` (ROCm0) on
+  a drained queue is idle-independent and is the next thing to measure in the
+  real split.
+- In-kernel `clock64()` accounting with both timestamps on ONE SM (the counter is
+  per-SM, so cross-SM subtraction was the old G10b bug: a watcher block spins on
+  the highest-index block's finish flag) locates the `50/50` deficit inside the
+  kernels: for identical MXFP4 shapes in the no-graph lane, `cyc/byte` is
+  `0.006005` solo against `0.006916` (dev0) and `0.006828` (dev1) in the split,
+  i.e. `+14-15%`. With `+13%` wall time per byte over the same arm, that gives
+  `f_sm` ratio `1.15/1.13 ~= 1.02` (SM clock unchanged) and a per-device
+  effective bandwidth ratio of `0.87`. The split therefore loses ~`13%` of
+  per-card memory throughput while the SM clock and the host path stay put -
+  consistent with the monotone dependence on split balance, and not
+  reproducible by the two-server test because that arm keeps both cards
+  continuously busy.
+- Physical contention between the two cards is ruled out: two independent
+  `llama-server` instances (one per card, same MXFP4 model) decoding at the same
+  time keep their solo rates (`ROCm1 32.298 -> 32.251 ms/token`, `ROCm0 29.808
+  -> 29.886`, ratios `0.999`/`1.003`, aggregate `55.5 t/s`). Graph churn is
+  ruled out too: on the `50/50` lane the state trace shows `use=1 update=0
+  props_changed=0` for 21 consecutive steps on both devices. Peer copy
+  (`GGML_ROCM_ENABLE_PEER_COPY=1`, `29.375`) and peer plus async stage
+  (`29.307`) stay within noise of the `29.082` control, and
+  `GGML_HIP_DISABLE_GRAPHS=1` is worse (`28.359`), so none of those is the lever.
+  The MMVQ cycle probe needs the no-graph lane and only covers the shapes it
+  samples (`~83` launches/token, `~2.2 GB/token` of `~14.5 GB`).
+- Consequences measured next (`d104_duty_probe.exe` with the same one-SM
+  counter, `d104-np2-g11*`): one-card alternation of `12.9 ms` units with
+  `13 ms` gaps preserves bandwidth (`0.98`) and only drops the derived clock
+  (`0.88`), so it does not reproduce the split's per-byte loss - which revises
+  the `f_sm`/bandwidth split above to provisional. The kernel cost also steps up
+  only in the balanced regime: `cyc/byte` on dev0 is `0.005989` at `-ts 99/1`
+  (solo `0.006005`), `0.005544` at `80/20`, `0.006929` at `50/50`, and the
+  graph-lane per-node cost steps from `6.01` to `7.21 us/node` between `90/10`
+  and `80/20`. Row split (`-sm row`) is 18x slower (`1.59 t/s`), so it is not a
+  candidate despite keeping both cards busy.
+- Practical verdict for decode: layer split serializes the token, so it cannot
+  beat one card for a model that fits in `16 GB`. Two concurrent streams on ONE
+  card give `59.4/60.4 t/s`, the `50/50` split gives `53.8/53.2`, two
+  independent servers one card each `55.5`, and a single stream on one card
+  `32.85` (`50/50`: `29.3`). Use one card for decode; the second card pays off
+  in prefill, long context, or a second model instance.
+- Crash forensics (D104 7.22), corrected: the row-split peer-copy sweep produced
+  **both** a CRT fail-fast (`llama-bench.exe`, `0xc0000409` in `ucrtbase.dll`,
+  `17:51:43/17:52:13/17:54:25/17:55:54`) **and** four GPU watchdog recoveries
+  (`LiveKernelEvent`, `P1=141`, dumps `WATCHDOG-20260927-1751/1752/1754/1755`,
+  with `20` `Kernel_141_*` dirs in the WER queue). The cause is an opt-in the
+  fork explicitly disables: `GGML_ROCM_ENABLE_PEER_COPY=1` removes the
+  Windows/RDNA4 guard (`runtime_device.inc:50-53`) and the HIP branch then issues
+  a cross-device `cudaMemcpy2DAsync(..., DeviceToDevice)`
+  (`runtime_compute.inc:697`) without peer access being granted (that needs
+  `GGML_CUDA_P2P`, `runtime_device.inc:552-568`). Default host-staged row split
+  ran for minutes with no watchdog (`1.49-1.61 t/s`); with `GGML_CUDA_P2P=1`
+  enabled the supported peer path gives `3.98 t/s`, still ~`7x` below layer split.
+  Do not enable the knob on this machine. Also today: a full bugcheck `0x3B` at
+  `12:47` (minidump `092726-19968-01.dmp`, reboot `12:48:04`, last artifact a
+  D104 `L0` ROCm bench at `12:36:27`) and two `amdhip64_7.dll` access violations
+  at `16:08`/`16:46` - separate, open, matching the instability already noted in
+  `AGENTS.md`. Method note: `C:\Windows\LiveKernelReports` and the WER queue need
+  elevation, so an empty non-elevated listing must not be read as "no dumps";
+  use Application-log `Windows Error Reporting 1001` instead. `rocblas\library`
+  carries `56` gfx1201 Tensile artifacts, so the `Could not initialize Tensile
+  host` text is a symptom, not a missing library.
+- Peer access does not exist on this machine, measured with a queries-only probe
+  (`scripts/research/d104_p2p_capability_probe.hip`): `canAccessPeer(0->1)` and
+  `canAccessPeer(1->0)` both return `hipSuccess` with `can=0`, and
+  `hipDeviceGetP2PAttribute(native_atomic)` returns `hipErrorInvalidHandle`. So
+  the direct device-to-device branch can never be legal here, the `+ GGML_CUDA_P2P=1`
+  row of the crash matrix is withdrawn (that knob granted nothing and the run
+  used the same illegal traffic without crashing), and the correct repair is to
+  make the illegal state unreachable rather than to enable anything: gate
+  `ggml_cuda_peer_copy_enabled()` on peer access actually being enabled, log the
+  capability per pair, and fall back to host staging on a failed direct copy
+  instead of aborting. The safe staging path already exists
+  (`GGML_ROCM_ASYNC_CROSS_DEVICE_STAGE`, pinned ring + events,
+  `runtime_backend.inc:141-200`) and is neutral everywhere it was measured - row
+  split `pp64`/`tg8` `28.03`/`1.49` against `29.12`/`1.49` for scheduler staging,
+  layer split `1949.4`/`25.00` against `1967.9`/`25.14` - so the transfer path
+  holds no recoverable performance and the decode verdict is unchanged.
+- G13 (2026-09-27, `Qwen3.8-27B-UD-MXFP4-requant`, f8 KV, b8192/ub1024, single
+  stream, one session): **MTP, not topology, is the decode lever**. One card,
+  8k: `31.96` -> `57.67 t/s` with MTP `n3` (`+80%`, acceptance `64.1%`); layer
+  split for the same level: `27.55` -> `52.68`, i.e. the split costs `-13.8%`
+  plain and `-8.7%` with MTP. **The model fits one card up to 16k with MTP**
+  (`48.67 t/s` solo vs `44.39` split at L1), so the second card is optional for
+  interactive work up to 16k; at 49k the split is mandatory
+  (`13.53 + 3.1 GiB KV` against `~14.9 GiB` free) and gives `38.34` with MTP
+  (`-8.8%` against solo L1, but L1 solo cannot hold 49k). `spec-n > 3` is not a
+  lever: `n6` `35.65` (accept `38.3%`), `n8` `32.42` (`25.4%`) - acceptance
+  collapse, `n3` stays optimal.
+- G13 defect: the MTP step is latency-bound and 3x worse on the second card
+  (`18.61/18.56/18.62` solo on `ROCm1` vs `57.67` on `ROCm0`, while the same
+  card without MTP gives `31.46` and `ROCm0` without MTP `31.96`). Ruled out:
+  draft context on the wrong device (0 `ROCm0` mentions in the `-dev ROCm1`
+  run), the device handoff (`LLAMA_MTP_DEVICE_HANDOFF=0` -> `18.62`), raw host
+  path (`scripts/research/d104_host_path_probe.hip`: 80 KiB H2D `0.107` ms
+  `dev0` / `0.105` ms `dev1`), acceptance (identical `0.64062`). The probe shows
+  the logged `37-133 ms` for an 80 KiB draft-embedding transfer is a *wait*: the
+  MTP loop serializes CPU `GET_ROWS:mtp_tok_embd-64` -> H2D -> tiny graph ->
+  sync per step. Large transfers are asymmetric though (`256 MiB` H2D `20.24` ms
+  `dev0` = `12.6 GB/s` vs `38.99` ms `dev1` = `6.6 GB/s`) even though both
+  report PCIe Gen5 x16, so keep bulk streaming off the second card. Ranked
+  paths from here: use one card where it fits; cut the MTP step latency;
+  independent drafter on card B (`--model-draft`, needs a small Qwen, none
+  local); cross-request prefill/decode pipeline with KV handoff; clock keeper;
+  speculative layer pipeline last.
+- Verdict: segmentation, host handoff and idleness explain about a third of
+  the `~11-13%` split deficit; the rest is still unattributed. Artifacts:
+  `build_logs/bench/d104-g9-ts-*`, `build_logs/bench/d104-np2-*`,
+  `build_logs/d104-duty-probe.exe`; details in D104 sections 7.14/7.15.
+- Production-lane check (`bench2` L2, Q4_K_M, 30609-token prompt, 256 decode,
+  `-dev ROCm1,ROCm0 -sm layer`): the `tg32` ratio gain does not scale up -
+  decode `23.17` (`1,1`) / `23.37` (`1.2,0.8`) / `23.67` (`1.4,0.6`) /
+  `22.92` (`0.8,1.2`) / `23.23` (`1,1` repeat), while prefill falls off with
+  asymmetry (`1784 -> 1326 tok/s`). Decode repeatability `0.3%`, prefill drift
+  on the identical config `+12.7%`. Keep `1,1`; placement is not a lever here.
+
+## 2026-09-27 - D104 G8: short HIP graphs make MMVQ work more expensive
+
+- Temporary, default-off `ncols_dst=1` MMVQ duplication inside the captured
+  HIP graph, `llama-bench tg32`, `f8_e4m3/f8_e4m3`, `b8192/ub1024`, same binary
+  and adjacent N=0/1/0 controls: Q4_K_M solo GPU window `22.10 -> 32.46 ms`
+  (`+10.36`), dual 50/50 sum `30.46 -> 53.04` (`+22.58`). Fitting MXFP4
+  reproduced `21.27 -> 31.41` (`+10.14`) versus `28.32 -> 51.56` (`+23.24`).
+- Duplicating only one split device changes only that device's HIP event
+  window; graph host launch adds `<=0.5 ms`. With only 32 MXFP4 layers on
+  one GPU and the other idle, ROCm0 A/B/A measured `14.05/25.12/14.35 ms`
+  and ROCm1 `13.91/25.91/14.10`: the extra cost does not require a second
+  active GPU or its transfer. Full and half runs have the same MXFP4 MMVQ
+  resource/launch signatures.
+- `N=2` is synthetic: solo MXFP4 GPU-window increments were `+10.18` then
+  `+4.97 ms`, while split increments stayed `+23.31` then `+20.65 ms` summed.
+  Its solo `tg128` wall/GPU time was `73.37/36.51 ms/token` versus baseline
+  `30.61/21.30`; `llama_synchronize` held most of the extra wall time. Do not
+  interpret duplicated-run wall TPS as MMVQ bandwidth.
+- Verdict: the G5 decode excess is in matmul/MMVQ execution, but these tests
+  do not separate current clocks, GL2/DRAM traffic and HIP/WDDM scheduling.
+  Adrenalin exposes only maximum frequency; this Windows ROCm SDK has no
+  SMI/rocprofv3 executable. No MMVQ kernel rewrite is justified yet. Artifact
+  set: `build_logs/bench/d104-g8-*`; gate and next counters in
+  `docs/research/major-topology/D104_ROCM_DUAL_GPU_EXCHANGE_DECOMPOSITION.md`.
+  No runtime change retained; controls returned to the pre-probe values.
+
+## 2026-09-27 - D104 dual ROCm decode gap localized; clock-only explanation unproven
+
+- L0 `f8_e4m3/f8_e4m3`, `b8192/ub1024`, `spec=none`, 64 output tokens:
+  MXFP4 solo/50:50 decode `33.01/26.73 tok/s`; Q4_K_M `30.25/24.48`.
+  The split adds `7.19/8.62 ms` to summed steady GPU graph windows.
+- `GGML_CUDA_ABLATE=MUL_MAT,MUL_MAT_ID` leaves only `0.154/0.221 ms` of that
+  GPU-window difference: `97.9%/97.4%` of the excess is in matmul-class work,
+  including fused FFN. Ablated outputs are invalid; Q4 solo's chat parser
+  returned HTTP 500 *after* its logged 64-token decode, so only internal
+  timings were used for that arm.
+- MXFP4 `llama-bench` graph windows: full ROCm0 `21.26 ms` (3656 nodes),
+  32 layers ROCm0 `14.40 ms` (1704), 32 layers ROCm1 `13.97 ms`; dual stages
+  `13.85/14.45 ms`. The slow short graph reproduces with the other GPU idle.
+  Full and half placements have the same 10 MMVQ launch signatures (including
+  shape, grid, registers and occupancy).
+- Controlled post-synchronization idle `0/20/50 ms` on full ROCm0 changed the
+  graph median `21.27/22.36/22.33 ms`. A 50-ms gap on 50:50 adds `~4.2 ms`
+  **only to physical ROCm0**, independent of device order; ROCm1 changes by
+  `<0.2 ms`. Idle sensitivity is real but does not establish current clocks
+  or explain the full no-gap penalty. Adrenalin exposes no minimum-frequency
+  control on this machine. The temporary `llama-bench` probe was removed and
+  the binary rebuilt.
+- Prefill correction: `2n/(n+1)` is the ideal for a *fixed number* of balanced
+  microbatches, not a global `1.8x` two-GPU ceiling. The earlier `166%` GPU
+  density mixed warmup and measured windows; it is withdrawn. Q4 solo `free 0`
+  means no headroom, not proven spill. Artifacts: `build_logs/bench/d104-g5-*`,
+  `d104-g6-*`, `d104-g7-*`; details and remaining hypotheses in
+  `docs/research/major-topology/D104_ROCM_DUAL_GPU_EXCHANGE_DECOMPOSITION.md`.
 
 ## 2026-09-14 - Linux ROCm 10: E349 MTP row-contiguity abort FIXED, cost measured as zero
 

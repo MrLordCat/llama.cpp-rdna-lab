@@ -1393,10 +1393,18 @@ struct ggml_cuda_async_host_stage_slot {
     bool pending = false;
 };
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
+struct ggml_cuda_d143_fp8_state;
+#endif
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
+    std::array<std::shared_ptr<ggml_cuda_d143_fp8_state>, GGML_CUDA_MAX_DEVICES> d143_fp8_states;
+#endif
 
     static constexpr size_t ASYNC_HOST_STAGE_SLOTS = 8;
     std::array<ggml_cuda_async_host_stage_slot, ASYNC_HOST_STAGE_SLOTS> async_host_stage_slots;

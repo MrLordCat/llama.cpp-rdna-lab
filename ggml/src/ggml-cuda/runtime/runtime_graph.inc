@@ -1496,6 +1496,9 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
+    if (ggml_cuda_d143_graph_poisoned(*cuda_ctx)) return GGML_STATUS_FAILED;
+#endif
 
     static const bool trace_graph_host_timing = getenv("GGML_TRACE_CUDA_GRAPH_HOST_TIMING") != nullptr;
 #if defined(GGML_USE_HIP)
@@ -1683,7 +1686,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             (t_end_us - t_start_us) / 1000.0);
     }
 
+    // D143 graph guard completes validation before this split reports success.
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
+    return ggml_cuda_d143_finish_graph(*cuda_ctx);
+#else
     return GGML_STATUS_SUCCESS;
+#endif
 }
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {

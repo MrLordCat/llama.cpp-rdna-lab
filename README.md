@@ -140,7 +140,22 @@ identical lane contract and decode improved on five of six rows: L1 none
 `36.37 -> 39.09` (+7.5%). L1 MTP moved `38.22 -> 36.73` on a lower acceptance
 (`51.0% -> 46.8%`), while the L2/L3 MTP rows gained acceptance
 (`50.0% -> 68.1%`, `60.3% -> 67.5%`); MTP decode tracks acceptance, so the
-`none` rows are the clean signal. Vulkan was not re-run in this pass.
+`none` rows are the clean signal.
+
+**Vulkan note (closed 2026-09-27).** A transient `spec=mtp` prompt-processing
+collapse (`110-123` tok/s on L1-L3 instead of `1607/1580/1357`) was measured on
+2026-09-26 twice in a row with no change to the load section or batch structure
+of `server.log`, and **did not reproduce** on 2026-09-27: the identical command
+returned `1361.9` tok/s at L3 next to `1365.0` for `-dev Vulkan0,Vulkan1 -ts 50,50`.
+It is therefore a driver/VRAM-budget state, not a Vulkan code issue. Two headroom levers were measured while the collapse
+was active: `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` (the backend otherwise
+prefers the `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT` type, which this driver
+can back with system RAM) took L1 from `122.8` to `1734.4` tok/s, and the
+`-dev` order decides which card carries the output layer plus ~1.4 GiB more
+("Vulkan0,Vulkan1" leaves the display card at `free 2749`, the reverse order
+at `free 1425`). Keep >=3 GiB free on the display card at server start, and do
+not poll `\GPU Engine\Utilization Percentage` while a run is active (it halves
+decode: `43.3 -> 21.9` tok/s at L2).
 
 ### Linux results (2026-09-09, ROCm 10, current binary)
 

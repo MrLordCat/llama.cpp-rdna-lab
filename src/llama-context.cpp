@@ -21,6 +21,22 @@
 #include <limits>
 #include <stdexcept>
 
+static bool llama_d143_batch_guard_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_HIP_D143_FP8_GUARD");
+        return value && (std::strcmp(value, "batch") == 0 || std::strcmp(value, "output") == 0);
+    }();
+    return enabled;
+}
+
+static bool llama_d143_output_guard_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_HIP_D143_FP8_GUARD");
+        return value && std::strcmp(value, "output") == 0;
+    }();
+    return enabled;
+}
+
 static llm_graph_type llama_ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DECODER;
@@ -1005,6 +1021,52 @@ void llama_context::sched_reserve() {
     sched_reserved_pp_outputs = sched_reserve_pp_outputs;
 }
 
+bool llama_context::d143_begin_batch() {
+    if (d143_poisoned) return false;
+    if (cparams.cb_eval) {
+        LLAMA_LOG_ERROR("D143 batch guard does not publish intermediate callback results\n");
+        d143_poisoned = true;
+        return false;
+    }
+    if (!d143_hooks_initialized) {
+        d143_hooks_initialized = true;
+        for (const auto & backend : backends) {
+            auto * device = ggml_backend_get_device(backend.get());
+            if (!device) continue;
+            auto * reg = ggml_backend_dev_backend_reg(device);
+            auto begin = reinterpret_cast<d143_check_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_d143_begin_batch"));
+            auto finish = reinterpret_cast<d143_check_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_d143_finish_batch"));
+            if (begin && finish) d143_hooks.push_back({backend.get(), begin, finish});
+        }
+        if (d143_hooks.empty()) {
+            LLAMA_LOG_ERROR("D143 batch guard requested without an opt-in backend\n");
+            d143_poisoned = true;
+            return false;
+        }
+    }
+    bool ok = true;
+    for (const auto & hook : d143_hooks) {
+        if (hook.begin(hook.backend) != GGML_STATUS_SUCCESS) ok = false;
+    }
+    if (!ok) d143_poisoned = true;
+    return ok;
+}
+
+void llama_context::d143_finish_batch() {
+    bool ok = !d143_poisoned;
+    // Check every device: never clear or ignore the peer's pending flags.
+    for (const auto & hook : d143_hooks) {
+        if (hook.finish(hook.backend) != GGML_STATUS_SUCCESS) ok = false;
+    }
+    if (!ok) {
+        if (!d143_poisoned) LLAMA_LOG_ERROR("D143 batch rejected: outputs withheld; recreate llama context\n");
+        d143_poisoned = true;
+        n_outputs = 0;
+        std::fill(output_ids.begin(), output_ids.end(), -1);
+        output_swaps.clear();
+    }
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -1019,6 +1081,9 @@ void llama_context::synchronize() {
         // sched is currently tg, sched_tg is pp — sync happened above via sched
         // nothing extra needed
     }
+
+    // Output copies and all queued ubatches are complete before validation.
+    if (llama_d143_batch_guard_enabled()) d143_finish_batch();
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1154,6 +1219,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+        if (d143_poisoned) return nullptr;
     output_reorder();
 
     return logits.data;
@@ -1226,6 +1292,7 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+        if (d143_poisoned) return nullptr;
     output_reorder();
 
     try {
@@ -1246,6 +1313,7 @@ float * llama_context::get_logits_ith(int32_t i) {
 }
 
 float * llama_context::get_embeddings() {
+        if (d143_poisoned) return nullptr;
     output_reorder();
 
     return embd.data;
@@ -1256,6 +1324,7 @@ llama_token * llama_context::get_sampled_tokens()  const{
 }
 
 float * llama_context::get_embeddings_ith(int32_t i) {
+        if (d143_poisoned) return nullptr;
     output_reorder();
 
     try {
@@ -1278,12 +1347,14 @@ float * llama_context::get_embeddings_ith(int32_t i) {
 
 // Upstream-port: NextN embeddings accessors (mirror get_embeddings*)
 float * llama_context::get_embeddings_nextn() {
+        if (d143_poisoned) return nullptr;
     output_reorder();
 
     return embd_nextn.data;
 }
 
 float * llama_context::get_embeddings_nextn_ith(int32_t i) {
+        if (d143_poisoned) return nullptr;
     output_reorder();
 
     try {
@@ -1564,6 +1635,7 @@ void llama_context::set_nextn_tg_cache(bool enabled) {
 }
 
 float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
+        if (d143_poisoned) return nullptr;
     output_reorder();
 
     if (lid >= embd_layer_inp.size()) {
@@ -1609,6 +1681,7 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
 }
 
 float * llama_context::get_embeddings_seq(llama_seq_id seq_id) {
+        if (d143_poisoned) return nullptr;
     auto it = embd_seq.find(seq_id);
     if (it == embd_seq.end()) {
         return nullptr;
@@ -1618,6 +1691,7 @@ float * llama_context::get_embeddings_seq(llama_seq_id seq_id) {
 }
 
 llama_token llama_context::get_sampled_token_ith(int32_t idx) {
+        if (d143_poisoned) return LLAMA_TOKEN_NULL;
     output_reorder();
 
     if (!sampling.sampled.has_data()) {
@@ -2082,6 +2156,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch & batch_inp) {
+        if (d143_poisoned) return -3;
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
 
     if (batch_inp.n_tokens == 0) {
@@ -2267,6 +2342,10 @@ int llama_context::encode(const llama_batch & batch_inp) {
     }
 
 
+    if (llama_d143_batch_guard_enabled()) {
+        synchronize();
+        if (d143_poisoned) return -3;
+    }
     return 0;
 }
 
@@ -2393,6 +2472,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+        if (d143_poisoned) return -3;
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
 
     if (!memory) {
@@ -2790,6 +2870,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
     } while (mctx->next());
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
+    if (llama_d143_batch_guard_enabled() && (!llama_d143_output_guard_enabled() || n_outputs_all > 0)) {
+        synchronize();
+        if (d143_poisoned) return -3;
+    }
     n_outputs = n_outputs_all;
 
     // set output mappings
@@ -3181,6 +3265,7 @@ llm_graph_params llama_context::graph_params(
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+        if (llama_d143_batch_guard_enabled() && !d143_begin_batch()) return GGML_STATUS_FAILED;
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -3793,6 +3878,8 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_write_data(llama_io_write_i & io) {
+    if (llama_d143_batch_guard_enabled()) synchronize();
+        if (d143_poisoned) throw std::runtime_error("D143 numeric failure: recreate context before serializing state");
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -3839,6 +3926,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (llama_d143_batch_guard_enabled()) synchronize();
+        if (d143_poisoned) throw std::runtime_error("D143 numeric failure: recreate context before serializing sequence state");
     GGML_UNUSED(seq_id);
 
     if (memory) {

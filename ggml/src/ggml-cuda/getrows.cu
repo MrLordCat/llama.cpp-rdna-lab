@@ -91,6 +91,86 @@ static __global__ void k_get_rows_back_float(
     dst[dst_row*ncols + col] = sum;
 }
 
+static __device__ __forceinline__ void get_rows_scale_min_k4(
+        const uint8_t * scales, int j, uint8_t & sc, uint8_t & m) {
+    if (j < 4) {
+        sc = scales[j] & 63;
+        m  = scales[j + 4] & 63;
+    } else {
+        sc = (scales[j + 4] & 0xf) | ((scales[j - 4] >> 6) << 4);
+        m  = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+    }
+}
+
+// Decode only the selected quantized embedding row. The MTP model shares the
+// target's table; enabling this GPU route moves that table from CPU-mapped
+// memory to the GPU and does not allocate a second copy on the GPU.
+template<ggml_type type, typename dst_t>
+static __global__ void k_get_rows_mtp_quant(
+        const void * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
+        const int64_t ne11, const int64_t ne12,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+    for (int64_t z = blockIdx.z; z < ne11*ne12; z += gridDim.z) {
+        const int i10 = blockIdx.x;
+        const int i11 = z / ne12;
+        const int i12 = z % ne12;
+        const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+        const char * src_row = (const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03;
+        dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+
+        if constexpr (type == GGML_TYPE_Q4_K) {
+            const block_q4_K & x = ((const block_q4_K *) src_row)[blockIdx.y];
+            const int tid = threadIdx.x;
+            const int il = tid / 8;
+            const int ir = tid % 8;
+            const int is = 2*il;
+            const uint8_t * q = x.qs + 32*il + 4*ir;
+            const float dall = __low2half(x.dm);
+            const float dmin = __high2half(x.dm);
+            uint8_t sc, m;
+            get_rows_scale_min_k4(x.scales, is, sc, m);
+            const float d1 = dall * sc;
+            const float m1 = dmin * m;
+            get_rows_scale_min_k4(x.scales, is + 1, sc, m);
+            const float d2 = dall * sc;
+            const float m2 = dmin * m;
+            dst_t * y = dst_row + blockIdx.y*QK_K + 64*il + 4*ir;
+            for (int l = 0; l < 4; ++l) {
+                y[l]      = d1 * (q[l] & 0xf) - m1;
+                y[l + 32] = d2 * (q[l] >> 4) - m2;
+            }
+        } else {
+            if (threadIdx.x < QK_MXFP4/2) {
+                const block_mxfp4 & x = ((const block_mxfp4 *) src_row)[blockIdx.y];
+                const int j = threadIdx.x;
+                const float d = ggml_cuda_e8m0_to_fp32(x.e);
+                const uint8_t q = x.qs[j];
+                dst_row[blockIdx.y*QK_MXFP4 + j]      = d * kvalues_mxfp4[q & 0xf] * 0.5f;
+                dst_row[blockIdx.y*QK_MXFP4 + j + 16] = d * kvalues_mxfp4[q >> 4] * 0.5f;
+            }
+        }
+    }
+}
+
+template<ggml_type type, typename dst_t>
+static void get_rows_cuda_mtp_quant(
+        const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
+        const int64_t ne00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const int64_t ne10, const int64_t ne11, const int64_t ne12,
+        const size_t nb10, const size_t nb11, const size_t nb12,
+        const size_t nb1, const size_t nb2, const size_t nb3, cudaStream_t stream) {
+    constexpr int qk = type == GGML_TYPE_Q4_K ? QK_K : QK_MXFP4;
+    GGML_ASSERT(ne00 % qk == 0);
+    const dim3 grid(ne10, ne00/qk, MIN(ne11*ne12, UINT16_MAX));
+    k_get_rows_mtp_quant<type><<<grid, 32, 0, stream>>>(
+        src0_d, src1_d, dst_d, ne11, ne12,
+        nb1/sizeof(dst_t), nb2/sizeof(dst_t), nb3/sizeof(dst_t),
+        nb01, nb02, nb03,
+        nb10/sizeof(int32_t), nb11/sizeof(int32_t), nb12/sizeof(int32_t));
+}
+
 template<int qk, int qr, dequantize_kernel_t dq, typename dst_t>
 static void get_rows_cuda_q(
         const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
@@ -205,6 +285,14 @@ static void ggml_cuda_get_rows_switch_src0_type(
             break;
         case GGML_TYPE_Q8_0:
             get_rows_cuda_q<QK8_0, QR8_0, dequantize_q8_0>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_Q4_K:
+            get_rows_cuda_mtp_quant<GGML_TYPE_Q4_K>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_MXFP4:
+            get_rows_cuda_mtp_quant<GGML_TYPE_MXFP4>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         default:
