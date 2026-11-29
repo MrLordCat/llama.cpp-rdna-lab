@@ -8,34 +8,32 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     }
 
     uint32_t split_k = 1;
-    if (ctx->device->shader_core_count != 0 && m >= pipeline->wg_denoms[0] && n >= pipeline->wg_denoms[1]) {
-        // If k is 'large' and the SMs will fill less than halfway, use split_k.
-        uint32_t m_tiles = CEIL_DIV(m, pipeline->wg_denoms[0]);
-        uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
-
-        if (k >= 2048) {
-            if (m_tiles * n_tiles <= ctx->device->shader_core_count / 2) {
-                split_k = ctx->device->shader_core_count / (m_tiles * n_tiles);
-            } else if (m_tiles * n_tiles <= ctx->device->shader_core_count * 2 / 3) {
+    const uint32_t cores = ctx->device->shader_core_count;
+    // This classifier groups RDNA3 and RDNA4 under AMD_RDNA3.
+    static const bool disable_small_n_split_k = getenv("GGML_VK_MM_DISABLE_SMALL_N_SPLIT_K") != nullptr;
+    static const bool enable_large_tile_split_k = getenv("GGML_VK_MM_LARGE_TILE_SPLIT_K") != nullptr;
+    const bool rdna = ctx->device->architecture == AMD_RDNA3;
+    const bool rdna_small_n = rdna && !disable_small_n_split_k;
+    if (cores != 0 && k >= 2048) {
+        const uint32_t tiles = CEIL_DIV(m, pipeline->wg_denoms[0]) * CEIL_DIV(n, pipeline->wg_denoms[1]);
+        if (rdna_small_n && n <= 32 && tiles != 0 && tiles < 4 * cores) {
+            // Small N can leave too few workgroups to hide latency.
+            split_k = CEIL_DIV(8 * cores, tiles);
+        } else if (tiles != 0 && m >= pipeline->wg_denoms[0] && (n >= pipeline->wg_denoms[1] || (rdna_small_n && n <= 64))) {
+            if (tiles <= cores / 2) {
+                split_k = cores / tiles;
+            } else if (tiles <= cores * 2 / 3) {
+                split_k = 3;
+            } else if (rdna && enable_large_tile_split_k && tiles > cores && tiles <= cores * 4 / 3) {
+                // The second wave occupies at most a third of the shader cores.
                 split_k = 3;
             }
-            // Cap the split at 8x. Unless k is huge this is a lot of overhead.
-            split_k = std::min(split_k, 8u);
+        }
+        split_k = std::min(split_k, 8u);
 
-            // ggml_vk_matmul will align the splits to be a multiple of 256.
-            // If this rounded up size would cause the last split to be empty,
-            // then reduce the split count.
-            while (true) {
-                if (split_k == 1) {
-                    break;
-                }
-                uint32_t k_split = CEIL_DIV(k, split_k);
-                k_split = ROUNDUP_POW2(k_split, 256);
-                if (k_split * (split_k - 1) < k) {
-                    break;
-                }
-                split_k--;
-            }
+        // The matmul dispatch aligns each split to 256 K elements.
+        while (split_k > 1 && ROUNDUP_POW2(CEIL_DIV(k, split_k), 256) * (split_k - 1) >= k) {
+            split_k--;
         }
     }
 
@@ -253,6 +251,11 @@ static bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor) {
         tensor->nb[0] == ggml_type_size(tensor->type) &&
         tensor->nb[1] == (tensor->nb[0]*tensor->ne[0])/ggml_blck_size(tensor->type) &&
         (tensor->ne[3] == 1 || tensor->nb[3] == tensor->nb[2]*tensor->ne[2]);
+}
+
+// Batch stride in elements for an input read directly from its storage.
+static uint32_t ggml_vk_batch_stride(const ggml_tensor * tensor) {
+    return (uint32_t)(tensor->nb[2] / ggml_type_size(tensor->type) * ggml_blck_size(tensor->type));
 }
 
 static vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src, const ggml_tensor * dst, ggml_type to) {
@@ -782,21 +785,24 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
     }
 
-    uint32_t stride_batch_x = ne00*ne01;
-    uint32_t stride_batch_y = ne10*ne11;
+    const bool y_staged = qy_needs_dequant || quantize_y;
+    const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_vk_device_size(src0);
+    const uint64_t y_range = y_staged ? y_sz : ggml_vk_device_size(src1);
+    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+    uint32_t stride_batch_y = y_staged ? ne10*ne11 : ggml_vk_batch_stride(src1);
 
     if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
     }
 
-    if (!ggml_vk_dim01_contiguous(src1) && !qy_needs_dequant && !quantize_y) {
+    if (!ggml_vk_dim01_contiguous(src1) && !y_staged) {
         stride_batch_y = src1->nb[0] / ggml_type_size(src1->type);
     }
 
-    // compute
+    // Keep the descriptor range exact so robust reads beyond a partial tile return zeros.
     ggml_vk_matmul(
         ctx, subctx, pipeline,
-        { d_X, x_buf_offset, x_sz }, { d_Y, y_buf_offset, y_sz },
+        { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
         ggml_vk_subbuffer(ctx, d_D, d_buf_offset), { ctx->prealloc_split_k, 0, d_sz * split_k },
         ne01, ne11, ne10,
         ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
@@ -1070,8 +1076,10 @@ static void ggml_vk_mul_mat_vec_q_f16(
     }
 
     // For batch_n, the A matrix is the same for each batch, and B/D use the row stride as the batch stride
-    uint32_t stride_batch_x = batch_n ? 0 : ne00*ne01;
-    uint32_t stride_batch_y = batch_n ? ne10 : (ne10*ne11);
+    const uint32_t x_stride = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+    const uint32_t y_stride = (qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1);
+    uint32_t stride_batch_x = batch_n ? 0 : x_stride;
+    uint32_t stride_batch_y = batch_n ? ne10 : y_stride;
     uint32_t stride_batch_d = batch_n ? ne20 : (ne20*ne21);
 
     if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
@@ -1684,21 +1692,23 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
     ggml_vk_sync_buffers(ctx, subctx);
 
-    uint32_t stride_batch_x = ne00*ne01;
-    uint32_t stride_batch_y = ne10*ne11;
+    const bool y_staged = qy_needs_dequant || quantize_y;
+    const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_vk_device_size(src0);
+    const uint64_t y_range = y_staged ? y_sz : ggml_vk_device_size(src1);
+    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+    uint32_t stride_batch_y = y_staged ? ne10*ne11 : ggml_vk_batch_stride(src1);
 
     if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
     }
 
-    if (!ggml_vk_dim01_contiguous(src1) && !qy_needs_dequant && !quantize_y) {
+    if (!ggml_vk_dim01_contiguous(src1) && !y_staged) {
         stride_batch_y = src1->nb[0] / ggml_type_size(src1->type);
     }
 
-    // compute
     ggml_vk_matmul_id(
         ctx, subctx, pipeline,
-        { d_X, x_buf_offset, x_sz }, { d_Y, y_buf_offset, y_sz },
+        { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
         { d_D, d_buf_offset, d_sz }, { d_ids, ids_buf_offset, ids_sz }, expert_count_buf,
         ne01, ne21, ne10, ne10, ne10, ne01,
         stride_batch_x, stride_batch_y, ne20*ne21,
@@ -1880,11 +1890,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         }
     }
 
-    uint32_t stride_batch_y = ne10*ne11;
-
-    if (!ggml_vk_dim01_contiguous(src1) && !qy_needs_dequant) {
-        stride_batch_y = src1->nb[2] / ggml_type_size(src1->type);
-    }
+    const uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+    const uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1);
 
     const uint32_t max_groups_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
 
@@ -1923,7 +1930,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
-            (uint32_t)(ne00 * ne01), stride_batch_y, (uint32_t)(ne20 * ne21),
+            stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
             fusion_flags,
             (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
         };
@@ -2413,6 +2420,9 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         if (ctx->prealloc_y_need_sync) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
+        // The optimized mask overwrites any matmul input cached in prealloc_y.
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+        ctx->prealloc_y_last_tensor_used = nullptr;
     }
 
     const uint32_t n_head_kv   = neq2;
@@ -2693,6 +2703,9 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
                                       pc, { workgroups_x, workgroups_y, workgroups_z });
         }
         fa_f8_dbg_write = false;  // single-write: bit 25 applies to the arm call only
+        if (use_mask_opt) {
+            ctx->prealloc_y_need_sync = true;
+        }
     }
 
     // D096 v104: dump dst after the LAST non-armed native dispatch (final

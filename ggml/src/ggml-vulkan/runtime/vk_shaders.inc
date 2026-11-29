@@ -1557,6 +1557,9 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_concat_f32, "concat_f32", concat_f32_len, concat_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_concat_f16, "concat_f16", concat_f16_len, concat_f16_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_concat_i32, "concat_i32", concat_i32_len, concat_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
+    if (getenv("GGML_VK_CONCAT_TRANSPOSE")) {
+        ggml_vk_create_pipeline(device, device->pipeline_concat_transpose_f32, "concat_transpose_f32", concat_transpose_f32_len, concat_transpose_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {32, 32, 1}, {}, 1);
+    }
     if (getenv("GGML_VK_CONCAT_FAST")) {
         ggml_vk_create_pipeline(device, device->pipeline_concat_fast_f32, "concat_fast_f32", concat_fast_f32_len, concat_fast_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_concat_fast_f16, "concat_fast_f16", concat_fast_f16_len, concat_fast_f16_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);

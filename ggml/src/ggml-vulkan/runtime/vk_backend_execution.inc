@@ -1221,21 +1221,32 @@ static void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * 
         return;
     }
 
-    auto const &is_empty = [](ggml_tensor * node) -> bool {
+    auto const &is_empty = [](const ggml_tensor * node) -> bool {
         return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
     };
 
-    auto const &is_src_of = [](const ggml_tensor *dst, const ggml_tensor *src) -> bool {
+    auto const &is_src_of = [&is_empty](const ggml_tensor * dst, const ggml_tensor * src) -> bool {
+        const auto base = [](const ggml_tensor * tensor) {
+            return tensor->view_src ? tensor->view_src : tensor;
+        };
+        const ggml_tensor * dst_base = base(dst);
+        const ggml_tensor * src_base = base(src);
+        if (dst_base == src_base) {
+            return true;
+        }
+
+        const bool check_aliases = !is_empty(dst) && !is_empty(src);
         for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
             if (dst->src[s] == src) {
                 return true;
             }
-        }
-        // implicit dependency if they view the same tensor
-        const ggml_tensor *dst2 = dst->view_src ? dst->view_src : dst;
-        const ggml_tensor *src2 = src->view_src ? src->view_src : src;
-        if (dst2 == src2) {
-            return true;
+            if (check_aliases) {
+                // Preserve reads and writes through different views of the same storage.
+                if ((dst->src[s] && base(dst->src[s]) == src_base) ||
+                    (src->src[s] && base(src->src[s]) == dst_base)) {
+                    return true;
+                }
+            }
         }
         return false;
     };

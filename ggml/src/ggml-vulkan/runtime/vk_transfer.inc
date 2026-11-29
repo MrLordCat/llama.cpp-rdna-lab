@@ -1080,9 +1080,25 @@ static void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, siz
     }
 
     std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
+
+    // vkCmdFillBuffer requires a four-byte aligned offset and size.
+    const size_t end = offset + size;
+    const size_t begin_aligned = std::min(GGML_PAD(offset, 4), end);
+    const size_t end_aligned = std::max(end - end % 4, begin_aligned);
+    const auto * bytes = reinterpret_cast<const uint8_t *>(&c);
+    if (begin_aligned > offset) {
+        ggml_vk_buffer_write(dst, offset, bytes + offset % 4, begin_aligned - offset);
+    }
+    if (end > end_aligned) {
+        ggml_vk_buffer_write(dst, end_aligned, bytes, end - end_aligned);
+    }
+    if (begin_aligned == end_aligned) {
+        return;
+    }
+
     vk_context subctx = ggml_vk_create_temporary_context(dst->device->transfer_queue.cmd_pool);
     ggml_vk_ctx_begin(dst->device, subctx);
-    subctx->s->buffer->buf.fillBuffer(dst->buffer, offset, size, c);
+    subctx->s->buffer->buf.fillBuffer(dst->buffer, begin_aligned, end_aligned - begin_aligned, c);
     ggml_vk_ctx_end(subctx);
 
     ggml_vk_submit(subctx, dst->device->fence);

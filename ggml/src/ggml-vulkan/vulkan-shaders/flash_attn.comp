@@ -131,20 +131,20 @@ void main() {
         const FLOAT_TYPE qd_inv = qd != FLOAT_TYPE(0.0) ? FLOAT_TYPE(1.0) / qd : FLOAT_TYPE(0.0);
         vals = round(vals * qd_inv);
 
-        Qf[buf_ib].qs[buf_iqs] = pack32(i8vec4(vals));
-
 #if defined(DATA_A_Q8_0) || defined(DATA_A_IQ4_NL)
-        if (buf_iqs == 0) {
-            Qf[buf_ib].ds = FLOAT_TYPEV2(qd, 0.0);
-        }
+        const FLOAT_TYPE scaled_sum = FLOAT_TYPE(0.0);
 #else // Q4_0, Q4_1, Q5_0, Q5_1
         const FLOAT_TYPE thread_sum = vals.x + vals.y + vals.z + vals.w;
-        const FLOAT_TYPE sum = subgroupClusteredAdd(thread_sum, 8);
-
-        if (buf_iqs == 0) {
-            Qf[buf_ib].ds = FLOAT_TYPEV2(qd, sum * qd);
-        }
+        const FLOAT_TYPE scaled_sum = subgroupClusteredAdd(thread_sum, 8) * qd;
 #endif
+
+        // The final workgroup step can contain lanes beyond the shared Q tile.
+        if (r < Br) {
+            Qf[buf_ib].qs[buf_iqs] = pack32(i8vec4(vals));
+            if (buf_iqs == 0) {
+                Qf[buf_ib].ds = FLOAT_TYPEV2(qd, scaled_sum);
+            }
+        }
 #endif
     }
     barrier();

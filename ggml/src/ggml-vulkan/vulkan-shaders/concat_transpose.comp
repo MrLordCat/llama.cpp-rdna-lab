@@ -1,0 +1,37 @@
+#version 450
+
+#include "types.glsl"
+#include "generic_binary_head.glsl"
+
+#define TILE_DIM 32
+layout(local_size_x = TILE_DIM, local_size_y = 8, local_size_z = 1) in;
+
+// Pad rows to avoid shared-memory bank conflicts during the transpose.
+shared A_TYPE tile[TILE_DIM][TILE_DIM + 1];
+
+void main() {
+    const uint x = gl_LocalInvocationID.x;
+    const uint y = gl_LocalInvocationID.y;
+    const uint row_start = gl_WorkGroupID.x * TILE_DIM;
+    const uint col_start = gl_WorkGroupID.y * TILE_DIM;
+
+    const uint src_row = row_start + x;
+    [[unroll]] for (uint j = 0; j < TILE_DIM; j += gl_WorkGroupSize.y) {
+        const uint col = col_start + y + j;
+        if (col >= p.ne00 && col - p.ne00 < p.ne10 && src_row < p.ne11) {
+            tile[y + j][x] = data_b[get_boffset() + (col - p.ne00) * p.nb10 + src_row * p.nb11];
+        }
+    }
+
+    barrier();
+
+    const uint dst_col = col_start + x;
+    [[unroll]] for (uint j = 0; j < TILE_DIM; j += gl_WorkGroupSize.y) {
+        const uint row = row_start + y + j;
+        if (dst_col < p.ne20 && row < p.ne21) {
+            data_d[get_doffset() + row * p.nb21 + dst_col * p.nb20] = dst_col < p.ne00
+                ? data_a[get_aoffset() + row * p.nb01 + dst_col * p.nb00]
+                : tile[x][y + j];
+        }
+    }
+}

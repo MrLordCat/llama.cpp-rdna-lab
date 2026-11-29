@@ -8,11 +8,13 @@ static vk_device ggml_vk_get_device(size_t idx) {
         ggml_vk_init_trace(idx, "get_device_enter");
     }
 
+    static std::mutex device_init_mutex;
+    std::lock_guard<std::mutex> lock(device_init_mutex);
+
     if (vk_instance.devices[idx] == nullptr) {
         VK_LOG_DEBUG("Initializing new vk_device");
         ggml_vk_init_trace(idx, "new_device_begin");
         vk_device device = std::make_shared<vk_device_struct>();
-        vk_instance.devices[idx] = device;
 
         device->memory_logger = std::unique_ptr<vk_memory_logger>(new vk_memory_logger());
 
@@ -771,14 +773,6 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device->async_use_transfer_queue = false;
         }
 
-        ggml_vk_init_trace(idx, "create_buffer_type_begin");
-        device->buffer_type = {
-            /* .iface    = */ ggml_backend_vk_buffer_type_interface,
-            /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
-            /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device },
-        };
-        ggml_vk_init_trace(idx, "create_buffer_type_done");
-
         ggml_vk_init_trace(idx, "create_device_fence_begin");
         device->fence = device->device.createFence({});
         ggml_vk_init_trace(idx, "create_device_fence_done");
@@ -800,6 +794,15 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device->mmvq_mode = 1;
         }
 
+        ggml_vk_init_trace(idx, "create_buffer_type_begin");
+        device->buffer_type = {
+            /* .iface    = */ ggml_backend_vk_buffer_type_interface,
+            /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
+            /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device },
+        };
+        ggml_vk_init_trace(idx, "create_buffer_type_done");
+
+        vk_instance.devices[idx] = device;
         ggml_vk_init_trace(idx, "new_device_done");
         return device;
     }

@@ -113,6 +113,16 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             }
         }
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            // Qwen GDN prefill joins a convolution history to a transposed QKV matrix.
+            const auto & limits = ctx->device->properties.limits;
+            if (ctx->device->pipeline_concat_transpose_f32 && ggml_get_op_params_i32(dst, 0) == 0 &&
+                src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+                src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+                src1->nb[1] == sizeof(float) && src1->nb[0] > src1->nb[1] && src1->ne[0] >= 32 &&
+                CEIL_DIV(dst->ne[1], 32) <= limits.maxComputeWorkGroupCount[0] &&
+                CEIL_DIV(dst->ne[0], 32) <= limits.maxComputeWorkGroupCount[1]) {
+                return ctx->device->pipeline_concat_transpose_f32;
+            }
             return ctx->device->pipeline_concat_f32;
         }
         if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
@@ -928,8 +938,13 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     case GGML_OP_ROLL:
     case GGML_OP_REPEAT:
     case GGML_OP_REPEAT_BACK:
-    case GGML_OP_CPY:
     case GGML_OP_CONCAT:
+        if (pipeline == ctx->device->pipeline_concat_transpose_f32) {
+            elements = { (uint32_t)dst->ne[1], (uint32_t)dst->ne[0], 1 };
+            break;
+        }
+        [[fallthrough]];
+    case GGML_OP_CPY:
     case GGML_OP_UPSCALE:
     case GGML_OP_UNARY:
     case GGML_OP_GLU:

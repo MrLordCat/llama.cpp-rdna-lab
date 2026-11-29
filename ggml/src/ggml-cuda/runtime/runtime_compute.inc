@@ -1656,7 +1656,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     return;
                 }
             } else {
-                if (GGML_CUDA_CC_IS_AMD(cc)) {
+                // MMVF reads pairs of values along the reduction dimension.
+                if (GGML_CUDA_CC_IS_AMD(cc) && ne00 % 2 == 0) {
                     log_mul_mat_id_route("mul_mat_vec_f_direct");
                     ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                     return;

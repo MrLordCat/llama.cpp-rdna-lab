@@ -754,6 +754,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_add_id_f32;
 
     vk_pipeline pipeline_concat_f32, pipeline_concat_f16, pipeline_concat_i32;
+    vk_pipeline pipeline_concat_transpose_f32;
     vk_pipeline pipeline_concat_fast_f32, pipeline_concat_fast_f16, pipeline_concat_fast_i32;
     vk_pipeline pipeline_upscale_nearest_f32, pipeline_upscale_bilinear_f32, pipeline_upscale_bicubic_f32, pipeline_upscale_bilinear_antialias_f32;
     vk_pipeline pipeline_scale_f32;
@@ -899,6 +900,9 @@ struct vk_device_struct {
     std::unique_ptr<vk_memory_logger> memory_logger;
 
     ~vk_device_struct() {
+        if (!device) {
+            return;
+        }
         VK_LOG_DEBUG("destroy device " << name);
 
         device.destroyFence(fence);
