@@ -1529,6 +1529,9 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // D145: this context holds a reference on the device keepalive thread
+    bool keepalive_registered = false;
 };
 
 struct ggml_cuda_mm_fusion_args_host {

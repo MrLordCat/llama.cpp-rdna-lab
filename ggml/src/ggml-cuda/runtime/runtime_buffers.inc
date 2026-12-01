@@ -1,4 +1,136 @@
+// D145: device front-end keepalive. Default on once graphs run on two or more devices
+// (period 50 us); GGML_HIP_KEEPALIVE_US=<period> overrides, GGML_HIP_KEEPALIVE_US=0
+// disables. A single-device run never starts the thread.
+// On two RX 9070 XT (Windows, ROCm 10.2, driver 26.11.2) a device that receives no
+// command for a few milliseconds runs the next graph of small kernels 15-20% slower
+// (probe: 13.8 -> 16.4 ms). A layer split leaves each device idle for half of every
+// decode token. Submitting an empty kernel every 20-100 us during that idle time keeps
+// the stage at 14.0 ms; 500 us or more, or only the last millisecond, does not help.
+// While any graph was computed within GGML_HIP_KEEPALIVE_WINDOW_MS (default 50), a host
+// thread launches an empty kernel on a private stream of every device that computed.
+#if defined(GGML_USE_HIP)
+#include <thread>
+
+static __global__ void ggml_cuda_keepalive_kernel() {}
+
+struct ggml_cuda_keepalive {
+    std::mutex             mutex;
+    std::thread            thread;
+    std::atomic<bool>      stop{false};
+    std::atomic<int64_t>   last_us{0};
+    std::atomic<uint32_t>  device_mask{0};
+    int                    users = 0;
+    int64_t                period_us = 0;
+    int64_t                window_us = 0;
+
+    static ggml_cuda_keepalive & get() {
+        static ggml_cuda_keepalive instance;
+        return instance;
+    }
+
+    void run() {
+        cudaStream_t streams[GGML_CUDA_MAX_DEVICES] = {};
+        int64_t next_us = ggml_time_us();
+        while (!stop.load(std::memory_order_relaxed)) {
+            const int64_t now = ggml_time_us();
+            if (now - last_us.load(std::memory_order_relaxed) > window_us) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                next_us = ggml_time_us();
+                continue;
+            }
+            if (now < next_us) {
+                std::this_thread::yield();
+                continue;
+            }
+            next_us = now + period_us;
+            const uint32_t mask = device_mask.load(std::memory_order_relaxed);
+            for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES && dev < 32; ++dev) {
+                if (!(mask & (1u << dev))) {
+                    continue;
+                }
+                if (cudaSetDevice(dev) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+                if (streams[dev] == nullptr &&
+                        cudaStreamCreateWithFlags(&streams[dev], cudaStreamNonBlocking) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    streams[dev] = nullptr;
+                    continue;
+                }
+                ggml_cuda_keepalive_kernel<<<1, 1, 0, streams[dev]>>>();
+                (void) cudaGetLastError();
+            }
+        }
+        for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
+            if (streams[dev] != nullptr) {
+                cudaSetDevice(dev);
+                cudaStreamSynchronize(streams[dev]);
+                cudaStreamDestroy(streams[dev]);
+            }
+        }
+    }
+
+    // called from every graph compute; starts the thread on first use
+    void touch(int device) {
+        static const int64_t period = [] {
+            const char * env = std::getenv("GGML_HIP_KEEPALIVE_US");
+            return (env && env[0] != '\0') ? (int64_t) std::atoll(env) : (int64_t) 50;
+        }();
+        if (period <= 0 || device < 0 || device >= 32) {
+            return;
+        }
+        last_us.store(ggml_time_us(), std::memory_order_relaxed);
+        uint32_t mask = device_mask.load(std::memory_order_relaxed);
+        if (!(mask & (1u << device))) {
+            mask = device_mask.fetch_or(1u << device) | (1u << device);
+        }
+        // only a multi-device split leaves devices idle between their stages
+        if ((mask & (mask - 1)) == 0) {
+            return;
+        }
+        if (!thread.joinable()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!thread.joinable() && users > 0) {
+                period_us = period;
+                const char * win = std::getenv("GGML_HIP_KEEPALIVE_WINDOW_MS");
+                window_us = (win ? (int64_t) std::atoll(win) : 50) * 1000;
+                stop = false;
+                thread = std::thread([this] { run(); });
+                GGML_LOG_INFO("%s: device keepalive every %lld us while active (window %lld ms)\n",
+                    __func__, (long long) period_us, (long long) (window_us / 1000));
+            }
+        }
+    }
+
+    void add_user() {
+        std::lock_guard<std::mutex> lock(mutex);
+        users++;
+    }
+
+    // the last backend context stops the thread (never from a DLL unload path)
+    void remove_user() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (--users > 0 || !thread.joinable()) {
+                return;
+            }
+            stop = true;
+            to_join = std::move(thread);
+        }
+        to_join.join();
+        device_mask = 0;
+    }
+};
+#endif
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+#if defined(GGML_USE_HIP)
+    if (keepalive_registered) {
+        ggml_cuda_keepalive::get().remove_user();
+    }
+#endif
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -81,13 +213,27 @@ struct ggml_cuda_host_stage_buffer {
             return pinned;
         }
 
-        void * next = ggml_cuda_host_malloc(size);
+        // D145: grow geometrically. Cross-device inputs such as the KQ mask grow
+        // with every prefill ubatch; reallocating pinned memory to the exact size
+        // each time made the HIP runtime accumulate ~2 GiB of shared (host-mapped)
+        // memory on the destination GPU during a 64K-token prefill.
+        size_t grow = std::max(size, capacity * 2);
+        const size_t align = size_t(16) << 20;
+        grow = (grow + align - 1) / align * align;
+        if (pinned != nullptr) {
+            // release the old buffer first so peak pinned memory stays bounded
+            (void) cudaFreeHost(pinned);
+            pinned = nullptr;
+            capacity = 0;
+        }
+        void * next = ggml_cuda_host_malloc(grow);
+        if (next == nullptr && grow > size) {
+            next = ggml_cuda_host_malloc(size);
+            grow = size;
+        }
         if (next != nullptr) {
-            if (pinned != nullptr) {
-                (void) cudaFreeHost(pinned);
-            }
             pinned = next;
-            capacity = size;
+            capacity = grow;
             fallback.clear();
             fallback.shrink_to_fit();
             return pinned;

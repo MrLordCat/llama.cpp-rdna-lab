@@ -41,7 +41,7 @@ decode gain does not impose an unacceptable prefill cost.
 
 | Area | Current focus |
 | --- | --- |
-| Host platform | Windows 11 on AMD AM4 (Linux ROCm 10 also used for research lanes) |
+| Host platform | Windows 11 on AMD AM5, Ryzen 7 7700 (Linux ROCm 10 also used for research lanes) |
 | Accelerators | 2x Radeon RX 9070 XT 16 GB (`gfx1201`) |
 | Backends | ROCm/HIP, Vulkan, and CPU (+ remote GPU via RPC) |
 | Primary model | Qwen3.8-27B Q4_K_M with MTP; MXFP4 for speed lanes |
@@ -97,41 +97,60 @@ context (repo-snapshot is capped at ~53K tokens).
 | L3 | 98,304 | ~64.3K | 256 | synthetic |
 
 
-### Windows results (2026-09-23 Vulkan, 2026-09-26 ROCm)
+### Windows results (2026-09-23 Vulkan, 2026-12-01 ROCm)
 
-Fresh Windows re-runs on the current binary family: the ROCm rows on
-`fea1c3180` plus the working-tree flash-attention change (`build-rocm72`,
-HIP 7.2), the Vulkan rows on `7c49e6212` (`build-vulkan-gcc16`, not re-run
-in the 2026-09-26 pass). Same lane contract as the Linux table below:
+The ROCm rows were re-run on 2026-12-01 on the D145 code (`a46c73933` plus
+the device keepalive and staging fixes, `build-rocm102`, ROCm 10.2 pip SDK,
+Clang 24, driver 26.11.2, Ryzen 7 7700 / B650E) with the WMMA FA object built
+with the spill threshold 55 (`threshold-55`, D145). Runtime profile:
+`GGML_SCHED_PIPELINE_COPIES=2`, `GGML_MMQ_RDNA4_Q4K_MAX_NE11=1024`, 8 threads;
+MTP rows add `LLAMA_SPEC_PREFILL_WINDOW=320`. Keepalive and GQA packing are
+the defaults. Every run answered its 6 fixed long-context questions correctly.
+The Vulkan rows are still the 2026-09-23 runs on `7c49e6212`
+(`build-vulkan-gcc16`). Same lane contract as the Linux table below:
 `batch 8192 / ubatch 1024`, KV `f8_e4m3 / f8_e4m3`,
 FlashAttention, `-ngl 999`, one slot, cold prompt, `seed 42`, temp 0.2,
 top-p 0.9, `--no-warmup`, repo-snapshot L1/L2, synthetic L3. Model
 `Qwen3.8-27B-UD-Q4_K_M.gguf` (UD), single run per cell; actual prompt
-geometry L1 8386 tok, L2 32996 tok, L3 64287 tok (Linux L1/L2 differ by
+geometry L1 8386 tok, L2 32996 tok, L3 64287 tok for Vulkan and L1 7901,
+L2 30609, L3 64287 tok for the 2026-12-01 ROCm rows (Linux L1/L2 differ by
 <3%: 8450/33865).
 
 | Backend | Lane | Spec | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| ROCm 7.2 | L1 | none | **2061.11** | 24.70 | **14.198** | - |
-| ROCm 7.2 | L1 | MTP n3 | 1817.81 | 36.73 | **16.344** | 46.8% |
-| ROCm 7.2 | L2 | none | **1879.06** | **25.74** | **9.758** | - |
-| ROCm 7.2 | L2 | MTP n3 | 1799.29 | **43.75** | **11.197** | 68.1% |
-| ROCm 7.2 | L3 | none | **1555.55** | **24.85** | **4.959** | - |
-| ROCm 7.2 | L3 | MTP n3 | 1495.92 | **39.09** | **5.169** | 67.5% |
-| Vulkan | L1 | none | 1569.17 | **25.42** | 12.332 | - |
-| Vulkan | L1 | MTP n3 | 1606.98 | **39.00** | 15.059 | 53.4% |
+| ROCm 10.2 | L1 | none | **2005.01** | **28.53** | **15.189** | - |
+| ROCm 10.2 | L1 | MTP n3 | **1818.61** | **42.90** | **17.466** | 59.1% |
+| ROCm 10.2 | L2 | none | **1919.78** | **27.47** | **10.133** | - |
+| ROCm 10.2 | L2 | MTP n3 | **1870.74** | **43.82** | **11.529** | 67.2% |
+| ROCm 10.2 | L3 | none | **1650.39** | **25.99** | **5.245** | - |
+| ROCm 10.2 | L3 | MTP n3 | **1600.85** | **40.73** | **5.512** | 68.7% |
+| Vulkan | L1 | none | 1569.17 | 25.42 | 12.332 | - |
+| Vulkan | L1 | MTP n3 | 1606.98 | 39.00 | 15.059 | 53.4% |
 | Vulkan | L2 | none | 1470.80 | 23.61 | 7.693 | - |
 | Vulkan | L2 | MTP n3 | 1580.02 | 35.36 | 9.103 | 48.6% |
 | Vulkan | L3 | none | 1243.99 | **22.19** | 4.050 | - |
 | Vulkan | L3 | MTP n3 | 1357.37 | 35.14 | 4.685 | 58.3% |
 
-ROCm stays ahead on prompt processing (L1 +31%, L2 +28%, L3 +25% over
-Vulkan) and now leads decode on five of six rows. Vulkan still leads the L1
-rows (25.42 vs 24.70, 39.00 vs 36.73); ROCm leads L2/L3 on both spec modes
-(none 25.74 vs 23.61 and 24.85 vs 22.19, MTP 43.75 vs 35.36 and 39.09 vs
-35.14). The `f8_e4m3`
+ROCm leads Vulkan on every row: prompt processing L1 +28%, L2 +31%, L3 +33%
+(no MTP), decode none 28.53 vs 25.42, 27.47 vs 23.61, 25.99 vs 22.19 and
+MTP 42.90 vs 39.00, 43.82 vs 35.36, 40.73 vs 35.14. The `f8_e4m3`
 KV policy is used on both backends; MTP rows carry the automatic Vulkan
 last-8-f16 tail and the HIP `n_ubatch=256` draft cap from the same commit.
+
+**ROCm dual-GPU decode fix (2026-12-01, D145).** On this platform a GPU
+that receives no command for a few milliseconds runs its next graph of small
+kernels 15-20% slower, and a layer split leaves each card idle for half of
+every decode token. ggml-hip now submits an empty kernel every 50 us to each
+participating card while graphs are running on two or more devices
+(`GGML_HIP_KEEPALIVE_US`, `0` disables). Against the 2026-09-26 ROCm 7.2 rows
+the no-MTP decode is L1 `24.70 -> 28.53` (+15.5%), L2 `25.74 -> 27.47`
+(+6.7%), L3 `24.85 -> 25.99` (+4.6%); MTP decode is L1 `36.73 -> 42.90`,
+L2 `43.75 -> 43.82`, L3 `39.09 -> 40.73`, and aggregate TPS is higher on all
+six rows. L1 no-MTP prompt TPS is 2.7% below the old row on a 6% shorter L1
+prompt. Without the WMMA threshold-55 object (plain `build-rocm102`) the long
+rows are lower: no-MTP L3 1396 / 24.87, MTP L2 1702 / 40.75, MTP L3
+1358 / 32.15 (prompt / decode TPS). Details:
+`docs/research/major-topology/D145_AMD_REPOSITORY_SURVEY.md`.
 
 **ROCm decode re-measure (2026-09-26).** The ROCm rows were re-run with the
 identical lane contract and decode improved on five of six rows: L1 none

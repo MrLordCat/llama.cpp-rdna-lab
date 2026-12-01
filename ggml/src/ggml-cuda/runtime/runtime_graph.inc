@@ -1512,6 +1512,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     int64_t t_props_us = t_start_us;
 
     ggml_cuda_set_device(cuda_ctx->device);
+#if defined(GGML_USE_HIP)
+    if (!cuda_ctx->keepalive_registered) {
+        ggml_cuda_keepalive::get().add_user();
+        cuda_ctx->keepalive_registered = true;
+    }
+    ggml_cuda_keepalive::get().touch(cuda_ctx->device);
+#endif
     if (trace_graph_host_timing) {
         t_device_us = ggml_time_us();
     }

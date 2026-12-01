@@ -1067,10 +1067,22 @@ void llama_context::d143_finish_batch() {
     }
 }
 
+// D145 diagnostic: LLAMA_DECODE_TIMELINE=1 logs, per single-token decode,
+// the host time inside llama_decode, the time blocked in synchronize()
+// (GPU completion plus output copies) and the remaining time between calls
+// (sampling and server loop). Disabled by default.
+static bool llama_decode_timeline_enabled() {
+    static const bool enabled = getenv("LLAMA_DECODE_TIMELINE") != nullptr;
+    return enabled;
+}
+static int64_t llama_decode_timeline_sync_us = 0;
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
     }
+
+    const int64_t t_sync_start_us = llama_decode_timeline_enabled() ? ggml_time_us() : 0;
 
     ggml_backend_sched_synchronize(sched.get());
 
@@ -1080,6 +1092,10 @@ void llama_context::synchronize() {
     } else if (sched_tg && sched_is_tg == true) {
         // sched is currently tg, sched_tg is pp — sync happened above via sched
         // nothing extra needed
+    }
+
+    if (llama_decode_timeline_enabled()) {
+        llama_decode_timeline_sync_us += ggml_time_us() - t_sync_start_us;
     }
 
     // Output copies and all queued ubatches are complete before validation.
@@ -4877,6 +4893,21 @@ int32_t llama_encode(
 int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
+    static int64_t timeline_enter_us = 0;
+    static int64_t timeline_exit_us  = 0;
+    static int64_t timeline_call_us  = 0;
+    const bool timeline = llama_decode_timeline_enabled();
+    const int64_t t_enter_us = timeline ? ggml_time_us() : 0;
+    if (timeline) {
+        if (batch.n_tokens == 1 && timeline_exit_us != 0) {
+            const int64_t between_us = t_enter_us - timeline_exit_us;
+            LLAMA_LOG_INFO("%s: decode timeline period=%.3f call=%.3f sync_wait=%.3f other=%.3f ms\n", __func__,
+                (t_enter_us - timeline_enter_us) / 1000.0, timeline_call_us / 1000.0,
+                llama_decode_timeline_sync_us / 1000.0,
+                (between_us - llama_decode_timeline_sync_us) / 1000.0);
+        }
+        llama_decode_timeline_sync_us = 0;
+    }
     int ret;
     try {
         ret = ctx->decode(batch);
@@ -4889,6 +4920,13 @@ int32_t llama_decode(
     }
     if (ret != 0 && ret != 1) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
+    }
+    if (timeline) {
+        timeline_exit_us  = ggml_time_us();
+        timeline_enter_us = t_enter_us;
+        timeline_call_us  = timeline_exit_us - t_enter_us;
+        // synchronize() calls made inside decode belong to the call itself.
+        llama_decode_timeline_sync_us = 0;
     }
 
     return ret;
