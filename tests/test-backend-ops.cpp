@@ -5756,21 +5756,22 @@ struct test_mul_mat_vec_fusion : public test_case {
 
             ggml_tensor * ffn_up = ggml_mul_mat(ctx, up, cur);
             if (with_bias) {
-                std::array<int64_t, 4> bias_ne = { ffn_up->ne[0], 1, channels, samples };
+                // m > 1: full-shape bias, the residual-add form that MMVQ can fuse
+                std::array<int64_t, 4> bias_ne = { ffn_up->ne[0], m > 1 ? m : 1, channels, samples };
                 ggml_tensor * up_bias = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, bias_ne.data());
                 ffn_up = ggml_add(ctx, ffn_up, up_bias);
             }
 
             ggml_tensor * ffn_gate = with_gate ? ggml_mul_mat(ctx, gate, cur) : nullptr;
             if (with_bias && with_gate) {
-                std::array<int64_t, 4> bias_ne   = { ffn_gate->ne[0], 1, channels, samples };
+                std::array<int64_t, 4> bias_ne   = { ffn_gate->ne[0], m > 1 ? m : 1, channels, samples };
                 ggml_tensor * gate_bias = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, bias_ne.data());
                 ffn_gate = ggml_add(ctx, ffn_gate, gate_bias);
             }
 
             ggml_tensor * out = with_gate ? build_gate(ctx, ffn_gate, ffn_up) : ffn_up;
 
-            std::array<int64_t, 4> bias2_ne   = { out->ne[0], 1, channels, samples };
+            std::array<int64_t, 4> bias2_ne   = { out->ne[0], m > 1 ? m : 1, channels, samples };
             ggml_tensor * bias2 = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, bias2_ne.data());
             out = ggml_add(ctx, out, bias2);
 
@@ -9069,6 +9070,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                 use_id, 16, 8, b, with_bias, with_gate));
                             test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 1, 32, 256,
                                 use_id, 16, 8, b, with_bias, with_gate, {1, 1}));
+                            if (!use_id) {
+                                // multi-column fusion (MTP verify batches, D145)
+                                for (int64_t m : {2, 3, 4, 5}) {
+                                    test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, m, 32, 256,
+                                        false, 16, 8, false, with_bias, with_gate, {1, 1}));
+                                }
+                            }
                         }
                     }
                 }
@@ -9248,6 +9256,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, type_b, 4096, bs, 14336, {1,  1}, {1, 1}));
             }
+        }
+    }
+
+    // D145: 4 independent weight matrices (> a 64 MiB last-level cache), so small
+    // batches are timed against VRAM-streamed weights as in real decode/MTP verify.
+    for (int bs : {1, 2, 3, 4}) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, bs, 14336, {4, 1}, {1, 1}));
         }
     }
 

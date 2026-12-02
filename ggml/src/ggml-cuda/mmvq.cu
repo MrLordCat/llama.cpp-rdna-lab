@@ -364,6 +364,17 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
+// D145: RDNA4 launch shape for 2..4 dst columns (MTP verify batches). The old
+// shape (1 warp, 1 row) re-read the q8_1 activations of every column per row;
+// 2 warps x 2 rows cut 4-column cost on VRAM-streamed weights from 1.43x to 1.24x
+// of one column (q5_K 1.66 -> 1.46, q6_K 1.36 -> 1.13, iq4_xs 1.17 -> 1.02).
+#ifndef GGML_MMVQ_RDNA4_MC_NWARPS
+#define GGML_MMVQ_RDNA4_MC_NWARPS 2
+#endif
+#ifndef GGML_MMVQ_RDNA4_MC_ROWS
+#define GGML_MMVQ_RDNA4_MC_ROWS 2
+#endif
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id) {
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
         switch (ncols_dst) {
@@ -421,6 +432,25 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                     return 1;
             }
         }
+        if (ncols_dst >= 2 && ncols_dst <= 4) {
+            switch (type) {
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_Q2_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_MXFP4:
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_IQ4_XS:
+                    return GGML_MMVQ_RDNA4_MC_NWARPS;
+                default:
+                    return 1;
+            }
+        }
         return 1;
     }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
@@ -467,6 +497,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int 
     if (table_id == MMVQ_PARAMETERS_RDNA4) {
         if (small_k && ncols_dst == 1 && nwarps > 1) {
             return nwarps;
+        }
+        if (ncols_dst >= 2 && ncols_dst <= 4) {
+            return GGML_MMVQ_RDNA4_MC_ROWS;
         }
         return 1;
     }
@@ -1080,9 +1113,24 @@ static void mul_mat_vec_q_switch_fusion(
             log_timing(true);
             return;
         }
+    } else if constexpr (c_ncols_dst <= MMVQ_FUSION_MAX_COLS) {
+        // D145: multi-column fusion for plain MUL_MAT (MTP verify batches)
+        if (has_fusion) {
+            GGML_ASSERT(ids == nullptr);
+            if (trace_resources) {
+                kernel_trace = mmvq_collect_kernel_resource_trace<type, c_ncols_dst, true, small_k, false, true>(
+                    block_dims, nbytes_shared, warp_size);
+            }
+            mul_mat_vec_q<type, c_ncols_dst, true, small_k, false, true><<<block_nums, block_dims, nbytes_shared, stream>>>
+                (vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, q3k_padded_storage);
+            log_timing(true);
+            return;
+        }
     }
 
-    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst <= MMVQ_FUSION_MAX_COLS");
 
     if (trace_resources) {
         kernel_trace = mmvq_collect_kernel_resource_trace<type, c_ncols_dst, false, small_k, false, true>(

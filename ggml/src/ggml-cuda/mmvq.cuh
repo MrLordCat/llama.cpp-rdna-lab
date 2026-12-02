@@ -3,6 +3,22 @@
 #include "common.cuh"
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
+#define MMVQ_FUSION_MAX_COLS 4 // Max. dst columns of a fused (gate/GLU/bias) plain MUL_MAT MMVQ launch.
+
+// D145: fused MMVQ (up+gate+GLU, matmul+bias) for plain MUL_MAT with up to this many
+// dst columns. MTP verify batches are 2..4 rows; without it every FFN of a verify
+// step runs unfused. GGML_CUDA_MMVQ_FUSE_MAX_COLS=1 restores the single-column rule.
+static inline int ggml_cuda_mmvq_fusion_max_cols() {
+    static const int value = [] {
+        const char * env = std::getenv("GGML_CUDA_MMVQ_FUSE_MAX_COLS");
+        if (env == nullptr || env[0] == '\0') {
+            return 1;
+        }
+        const int parsed = std::atoi(env);
+        return parsed < 1 ? 1 : (parsed > MMVQ_FUSION_MAX_COLS ? MMVQ_FUSION_MAX_COLS : parsed);
+    }();
+    return value;
+}
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
