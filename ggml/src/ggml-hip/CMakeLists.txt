@@ -250,6 +250,24 @@ else()
     set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE HIP)
 endif()
 
+# D145: with Clang 24 (ROCm 10.2) the default register scheduling spills VGPRs in
+# the D256 WMMA flash-attention kernels used by Qwen3.x long-context decode and
+# prefill. A VGPR threshold of 55% removes the spill in D256/16/8 (184 VGPR, no
+# private memory) and leaves generated tokens unchanged; measured L3 no-MTP
+# 1396 -> 1650 prompt tok/s and 24.9 -> 26.0 decode tok/s. 0 keeps the default.
+set(GGML_HIP_FATTN_WMMA_VGPR_THRESHOLD "55" CACHE STRING
+    "ggml: HIP AMDGPU VGPR threshold percent for fattn-wmma-f16.cu (0 = compiler default)")
+if (GGML_HIP_FATTN_WMMA_VGPR_THRESHOLD AND NOT GGML_HIP_FATTN_WMMA_VGPR_THRESHOLD STREQUAL "0")
+    set(_ggml_hip_wmma_sources ${GGML_SOURCES_ROCM})
+    list(FILTER _ggml_hip_wmma_sources INCLUDE REGEX "(^|/)fattn-wmma-f16\\.cu$")
+    if (_ggml_hip_wmma_sources)
+        # two list items: source-level COMPILE_OPTIONS does not expand SHELL:
+        set_property(SOURCE ${_ggml_hip_wmma_sources} APPEND PROPERTY COMPILE_OPTIONS
+            -mllvm "-amdgpu-vgpr-threshold-percent=${GGML_HIP_FATTN_WMMA_VGPR_THRESHOLD}")
+        message(STATUS "HIP: fattn-wmma-f16 VGPR threshold ${GGML_HIP_FATTN_WMMA_VGPR_THRESHOLD}%")
+    endif()
+endif()
+
 if (GGML_HIP_FAST_MATH)
     # Match upstream HIP fast math while retaining infinities used by attention masks.
     set(_ggml_hip_fast_math_options
