@@ -531,6 +531,122 @@ static bool ggml_cuda_trace_mmvq_resources_enabled() {
     return enabled;
 }
 
+// D145: multi-column Q4_K/Q5_K dot for 2..4 dst columns (MTP verify batches).
+// The generic loop calls vec_dot once per (row, column): it reloads the q8_1
+// slice and recomputes its sum for every row, and re-decodes the packed 6-bit
+// scales/mins of x for every column. That made K-quants ALU-bound at 3..4
+// columns (q4_K gate+up 1.6x of one column, iq4_xs ~1.05x). Here y is loaded
+// and summed once per column, x is decoded once per row, and each
+// (row, column) pair only costs its 4 dp4a + a few FMAs.
+#ifndef GGML_MMVQ_KQ_MULTI
+#define GGML_MMVQ_KQ_MULTI 1
+#endif
+
+template <ggml_type type, int ncols_dst>
+static constexpr __device__ bool mmvq_use_kq_multi() {
+#if GGML_MMVQ_KQ_MULTI
+    return ncols_dst > 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K);
+#else
+    return false;
+#endif
+}
+
+template <ggml_type type, int ncols_dst, int rows>
+static __device__ __forceinline__ void vec_dot_kq_q8_1_multi(
+        const void * __restrict__ vx, const block_q8_1 * __restrict__ y, const uint32_t stride_col_y,
+        const int kbx0, const uint32_t stride_row_x, const int kby, const int iqs,
+        float (&tmp)[ncols_dst][rows]) {
+    static_assert(QR4_K == 2 && QR5_K == 2, "multi-column K-quant dot assumes 2 q8_1 blocks per call");
+
+    // iqs is in 0,2..30; same slice math as vec_dot_q4_K_q8_1 / vec_dot_q5_K_q8_1
+    const int bq8_offset = 2 * ((iqs/2) / (QI8_1/2));
+    const int qoff       = (iqs/2) % 4;
+
+    int   u [ncols_dst][4];
+    float d8[ncols_dst][2];
+    float ds[ncols_dst][2]; // d8 * sum(u): multiplies the per-block min
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const block_q8_1 * bq8i = y + j*stride_col_y + kby + bq8_offset + i;
+            const int * q8 = (const int *) bq8i->qs + qoff;
+            u[j][2*i+0] = q8[0];
+            u[j][2*i+1] = q8[4];
+            d8[j][i] = __low2float(bq8i->ds);
+            const int usum = ggml_cuda_dp4a(0x01010101, u[j][2*i+1], ggml_cuda_dp4a(0x01010101, u[j][2*i+0], 0));
+            ds[j][i] = d8[j][i] * usum;
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+        const int kbx = kbx0 + r*stride_row_x;
+
+        const uint8_t * qs;
+        const uint8_t * scales8;
+        half2 dm;
+        int vh0 = 0;
+        int vh1 = 0;
+        if constexpr (type == GGML_TYPE_Q4_K) {
+            const block_q4_K * bq = (const block_q4_K *) vx + kbx;
+            qs = bq->qs; scales8 = bq->scales; dm = bq->dm;
+        } else {
+            const block_q5_K * bq = (const block_q5_K *) vx + kbx;
+            qs = bq->qs; scales8 = bq->scales; dm = bq->dm;
+            const int * qh = (const int *)(bq->qh + 4*qoff);
+            vh0 = qh[0] >> bq8_offset;
+            vh1 = qh[4] >> bq8_offset;
+        }
+
+        const int * q4 = (const int *)(qs + 16*bq8_offset + 4*qoff);
+        const int v0 = q4[0];
+        const int v1 = q4[4];
+
+        const uint16_t * scales = (const uint16_t *) scales8;
+        uint16_t aux[2];
+        const int js = bq8_offset/2;
+        if (js < 2) {
+            aux[0] = scales[js+0] & 0x3f3f;
+            aux[1] = scales[js+2] & 0x3f3f;
+        } else {
+            aux[0] = ((scales[js+2] >> 0) & 0x0f0f) | ((scales[js-2] & 0xc0c0) >> 2);
+            aux[1] = ((scales[js+2] >> 4) & 0x0f0f) | ((scales[js-0] & 0xc0c0) >> 2);
+        }
+        const uint8_t * sc = (const uint8_t *) aux;
+        const uint8_t * m  = sc + 2;
+
+        const float2 dmf = __half22float2(dm);
+        const float scd0 = dmf.x * sc[0];
+        const float scd1 = dmf.x * sc[1];
+        const float mn0  = dmf.y * m[0];
+        const float mn1  = dmf.y * m[1];
+
+        int x00 = (v0 >> 0) & 0x0F0F0F0F;
+        int x01 = (v1 >> 0) & 0x0F0F0F0F;
+        int x10 = (v0 >> 4) & 0x0F0F0F0F;
+        int x11 = (v1 >> 4) & 0x0F0F0F0F;
+        if constexpr (type == GGML_TYPE_Q5_K) {
+            x00 |= ((vh0 >> 0) << 4) & 0x10101010;
+            x01 |= ((vh1 >> 0) << 4) & 0x10101010;
+            x10 |= ((vh0 >> 1) << 4) & 0x10101010;
+            x11 |= ((vh1 >> 1) << 4) & 0x10101010;
+        }
+
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const int dot0 = ggml_cuda_dp4a(x01, u[j][1], ggml_cuda_dp4a(x00, u[j][0], 0));
+            const int dot1 = ggml_cuda_dp4a(x11, u[j][3], ggml_cuda_dp4a(x10, u[j][2], 0));
+            float acc = d8[j][0]*dot0*scd0;
+            acc = fmaf(d8[j][1]*dot1, scd1, acc);
+            acc = fmaf(-ds[j][0], mn0, acc);
+            acc = fmaf(-ds[j][1], mn1, acc);
+            tmp[j][r] += acc;
+        }
+    }
+}
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool use_gate_fast = false, bool use_pairdot = true>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id())*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -632,6 +748,12 @@ static __global__ void mul_mat_vec_q(
 
         // x block quant index when casting the quants to int
         const int kqs = vdr * (tid % (qi/vdr));
+
+        if constexpr (!has_fusion && mmvq_use_kq_multi<type, ncols_dst>()) {
+            vec_dot_kq_q8_1_multi<type, ncols_dst, rows_per_cuda_block>(
+                vx, y, stride_col_y, kbx_offset + kbx, stride_row_x, kby, kqs, tmp);
+            continue;
+        }
 
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
