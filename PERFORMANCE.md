@@ -1,8 +1,9 @@
 # Current Performance
 
-Snapshot: **2026-09-23**.
+Latest snapshot: **2026-12-02** for Windows ROCm 10.2 Q4_K_M. The dated
+sections retain the earlier Windows and Linux measurements.
 
-Reference machine: 2x AMD Radeon RX 9070 XT (16 GB, `gfx1201`), AMD Ryzen 7
+September reference machine: 2x AMD Radeon RX 9070 XT (16 GB, `gfx1201`), AMD Ryzen 7
 5800X3D, 64 GB RAM, dual-GPU layer split.
 
 Platform note:
@@ -24,6 +25,36 @@ prompt-cache reuse, no prime pass. Compare `none` and `MTP` only inside the
 same model, backend, lane, and KV policy. Model quality (PPL) for each format
 is listed in [Model Quality](#model-quality) — performance must not be
 compared without it, because MXFP4/NVFP4 trade quality for speed.
+
+## Windows ROCm 10.2 Q4_K_M L1-L3 (2026-12-02)
+
+Measured on D145 (`6cc04bf3e`, `build-rocm102`), Windows 11, Ryzen 7 7700,
+32 GB RAM, two RX 9070 XT and Adrenalin 26.11.2. The table uses
+`Qwen3.8-27B-UD-Q4_K_M.gguf`, `ROCm1,ROCm0 -sm layer -ts 1,1`,
+FP8 K/V (`f8_e4m3`), FlashAttention, `b8192/ub1024`, one slot and cold
+prompts. Sampling was seed 42, temperature 0.2 and top-p 0.9. The
+[runtime profile](README.md#reproducing-the-rocm-results) applies to both modes.
+
+| Lane | Context | Prompt / output tokens | Mode | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| L1 | 16,384 | 7,901 / 128 | none | 2014.62 | 28.54 | 15.225 | - |
+| L1 | 16,384 | 7,901 / 128 | MTP n3 | 1822.07 | 56.39 | 19.376 | 84/129 (65.1%) |
+| L2 | 49,152 | 30,609 / 256 | none | 1925.45 | 27.48 | 10.153 | - |
+| L2 | 49,152 | 30,609 / 256 | MTP n3 | 1874.98 | 47.18 | 11.769 | 154/299 (51.5%) |
+| L3 | 98,304 | 64,287 / 256 | none | 1659.99 | 26.08 | 5.274 | - |
+| L3 | 98,304 | 64,287 / 256 | MTP n3 | 1609.47 | 50.96 | 5.693 | 167/264 (63.3%) |
+
+Mean MTP decode across seeds 42, 7 and 123 was **49.1 / 50.9 / 52.6 tok/s**
+at L1/L2/L3. The fixed long-context answer checks passed 12/12. The
+September ROCm 7.2 measurements below are historical. The platform and
+software changed, and the December L1/L2 prompts were about 6% and 7% shorter.
+
+The build-guide check used a fresh build directory and the existing SDK
+installation. With a game running in the background, the resulting server
+completed L1 MTP at 1826.66 prompt and 56.62 decode tok/s and passed both
+fixed-answer checks. The benchmark table uses the `final2-*` series;
+the build check is recorded separately as `doccheck-run`.
+[D145 experiment log](docs/research/major-topology/D145_AMD_REPOSITORY_SURVEY.md)
 
 ### Q4_K_M Vulkan q8 vs native FP8 (Windows)
 
@@ -129,7 +160,7 @@ tokens (Linux L2 33865 = +2.6%). Single run per cell (r1); artifacts
 `build_logs/bench/win-*` (2026-09-23) and `build_logs/bench/post-d138-rocm-*`
 (2026-09-26), index in `build_logs/bench/index.csv`.
 
-**Windows ROCm 7.2** (`ROCm1,ROCm0 -sm layer -ts 1,1`):
+**Windows ROCm 7.2** (`ROCm1,ROCm0 -sm layer -ts 1,1`, September reference):
 
 | Model / format | Lane | Spec | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
 | --- | --- | --- | ---: | ---: | ---: | ---: |

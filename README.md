@@ -63,10 +63,11 @@ Supported backends, model/format matrix and vision:
 
 ## Reference System
 
-- Windows 11, AMD Ryzen 7 5800X3D, 64 GB RAM
+- Windows 11, AMD Ryzen 7 7700, ASUS ROG STRIX B650E-E, 32 GB RAM (since
+  2026-11; the September rows were measured on a Ryzen 7 5800X3D)
 - 2x AMD Radeon RX 9070 XT, 16 GB VRAM each, RDNA4 `gfx1201`
-- AMD ROCm/HIP SDK 7.1 (reference) and 7.2 (current builds) for Windows; AMD
-  proprietary Vulkan driver
+- AMD ROCm 10.2 Python SDK (pip wheels, AMD clang 24) for ROCm builds, AMD
+  Adrenalin driver 26.11.2 with its Vulkan driver
 - Main model: `Qwen3.8-27B-Q4_K_M.gguf` (UD variant
   `Qwen3.8-27B-UD-Q4_K_M.gguf` in the tables below); Vision projector:
   `mmproj-F16.gguf`
@@ -132,11 +133,11 @@ L2 30609, L3 64287 tok for the 2026-12-02 ROCm rows (Linux L1/L2 differ by
 | Vulkan | L3 | none | 1243.99 | **22.19** | 4.050 | - |
 | Vulkan | L3 | MTP n3 | 1357.37 | 35.14 | 4.685 | 58.3% |
 
-ROCm leads Vulkan on every row: prompt processing L1 +29%, L2 +31%, L3 +33%
-(no MTP), decode none 28.54 vs 25.42, 27.48 vs 23.61, 26.08 vs 22.19 and
-MTP 56.39 vs 39.00, 47.18 vs 35.36, 50.96 vs 35.14. The `f8_e4m3`
-KV policy is used on both backends; MTP rows carry the automatic Vulkan
-last-8-f16 tail and the HIP `n_ubatch=256` draft cap from the same commit.
+The Vulkan rows use the September Ryzen 7 5800X3D platform. The December
+ROCm rows report 28%, 31% and 33% higher spec-none prompt throughput at
+L1/L2/L3 than those historical rows. The comparison includes changes in the
+platform, software and L1/L2 prompt lengths. Both backends use `f8_e4m3` KV
+in the table, with a last-8-f16 tail in the Vulkan MTP profile.
 
 **ROCm MTP verify kernels (2026-12-02, D145).** MTP verifies 4 tokens per
 step. Two kernels made that cost grow faster than the weights it reads:
@@ -276,6 +277,30 @@ Read this table together with the caveats:
 Q4_K_M stays the production quality baseline. MXFP4/NVFP4 trade quality for
 speed — compare speed only together with this table. imatrix for FP4 formats
 is not implemented (`quantize_mxfp4` ignores `quant_weights`).
+
+## Reproducing the ROCm results
+
+The ROCm rows need more than a default build. In short:
+
+1. Build with the ROCm 10.2 Python SDK as in
+   [docs/build.md](docs/build.md#rocmhip-on-windows-rdna4-rocm-102-python-sdk-reference),
+   including the `--rocm-device-lib-path` flag and the three runtime DLLs
+   copied next to `llama-server.exe`. Every shell that starts the server also
+   needs the SDK `bin` directory on `PATH`; without it the server exits at
+   once with `0xC0000135`.
+2. If ROCm exposes an integrated Radeon GPU, select the discrete cards with
+   `HIP_VISIBLE_DEVICES` (`1,2` on the reference machine). After checking the
+   resulting device names, use `-dev ROCm1,ROCm0 -sm layer -ts 1,1` for the
+   published dual-GPU profile.
+3. Set the benchmark profile via environment variables:
+   `GGML_SCHED_PIPELINE_COPIES=2`, `GGML_MMQ_RDNA4_Q4K_MAX_NE11=1024`,
+   `LLAMA_ARG_THREADS=8`, and for MTP `LLAMA_SPEC_PREFILL_WINDOW=320`.
+
+The build was verified in a fresh build directory on Windows 11 with the
+RX 9070 XT (`gfx1201`). Builds for other GPU targets are unverified. MTP decode
+varies with draft acceptance. Across seeds 42, 7 and 123, L1 MTP ranged from
+42.7 to 56.4 tok/s. See [PERFORMANCE.md](PERFORMANCE.md#windows-rocm-102-q4_k_m-l1-l3-2026-12-02)
+for the full benchmark settings and results.
 
 ## Quick Start
 
