@@ -8806,6 +8806,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2048, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2049, 2, 1, 3}, k));
     }
+    // vocabulary-sized rows (MTP draft sampler, D145)
+    for (int k : {1, 10, 40, 64}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 1, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 3, 1, 1}, k, true));
+    }
 
     // exhaustive top_k tests
     //for (int i = 1; i < 9999; ++i) {
