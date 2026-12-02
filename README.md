@@ -97,10 +97,10 @@ context (repo-snapshot is capped at ~53K tokens).
 | L3 | 98,304 | ~64.3K | 256 | synthetic |
 
 
-### Windows results (2026-09-23 Vulkan, 2026-12-01 ROCm)
+### Windows results (2026-09-23 Vulkan, 2026-12-02 ROCm)
 
-The ROCm rows were re-run on 2026-12-01 on the D145 code (`a46c73933` plus
-the device keepalive and staging fixes, `build-rocm102`, ROCm 10.2 pip SDK,
+The ROCm rows were re-run on 2026-12-02 on the D145 code (`6cc04bf3e`,
+`build-rocm102`, ROCm 10.2 pip SDK,
 Clang 24, driver 26.11.2, Ryzen 7 7700 / B650E). The build compiles the WMMA
 flash-attention kernels with a VGPR threshold of 55% by default
 (`GGML_HIP_FATTN_WMMA_VGPR_THRESHOLD`, D145). Runtime profile:
@@ -114,17 +114,17 @@ FlashAttention, `-ngl 999`, one slot, cold prompt, `seed 42`, temp 0.2,
 top-p 0.9, `--no-warmup`, repo-snapshot L1/L2, synthetic L3. Model
 `Qwen3.8-27B-UD-Q4_K_M.gguf` (UD), single run per cell; actual prompt
 geometry L1 8386 tok, L2 32996 tok, L3 64287 tok for Vulkan and L1 7901,
-L2 30609, L3 64287 tok for the 2026-12-01 ROCm rows (Linux L1/L2 differ by
+L2 30609, L3 64287 tok for the 2026-12-02 ROCm rows (Linux L1/L2 differ by
 <3%: 8450/33865).
 
 | Backend | Lane | Spec | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| ROCm 10.2 | L1 | none | **2027.73** | **28.40** | **15.231** | - |
-| ROCm 10.2 | L1 | MTP n3 | **1825.89** | **43.21** | **17.560** | 59.1% |
-| ROCm 10.2 | L2 | none | **1929.23** | **27.51** | **10.170** | - |
-| ROCm 10.2 | L2 | MTP n3 | **1870.51** | **44.46** | **11.572** | 67.2% |
-| ROCm 10.2 | L3 | none | **1656.31** | **26.16** | **5.268** | - |
-| ROCm 10.2 | L3 | MTP n3 | **1605.66** | **41.08** | **5.533** | 68.7% |
+| ROCm 10.2 | L1 | none | **2014.62** | **28.54** | **15.225** | - |
+| ROCm 10.2 | L1 | MTP n3 | **1822.07** | **56.39** | **19.376** | 65.1% |
+| ROCm 10.2 | L2 | none | **1925.45** | **27.48** | **10.153** | - |
+| ROCm 10.2 | L2 | MTP n3 | **1874.98** | **47.18** | **11.769** | 51.5% |
+| ROCm 10.2 | L3 | none | **1659.99** | **26.08** | **5.274** | - |
+| ROCm 10.2 | L3 | MTP n3 | **1609.47** | **50.96** | **5.693** | 63.3% |
 | Vulkan | L1 | none | 1569.17 | 25.42 | 12.332 | - |
 | Vulkan | L1 | MTP n3 | 1606.98 | 39.00 | 15.059 | 53.4% |
 | Vulkan | L2 | none | 1470.80 | 23.61 | 7.693 | - |
@@ -133,10 +133,22 @@ L2 30609, L3 64287 tok for the 2026-12-01 ROCm rows (Linux L1/L2 differ by
 | Vulkan | L3 | MTP n3 | 1357.37 | 35.14 | 4.685 | 58.3% |
 
 ROCm leads Vulkan on every row: prompt processing L1 +29%, L2 +31%, L3 +33%
-(no MTP), decode none 28.40 vs 25.42, 27.51 vs 23.61, 26.16 vs 22.19 and
-MTP 43.21 vs 39.00, 44.46 vs 35.36, 41.08 vs 35.14. The `f8_e4m3`
+(no MTP), decode none 28.54 vs 25.42, 27.48 vs 23.61, 26.08 vs 22.19 and
+MTP 56.39 vs 39.00, 47.18 vs 35.36, 50.96 vs 35.14. The `f8_e4m3`
 KV policy is used on both backends; MTP rows carry the automatic Vulkan
 last-8-f16 tail and the HIP `n_ubatch=256` draft cap from the same commit.
+
+**ROCm MTP verify kernels (2026-12-02, D145).** MTP verifies 4 tokens per
+step. Two kernels made that cost grow faster than the weights it reads:
+Q4_K/Q5_K MMVQ re-decoded the packed scales for every column and re-summed
+the activations for every row (ALU-bound at 3-4 columns; now 1.06x of one
+column instead of 1.66x), and the FP8 WMMA flash attention re-read K/V once
+per Q head (now 2 tokens x 6 heads per tile, K/V read once per token pair;
+`GGML_ROCM_FATTN_F8_GQA_TOK=0` disables it). The draft top-k also moved to
+the GPU. One MTP n3 step drops from 59.9 / 63.4 / 69.7 ms to 52.7 / 53.7 /
+56.9 ms at L1 / L2 / L3. Decode TPS depends on the draft acceptance of the
+exact generated text; over seeds 42 / 7 / 123 it averages 49.1 / 50.9 / 52.6
+(L1 / L2 / L3; the table shows seed 42). No-MTP rows are unchanged.
 
 **ROCm dual-GPU decode fix (2026-12-01, D145).** On this platform a GPU
 that receives no command for a few milliseconds runs its next graph of small
