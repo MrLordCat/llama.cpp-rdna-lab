@@ -1125,6 +1125,30 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         (trace_node_timing_max_graphs == 0 ||
          trace_node_timing_graph_idx <= trace_node_timing_skip_graphs + trace_node_timing_max_graphs);
     const bool trace_node_timing_sync = trace_node_timing && std::getenv("GGML_TRACE_CUDA_NODE_TIMING_SYNC") != nullptr;
+    // Event mode: device-side per-node time from event pairs, no host sync per
+    // node, resolved once at the end of the graph. Avoids the SYNC-trace floor.
+    const bool trace_node_events = trace_node_timing && !trace_node_timing_sync && !use_cuda_graph &&
+        std::getenv("GGML_TRACE_CUDA_NODE_TIMING_EVENTS") != nullptr;
+    struct trace_node_event_rec {
+        int idx;
+        int skip;
+        const ggml_tensor * node;
+        int stream_no;
+        cudaEvent_t ev_start;
+        cudaEvent_t ev_end;
+    };
+    static thread_local std::vector<cudaEvent_t> trace_event_pools[GGML_CUDA_MAX_DEVICES];
+    std::vector<cudaEvent_t> & trace_event_pool = trace_event_pools[cuda_ctx->device];
+    std::vector<trace_node_event_rec> trace_event_recs;
+    size_t trace_event_next = 0;
+    const auto trace_event_get = [&]() -> cudaEvent_t {
+        if (trace_event_next >= trace_event_pool.size()) {
+            cudaEvent_t ev;
+            CUDA_CHECK(cudaEventCreate(&ev));
+            trace_event_pool.push_back(ev);
+        }
+        return trace_event_pool[trace_event_next++];
+    };
     double trace_node_timing_min_ms = 0.0;
     if (trace_node_timing) {
         if (const char * env = std::getenv("GGML_TRACE_CUDA_NODE_TIMING_MIN_MS")) {
@@ -1305,7 +1329,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 const auto node_timing_start = trace_node_timing ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
+                cudaEvent_t trace_ev_start = nullptr;
+                if (trace_node_events) {
+                    trace_ev_start = trace_event_get();
+                    CUDA_CHECK(cudaEventRecord(trace_ev_start, cuda_ctx->stream()));
+                }
+
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+
+                if (nodes_to_skip != 0 && trace_node_events) {
+                    cudaEvent_t ev_end = trace_event_get();
+                    CUDA_CHECK(cudaEventRecord(ev_end, cuda_ctx->stream()));
+                    trace_event_recs.push_back({ i, nodes_to_skip, node, cuda_ctx->curr_stream_no, trace_ev_start, ev_end });
+                    i += nodes_to_skip;
+                    continue;
+                }
 
                 if (nodes_to_skip != 0) {
                     if (trace_node_timing) {
@@ -1380,7 +1418,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 GGML_ASSERT(ok);
 
-                if (trace_node_timing) {
+                if (trace_node_events) {
+                    cudaEvent_t ev_end = trace_event_get();
+                    CUDA_CHECK(cudaEventRecord(ev_end, cuda_ctx->stream()));
+                    trace_event_recs.push_back({ i, 0, node, cuda_ctx->curr_stream_no, trace_ev_start, ev_end });
+                } else if (trace_node_timing) {
                     const auto timing_after_launch = std::chrono::high_resolution_clock::now();
                     const double enqueue_ms = std::chrono::duration<double, std::milli>(timing_after_launch - node_timing_start).count();
                     double sync_ms = 0.0;
@@ -1433,6 +1475,39 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
+            }
+
+            if (trace_node_events && !trace_event_recs.empty()) {
+                double graph_sum_ms = 0.0;
+                for (const auto & r : trace_event_recs) {
+                    CUDA_CHECK(cudaEventSynchronize(r.ev_end));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, r.ev_start, r.ev_end));
+                    graph_sum_ms += ms;
+                    if (ms >= trace_node_timing_min_ms) {
+                        const ggml_tensor * n = r.node;
+                        GGML_LOG_INFO(
+                            "GGML_TRACE_CUDA_NODE_EVENT: graph_idx=%llu dev=%d idx=%d skip=%d op=%s name=%s stream=%d type=%s src0_type=%s src1_type=%s ne=(%lld,%lld,%lld,%lld) src0_ne=(%lld,%lld,%lld,%lld) src1_ne=(%lld,%lld,%lld,%lld) gpu_ms=%.4f\n",
+                            (unsigned long long) trace_node_timing_graph_idx, cuda_ctx->device, r.idx, r.skip,
+                            ggml_op_name(n->op), n->name, r.stream_no,
+                            ggml_cuda_trace_tensor_type_name(n),
+                            ggml_cuda_trace_tensor_type_name(n->src[0]),
+                            ggml_cuda_trace_tensor_type_name(n->src[1]),
+                            (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3],
+                            (long long) (n->src[0] ? n->src[0]->ne[0] : 0), (long long) (n->src[0] ? n->src[0]->ne[1] : 0),
+                            (long long) (n->src[0] ? n->src[0]->ne[2] : 0), (long long) (n->src[0] ? n->src[0]->ne[3] : 0),
+                            (long long) (n->src[1] ? n->src[1]->ne[0] : 0), (long long) (n->src[1] ? n->src[1]->ne[1] : 0),
+                            (long long) (n->src[1] ? n->src[1]->ne[2] : 0), (long long) (n->src[1] ? n->src[1]->ne[3] : 0),
+                            ms);
+                    }
+                }
+                float span_ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&span_ms, trace_event_recs.front().ev_start, trace_event_recs.back().ev_end));
+                GGML_LOG_INFO("GGML_TRACE_CUDA_NODE_EVENT_GRAPH: graph_idx=%llu dev=%d n_nodes=%d n_recs=%zu sum_ms=%.4f span_ms=%.4f\n",
+                    (unsigned long long) trace_node_timing_graph_idx, cuda_ctx->device, cgraph->n_nodes,
+                    trace_event_recs.size(), graph_sum_ms, (double) span_ms);
+                trace_event_recs.clear();
+                trace_event_next = 0;
             }
         }
 

@@ -1564,7 +1564,12 @@ struct test_case {
         // determine number of runs
         int n_runs;
         bool is_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
-        if (op_flops(out) > 0) {
+        // GGML_TEST_PERF_WHOLE_GRAPH: time the full fusion graph (one compute per run)
+        // instead of repeating its output node, so fused and unfused paths compare directly.
+        const bool whole_graph = run_whole_graph() && std::getenv("GGML_TEST_PERF_WHOLE_GRAPH") != nullptr;
+        if (whole_graph) {
+            n_runs = 1;
+        } else if (op_flops(out) > 0) {
             // based on flops
             const uint64_t GFLOP = 1000 * 1000 * 1000;
             const uint64_t target_flops_cpu =   8ULL * GFLOP;
@@ -1598,7 +1603,7 @@ struct test_case {
             return size;
         };
         for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-            if (ggml_is_view_op(ggml_graph_node(gf, i)->op) || ggml_graph_node(gf, i) == out) {
+            if (ggml_is_view_op(ggml_graph_node(gf, i)->op) || (!whole_graph && ggml_graph_node(gf, i) == out)) {
                 continue;
             }
             mem += tensor_op_size(ggml_graph_node(gf, i));
@@ -9269,6 +9274,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int bs : {1, 2, 3, 4}) {
         for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, bs, 14336, {4, 1}, {1, 1}));
+        }
+    }
+    // D145: Qwen3.6-27B FFN gate+up+swiglu, 1..4 tokens (fused vs unfused via GGML_CUDA_MMVQ_FUSE_MAX_COLS).
+    for (int bs : {1, 2, 3, 4}) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type_a, GGML_GLU_OP_SWIGLU, bs, 17408, 5120,
+                false, 1, 1, false, false, true, {4, 1}));
+            // ffn_down + residual add
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type_a, GGML_GLU_OP_SWIGLU, bs, 5120, 17408,
+                false, 1, 1, false, false, false, {4, 1}));
         }
     }
 
