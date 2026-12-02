@@ -9021,6 +9021,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // fp8 x fp8 P*V route is compared with a documented 2x NMSE allowance.
     test_cases.emplace_back(new test_flash_attn_ext_f8_native_v(256, 256, 4, {6, 1}, 512, 16, true));
     test_cases.emplace_back(new test_flash_attn_ext_f8_native_v(256, 256, 4, {6, 1}, 512, 1, true));
+    // D145: MTP verify batches (2..8 tokens) on the token x head packed route.
+    for (int64_t nb : {2, 3, 4, 5, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_f8_native_v(256, 256, 4, {6, 1}, 1024, nb, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_f8_native_v(256, 256, 4, {3, 1}, 512, 4, true));
+    test_cases.emplace_back(new test_flash_attn_ext_f8_native_v(256, 256, 2, {8, 1}, 512, 3, true));
+    test_cases.emplace_back(new test_flash_attn_ext_f8_native_v(256, 256, 4, {6, 1}, 512, 4, false));
 
     // Vulkan preconversion must cover the full physical KV span and preserve its strides.
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 2}, 1024, 75,

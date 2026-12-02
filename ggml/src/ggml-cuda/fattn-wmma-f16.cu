@@ -53,7 +53,7 @@ __device__ unsigned long long g_d138_fa_phase[6];
 // D == head size, VKQ_stride == num VKQ rows calculated in parallel:
 template<int D, int ncols, int nwarps, int VKQ_stride, typename KQ_acc_t,
     bool use_logit_softcap, bool q8_v_direct = false, bool write_meta_single = false,
-    bool native_f8_kq = false, bool native_f8_v = false, bool gqa_cols = false>
+    bool native_f8_kq = false, bool native_f8_v = false, bool gqa_cols = false, int gqa_tok = 1>
 __launch_bounds__(nwarps*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void flash_attn_ext_f16(
         const char * __restrict__ Q,
@@ -94,7 +94,10 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    const int ic0 = ncols*blockIdx.x; // Index of the first Q/QKV column to work on.
+    // D145: with gqa_cols a block covers gqa_tok tokens x (ncols/gqa_tok) heads.
+    static_assert(!gqa_cols || (gqa_tok >= 1 && ncols % gqa_tok == 0), "bad gqa_tok");
+    constexpr int gqa_group = gqa_cols ? ncols / gqa_tok : 1;
+    const int ic0 = gqa_cols ? gqa_tok*blockIdx.x : ncols*blockIdx.x; // Index of the first Q/QKV token to work on.
 
     static_assert(D <= FATTN_KQ_STRIDE, "D must be <= FATTN_KQ_STRIDE.");
     static_assert(ncols == 8 || ncols % 16 == 0, "ncols must be 8 or a multiple of 16.");
@@ -151,8 +154,14 @@ static __global__ void flash_attn_ext_f16(
     static_assert(!gqa_cols || ncols % nwarps == 0, "gqa_cols needs full column coverage");
     const int sequence = gqa_cols ? blockIdx.z / ne12 : blockIdx.z / ne02;
     const int head     = gqa_cols ? (blockIdx.z - sequence*ne12)*gqa_ratio : blockIdx.z - sequence*ne02;
-    const int ncols_live = gqa_cols ? (gqa_ratio < ncols ? gqa_ratio : ncols) : ncols;
-    const float * Q_f    = (const float *) (Q    + nb03* sequence         + nb02* head              + nb01*(gqa_cols ? 0 : ic0));
+    const int ncols_live = gqa_cols ? (gqa_ratio < gqa_group ? gqa_ratio : gqa_group) : ncols; // live heads per token
+    // column j -> (token ic0 + col_tok(j), head + col_head(j)) in gqa_cols mode
+    auto col_tok  = [&](const int j) { return gqa_cols ? j / gqa_group : j; };
+    auto col_head = [&](const int j) { return gqa_cols ? j % gqa_group : 0; };
+    auto col_live = [&](const int j) {
+        return gqa_cols ? (col_head(j) < ncols_live && ic0 + col_tok(j) < int(ne01.z)) : (ic0 + j < int(ne01.z));
+    };
+    const float * Q_f    = (const float *) (Q    + nb03* sequence         + nb02* head              + nb01*ic0);
     const char  * K_data =                    K    + nb13* sequence         + nb12*(head / gqa_ratio);
     const char  * V_data =                    V    + nb23* sequence         + nb22*(head / gqa_ratio);
     const half  * V_h    = (const half  *) V_data;
@@ -161,7 +170,8 @@ static __global__ void flash_attn_ext_f16(
     const half2 * mask2  = (const half2 *)  maskh;
     const float * sinksf = (const float *) sinks;
 
-    const int stride_Q  = (gqa_cols ? nb02 : nb01) / sizeof(float);
+    const int stride_Q  = nb01 / sizeof(float);
+    const int stride_Qh = nb02 / sizeof(float);
     const int stride_K  = nb11 / sizeof(kq_input_t);
     const int stride_V  = nb21 / sizeof(v_input_t);
     const int stride_V_q8 = nb21 / sizeof(block_q8_0);
@@ -254,7 +264,7 @@ static __global__ void flash_attn_ext_f16(
             if (i0 + warp_size > D && i >= D) {
                 break;
             }
-            const float q = (gqa_cols ? j < ncols_live : ic0 + j < int(ne01.z)) ? Q_f[j*stride_Q + i] : 0.0f;
+            const float q = col_live(j) ? Q_f[col_tok(j)*stride_Q + col_head(j)*stride_Qh + i] : 0.0f;
             if constexpr (native_f8_kq) {
                 reinterpret_cast<uint8_t *>(Q_kq)[j*D_padded + i] = ggml_cuda_fp32_to_f8_e4m3(q);
             } else {
@@ -352,13 +362,13 @@ static __global__ void flash_attn_ext_f16(
 
                 float KQ_max_new = KQ_max_f[j0/nwarps];
                 const half slopeh_j = (gqa_cols && max_bias != 0.0f) ?
-                    __float2half(get_alibi_slope(max_bias, head + j, n_head_log2, m0, m1)) : slopeh;
+                    __float2half(get_alibi_slope(max_bias, head + col_head(j), n_head_log2, m0, m1)) : slopeh;
 #pragma unroll
                 for (int k0 = 0; k0 < FATTN_KQ_STRIDE; k0 += warp_size) {
                     const int k = k0 + threadIdx.x;
 
-                    KQ_f_tmp[k0/warp_size] += (gqa_cols ? (mask != nullptr && j < ncols_live) : (mask && ic0 + j < int(ne01.z))) ?
-                        __half2float(slopeh_j*(gqa_cols ? maskh[k_VKQ_0 + k] : maskh[j*(nb31/sizeof(half)) + k_VKQ_0 + k])) : 0.0f;
+                    KQ_f_tmp[k0/warp_size] += (mask != nullptr && col_live(j)) ?
+                        __half2float(slopeh_j*maskh[col_tok(j)*(nb31/sizeof(half)) + k_VKQ_0 + k]) : 0.0f;
                     KQ_max_new = max(KQ_max_new, KQ_f_tmp[k0/warp_size] + FATTN_KQ_MAX_OFFSET);
                 }
                 KQ_max_new = warp_reduce_max<warp_size>(KQ_max_new);
@@ -429,13 +439,13 @@ static __global__ void flash_attn_ext_f16(
 
                 half2 KQ_max_new = KQ_max_h2[j0/nwarps];
                 const half2 slope2_j = (gqa_cols && max_bias != 0.0f) ?
-                    __half2half2(__float2half(get_alibi_slope(max_bias, head + j, n_head_log2, m0, m1))) : slope2;
+                    __half2half2(__float2half(get_alibi_slope(max_bias, head + col_head(j), n_head_log2, m0, m1))) : slope2;
 #pragma unroll
                 for (int k0 = 0; k0 < FATTN_KQ_STRIDE/2; k0 += warp_size) {
                     const int k = k0 + threadIdx.x;
 
-                    KQ2_tmp[k0/warp_size] += (gqa_cols ? (mask != nullptr && j < ncols_live) : (mask && ic0 + j < int(ne01.z))) ?
-                        slope2_j*(gqa_cols ? mask2[(k_VKQ_0)/2 + k] : mask2[(j*(nb31/sizeof(half)) + k_VKQ_0)/2 + k]) :
+                    KQ2_tmp[k0/warp_size] += (mask != nullptr && col_live(j)) ?
+                        slope2_j*mask2[(col_tok(j)*(nb31/sizeof(half)) + k_VKQ_0)/2 + k] :
                         make_half2(0.0f, 0.0f);
                     KQ_max_new = ggml_cuda_hmax2(KQ_max_new, KQ2_tmp[k0/warp_size]);
                 }
@@ -697,8 +707,12 @@ static __global__ void flash_attn_ext_f16(
 #pragma unroll
     for (int j0 = 0; j0 < ncols; j0 += nwarps) {
         const int j_VKQ = j0 + threadIdx.y;
-        if (gqa_cols ? (j_VKQ >= ncols_live) : (ic0 + j_VKQ >= int(ne01.z))) {
-            return;
+        if (!col_live(j_VKQ)) {
+            if constexpr (gqa_cols && gqa_tok > 1) {
+                continue; // a dead head column may precede live columns of the next token
+            } else {
+                return;
+            }
         }
 
         float KQ_rowsum_j;
@@ -708,8 +722,8 @@ static __global__ void flash_attn_ext_f16(
             KQ_rowsum_j = __low2float(KQ_rowsum_h2[j0/nwarps]) + __high2float(KQ_rowsum_h2[j0/nwarps]);
         }
 
-        const int j_dst_unrolled = ((sequence*int(ne01.z) + ic0 + (gqa_cols ? 0 : j_VKQ))*ne02
-                                    + (gqa_cols ? head + j_VKQ : head))*gridDim.y + blockIdx.y;
+        const int j_dst_unrolled = ((sequence*int(ne01.z) + ic0 + col_tok(j_VKQ))*ne02
+                                    + head + col_head(j_VKQ))*gridDim.y + blockIdx.y;
 
 #pragma unroll
         for (int i0 = 0; i0 < D; i0 += warp_size) {
@@ -1000,6 +1014,40 @@ void ggml_cuda_flash_attn_ext_wmma_f16_case(ggml_backend_cuda_context & ctx, ggm
                 GGML_LOG_INFO("WMMA FA GQA columns: dev=%d Q1=%lld heads=%lld kv_heads=%lld ratio=%lld cols=%d\n",
                     ctx.device, (long long) Q->ne[1], (long long) Q->ne[2], (long long) K->ne[2],
                     (long long) (Q->ne[2] / K->ne[2]), cols_per_block);
+            }
+            return;
+        }
+        // D145: MTP verify (2..8 tokens): pack 2 tokens x up-to-8 Q heads of one
+        // K/V head per tile, so K/V is read once per token pair instead of once
+        // per Q head. GGML_ROCM_FATTN_F8_GQA_TOK=0 disables it.
+        static const bool gqa_tok_enabled = [] {
+            const char * env = std::getenv("GGML_ROCM_FATTN_F8_GQA_TOK");
+            return env == nullptr || env[0] == '\0' || env[0] != '0';
+        }();
+        constexpr int gqa_tok = 2;
+        const bool gqa_tok_shape = Q->ne[1] > 1 && Q->ne[1] <= 8 && K->ne[2] > 0 &&
+            Q->ne[2] % K->ne[2] == 0 && Q->ne[2] / K->ne[2] > 1 &&
+            Q->ne[2] / K->ne[2] <= cols_per_block/gqa_tok &&
+            dst->src[4] == nullptr && KQV->type == GGML_TYPE_F32;
+        if (gqa_cols_enabled && gqa_tok_enabled && gqa_tok_shape && f8_native_kq) {
+            if (logit_softcap == 0.0f) {
+                f8_kernel = flash_attn_ext_f16<
+                    D, cols_per_block, nwarps, get_VKQ_stride(D, nwarps, frag_m),
+                    float, false, false, false, true, true, true, gqa_tok>;
+            } else {
+                f8_kernel = flash_attn_ext_f16<
+                    D, cols_per_block, nwarps, get_VKQ_stride(D, nwarps, frag_m),
+                    float, true, false, false, true, true, true, gqa_tok>;
+            }
+            launch_fattn<D, gqa_tok, cols_per_block/gqa_tok>(
+                ctx, dst, f8_kernel, nwarps, 0, FATTN_KQ_STRIDE,
+                false, false, false, warp_size);
+            static int gqa_tok_logs = 0;
+            if (std::getenv("GGML_TRACE_FATTN_WMMA_CONFIG") != nullptr && gqa_tok_logs < 4) {
+                ++gqa_tok_logs;
+                GGML_LOG_INFO("WMMA FA GQA tokens: dev=%d Q1=%lld heads=%lld kv_heads=%lld ratio=%lld tok=%d\n",
+                    ctx.device, (long long) Q->ne[1], (long long) Q->ne[2], (long long) K->ne[2],
+                    (long long) (Q->ne[2] / K->ne[2]), gqa_tok);
             }
             return;
         }
