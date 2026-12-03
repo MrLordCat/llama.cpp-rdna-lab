@@ -9035,6 +9035,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {2, 1}, 512, 16,
         true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}));
 
+    // D146: GQA token packing (Vulkan coopmat1): 2..8 query tokens, GQA 6, f16 and f8 KV,
+    // with split_k (4 KV heads) and without it (32 KV heads), with and without sinks.
+    for (ggml_type kv_type : {GGML_TYPE_F16, GGML_TYPE_F8_E4M3}) {
+        for (int nb : {2, 3, 4, 5, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, nb,
+                true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 32, {6, 1}, 512, nb,
+                true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 4,
+            true, true, 0, 0, GGML_PREC_F32, kv_type, kv_type));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 768, 3,
+            true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
+    }
+
     // D099: resource-audited native dimensions and feature coverage.
     test_cases.emplace_back(new test_flash_attn_ext_f8_hardened( 64,  64, 256, 4, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, 2, false));
     test_cases.emplace_back(new test_flash_attn_ext_f8_hardened( 80,  80, 256, 4, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, 2, true, true));
@@ -9350,6 +9365,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int hs : { 64, 128, }) {
             for (int nr : { 1, 4, }) {
                 test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {nr, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            }
+        }
+    }
+
+    // D146: Qwen3.8-27B attention layers (hs 256, 4 KV heads, GQA 6): decode (1 token)
+    // and MTP n3 verify (4 tokens), f8_e4m3 and f16 KV.
+    for (ggml_type kv_type : {GGML_TYPE_F8_E4M3, GGML_TYPE_F16}) {
+        for (int kv : { 8192, 65536, }) {
+            for (int nb : { 1, 4, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
             }
         }
     }

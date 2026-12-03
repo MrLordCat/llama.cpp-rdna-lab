@@ -24,6 +24,10 @@ const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
 const bool LOGIT_SOFTCAP   = (Flags & 4) != 0;
 const bool OLD_AMD_WINDOWS = (Flags & 8) != 0;
+// D146: GQA token packing (coopmat1 only). With gqa_ratio = G, a workgroup handles
+// N / G query tokens: tile row R is token gqa_iq1 * (N / G) + R / G, head iq2 + R % G.
+// Every K/V tile is then read once for all those tokens (MTP verify: 2..4 tokens).
+const bool TOKEN_PACK      = (Flags & 16) != 0;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;
@@ -442,6 +446,15 @@ void init_indices()
     // that prevents the compiler from folding the "&" through the select
     // and breaking the alignment detection.
     m_stride = (p.gqa_ratio > 1) ? (p.gqa_ratio >> 16) : KV;
+}
+
+// D146 token packing helpers (only meaningful when TOKEN_PACK and gqa_ratio > 1).
+uint32_t tp_token(const uint32_t row) {
+    return gqa_iq1 * (N / p.gqa_ratio) + row / p.gqa_ratio;
+}
+
+bool tp_row_valid(const uint32_t row) {
+    return row < N && tp_token(row) < p.ne2;
 }
 
 // Bias applied to softmax to stay in fp16 range.

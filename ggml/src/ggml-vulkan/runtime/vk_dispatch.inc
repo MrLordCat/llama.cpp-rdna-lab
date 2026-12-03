@@ -2193,7 +2193,11 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         const int64_t v = env ? (int64_t) std::atoll(env) : 2;
         return v < 2 ? (int64_t) 2 : v;
     }();
-    const bool fa_preconvert = !fa_f8_native && !fa_f8_direct &&
+    // D146: f8 batches of <= 8 rows use the direct cm1 route (see
+    // ggml_vk_fa_f8_small_direct in get_fa_tuning_params_coopmat1).
+    const bool fa_f8_small_direct = k->type == GGML_TYPE_F8_E4M3 && v->type == k->type && neq1 <= 8 &&
+                                    k_scale == nullptr && ggml_vk_fa_f8_small_direct();
+    const bool fa_preconvert = !fa_f8_native && !fa_f8_direct && !fa_f8_small_direct &&
                                (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F8_E4M3) &&
                                v->type == k->type && neq1 >= fa_preconvert_min_rows &&
                                getenv("GGML_VK_FA_NO_PRECONVERT") == nullptr;
@@ -2201,6 +2205,11 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     const ggml_type v_type_eff = fa_preconvert ? GGML_TYPE_F16 : v->type;
 
     tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc);
+    // D146: per-token K scales are applied by the scalar kernel only; keep that route
+    // when the small-batch f8 direct policy picked coopmat1.
+    if (k_scale != nullptr && !fa_preconvert && k_type_eff == GGML_TYPE_F8_E4M3 && tuning_params.path == FA_COOPMAT1) {
+        tuning_params = get_fa_tuning_params_scalar(ctx->device, HSK, HSV, N, KV, k_type_eff, f32acc);
+    }
 
     if (tuning_params.path != FA_COOPMAT2) {
         GGML_ASSERT(k->type == v->type || (k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F16));
@@ -2288,6 +2297,28 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     bool use_mask_opt = mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, k_type_eff, v_type_eff);
+
+    // D146: GQA token packing on coopmat1. GQA packing alone gives each query token
+    // its own workgroup (N = gqa_ratio rows), so an MTP verify batch of 4 tokens reads
+    // and dequantizes every K/V tile 4 times. Packing T = Br / gqa_ratio tokens per
+    // workgroup (T = 2 for Qwen: 12 of 16 rows) halves that. The tuning above saw
+    // N = gqa_ratio, which keeps the small-batch f8 direct route.
+    // GGML_VK_FA_TOKEN_PACK=0 disables it.
+    {
+        static const bool token_pack_enabled = [] {
+            const char * env = getenv("GGML_VK_FA_TOKEN_PACK");
+            return env == nullptr || std::atoi(env) != 0;
+        }();
+        if (token_pack_enabled && gqa_ratio > 1 && neq1 > 1 && tuning_params.path == FA_COOPMAT1 &&
+            fa_pipeline_state.path == FA_COOPMAT1 && (fa_pipeline_state.flags & 1) == 0) {
+            const uint32_t tokens = std::min<uint32_t>((uint32_t) neq1, tuning_params.block_rows / gqa_ratio);
+            if (tokens >= 2) {
+                N = tokens * gqa_ratio;
+                workgroups_x = CEIL_DIV((uint32_t) neq1, tokens);
+                fa_pipeline_state.flags |= 16;
+            }
+        }
+    }
 
     vk_pipeline pipeline = nullptr;
 

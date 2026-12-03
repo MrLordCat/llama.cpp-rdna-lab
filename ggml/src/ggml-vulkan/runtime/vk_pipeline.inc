@@ -989,6 +989,15 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     return result;
 }
 
+// D146: f8 KV FA for batches of <= 8 query rows reads f8 directly in the cm1 kernel.
+static bool ggml_vk_fa_f8_small_direct() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_VK_FA_F8_SMALL_DIRECT");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc) {
     GGML_UNUSED(n_rows);
     GGML_UNUSED(n_kv);
@@ -1020,7 +1029,14 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     // avoid RDNA4's 32 KiB LDS limit. On clean 49K Qwen GQA this changes decode
     // from scalar Br=8/staged to cm1 Br=16/direct: decode was within 1%, while
     // prefill regressed 17.5%, so it is not a production default.
-    const bool f8_direct = kv_type == GGML_TYPE_F8_E4M3 && getenv("GGML_VK_FA_F8_DIRECT") != nullptr;
+    //
+    // D146: small batches (decode and MTP verify; GQA packing makes n_rows = gqa_ratio)
+    // take the direct route by default. FA micro-bench, Qwen hs256 GQA 6, f8 KV:
+    // 1 token 94 -> 50 us at kv 8K, 597 -> 341 us at 64K; 4 tokens 333 -> 168 us and
+    // 2515 -> 1273 us. f8 -> f16 is exact, so results match the preconvert route.
+    // GGML_VK_FA_F8_SMALL_DIRECT=0 restores the old routes.
+    const bool f8_direct = kv_type == GGML_TYPE_F8_E4M3 &&
+                           (getenv("GGML_VK_FA_F8_DIRECT") != nullptr || (n_rows <= 8 && ggml_vk_fa_f8_small_direct()));
     result.shmem_staging = ((device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ||
                             (kv_type == GGML_TYPE_F8_E4M3 && !f8_direct)) ? 1 : 0;
 

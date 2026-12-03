@@ -9,6 +9,48 @@ the column-inner loop in the float mat-vec shader. On UD-Q4_K_M, MTP n3 decode g
 from 38.2 / 44.4 / 37.3 to 49.5 / 46.8 / 44.6, and spec none from 29.2 / 26.4 / 23.0
 to 31.0 / 27.8 / 24.1. See "IQ4_XS integer-dot path" below.
 
+## FA for decode and MTP verify on f8 KV (2026-12-03)
+
+Micro-benchmark: `test-backend-ops perf -o FLASH_ATTN_EXT -p hsk=256`. The new perf cases
+use the Qwen attention shape (hs 256, 4 KV heads, GQA 6). Env variants:
+`build_logs/d146-vulkan/fa_bench.ps1`. The table is in us per call.
+
+| route | f8 1 tok 8K / 64K | f8 4 tok 8K / 64K | f16 4 tok 8K / 64K |
+|---|---|---|---|
+| before: scalar staged (1 tok), preconvert + cm1 (4 tok) | 94 / 597 | 333 / 2515 | 68 / 567 |
+| f8 direct cm1 for <= 8 rows | 50 / 341 | 168 / 1273 | 68 / 567 |
+| + token packing | 50 / 341 | **91 / 688** | **45 / 465** |
+
+1. **f8 direct for small batches (default on)**. With f8 KV, batches of up to 8 query
+   rows skip the preconvert. They read f8 directly in the coopmat1 kernel, without the
+   full-tile LDS staging. Prefill keeps the preconvert: the direct route was 23% slower
+   there (D131 C2). f8 -> f16 is exact, so acceptance and outputs are unchanged.
+   `GGML_VK_FA_F8_SMALL_DIRECT=0` restores the old routes. With per-token K scales, the
+   scalar kernel is kept.
+2. **GQA token packing (default on)**. GQA packing used one workgroup per query token
+   (N = gqa_ratio = 6 rows of 16). An MTP verify of 4 tokens therefore read and
+   dequantized every K/V tile 4 times. Now a coopmat1 workgroup takes
+   T = Br / gqa_ratio = 2 tokens (12 rows). Tile row R maps to token
+   `gqa_iq1 * T + R / G` and head `iq2 + R % G`. Q load, the mask row, the output and the
+   split_k O/L/M stores use that mapping (`Flags & 16`). `GGML_VK_FA_TOKEN_PACK=0`
+   disables it. The split_k count changes with fewer workgroups, so the summation order
+   and the acceptance change.
+
+Server, UD-Q4_K_M dual, f8 KV, spec none: 31.0 / 27.8 / 24.1 -> **31.3 / 29.6 / 26.9**.
+This is ahead of ROCm (28.5 / 27.5 / 26.1) on all three lanes.
+
+MTP n3 (acceptance differs per build, so the time per verify step is the fair measure):
+
+| Lane | IQ4_XS MMVQ only: tok/s, acc, ms/step | + f8 direct | + token packing (r1/r2) |
+|---|---|---|---|
+| L1 | 49.54, 80/140, 55.3 | 49.57, 80/140, 55.3 | 44.38 / 43.97, 73/157, 55.1 |
+| L2 | 46.85, 166/265, 61.9 | 48.09, 166/265, 60.3 | 58.10 / 57.87, 178/229, 57.7 |
+| L3 | 44.65, 174/242, 71.0 | 46.02, 174/242, 68.9 | 52.50 / 52.39, 177/232, 63.1 |
+
+Checks: FLASH_ATTN_EXT 4316/4316 on Vulkan2, including 24 new packing cases (2..8
+tokens, f16/f8, with and without split_k, with sinks). Answer checks are 12/12 with MTP
+and with spec none (series `answers-fa-tokpack`, `answers-fa-tokpack-none`).
+
 ## IQ4_XS integer-dot path (2026-12-03)
 
 The perf logger (`GGML_VK_PERF_LOGGER=1`, MTP n3, L1) showed IQ4_XS at 231 GB/s for

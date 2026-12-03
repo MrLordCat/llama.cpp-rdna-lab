@@ -155,7 +155,12 @@ void main() {
     [[unroll]] for (uint32_t idx = 0; idx < Br * HSK / 4; idx += gl_WorkGroupSize.x) {
         uint32_t d = (idx + tid) % (HSK / 4);
         uint32_t r = (idx + tid) / (HSK / 4);
-        if (r < Br && d < HSK / 4 &&
+        if (TOKEN_PACK) {
+            if (r < Br && d < HSK / 4 && tp_row_valid(r)) {
+                const uint32_t q_row = tp_token(r) * p.nb01 + ((iq2 + r % p.gqa_ratio) * p.nb02 + iq3 * p.nb03) / 4;
+                Qf[r * qstride + d] = f16vec4(data_qv4[q_row / 4 + d] * p.scale);
+            }
+        } else if (r < Br && d < HSK / 4 &&
             i * Br + r < N) {
             Qf[r * qstride + d] = f16vec4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
         }
@@ -252,7 +257,19 @@ void main() {
                     if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
                         if ((!KV_bounds_check || j * Bc + c < KV)) {
                             f16vec4 m;
-                            if (!nem1_bounds_check || i * Br + r * 4 + 3 < p.nem1) {
+                            if (TOKEN_PACK) {
+                                // D146: each packed row reads the mask row of its own token.
+                                const uint32_t m_base = m_offset - gqa_iq1 * KV + j * Bc + c;
+                                [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                                    const uint32_t row = r * 4 + k;
+                                    if (tp_row_valid(row)) {
+                                        m[k] = data_m[m_base + tp_token(row) * KV];
+                                        max_mask = max(max_mask, float(m[k]));
+                                    } else {
+                                        m[k] = float16_t(0.0);
+                                    }
+                                }
+                            } else if (!nem1_bounds_check || i * Br + r * 4 + 3 < p.nem1) {
                                 m = f16vec4(data_m[m_offset + (i * Br + r * 4    ) * m_stride + (j * Bc + c)],
                                             data_m[m_offset + (i * Br + r * 4 + 1) * m_stride + (j * Bc + c)],
                                             data_m[m_offset + (i * Br + r * 4 + 2) * m_stride + (j * Bc + c)],
@@ -698,7 +715,32 @@ void main() {
     // If there is split_k, then the split_k resolve shader does the final
     // division by L. Store the intermediate O value and per-row m and L values.
     if (p.k_num > 1) {
-        if (p.gqa_ratio > 1) {
+        if (TOKEN_PACK) {
+            // D146: same split_k layout as below, with the token taken per row.
+            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                const uint32_t row = tile_row(r);
+                if (tp_row_valid(row)) {
+                    const uint32_t tok = tp_token(row);
+                    const uint32_t head = iq2 + row % p.gqa_ratio;
+                    const uint32_t o_row = (HSV * p.ne1 * (split_k_index + p.k_num * (tok + p.ne2 * iq3)) + head * HSV) / 4;
+                    [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
+                        const uint d = d0 + col_tid;
+                        if (d >= HSV/4) break;
+                        const uint d_local = d0 / threads_per_rowgroup;
+#if defined(D096_FP8_PV_F8)
+                        data_ov4[o_row + d] = D_TYPEV4(f16vec4(Of[r][d_local]));
+#else
+                        data_ov4[o_row + d] = D_TYPEV4(Of[r][d_local]);
+#endif
+                    }
+                    if (col_tid == 0) {
+                        const uint32_t lm = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (tok + p.ne2 * iq3));
+                        data_o[lm + head] = D_TYPE(Lf[r]);
+                        data_o[lm + p.ne1 + head] = D_TYPE(Mf[r]);
+                    }
+                }
+            }
+        } else if (p.gqa_ratio > 1) {
             // note: O and Q have swapped coord 1,2.
             uint32_t o_offset = HSV * p.ne1 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3)) / 4;
 
@@ -801,7 +843,24 @@ void main() {
 
     uint32_t o_offset = (gqa_iq1*p.ne1*HSV + iq3*p.ne2*p.ne1*HSV) / 4;
 
-    if (p.gqa_ratio > 1) {
+    if (TOKEN_PACK) {
+        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+            const uint32_t row = tile_row(r);
+            if (tp_row_valid(row)) {
+                const uint32_t o_row = ((tp_token(row) + iq3 * p.ne2) * p.ne1 + iq2 + row % p.gqa_ratio) * HSV / 4;
+                [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
+                    const uint d = d0 + col_tid;
+                    if (d >= HSV / 4) break;
+                    const uint d_local = d0 / threads_per_rowgroup;
+#if defined(D096_FP8_PV_F8)
+                    data_ov4[o_row + d] = D_TYPEV4(f16vec4(Of[r][d_local]));
+#else
+                    data_ov4[o_row + d] = D_TYPEV4(Of[r][d_local]);
+#endif
+                }
+            }
+        }
+    } else if (p.gqa_ratio > 1) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             if (tile_row(r) < N) {
                 [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
