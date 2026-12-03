@@ -33,6 +33,18 @@ static vk_device ggml_vk_get_device(size_t idx) {
 
         device->architecture = get_device_architecture(device->physical_device);
 
+        // D146: detect RDNA4 the way upstream does (RDNA family + VK_EXT_shader_float8), but keep
+        // architecture == AMD_RDNA3 so the existing RDNA3/4 tuning paths are unchanged.
+        device->amd_rdna4 = false;
+        if (device->architecture == AMD_RDNA3) {
+            for (const auto& properties : ext_props) {
+                if (strcmp("VK_EXT_shader_float8", properties.extensionName) == 0) {
+                    device->amd_rdna4 = true;
+                    break;
+                }
+            }
+        }
+
         const char* GGML_VK_PREFER_HOST_MEMORY = getenv("GGML_VK_PREFER_HOST_MEMORY");
         device->prefer_host_memory = GGML_VK_PREFER_HOST_MEMORY != nullptr;
 
@@ -593,6 +605,14 @@ static vk_device ggml_vk_get_device(size_t idx) {
 
             for (auto& prop : cm_props) {
                 VK_LOG_DEBUG("ggml_vulkan: M: " << prop.MSize << " N: " << prop.NSize << " K: " << prop.KSize << " A: " << vk::to_string((vk::ComponentTypeKHR)prop.AType) << " B: " << vk::to_string((vk::ComponentTypeKHR)prop.BType) << " C: " << vk::to_string((vk::ComponentTypeKHR)prop.CType) << " Result: " << vk::to_string((vk::ComponentTypeKHR)prop.ResultType) << " saturatingAccumulation: " << prop.saturatingAccumulation << " scope: " << vk::to_string((vk::ScopeKHR)prop.scope));
+                // D146: GGML_VK_PRINT_COOPMAT=1 lists the cooperative matrix shapes of the device.
+                if (getenv("GGML_VK_PRINT_COOPMAT")) {
+                    GGML_LOG_INFO("ggml_vulkan: coopmat M=%u N=%u K=%u A=%s B=%s C=%s R=%s sat=%u scope=%s\n",
+                        prop.MSize, prop.NSize, prop.KSize,
+                        vk::to_string((vk::ComponentTypeKHR)prop.AType).c_str(), vk::to_string((vk::ComponentTypeKHR)prop.BType).c_str(),
+                        vk::to_string((vk::ComponentTypeKHR)prop.CType).c_str(), vk::to_string((vk::ComponentTypeKHR)prop.ResultType).c_str(),
+                        (unsigned) prop.saturatingAccumulation, vk::to_string((vk::ScopeKHR)prop.scope).c_str());
+                }
 
                 if ((vk::ComponentTypeKHR)prop.AType == vk::ComponentTypeKHR::eFloat16 &&
                     (vk::ComponentTypeKHR)prop.BType == vk::ComponentTypeKHR::eFloat16 &&

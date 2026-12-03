@@ -9369,11 +9369,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // D146: Qwen3.8-27B prefill matmuls (ubatch 1024): FFN up/gate, FFN down, SSM in-proj.
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 17408, 1024, 5120, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 5120, 1024, 17408, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 10240, 1024, 5120, {1, 1}, {1, 1}));
+    }
+
     // D146: Qwen3.8-27B attention layers (hs 256, 4 KV heads, GQA 6): decode (1 token)
     // and MTP n3 verify (4 tokens), f8_e4m3 and f16 KV.
     for (ggml_type kv_type : {GGML_TYPE_F8_E4M3, GGML_TYPE_F16}) {
         for (int kv : { 8192, 65536, }) {
-            for (int nb : { 1, 4, }) {
+            for (int nb : { 1, 4, 1024, }) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
             }
         }

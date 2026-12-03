@@ -102,6 +102,15 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
 static vk_pipeline ggml_vk_guess_matmul_pipeline(ggml_backend_vk_context * ctx, vk_matmul_pipeline& mmp, uint32_t m, uint32_t n, bool aligned, ggml_type src0_type, ggml_type src1_type) {
     VK_LOG_DEBUG("ggml_vk_guess_matmul_pipeline(" << m << ", " << n << ", " << aligned << ", " << ggml_type_name(src0_type) << ", " << ggml_type_name(src1_type) << ")");
 
+    // D146: CM1 tile availability is independent of the fp16 pipeline flags.
+    if (src1_type == GGML_TYPE_Q8_1 &&
+        mmp == ctx->device->pipeline_dequant_mul_mat_mat_cm1_q8_1[src0_type].f32acc) {
+        if ((m <= 32 || n <= 32) && mmp->s) return mmp->s;
+        if ((m <= 64 || n <= 64) && mmp->m) return mmp->m;
+        if (mmp->l) return mmp->l;
+        if (mmp->m) return mmp->m;
+        return mmp->s;
+    }
     if (ctx->device->coopmat2) {
         const uint32_t shader_core_count = ctx->device->shader_core_count;
         const uint32_t tiles_l = CEIL_DIV(m, mmp->a_l->wg_denoms[0]) * CEIL_DIV(n, mmp->a_l->wg_denoms[1]);
@@ -512,13 +521,19 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && !y_non_contig;
 
     const bool y_contiguous = ggml_is_contiguous(src1);
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && y_contiguous && !y_non_contig && (ne11 * ne10) % 4 == 0;
+    // D146: only use q8 staging when neither operand needs a reformat.
+    const bool cm1_candidate = ctx->device->mmq_cm1 && ne11 > 32 &&
+        !ctx->device->pipeline_dequant_mul_mat_mat_cm1_q8_1[src0->type].f32acc->is_empty() &&
+        !(src0->type == GGML_TYPE_Q6_K && std::getenv("GGML_VK_PREDEQUANT_Q6K"));
+    bool quantize_y = (ctx->device->integer_dot_product || cm1_candidate) && !x_non_contig &&
+        src1->type == GGML_TYPE_F32 && y_contiguous && !y_non_contig && (ne11 * ne10) % 4 == 0;
     const bool quantize_y_initial = quantize_y;
     const vk_matmul_pipeline q8_candidate_pipeline = quantize_y ? ctx->device->pipeline_dequant_mul_mat_mat_q8_1[src0->type].f32acc : nullptr;
     const bool q8_candidate_empty = q8_candidate_pipeline == nullptr || q8_candidate_pipeline->is_empty();
 
     // Check for mmq first
-    vk_matmul_pipeline mmp = quantize_y ? ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0]) : nullptr;
+    vk_matmul_pipeline mmp = quantize_y && cm1_candidate ? ctx->device->pipeline_dequant_mul_mat_mat_cm1_q8_1[src0->type].f32acc :
+        (quantize_y ? ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0]) : nullptr);
     const bool q8_mmp_found = mmp != nullptr;
 
     if (mmp == nullptr) {
@@ -547,6 +562,18 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline(ctx, mmp, ne01, ne11, aligned, qx_needs_dequant ? f16_type : src0->type, quantize_y ? GGML_TYPE_Q8_1 : (y_f32_kernel ? GGML_TYPE_F32 : src1->type));
+
+    // D146: print each selected pipeline once, including its triggering shape.
+    static const bool cm1_trace = [] { const char * p = getenv("GGML_VK_MMQ_CM1_TRACE"); return p && strcmp(p, "1") == 0; }();
+    if (cm1_trace && pipeline) {
+        static std::mutex trace_mutex;
+        static std::set<std::string> seen;
+        std::lock_guard<std::mutex> lock(trace_mutex);
+        if (seen.insert(pipeline->name).second) {
+            fprintf(stderr, "D146: matmul pipeline=%s m=%llu n=%llu k=%llu\n", pipeline->name.c_str(),
+                    (unsigned long long) ne01, (unsigned long long) ne11, (unsigned long long) ne10);
+        }
+    }
 
     static const bool q3_k_quad_dequant = []() -> bool {
         if (std::getenv("GGML_VK_DISABLE_Q3K_QUAD_DEQUANT") != nullptr) {

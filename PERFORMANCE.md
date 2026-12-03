@@ -1,14 +1,16 @@
 # Current Performance
 
-Latest snapshot: **2026-12-02** for Windows ROCm 10.2 Q4_K_M. The dated
+Latest snapshot: **2026-12-03** for Windows Vulkan Q4_K_M and **2026-12-02**
+for Windows ROCm 10.2 Q4_K_M. The dated
 sections retain the earlier Windows and Linux measurements.
 
 September reference machine: 2x AMD Radeon RX 9070 XT (16 GB, `gfx1201`), AMD Ryzen 7
 5800X3D, 64 GB RAM, dual-GPU layer split.
 
 Platform note:
-- **Windows** rows are production measurements on Windows 11 (ROCm/HIP 7.2 and
-  AMD Vulkan), re-run 2026-09-23 on `7c49e6212` (`build-rocm72`,
+- **Windows** rows are production measurements on Windows 11. The current
+  Q4_K_M tables are ROCm 10.2 (2026-12-02, D145) and Vulkan (2026-12-03, D146);
+  the older sections were re-run 2026-09-23 on `7c49e6212` (`build-rocm72`,
   `build-vulkan-gcc16`); the L1-L3 Windows-vs-Linux bracket is in
   [Windows vs Linux L1-L3](#windows-vs-linux-l1-l3-2026-09-23).
 - **Linux** rows were measured on Linux with ROCm 10 (2026-09-09, W20-W26);
@@ -55,6 +57,31 @@ completed L1 MTP at 1826.66 prompt and 56.62 decode tok/s and passed both
 fixed-answer checks. The benchmark table uses the `final2-*` series;
 the build check is recorded separately as `doccheck-run`.
 [D145 experiment log](docs/research/major-topology/D145_AMD_REPOSITORY_SURVEY.md)
+
+## Windows Vulkan Q4_K_M L1-L3 (2026-12-03)
+
+Measured on D146 (`8d9e5f343`, `build-vulkan-gcc16`), on the same machine and with
+the same lane contract as the ROCm table above. Devices are
+`-dev Vulkan2,Vulkan1 -sm layer -ts 1,1` (Vulkan0 is the iGPU), with 8 threads. MTP
+rows add `LLAMA_VK_MTP_KV_LAST_F16=8`. Keepalive, the IQ4_XS integer-dot mat-vec,
+f8 direct FA for small batches and GQA token packing are the defaults. The fixed
+long-context answer checks passed 12/12 (series `answers-fa-tokpack[-none]`).
+
+| Lane | Context | Prompt / output tokens | Mode | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| L1 | 16,384 | 7,901 / 128 | none | 1778.96 | 31.55 | 15.062 | - |
+| L1 | 16,384 | 7,901 / 128 | MTP n3 | 1774.58 | 44.37 | 17.445 | 73/157 (46.5%) |
+| L2 | 49,152 | 30,609 / 256 | none | 1697.71 | 29.55 | 9.591 | - |
+| L2 | 49,152 | 30,609 / 256 | MTP n3 | 1787.70 | 58.17 | 11.894 | 178/229 (77.7%) |
+| L3 | 98,304 | 64,287 / 256 | none | 1469.00 | 26.96 | 4.807 | - |
+| L3 | 98,304 | 64,287 / 256 | MTP n3 | 1559.36 | 52.38 | 5.552 | 177/232 (76.3%) |
+
+Compared with ROCm, spec-none decode is +10.5 / +7.5 / +3.4% and prompt
+throughput is −11.7 / −11.8 / −11.5%. The MTP decode rows mostly follow
+acceptance. In time per verify step at L2, Vulkan takes 57.7 ms and ROCm about
+53 ms. A live chat run of an 11-16k-token coding answer gave 54.9 tok/s on
+Vulkan and 55.9 tok/s on ROCm. Changes and A/B runs:
+[D146](docs/research/major-topology/D146_VULKAN_ROCM_MECHANICS.md).
 
 ### Q4_K_M Vulkan q8 vs native FP8 (Windows)
 

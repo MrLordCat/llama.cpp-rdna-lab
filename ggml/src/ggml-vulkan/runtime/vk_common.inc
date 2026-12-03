@@ -683,6 +683,12 @@ struct vk_device_struct {
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
 
+    // D146: RDNA4 is still classified as AMD_RDNA3 (no new enum value, see upstream #29892);
+    // this flag is only used by the int8 coopmat1 MMQ path (accumulator element layout + type policy).
+    bool amd_rdna4 {};
+    // D146: int8 coopmat1 MMQ (mul_mmq_cm1.comp) pipelines were created for at least one type.
+    bool mmq_cm1 {};
+
     bool coopmat2;
 
     bool pipeline_executable_properties_support {};
@@ -707,6 +713,8 @@ struct vk_device_struct {
     vk_matmul_pipeline2 pipeline_dequant_mul_mat_mat[GGML_TYPE_COUNT];
     vk_matmul_pipeline2 pipeline_dequant_mul_mat_mat_f16[GGML_TYPE_COUNT];
     vk_matmul_pipeline2 pipeline_dequant_mul_mat_mat_q8_1[GGML_TYPE_COUNT];
+    // D146: separate cooperative int8 pipelines from scalar MMQ.
+    vk_matmul_pipeline2 pipeline_dequant_mul_mat_mat_cm1_q8_1[GGML_TYPE_COUNT];
     vk_matmul_pipeline2 pipeline_dequant_mul_mat_mat_q3_k_quad;
 
     vk_matmul_pipeline pipeline_matmul_id_f32 {};

@@ -51,6 +51,53 @@ Checks: FLASH_ATTN_EXT 4316/4316 on Vulkan2, including 24 new packing cases (2..
 tokens, f16/f8, with and without split_k, with sinks). Answer checks are 12/12 with MTP
 and with spec none (series `answers-fa-tokpack`, `answers-fa-tokpack-none`).
 
+### MTP step phases after the changes (2026-12-03)
+
+`LLAMA_SPEC_SERVER_PHASE_TIMING=1`, MTP n3, median per step (ms):
+
+| | Vulkan before D146 (L2) | Vulkan now (L1+L2) | ROCm D145 (L2) |
+|---|---|---|---|
+| draft (3 tokens) | 11.32 | 11.36 | 9.78 |
+| target verify, 4 rows: decode + process | 55.26 + 2.30 | 41.40 + 2.36 | 21.83 + 20.59 |
+| sample + accept | 0.79 | 0.71 | 0.67 |
+
+The verify pass now matches ROCm. The remaining gap of about 1.6 ms per step is
+in the draft. Pipeline parallelism stays off for Vulkan on NextN/MTP models, and
+that guard also applies to spec none. Forcing it on
+(`LLAMA_MTP_PIPELINE_PARALLEL=1`) gave +1..2% prefill and -1.5% decode, so it is
+not worth enabling. Prefill (-11..12% against ROCm) is about 70% coopmat matmul at
+67..88 TFLOPS, with IQ4_XS the slowest type. This area was already explored in
+E062-E143 and D094.
+
+## Prefill: int8 coopmat1 MMQ port (2026-12-03, rejected as default)
+
+Ported upstream #27952 (int8 coopmat1 MMQ for RDNA3/4) with the follow-ups #30283, #31079
+and #32528. Shaders are taken from upstream/master. MUL_MAT_ID stays on the old path (the
+fork lacks the #29998 prepass). RDNA4 is detected through `VK_EXT_shader_float8` without a
+new architecture enum. MUL_MAT 944/944 with the path off and with it forced on.
+
+TFLOPS per call on Vulkan2 (n=1024; shapes (17408,5120) / (5120,17408) / (10240,5120)), fp16 coopmat vs cm1:
+
+| type | fp16 coopmat | int8 cm1 |
+|---|---|---|
+| q4_K | 77.1 / 73.1 / 75.5 | 48.0 / 46.9 / 46.8 |
+| q5_K | 71.6 / 68.3 / 72.2 | 44.0 / 43.0 / 42.9 |
+| iq4_xs | 76.0 / 71.9 / 74.4 | 60.0 / 58.2 / 58.4 |
+| q6_K | 63.1 / 61.6 / 63.7 | 52.0 / 51.3 / 50.6 |
+| q8_0 | 74.2 / 74.9 / 79.2 | 63.2 / 61.7 / 61.5 |
+| q4_0 / q3_K / iq4_nl (4096x512x14336) | 82.2 / 67.6 / 77.9 | 68.7 / 50.9 / 63.2 |
+
+On the AMD proprietary Windows driver (26.11.2), every type is slower with int8 cm1
+(upstream measured RDNA4 on RADV/ACO; #32528 describes a compiler gap). The path is off by
+default on that driver. `GGML_VK_MMQ_CM1=1` enables it, `GGML_VK_MMQ_CM1_ALL_TYPES=1` also
+enables the types excluded on RDNA4, and `GGML_VK_MMQ_CM1_TRACE=1` prints the selected pipelines.
+
+Where the prefill gap is: single-GPU matmuls trail ROCm by about 10% only on the
+m=17408 / k=5120 shapes, and they are equal or faster on k=17408. FA at 1024 rows is slower
+at 8K (5.5 vs 4.4 ms) but faster at 64K (45 vs 63 ms). ROCm's pipeline parallelism is
+worth 3..5% of its prefill (`LLAMA_MTP_PIPELINE_PARALLEL=0`: L1-L3 2021/1933/1663 ->
+1959/1847/1582), while forcing it on Vulkan gave only +1..2%.
+
 ## IQ4_XS integer-dot path (2026-12-03)
 
 The perf logger (`GGML_VK_PERF_LOGGER=1`, MTP n3, L1) showed IQ4_XS at 231 GB/s for

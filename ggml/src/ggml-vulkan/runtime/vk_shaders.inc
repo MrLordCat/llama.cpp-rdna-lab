@@ -689,6 +689,59 @@ static void ggml_vk_load_shaders(vk_device& device) {
 #endif  // defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     if (device->coopmat_support) {
+        // D146: retain the fork's RDNA3 architecture enum and pass the shader's
+        // upstream RDNA4 layout value only through this specialization constant.
+        // D146: on the AMD proprietary Windows driver (26.11.2, RX 9070 XT) every cm1 type measured
+        // 15-40% slower than the fp16 coopmat path (q4_0, q3_K, iq4_nl, iq4_xs, q4_K, q5_K, q6_K, q8_0),
+        // so it is opt-in there (GGML_VK_MMQ_CM1=1); other drivers keep the upstream default.
+        static const char * cm1_env = getenv("GGML_VK_MMQ_CM1");
+        const bool cm1_enabled = cm1_env ? strcmp(cm1_env, "0") != 0 : device->driver_id != vk::DriverId::eAmdProprietary;
+        static const bool cm1_all = [] { const char * p = getenv("GGML_VK_MMQ_CM1_ALL_TYPES"); return p && strcmp(p, "1") == 0; }();
+        const bool cm1_wave32 = device->subgroup_size_control && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+        if (cm1_enabled && device->architecture == AMD_RDNA3 && device->coopmat_int_support &&
+            (cm1_wave32 || device->subgroup_size == 32)) {
+            const uint32_t sg = 32;
+            const uint32_t arch = device->amd_rdna4 ? 5 : 4;
+            const auto tile = [&](uint32_t bm, uint32_t bn) {
+                return std::vector<uint32_t>{sg * (bm / std::min(sg, bm)) * (bn / 32), bm, bn, 32,
+                    std::min(sg, bm), 32, 2, device->coopmat_int_m, device->coopmat_int_n,
+                    device->coopmat_int_k, sg, arch};
+            };
+            const auto small = tile(32, 32), medium = tile(64, 64), large = tile(128, 128), large_k = tile(64, 128);
+            auto create_cm1 = [&](ggml_type type, const char * name, size_t len, const void * data, bool k_tile) {
+                const auto & big = k_tile ? large_k : large;
+                // D146: CM1 has its own shared-memory limits and tile availability.
+                auto & p = device->pipeline_dequant_mul_mat_mat_cm1_q8_1[type].f32acc;
+                const uint32_t required_sg = cm1_wave32 ? sg : 0;
+                if (ggml_vk_matmul_cm1_int_shmem_support(device, small, false, type))
+                    ggml_vk_create_pipeline(device, p->s, (std::string(name) + "_cm1_s").c_str(), len, data, "main", 3, sizeof(vk_mat_mat_push_constants), {32, 32, 1}, small, 1, false, true, required_sg);
+                if (ggml_vk_matmul_cm1_int_shmem_support(device, medium, false, type))
+                    ggml_vk_create_pipeline(device, p->m, (std::string(name) + "_cm1_m").c_str(), len, data, "main", 3, sizeof(vk_mat_mat_push_constants), {64, 64, 1}, medium, 1, false, true, required_sg);
+                if (ggml_vk_matmul_cm1_int_shmem_support(device, big, false, type))
+                    ggml_vk_create_pipeline(device, p->l, (std::string(name) + "_cm1_l").c_str(), len, data, "main", 3, sizeof(vk_mat_mat_push_constants), {big[1], big[2], 1}, big, 1, false, true, required_sg);
+                device->mmq_cm1 |= !p->is_empty();
+            };
+#define D146_CM1(TYPE, NAME, K) create_cm1(TYPE, #NAME, NAME ## _cm1_len, NAME ## _cm1_data, K)
+            D146_CM1(GGML_TYPE_Q4_0, matmul_q4_0_q8_1, false);
+            D146_CM1(GGML_TYPE_Q5_0, matmul_q5_0_q8_1, false);
+            D146_CM1(GGML_TYPE_IQ4_NL, matmul_iq4_nl_q8_1, false);
+            D146_CM1(GGML_TYPE_MXFP4, matmul_mxfp4_q8_1, false);
+            D146_CM1(GGML_TYPE_Q3_K, matmul_q3_k_q8_1, true);
+            // D146: these three regressed on RX 9070 XT at n=1024; retain opt-in.
+            if (!device->amd_rdna4 || cm1_all) {
+                D146_CM1(GGML_TYPE_Q8_0, matmul_q8_0_q8_1, false);
+                D146_CM1(GGML_TYPE_IQ4_XS, matmul_iq4_xs_q8_1, false);
+                D146_CM1(GGML_TYPE_Q6_K, matmul_q6_k_q8_1, true);
+            }
+            if (!device->amd_rdna4 || cm1_all) {
+                D146_CM1(GGML_TYPE_Q4_1, matmul_q4_1_q8_1, false);
+                D146_CM1(GGML_TYPE_Q5_1, matmul_q5_1_q8_1, false);
+                D146_CM1(GGML_TYPE_Q4_K, matmul_q4_k_q8_1, false);
+                D146_CM1(GGML_TYPE_Q5_K, matmul_q5_k_q8_1, false);
+                D146_CM1(GGML_TYPE_NVFP4, matmul_nvfp4_q8_1, true);
+            }
+#undef D146_CM1
+        }
         // Create 6 variants, {s,m,l}x{unaligned,aligned}
 #define CREATE_MM(TYPE, PIPELINE_NAME, NAMELC, F16ACC, WG_DENOMS, WARPTILE, PUSHCONST, PARAMCOUNT, ID) \
         if (device->mul_mat ## ID ## _l[TYPE]) \

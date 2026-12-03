@@ -98,7 +98,7 @@ context (repo-snapshot is capped at ~53K tokens).
 | L3 | 98,304 | ~64.3K | 256 | synthetic |
 
 
-### Windows results (2026-09-23 Vulkan, 2026-12-02 ROCm)
+### Windows results (2026-12-03 Vulkan, 2026-12-02 ROCm)
 
 The ROCm rows were re-run on 2026-12-02 on the D145 code (`6cc04bf3e`,
 `build-rocm102`, ROCm 10.2 pip SDK,
@@ -108,36 +108,41 @@ flash-attention kernels with a VGPR threshold of 55% by default
 `GGML_SCHED_PIPELINE_COPIES=2`, `GGML_MMQ_RDNA4_Q4K_MAX_NE11=1024`, 8 threads;
 MTP rows add `LLAMA_SPEC_PREFILL_WINDOW=320`. Keepalive and GQA packing are
 the defaults. Every run answered its 6 fixed long-context questions correctly.
-The Vulkan rows are still the 2026-09-23 runs on `7c49e6212`
-(`build-vulkan-gcc16`). Same lane contract as the Linux table below:
+The Vulkan rows were re-run on 2026-12-03 on the D146 code (`8d9e5f343`,
+`build-vulkan-gcc16`, same machine and driver, `-dev Vulkan2,Vulkan1`, 8 threads).
+Its defaults include keepalive, the IQ4_XS integer-dot mat-vec, f8 direct FA for
+small batches and GQA token packing. MTP rows use `LLAMA_VK_MTP_KV_LAST_F16=8`.
+Every Vulkan run also answered its 6 fixed questions correctly. Same lane contract
+as the Linux table below:
 `batch 8192 / ubatch 1024`, KV `f8_e4m3 / f8_e4m3`,
 FlashAttention, `-ngl 999`, one slot, cold prompt, `seed 42`, temp 0.2,
 top-p 0.9, `--no-warmup`, repo-snapshot L1/L2, synthetic L3. Model
 `Qwen3.8-27B-UD-Q4_K_M.gguf` (UD), single run per cell; actual prompt
-geometry L1 8386 tok, L2 32996 tok, L3 64287 tok for Vulkan and L1 7901,
-L2 30609, L3 64287 tok for the 2026-12-02 ROCm rows (Linux L1/L2 differ by
-<3%: 8450/33865).
+geometry L1 7901, L2 30609, L3 64287 tok for both backends (Linux L1/L2
+differ by <7%: 8450/33865).
 
 | Backend | Lane | Spec | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| ROCm 10.2 | L1 | none | **2014.62** | **28.54** | **15.225** | - |
+| ROCm 10.2 | L1 | none | **2014.62** | 28.54 | **15.225** | - |
 | ROCm 10.2 | L1 | MTP n3 | **1822.07** | **56.39** | **19.376** | 65.1% |
-| ROCm 10.2 | L2 | none | **1925.45** | **27.48** | **10.153** | - |
-| ROCm 10.2 | L2 | MTP n3 | **1874.98** | **47.18** | **11.769** | 51.5% |
-| ROCm 10.2 | L3 | none | **1659.99** | **26.08** | **5.274** | - |
-| ROCm 10.2 | L3 | MTP n3 | **1609.47** | **50.96** | **5.693** | 63.3% |
-| Vulkan | L1 | none | 1569.17 | 25.42 | 12.332 | - |
-| Vulkan | L1 | MTP n3 | 1606.98 | 39.00 | 15.059 | 53.4% |
-| Vulkan | L2 | none | 1470.80 | 23.61 | 7.693 | - |
-| Vulkan | L2 | MTP n3 | 1580.02 | 35.36 | 9.103 | 48.6% |
-| Vulkan | L3 | none | 1243.99 | **22.19** | 4.050 | - |
-| Vulkan | L3 | MTP n3 | 1357.37 | 35.14 | 4.685 | 58.3% |
+| ROCm 10.2 | L2 | none | **1925.45** | 27.48 | **10.153** | - |
+| ROCm 10.2 | L2 | MTP n3 | **1874.98** | 47.18 | 11.769 | 51.5% |
+| ROCm 10.2 | L3 | none | **1659.99** | 26.08 | **5.274** | - |
+| ROCm 10.2 | L3 | MTP n3 | **1609.47** | 50.96 | **5.693** | 63.3% |
+| Vulkan | L1 | none | 1778.96 | **31.55** | 15.062 | - |
+| Vulkan | L1 | MTP n3 | 1774.58 | 44.37 | 17.445 | 46.5% |
+| Vulkan | L2 | none | 1697.71 | **29.55** | 9.591 | - |
+| Vulkan | L2 | MTP n3 | 1787.70 | **58.17** | **11.894** | 77.7% |
+| Vulkan | L3 | none | 1469.00 | **26.96** | 4.807 | - |
+| Vulkan | L3 | MTP n3 | 1559.36 | **52.38** | 5.552 | 76.3% |
 
-The Vulkan rows use the September Ryzen 7 5800X3D platform. The December
-ROCm rows report 28%, 31% and 33% higher spec-none prompt throughput at
-L1/L2/L3 than those historical rows. The comparison includes changes in the
-platform, software and L1/L2 prompt lengths. Both backends use `f8_e4m3` KV
-in the table, with a last-8-f16 tail in the Vulkan MTP profile.
+On the same machine, Vulkan now decodes faster than ROCm without speculation
+(+3..+11%). With MTP the two are within the acceptance noise: the time per
+verify step at L2 is 57.7 ms on Vulkan against about 53 ms on ROCm. Prompt
+throughput stays 10..12% lower on Vulkan, where it is set by the coopmat
+prefill matmuls. Both backends use `f8_e4m3` KV in the table, with a
+last-8-f16 tail in the Vulkan MTP profile. Details: D146
+(`docs/research/major-topology/D146_VULKAN_ROCM_MECHANICS.md`).
 
 **ROCm MTP verify kernels (2026-12-02, D145).** MTP verifies 4 tokens per
 step. Two kernels made that cost grow faster than the weights it reads:
