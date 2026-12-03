@@ -41,6 +41,59 @@ vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, 
     }
 }
 
+#if K_PER_ITER == 8
+// D146: column-inner loop for quantized weights. The input of all NUM_COLS columns is
+// loaded first, then each weight row is dequantized once and reused for every column.
+// The old order (columns outer) dequantized every row once per column, which halved the
+// effective bandwidth of IQ4_XS at 4 columns (MTP verify: 231 vs 420 GB/s at 1 column).
+// Per (row, column) the expression is unchanged.
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i, bool lastiter)
+{
+    const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
+    const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
+    const uint iybs = col - col%QUANT_K; // y block start index
+
+    vec4 bv0c[NUM_COLS];
+    vec4 bv1c[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#if QUANT_R == 2
+        const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
+        const vec4 bv13 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4]);
+        bv0c[j] = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
+        bv1c[j] = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
+#else
+        bv0c[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
+        bv1c[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1]);
+#endif
+    }
+
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K; // block index
+        ibi += p.ncols;
+
+        vec4 v = dequantize4(ib, iqs, a_offset);
+        vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
+
+        const vec2 dm = get_dm(ib, a_offset);
+        if (dm.y != 0) { // quant has min component
+            v = v * dm.x + dm.y;
+            v2 = v2 * dm.x + dm.y;
+        }
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            // matrix multiplication
+            FLOAT_TYPE rowtmp = dot(bv0c[j], v);
+            rowtmp += dot(bv1c[j], v2);
+
+            if (dm.y == 0)
+                rowtmp *= dm.x;
+
+            temp[j][n] += rowtmp;
+        }
+    }
+}
+#else
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i, bool lastiter)
 {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -110,6 +163,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         }
     }
 }
+#endif
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;

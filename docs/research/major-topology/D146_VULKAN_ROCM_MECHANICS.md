@@ -4,6 +4,42 @@ Status (2026-12-02, measured): **keepalive accepted and on by default** for two 
 more Vulkan devices; MMVQ column-inner shader kept (neutral, identical results);
 FA preconvert threshold kept opt-in (no gain).
 
+Update (2026-12-03): **IQ4_XS integer-dot (q8_1) mat-vec path, on by default**, plus
+the column-inner loop in the float mat-vec shader. On UD-Q4_K_M, MTP n3 decode goes
+from 38.2 / 44.4 / 37.3 to 49.5 / 46.8 / 44.6, and spec none from 29.2 / 26.4 / 23.0
+to 31.0 / 27.8 / 24.1. See "IQ4_XS integer-dot path" below.
+
+## IQ4_XS integer-dot path (2026-12-03)
+
+The perf logger (`GGML_VK_PERF_LOGGER=1`, MTP n3, L1) showed IQ4_XS at 231 GB/s for
+the n=4 verify mat-vec, against ~530 GB/s for Q4_K/Q5_K. It took 48% of the verify
+mat-vec time. Vulkan had no integer-dot path for IQ4_XS, so it used float dequant.
+
+Steps:
+
+1. Float shader column-inner loop (`mul_mat_vec.comp`, K_PER_ITER 8 types). The B
+   columns are loaded first, and each weight row is dequantized once for all
+   columns. Result: IQ4_XS n=4 252 GB/s, MTP +3%, acceptance identical.
+2. IQ4_XS MMVQ (`mul_mat_vecq.comp` + `mul_mat_vecq_funcs.glsl`). `repack4` maps the
+   nibbles through `kvalues_iq4nl` to int8. `get_d_scale` returns `d * (ls - 32)`. It
+   uses the K-quant column-inner loop with the Q6_K formula. The generator and pipeline
+   list now include `iq4_xs`, and `ggml_vk_get_dequantize_mul_mat_vec` accepts it.
+   `GGML_VK_IQ4XS_MMVQ=0` switches back to the float path, and `=2` limits the integer
+   path to 2..8 columns. MUL_MAT_ID keeps the float path.
+
+IQ4_XS bandwidth (perf logger, L1 MTP): n=4 252 -> 430 GB/s, n=3 271 -> 399, n=1 420.
+
+| Lane | MTP n3 before (r1/r2) | MTP n3 IQ4_XS MMVQ (r1/r2), accepted | none `=0` | none default |
+|---|---|---|---|---|
+| L1 | 39.40 / 39.32 | 49.54 / 48.24 (80/140) | 29.17 | 31.04 |
+| L2 | 45.69 / 45.67 | 46.85 / 46.70 (166/265) | 26.31 | 27.79 |
+| L3 | 38.13 / 38.19 | 44.65 / 44.52 (174/242) | 22.84 | 24.07 |
+
+The int8 path changes the numerics, so acceptance changes (75/154, 174/243 and 169/258
+before). Checks: `test-backend-ops` MUL_MAT 944/944 and MUL_MAT_ID 768/768 on Vulkan2.
+Answer checks 12/12 with MTP and with spec none (series `answers-iq4mmvq`,
+`answers-iq4mmvq-none`). ROCm for comparison: MTP 56.4 / 47.2 / 51.0, none 28.5 / 27.5 / 26.1.
+
 ## Results
 
 Correctness: `test-backend-ops` on Vulkan2 MUL_MAT 944/944, FLASH_ATTN_EXT 4292/4292

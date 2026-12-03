@@ -145,6 +145,19 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     if (b_type == GGML_TYPE_Q8_1) {
         switch (a_type) {
+            case GGML_TYPE_IQ4_XS: {
+                // D146: integer-dot path for IQ4_XS (default on: MTP verify n=4 252 -> 430 GB/s,
+                // decode n=1 +5%). GGML_VK_IQ4XS_MMVQ=0 keeps the float path, =2 uses the
+                // integer path only for 2..8 columns.
+                static const int iq4xs_mmvq = [] {
+                    const char * env = getenv("GGML_VK_IQ4XS_MMVQ");
+                    return env ? atoi(env) : 1;
+                }();
+                if (iq4xs_mmvq == 0 || (iq4xs_mmvq == 2 && num_cols < 2)) {
+                    return nullptr;
+                }
+                break;
+            }
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
             case GGML_TYPE_Q5_0:

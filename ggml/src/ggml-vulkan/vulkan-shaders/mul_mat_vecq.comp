@@ -12,7 +12,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #if defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 #define K_PER_ITER 8
-#elif defined(DATA_A_QUANT_K)
+#elif defined(DATA_A_QUANT_K) || defined(DATA_A_IQ4_XS)
 #define K_PER_ITER 16
 #elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
 #define K_PER_ITER 32
@@ -27,8 +27,8 @@ vec2 cache_b_ds;
 
 #include "mul_mat_vecq_funcs.glsl"
 
-#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K) || defined(DATA_A_Q6_K)
-// D146: column-inner loop for K-quants. The q8_1 input of every column is loaded once
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K) || defined(DATA_A_Q6_K) || defined(DATA_A_IQ4_XS)
+// D146: column-inner loop for K-quants (and IQ4_XS, which has no other MMVQ path). The q8_1 input of every column is loaded once
 // per iteration, then each weight row is unpacked (repack4 + scale) once and reused for
 // all NUM_COLS columns. With NUM_COLS > 1 (MTP verify: 4 tokens) the original loop
 // unpacked every weight row once per column. Per (row, column) the arithmetic is the
@@ -58,7 +58,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         ibi += p.ncols;
 
         const i32vec4 qs_a = repack4(a_block_idx, b_qs_idx * 4);
-#if defined(DATA_A_Q6_K)
+#if defined(DATA_A_Q6_K) || defined(DATA_A_IQ4_XS)
         const float d_scale = get_d_scale(a_block_idx, b_qs_idx * 4);
 #else
         const vec2 dm_scale = get_dm_scale(a_block_idx, b_qs_idx * 4);
@@ -70,7 +70,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             q_sum += dotPacked4x8EXT(qs_a.y, cache_bc_qs[j][1]);
             q_sum += dotPacked4x8EXT(qs_a.z, cache_bc_qs[j][2]);
             q_sum += dotPacked4x8EXT(qs_a.w, cache_bc_qs[j][3]);
-#if defined(DATA_A_Q6_K)
+#if defined(DATA_A_Q6_K) || defined(DATA_A_IQ4_XS)
             temp[j][n] += FLOAT_TYPE(float(cache_bc_ds[j].x) * float(d_scale) * float(q_sum));
 #else
             temp[j][n] += FLOAT_TYPE(float(cache_bc_ds[j].x) * float(dm_scale.x) * float(q_sum) - float(dm_scale.y) * float(cache_bc_ds[j].y / 2));

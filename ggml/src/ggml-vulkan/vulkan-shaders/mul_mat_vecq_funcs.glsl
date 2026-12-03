@@ -336,6 +336,33 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 }
 #endif
 
+#if defined(DATA_A_IQ4_XS)
+// D146: 4-byte loads for IQ4_XS blocks (136 bytes). ib indexes 32-element sub-blocks
+// (8 per super-block). iqs 0 selects elements 0..15 (low nibbles of the sub-block's 16
+// bytes), iqs 4 selects elements 16..31 (high nibbles), matching the q8_1 layout.
+i32vec4 repack4(uint ib, uint iqs) {
+    const uint ib_k = ib / 8;
+    const uint base = (ib % 8) * 4;
+    const uint shift = (iqs / 4) * 4;
+
+    i32vec4 r;
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const u8vec4 n = unpack8((data_a_packed32[ib_k].qs[base + k] >> shift) & 0x0F0F0F0F);
+        r[k] = pack32(i8vec4(int8_t(int(kvalues_iq4nl[n.x])), int8_t(int(kvalues_iq4nl[n.y])),
+                             int8_t(int(kvalues_iq4nl[n.z])), int8_t(int(kvalues_iq4nl[n.w]))));
+    }
+    return r;
+}
+
+float get_d_scale(uint ib, uint iqs) {
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    const uint ls_l = (data_a_packed32[ib_k].scales_l >> (4 * ib32)) & 0xF;
+    const uint ls_h = (uint(data_a_packed32[ib_k].scales_h) >> (2 * ib32)) & 0x3;
+    return float(data_a_packed32[ib_k].d) * float(int(ls_l | (ls_h << 4)) - 32);
+}
+#endif
+
 #if defined(DATA_A_Q6_K)
 // 4-byte loads for Q6_K blocks (210 bytes + 2 bytes of padding)
 i32vec4 repack4(uint ib, uint iqs) {
