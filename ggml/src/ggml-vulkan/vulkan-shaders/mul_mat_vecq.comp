@@ -27,6 +27,58 @@ vec2 cache_b_ds;
 
 #include "mul_mat_vecq_funcs.glsl"
 
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K) || defined(DATA_A_Q6_K)
+// D146: column-inner loop for K-quants. The q8_1 input of every column is loaded once
+// per iteration, then each weight row is unpacked (repack4 + scale) once and reused for
+// all NUM_COLS columns. With NUM_COLS > 1 (MTP verify: 4 tokens) the original loop
+// unpacked every weight row once per column. Per (row, column) the arithmetic is the
+// same expression as mmvq_dot_product, so results are unchanged.
+#define MMVQ_K_COLS_INNER
+int32_t cache_bc_qs[NUM_COLS][4];
+vec2 cache_bc_ds[NUM_COLS];
+
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i) {
+    const uint col = i*BLOCK_SIZE + tid*K_PER_ITER;
+    const uint b_qs_idx = tid % (32 / K_PER_ITER);
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint b_block_idx = (j*p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
+        const uint b_block_idx_outer = b_block_idx / 4;
+        const uint b_block_idx_inner = b_block_idx % 4;
+        cache_bc_ds[j] = vec2(data_b[b_block_idx_outer].ds[b_block_idx_inner]);
+        cache_bc_qs[j][0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4    ];
+        cache_bc_qs[j][1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 1];
+        cache_bc_qs[j][2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 2];
+        cache_bc_qs[j][3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 3];
+    }
+
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
+        ibi += p.ncols;
+
+        const i32vec4 qs_a = repack4(a_block_idx, b_qs_idx * 4);
+#if defined(DATA_A_Q6_K)
+        const float d_scale = get_d_scale(a_block_idx, b_qs_idx * 4);
+#else
+        const vec2 dm_scale = get_dm_scale(a_block_idx, b_qs_idx * 4);
+#endif
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            int32_t q_sum = 0;
+            q_sum += dotPacked4x8EXT(qs_a.x, cache_bc_qs[j][0]);
+            q_sum += dotPacked4x8EXT(qs_a.y, cache_bc_qs[j][1]);
+            q_sum += dotPacked4x8EXT(qs_a.z, cache_bc_qs[j][2]);
+            q_sum += dotPacked4x8EXT(qs_a.w, cache_bc_qs[j][3]);
+#if defined(DATA_A_Q6_K)
+            temp[j][n] += FLOAT_TYPE(float(cache_bc_ds[j].x) * float(d_scale) * float(q_sum));
+#else
+            temp[j][n] += FLOAT_TYPE(float(cache_bc_ds[j].x) * float(dm_scale.x) * float(q_sum) - float(dm_scale.y) * float(cache_bc_ds[j].y / 2));
+#endif
+        }
+    }
+}
+#else
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         const uint col = i*BLOCK_SIZE + tid*K_PER_ITER;
@@ -74,6 +126,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         }
     }
 }
+#endif
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;

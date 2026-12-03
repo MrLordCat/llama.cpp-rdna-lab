@@ -838,6 +838,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->do_add_rms_partials = false;
     ctx->do_add_rms_partials_offset_calculation = false;
 
+    if (ggml_vk_keepalive::env_period_us() > 0) {
+        if (!ctx->keepalive_registered) {
+            ggml_vk_keepalive::get().add_user();
+            ctx->keepalive_registered = true;
+        }
+        ggml_vk_keepalive::get().touch(ctx->device);
+    }
+
     if (trace_dense_ffn) {
         ggml_vk_trace_dense_ffn_glu_candidates(cgraph);
     }

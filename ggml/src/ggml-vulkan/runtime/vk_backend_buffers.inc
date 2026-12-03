@@ -316,6 +316,11 @@ static void ggml_backend_vk_free(ggml_backend_t backend) {
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     VK_LOG_DEBUG("ggml_backend_vk_free(" << ctx->name << ")");
 
+    if (ctx->keepalive_registered) {
+        ggml_vk_keepalive::get().remove_user();
+        ctx->keepalive_registered = false;
+    }
+
     ggml_vk_cleanup(ctx);
 
     delete ctx;

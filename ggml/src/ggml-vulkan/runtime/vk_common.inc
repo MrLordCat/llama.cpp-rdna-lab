@@ -2002,6 +2002,7 @@ struct ggml_backend_vk_context {
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
     vk_buffer prealloc_fa_k16, prealloc_fa_v16, prealloc_fa_mask16;
     vk::Fence fence, almost_ready_fence;
+    bool keepalive_registered {}; // D146: holds a reference on the device keepalive thread
     bool submit_pending {};
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should

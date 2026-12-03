@@ -2181,9 +2181,21 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // GGML_VK_FA_F8_NATIVE_DECODE and was actually the diagnostic native
     // cooperative route. Clean scalar f8 measured 25.45 tps at 49K versus
     // 27.18 for f16; forced native f8 reproduced 13.28 tps.
+    //
+    // D146: MTP verify runs 2..4 query rows, and the preconvert then rewrites the whole
+    // K/V cache of every quantized layer to f16 on every verify step (on L3 that is
+    // hundreds of MB per layer per step). With GQA packing those small batches have the
+    // same N (= gqa_ratio) as single-token decode, which reads the quantized cache
+    // directly. GGML_VK_FA_PRECONVERT_MIN_ROWS=<n> preconverts only when neq1 >= n
+    // (default 2 = previous behaviour; 9 keeps every N <= 8 batch on the decode route).
+    static const int64_t fa_preconvert_min_rows = [] {
+        const char * env = getenv("GGML_VK_FA_PRECONVERT_MIN_ROWS");
+        const int64_t v = env ? (int64_t) std::atoll(env) : 2;
+        return v < 2 ? (int64_t) 2 : v;
+    }();
     const bool fa_preconvert = !fa_f8_native && !fa_f8_direct &&
                                (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F8_E4M3) &&
-                               v->type == k->type && neq1 > 1 &&
+                               v->type == k->type && neq1 >= fa_preconvert_min_rows &&
                                getenv("GGML_VK_FA_NO_PRECONVERT") == nullptr;
     const ggml_type k_type_eff = fa_preconvert ? GGML_TYPE_F16 : k->type;
     const ggml_type v_type_eff = fa_preconvert ? GGML_TYPE_F16 : v->type;

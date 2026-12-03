@@ -11,6 +11,7 @@
 #include "runtime/vk_ops.inc"
 #include "runtime/vk_tests.inc"
 #include "runtime/vk_graph.inc"
+#include "runtime/vk_keepalive.inc"
 #include "runtime/vk_backend_buffers.inc"
 #include "runtime/vk_backend_execution.inc"
 #include "runtime/vk_backend_registry.inc"
