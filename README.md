@@ -144,6 +144,11 @@ prefill matmuls. Both backends use `f8_e4m3` KV in the table, with a
 last-8-f16 tail in the Vulkan MTP profile. Details: D146
 (`docs/research/major-topology/D146_VULKAN_ROCM_MECHANICS.md`).
 
+**These speeds also apply to `Qwen3.8-27B-UD-IQ4_XS`.** That model is 2 GB
+smaller and measures within a few percent of Q4_K_M on two GPUs. It also runs on a
+single 16 GB card: KV `q4_0`, decode 31.6 tok/s and 56 tok/s with MTP at 16K
+context. See [IQ4_XS results](docs/PERFORMANCE_IQ4_XS.md).
+
 **ROCm MTP verify kernels (2026-12-02, D145).** MTP verifies 4 tokens per
 step. Two kernels made that cost grow faster than the weights it reads:
 Q4_K/Q5_K MMVQ re-decoded the packed scales for every column and re-summed
