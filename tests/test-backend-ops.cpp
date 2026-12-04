@@ -10030,6 +10030,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         // Same gate shape with the default (non-spread) ids, to separate kernel time from prepass work.
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false,  512, 1024, 2048));
     }
+    // D147: Qwen4-35B-A3B single-token decode shapes (m, k), to compare backends per kernel.
+    {
+        const std::array<std::array<int64_t, 2>, 8> q8_shapes = {{
+            {8192, 256}, {260, 8192}, {12288, 2048}, {2048, 4096},
+            {64, 2048}, {2048, 512}, {1024, 2048}, {248320, 2048},
+        }};
+        for (const auto & s : q8_shapes) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, s[0], 1, s[1], {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, 1, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,   1, 1, 2048, {1, 1}, {1, 1}));
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false,  512, 1, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1,  512));
+        }
+    }
+
     // D147: ids that repeat within a token's row must still compute every routed row.
     test_cases.emplace_back(new test_mul_mat_id_spread(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 8, false, 256, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_spread(GGML_TYPE_F16,  GGML_TYPE_F32, 16, 4, false,  64, 17,  64));

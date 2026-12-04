@@ -142,6 +142,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (h2d_ring != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaStreamSynchronize(stream()));
+        CUDA_CHECK(cudaFreeHost(h2d_ring));
+        h2d_ring = nullptr;
+    }
     for (auto & slot : async_host_stage_slots) {
         if (slot.pending && slot.destination_done != nullptr) {
             ggml_cuda_set_device(slot.destination_device);

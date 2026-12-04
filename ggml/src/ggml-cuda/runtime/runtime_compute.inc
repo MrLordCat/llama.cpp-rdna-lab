@@ -1734,7 +1734,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
                     tokens_per_expert[i02]++;
-                    break;
+                    // D147 (upstream b94959a64): do not stop at the first matching slot, a token row
+                    // may reference the same expert more than once. This costs ~10% in this fallback
+                    // path, upstream accepts that; better solution needed.
+                    // break;
                 }
             }
         }

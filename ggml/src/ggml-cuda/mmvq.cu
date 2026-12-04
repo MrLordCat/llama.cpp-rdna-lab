@@ -1076,6 +1076,59 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// D147: short-row single-token kernel (RDNA4). One warp owns one output row and its lanes
+// split K, so when a row fits in one or two warp iterations (Qwen4: q8_0 K=256 hyper-connection
+// gate, K=512 shared/routed expert down) every thread of the block is busy. The generic
+// kernel either gives a whole 8-warp block to one row (7 warps idle) or, with small_k, shares
+// K across the block so only the first warp's worth of threads works on 8 rows.
+// Grid: (ceil(nrows_x / nwarps), nchannels_dst, nsamples_dst); block: (warp_size, nwarps).
+template <ggml_type type, int nwarps>
+__launch_bounds__(nwarps*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_warp_row(
+        const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids,
+        float * __restrict__ dst, const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const uint32_t row = blockIdx.x*nwarps + threadIdx.y;
+    if (row >= nrows_x) {
+        return;
+    }
+
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t channel_x   = ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y   = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
+    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_y    = sample_dst;
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
+    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row*stride_row_x;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    float sum = 0.0f;
+    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi/vdr));
+        sum += vec_dot_q_cuda(vx, &y[kby], kbx_offset + kbx, kqs);
+    }
+
+    sum = warp_reduce_sum<warp_size>(sum);
+
+    if (threadIdx.x == 0) {
+        dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = sum;
+    }
+}
+
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
@@ -1391,6 +1444,30 @@ static void mul_mat_vec_q_switch_ncols_dst(
     switch (ncols_dst) {
         case 1: {
             constexpr int c_ncols_dst = 1;
+
+            // D147: short rows on RDNA4 -> one warp per row (see mul_mat_vec_q_warp_row)
+            if constexpr (type != GGML_TYPE_Q3_K) {
+                constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+                constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+                constexpr int vdr = get_vdr_mmvq(type);
+                static const bool short_rows = [] {
+                    const char * env = std::getenv("GGML_MMVQ_RDNA4_SHORT_ROWS");
+                    return env == nullptr || std::atoi(env) != 0;
+                }();
+                const int blocks_per_row_x      = ncols_x / qk;
+                const int blocks_per_iter_1warp = vdr * warp_size / qi;
+                if (short_rows && table_id == MMVQ_PARAMETERS_RDNA4 && !has_fusion && warp_size == 32 &&
+                        blocks_per_iter_1warp > 0 && blocks_per_row_x <= 2*blocks_per_iter_1warp) {
+                    constexpr int nw = 8;
+                    const dim3 block_nums((nrows_x + nw - 1) / nw, nchannels_dst, nsamples_dst);
+                    const dim3 block_dims(warp_size, nw, 1);
+                    mul_mat_vec_q_warp_row<type, nw><<<block_nums, block_dims, 0, stream>>>(
+                        vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, channel_ratio_fd,
+                        stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                        stride_sample_x, stride_sample_y, stride_sample_dst);
+                    break;
+                }
+            }
 
             bool use_small_k = should_use_small_k(c_ncols_dst);
 

@@ -89,6 +89,58 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
+    // D147: small host -> device split inputs (positions, masks, k-pool indices,
+    // CPU-computed embeddings). Without this path the scheduler falls back to a
+    // synchronize + blocking memcpy per tensor, ~40-110 us each on Windows HIP,
+    // ~2 ms per decode token on Qwen4-35B-A3B (25 inputs over two GPUs).
+    // The bytes are snapshotted into a pinned ring at submit, so the caller may
+    // overwrite the source immediately. GGML_CUDA_H2D_STAGE=0 disables it.
+    if (!ggml_backend_is_cuda(backend_src) && ggml_backend_is_cuda(backend_dst) &&
+            buf_src != nullptr && ggml_backend_buffer_is_host(buf_src) &&
+            buf_dst != nullptr && ggml_backend_buffer_is_cuda(buf_dst) &&
+            ggml_is_contiguous(src) && ggml_is_contiguous(dst) &&
+            !ggml_cuda_q3k_padded_storage_tensor_physical(dst)) {
+        static const bool h2d_stage = [] {
+            const char * env = getenv("GGML_CUDA_H2D_STAGE");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        constexpr size_t H2D_STAGE_MAX   = 256*1024;
+        constexpr size_t H2D_RING_CAP    = 8*1024*1024;
+        constexpr size_t H2D_RING_ALIGN  = 256;
+
+        ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend_dst->context;
+        ggml_backend_cuda_buffer_context * buf_ctx_dst = (ggml_backend_cuda_buffer_context *) buf_dst->context;
+        const size_t nbytes = ggml_nbytes(dst);
+
+        if (!h2d_stage || nbytes > H2D_STAGE_MAX || ctx->device != buf_ctx_dst->device) {
+            return false;
+        }
+        if (nbytes == 0) {
+            return true;
+        }
+
+        ggml_cuda_set_device(ctx->device);
+        if (ctx->h2d_ring == nullptr) {
+            ctx->h2d_ring = (char *) ggml_cuda_host_malloc(H2D_RING_CAP);
+            if (ctx->h2d_ring == nullptr) {
+                return false;
+            }
+            ctx->h2d_ring_cap = H2D_RING_CAP;
+            ctx->h2d_ring_off = 0;
+        }
+        if (ctx->h2d_ring_off + nbytes > ctx->h2d_ring_cap) {
+            // every earlier copy out of the ring must have finished before reuse
+            CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+            ctx->h2d_ring_off = 0;
+        }
+        char * stage = ctx->h2d_ring + ctx->h2d_ring_off;
+        ctx->h2d_ring_off += (nbytes + H2D_RING_ALIGN - 1) & ~(H2D_RING_ALIGN - 1);
+
+        memcpy(stage, src->data, nbytes);
+        CUDA_CHECK(cudaMemcpyAsync(dst->data, stage, nbytes, cudaMemcpyHostToDevice, ctx->stream()));
+        return true;
+    }
+
     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
         return false;
     }

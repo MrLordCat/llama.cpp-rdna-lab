@@ -69,11 +69,16 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         nchannels_y      = ids->ne[0];
     }
 
-    if (ids && ncols_dst > 16) {
+    // D147: run the id prepass for every MUL_MAT_ID, not only for more than 16 tokens. The compact
+    // column list is the only representation that can hold duplicate expert ids of one token row.
+    if (ids) {
         const int64_t n_expert_used = ids->ne[0];
         const int64_t n_experts     = ne02;
         const int64_t n_tokens      = ne12;
         const int64_t ne_get_rows   = n_tokens * n_expert_used;
+        // Every (token, slot) pair may reference the same expert, so a single expert can need all
+        // ne_get_rows compact columns. The column tile width is 16 for MUL_MAT_ID.
+        const int64_t max_tiles     = (ne_get_rows + 16 - 1) / 16;
 
         ids_src_compact_dev.alloc(ctx.pool(), ne_get_rows);
         ids_dst_compact_dev.alloc(ctx.pool(), ne_get_rows);
@@ -93,6 +98,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         ids_info.expert_bounds_dev = expert_bounds_dev.get();
         ids_info.n_experts         = static_cast<int>(n_experts);
         ids_info.sis1              = sis1;
+        ids_info.max_tiles         = static_cast<int>(max_tiles);
         ids_info_ptr = &ids_info;
     }
 

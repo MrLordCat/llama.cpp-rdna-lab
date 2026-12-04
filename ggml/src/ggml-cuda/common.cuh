@@ -1410,6 +1410,14 @@ struct ggml_backend_cuda_context {
     std::array<ggml_cuda_async_host_stage_slot, ASYNC_HOST_STAGE_SLOTS> async_host_stage_slots;
     size_t async_host_stage_cursor = 0;
 
+    // D147: pinned ring for small host -> device split-input copies (see
+    // ggml_backend_cuda_cpy_tensor_async). Data is snapshotted into the ring,
+    // then copied with cudaMemcpyAsync on the device stream; the ring wraps
+    // only after a stream synchronize, so a slot is never reused while queued.
+    char * h2d_ring     = nullptr;
+    size_t h2d_ring_cap = 0;
+    size_t h2d_ring_off = 0;
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
 
