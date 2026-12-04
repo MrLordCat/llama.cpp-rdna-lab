@@ -1,0 +1,211 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// D147: ported from upstream lightning_indexer.comp (ggml-org #27453, retiled later).
+// Upstream selects the K type with an FaTypeK spec constant through its shared
+// flash_attn_dequant.glsl; the fork's FA shaders still compile one module per K type,
+// so the K type is a compile-time DATA_A_* define here and the dequant is local.
+
+#include "types.glsl"
+
+// one workgroup scores a tile of BK keys against BT tokens: the keys are staged once,
+// the queries one head at a time, and each invocation owns one key for TPI tokens
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define BK        64
+#define BT        8
+#define TS        (WG_SIZE / BK)
+#define TPI       (BT / TS)
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+#if defined(DATA_A_F32)
+layout(binding = 1) readonly buffer KBuf { float k_f32[]; };
+#elif defined(DATA_A_F16)
+layout(binding = 1) readonly buffer KBuf { float16_t k_f16[]; };
+#elif defined(DATA_A_BF16)
+layout(binding = 1) readonly buffer KBuf { uint16_t k_bf16[]; };
+#else
+layout(binding = 1) readonly buffer KBuf { A_TYPE_PACKED16 k_q[]; };
+#endif
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2; // bytes
+    uint k_nb3; // bytes
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+#if defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
+#define K_BLOCK_BYTES 18
+#elif defined(DATA_A_Q4_1)
+#define K_BLOCK_BYTES 20
+#elif defined(DATA_A_Q5_0)
+#define K_BLOCK_BYTES 22
+#elif defined(DATA_A_Q5_1)
+#define K_BLOCK_BYTES 24
+#elif defined(DATA_A_Q8_0)
+#define K_BLOCK_BYTES 34
+#endif
+
+// four consecutive K elements c..c+3 (c % 4 == 0) of the row that starts at byte k_offset
+vec4 load_k4(const uint k_offset, const uint c) {
+#if defined(DATA_A_F32)
+    const uint e = k_offset / 4 + c;
+    return vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
+#elif defined(DATA_A_F16)
+    const uint e = k_offset / 2 + c;
+    return vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+#elif defined(DATA_A_BF16)
+    const uint e = k_offset / 2 + c;
+    return bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1], k_bf16[e + 2], k_bf16[e + 3]));
+#else
+    const uint ib  = k_offset / K_BLOCK_BYTES + c / 32;
+    const uint iqs = c % 32;
+#if defined(DATA_A_Q8_0)
+    const i8vec2 v0 = unpack8(int32_t(k_q[ib].qs[iqs / 2])).xy;
+    const i8vec2 v1 = unpack8(int32_t(k_q[ib].qs[iqs / 2 + 1])).xy;
+    return float(k_q[ib].d) * vec4(v0.x, v0.y, v1.x, v1.y);
+#else
+    uint vui_lo = uint(k_q[ib].qs[(iqs & 0xF) / 2 + 0]);
+    uint vui_hi = uint(k_q[ib].qs[(iqs & 0xF) / 2 + 1]);
+    const uint shift = (iqs & 0x10) >> 2;
+    vui_lo >>= shift;
+    vui_hi >>= shift;
+#if defined(DATA_A_IQ4_NL)
+    return float(k_q[ib].d) * vec4(kvalues_iq4nl[vui_lo & 0xF], kvalues_iq4nl[(vui_lo >> 8) & 0xF],
+                                   kvalues_iq4nl[vui_hi & 0xF], kvalues_iq4nl[(vui_hi >> 8) & 0xF]);
+#else
+    const vec4 nibbles = vec4(vui_lo & 0xF, (vui_lo >> 8) & 0xF, vui_hi & 0xF, (vui_hi >> 8) & 0xF);
+#if defined(DATA_A_Q4_0)
+    return float(k_q[ib].d) * (nibbles - 8.0);
+#elif defined(DATA_A_Q4_1)
+    return float(k_q[ib].d) * nibbles + float(k_q[ib].m);
+#else
+    // Q5_0 / Q5_1: element j takes high bit j of qh
+#if defined(DATA_A_Q5_1)
+    const uint qh = k_q[ib].qh;
+#else
+    const uint qh = uint(k_q[ib].qh[0]) | (uint(k_q[ib].qh[1]) << 16);
+#endif
+    const vec4 hb = vec4((qh >> iqs) & 1, (qh >> (iqs + 1)) & 1, (qh >> (iqs + 2)) & 1, (qh >> (iqs + 3)) & 1) * 16.0;
+#if defined(DATA_A_Q5_1)
+    return float(k_q[ib].d) * (nibbles + hb) + float(k_q[ib].m);
+#else
+    return float(k_q[ib].d) * (nibbles + hb - 16.0);
+#endif
+#endif
+#endif
+#endif
+#endif
+}
+
+// the row padding keeps the keys of consecutive invocations in distinct banks
+shared f16vec4 k_tile[BK][HEAD_SIZE / 4 + 1];
+shared f16vec4 q_tile[BT][HEAD_SIZE / 4];
+shared float   w_tile[BT];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+
+#if defined(NEEDS_INIT_IQ_SHMEM)
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    // stage the key tile four elements at a time, rows past n_kv are zero
+    [[unroll]] for (uint i = tid; i < BK * HEAD_SIZE / 4; i += WG_SIZE) {
+        const uint r = i / (HEAD_SIZE / 4);
+        const uint c4 = i % (HEAD_SIZE / 4);
+
+        vec4 v = vec4(0.0);
+        if (ik0 + r < n_kv) {
+            v = load_k4((ik0 + r) * k_nb2 + s * k_nb3, c4 * 4);
+        }
+
+        k_tile[r][c4] = f16vec4(v);
+    }
+
+    const uint kl = tid % BK;
+    const uint tl = tid / BK;
+
+    float score[TPI];
+    [[unroll]] for (uint j = 0; j < TPI; ++j) {
+        score[j] = 0.0;
+    }
+
+    for (uint h = 0; h < n_heads; ++h) {
+        // the previous head is fully consumed and, on the first pass, the key tile is complete
+        barrier();
+
+        [[unroll]] for (uint i = tid; i < BT * HEAD_SIZE / 4; i += WG_SIZE) {
+            const uint r = i / (HEAD_SIZE / 4);
+            const uint c4 = i % (HEAD_SIZE / 4);
+            const uint t = t0 + r;
+
+            vec4 v = vec4(0.0);
+            if (t < n_tokens) {
+                const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+                v = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+            }
+            q_tile[r][c4] = f16vec4(v);
+        }
+
+        if (tid < BT) {
+            const uint t = t0 + tid;
+            w_tile[tid] = t < n_tokens ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
+        }
+
+        barrier();
+
+        float qk[TPI];
+        [[unroll]] for (uint j = 0; j < TPI; ++j) {
+            qk[j] = 0.0;
+        }
+
+        [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+            const f16vec4 kv = k_tile[kl][c4];
+            [[unroll]] for (uint j = 0; j < TPI; ++j) {
+                const f16vec4 qv = q_tile[tl + j * TS][c4];
+                qk[j] += float(dot(kv, qv));
+            }
+        }
+
+        [[unroll]] for (uint j = 0; j < TPI; ++j) {
+            score[j] += max(qk[j], 0.0) * w_tile[tl + j * TS];
+        }
+    }
+
+    const uint ik = ik0 + kl;
+    if (ik >= n_kv) {
+        return;
+    }
+
+    [[unroll]] for (uint j = 0; j < TPI; ++j) {
+        const uint t = t0 + tl + j * TS;
+        if (t < n_tokens) {
+            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+            dst[ik + t * d_nb1 + s * d_nb3] = score[j] + float(mask[mask_offset]);
+        }
+    }
+}

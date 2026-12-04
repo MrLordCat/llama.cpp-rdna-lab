@@ -1400,7 +1400,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         uint64_t released_bytes = 0;
         uint32_t n_released = 0;
         for (auto & mapping : ml.mappings) {
-            if (keep_mmapped_weights || mapping->addr() == nullptr) {
+            if (mapping->addr() == nullptr) {
                 pimpl->mappings.emplace_back(std::move(mapping));
                 continue;
             }
@@ -1441,11 +1441,29 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
 
+            // D147: re-warm the ranges that stay CPU-resident. The whole-file prefetch at map
+            // time is evicted again while the device weights stream through, so a large host
+            // table (Qwen4 per_layer_token_embd, 11 GB, -ot ...=CPU) otherwise page-faults from
+            // disk on every ubatch (measured 754 ms per 1024-token ubatch, prompt 704 vs 1372 t/s
+            // with --no-mmap). Upstream gets the same effect by prefetching only non-lazy ranges.
+            const bool prefetch_kept = !merged.empty() && std::getenv("LLAMA_NO_PREFETCH_KEPT") == nullptr;
+
+            if (keep_mmapped_weights) {
+                if (prefetch_kept) {
+                    mapping->prefetch_ranges(merged);
+                }
+                pimpl->mappings.emplace_back(std::move(mapping));
+                continue;
+            }
+
             if (merged.empty()) {
                 mapping->unmap();
                 released_bytes += mapping->size();
                 n_released++;
             } else if (merged.size() == 1 && merged[0].first == 0 && merged[0].second == mapping->size()) {
+                if (prefetch_kept) {
+                    mapping->prefetch_ranges(merged);
+                }
                 pimpl->mappings.emplace_back(std::move(mapping));
             } else {
                 uint64_t keep_bytes = 0;
@@ -1454,6 +1472,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 released_bytes += mapping->size() - keep_bytes;
                 mapping->unmap_ranges(merged);
+                if (prefetch_kept) {
+                    mapping->prefetch_ranges(merged);
+                }
                 n_released++;
                 // The mapping must stay alive: CPU-side tensors still point
                 // into the kept ranges, and on Windows they are remapped

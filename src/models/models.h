@@ -1791,13 +1791,19 @@ struct llama_model_qwen4exp : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
     private:
+        // D147: QSA k-pool inputs, shared by the QSA layers (upstream #30613)
+        class llm_graph_input_kpool;
+
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
+        // D147: w_down_inject is the merged [down | inject] weight (upstream #31028); when
+        // set, w_down/w_inject are unused. *inject comes back already scaled by 1/hc.
         ggml_tensor * build_hc_mix(
                     ggml_tensor * x,
                     ggml_tensor * w_norm,
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
+                    ggml_tensor * w_down_inject,
                     ggml_tensor ** inject,
                             int   il);
 
@@ -1810,30 +1816,35 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
+                 llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int * sections,
                             int   il);
 
-        // dense self-attention restricted to the cells named by top_k. arch-local rather
-        // than a build_attn overload so that no shared attention path changes: the sparse
-        // MLA architectures keep their own copy of the same mask construction.
+        // D147: dense self-attention restricted to the cells the QSA mask keeps. arch-local rather
+        // than a build_attn overload so that no shared attention path changes.
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
-                    ggml_tensor * top_k,
+                    ggml_tensor * sel,
                           float   kq_scale,
                             int   il);
 
-        // QSA: token indices this layer's queries may attend to, or nullptr for dense
-        ggml_tensor * build_qsa_top_k(
+        // D147: QSA selection - the top-k pools of compress_ratio cells plus the incomplete tail,
+        // as a [n_kv, n_tokens] mask (upstream #30640/#30965/#31243)
+        ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
+                 llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int * sections,
                             int   il);
+
+        llm_graph_input_kpool * build_inp_kpool(
+  const llama_memory_hybrid_idx_context * mctx_hyb);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

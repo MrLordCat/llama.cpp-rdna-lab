@@ -209,6 +209,11 @@ struct llama_layer_nextn {
     struct ggml_tensor * hnorm            = nullptr;
     struct ggml_tensor * shared_head_head = nullptr;
     struct ggml_tensor * shared_head_norm = nullptr;
+
+    // D147: qwen4exp MTP block's own hyper-connection head mixer
+    struct ggml_tensor * hc_head_norm     = nullptr;
+    struct ggml_tensor * hc_head_down     = nullptr;
+    struct ggml_tensor * hc_head_up       = nullptr;
 };
 
 struct llama_layer {
@@ -258,6 +263,7 @@ struct llama_layer {
     struct ggml_tensor * wv_enc    = nullptr;
     struct ggml_tensor * wo_enc    = nullptr;
     struct ggml_tensor * wqkv_gate = nullptr;
+    struct ggml_tensor * wqkv_z    = nullptr; // D147: qwen4exp merged [qkv | z] (attn_qkv_gate)
 
     // relative position bias
     struct ggml_tensor * attn_rel_b       = nullptr;
@@ -341,6 +347,8 @@ struct llama_layer {
 
     // qwen3next
     struct ggml_tensor * ssm_beta_alpha = nullptr;
+    // D147: qwen4exp merged [beta | alpha] (ssm_beta_alpha)
+    struct ggml_tensor * ssm_beta_alpha_cat = nullptr;
 
     // qwen3.5
     struct ggml_tensor * ssm_alpha = nullptr;
@@ -498,6 +506,9 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_down    = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
+    // D147: merged [down | inject] rows (hc_*_down_inject)
+    struct ggml_tensor * hc_attn_down_inject = nullptr;
+    struct ggml_tensor * hc_ffn_down_inject  = nullptr;
 
     struct ggml_tensor * ple_key        = nullptr;
     struct ggml_tensor * ple_value      = nullptr;

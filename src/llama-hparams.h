@@ -212,6 +212,14 @@ struct llama_hparams {
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
 
+    // D147 (upstream #30640/#30965/#31243): k-pool indexer. Blocks of indexer_kpool consecutive
+    // cells share one pooled key, so the selection scores pools instead of tokens. 0 = no k-pool.
+    // indexer_kpool_row = rows cached per token (glm5-next: key|gate|pooled, qwen4exp: key|pooled)
+    uint32_t indexer_kpool             = 0;
+    uint32_t indexer_kpool_row         = 3;
+    bool     indexer_kpool_by_order    = false;
+    bool     indexer_kpool_select_tail = true;
+
     // 0 = full rank (DeepSeek-V4)
     uint32_t hc_low_rank = 0;
     uint32_t dsv4_hc_mult = 0; // qwen4exp hyper-connection count

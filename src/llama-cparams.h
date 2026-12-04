@@ -39,6 +39,8 @@ struct llama_cparams {
     bool fused_gdn_ar;       // use fused gated delta net (autoregressive)
     bool fused_gdn_ch;       // use fused gated delta net (chunked)
     bool auto_fgdn;
+    bool fused_dsv4_hc;      // D147: qwen4exp fused hyper-connection pre/post ops (GGML_OP_DSV4_HC_PRE/POST)
+    bool auto_fhc;           // D147: resolve fused_dsv4_hc against the layer devices once
     bool no_perf;
     bool warmup;
     bool op_offload;

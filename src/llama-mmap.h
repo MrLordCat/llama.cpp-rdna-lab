@@ -67,6 +67,13 @@ struct llama_mmap {
     // released.
     void unmap_ranges(const std::vector<std::pair<size_t, size_t>> & keep);
 
+    // D147: ask the OS to read the given [first, last) intervals into RAM
+    // (async hint). Used after load for the ranges that stay CPU-resident:
+    // the whole-file prefetch at map time is evicted again while the device
+    // weights stream through, so CPU-side tensors (e.g. a large token-embedding
+    // table kept on the host) would otherwise page-fault from disk at runtime.
+    void prefetch_ranges(const std::vector<std::pair<size_t, size_t>> & ranges);
+
     static const bool SUPPORTED;
 
 private:

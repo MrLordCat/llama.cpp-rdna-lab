@@ -562,6 +562,20 @@ struct llama_mmap::impl {
         }
     }
 
+    void prefetch_ranges(const std::vector<std::pair<size_t, size_t>> & ranges) {
+        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+        for (const auto & r : ranges) {
+            const size_t first = r.first & ~(page - 1);
+            const size_t last  = std::min(r.second, size);
+            if (last <= first) {
+                continue;
+            }
+            if (posix_madvise((char *) addr + first, last - first, POSIX_MADV_WILLNEED)) {
+                LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_WILLNEED) failed: %s\n", strerror(errno));
+            }
+        }
+    }
+
     ~impl() {
         unmap();
     }
@@ -718,6 +732,38 @@ struct llama_mmap::impl {
         // addr keeps its original value in both cases
     }
 
+    void prefetch_ranges(const std::vector<std::pair<size_t, size_t>> & ranges) {
+#if _WIN32_WINNT >= 0x602
+        if (hMapping == nullptr || ranges.empty()) {
+            return;
+        }
+        BOOL (WINAPI *pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        pPrefetchVirtualMemory = (decltype(pPrefetchVirtualMemory))(void *) GetProcAddress(hKernel32, "PrefetchVirtualMemory");
+        if (!pPrefetchVirtualMemory) {
+            return;
+        }
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+        for (const auto & r : ranges) {
+            const size_t last = std::min(r.second, size);
+            if (last <= r.first) {
+                continue;
+            }
+            WIN32_MEMORY_RANGE_ENTRY e;
+            e.VirtualAddress = (char *) addr + r.first;
+            e.NumberOfBytes  = (SIZE_T) (last - r.first);
+            entries.push_back(e);
+        }
+        if (!entries.empty() &&
+                !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
+            LLAMA_LOG_WARN("warning: PrefetchVirtualMemory failed: %s\n",
+                    llama_format_win_err(GetLastError()).c_str());
+        }
+#else
+        GGML_UNUSED(ranges);
+#endif
+    }
+
     ~impl() {
         unmap();
     }
@@ -745,6 +791,10 @@ struct llama_mmap::impl {
     void unmap_ranges(const std::vector<std::pair<size_t, size_t>> & keep) {
         GGML_UNUSED(keep);
     }
+
+    void prefetch_ranges(const std::vector<std::pair<size_t, size_t>> & ranges) {
+        GGML_UNUSED(ranges);
+    }
 #endif
 
     void * addr;
@@ -762,6 +812,8 @@ void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragme
 void llama_mmap::unmap() { pimpl->unmap(); }
 
 void llama_mmap::unmap_ranges(const std::vector<std::pair<size_t, size_t>> & keep) { pimpl->unmap_ranges(keep); }
+
+void llama_mmap::prefetch_ranges(const std::vector<std::pair<size_t, size_t>> & ranges) { pimpl->prefetch_ranges(ranges); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

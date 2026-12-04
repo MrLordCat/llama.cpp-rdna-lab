@@ -393,6 +393,14 @@ llama_context::llama_context(
     cparams.fused_gdn_ch = true;
     cparams.auto_fgdn    = true;
 
+    // D147: only qwen4exp builds the hyper-connection ops; LLAMA_QWEN4EXP_FUSED_HC=0 forces the unfused graph
+    {
+        const char * env_fhc = std::getenv("LLAMA_QWEN4EXP_FUSED_HC");
+        const bool   off_fhc = env_fhc != nullptr && (std::strcmp(env_fhc, "0") == 0 || std::strcmp(env_fhc, "off") == 0);
+        cparams.fused_dsv4_hc = model.arch == LLM_ARCH_QWEN4EXP && !off_fhc;
+        cparams.auto_fhc      = cparams.fused_dsv4_hc;
+    }
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -881,6 +889,46 @@ void llama_context::sched_reserve() {
         }
 
         cparams.auto_fgdn = false;
+    }
+
+    // D147: the fused hyper-connection ops (upstream #28901) only exist on some backends; keep them
+    // where every layer's device runs them and fall back to the unfused graph otherwise
+    if (cparams.auto_fhc) {
+        auto * gf = graph_reserve(1, n_seqs, n_outputs, mctx.get(), true);
+        if (!gf) {
+            throw std::runtime_error("failed to reserve graph for fused hyper-connection check");
+        }
+
+        bool fhc_device_mismatch = false;
+        for (int i = 0; i < ggml_graph_n_nodes(gf) && !fhc_device_mismatch; i++) {
+            ggml_tensor * n = ggml_graph_node(gf, i);
+            if (n->op != GGML_OP_DSV4_HC_PRE && n->op != GGML_OP_DSV4_HC_POST) {
+                continue;
+            }
+            // nodes are named "<name>-<il>" by the graph callback
+            const char * dash = std::strrchr(n->name, '-');
+            if (dash == nullptr) {
+                continue;
+            }
+            const int il = std::atoi(dash + 1);
+            ggml_backend_dev_t device_op = ggml_backend_get_device(ggml_backend_sched_get_tensor_backend(sched.get(), n));
+            ggml_backend_dev_t device_l  = model.dev_layer(il);
+            if (device_op != device_l) {
+                LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but the fused hyper-connection op %s "
+                        "is assigned to device %s (usually due to missing support)\n",
+                        __func__, il, ggml_backend_dev_name(device_l), ggml_op_desc(n), ggml_backend_dev_name(device_op));
+                fhc_device_mismatch = true;
+            }
+        }
+
+        if (fhc_device_mismatch) {
+            cparams.fused_dsv4_hc = false;
+            LLAMA_LOG_WARN("%s: fused hyper-connection ops not supported, set to disabled\n", __func__);
+        } else {
+            LLAMA_LOG_INFO("%s: fused hyper-connection ops enabled\n", __func__);
+        }
+
+        cparams.auto_fhc = false;
     }
 
     // reserve worst-case graph

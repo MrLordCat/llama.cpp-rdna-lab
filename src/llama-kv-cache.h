@@ -152,6 +152,14 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_stream() const;
 
+    // D147: used by the qwen4exp k-pool indexer (llama-memory-hybrid-idx.cpp)
+    uint32_t get_n_seq_max() const;
+    uint32_t get_stream(llama_seq_id seq_id) const;
+
+    // the raw K tensor of layer il: [n_embd_k_gqa, kv_size, n_stream] (the indexer caches
+    // the raw key and the pooled key side by side in one row)
+    ggml_tensor * get_k_storage(int32_t il) const;
+
     // cells of the stream that owns seq_id (used by the QSA block indexer)
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
