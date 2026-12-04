@@ -167,6 +167,11 @@ public:
     int32_t  get_rs_z() const;
     uint32_t get_size() const;
 
+    // D147 (upstream 7b74cb92d): every state of the ubatch is read from its own cell
+    bool     get_rs_in_place() const;
+    // D147 (upstream 7b74cb92d): rollback keeps per-seq snapshots, so the states are never in place
+    bool     get_rs_snapshots() const;
+
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
 

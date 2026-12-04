@@ -2125,6 +2125,50 @@ static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, co
     return supported;
 }
 
+// D147: sparse FA needs an upper bound on the number of finite cells per mask row.
+// Upstream sets op_params[4] in the graph (ggml_flash_attn_ext_set_n_kv_max); this fork
+// has no such call site yet, so derive the bound from the QSA mask provenance:
+//   mask <- view/reshape/cont/cast <- TOP_K_MASK(keep, top_k, score, blocks, extra)
+// keeps top_k->ne[0] picks of blocks->ne[0] cells each plus extra->ne[0] tail cells.
+// A too large bound only costs empty index slots; a too small one would drop cells, so
+// the derivation is only used for that op chain and 0 (dense) everywhere else.
+static int64_t ggml_vk_fa_sparse_n_kv_max(const ggml_tensor * dst, int64_t KV) {
+    const int32_t hint = ggml_get_op_params_i32(dst, 4);
+    if (hint > 0) {
+        return hint;
+    }
+
+    const ggml_tensor * m = dst->src[3];
+    for (int i = 0; i < 8 && m; ++i) {
+        switch (m->op) {
+            case GGML_OP_RESHAPE:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_CONT:
+            case GGML_OP_CPY:
+                m = m->src[0];
+                break;
+            default:
+                i = 8;
+                break;
+        }
+    }
+    if (!m || m->op != GGML_OP_TOP_K_MASK || !m->src[1]) {
+        return 0;
+    }
+
+    const int64_t n_top   = m->src[1]->ne[0];
+    const int64_t n_blk   = m->src[3] ? m->src[3]->ne[0] : 1;
+    const int64_t n_extra = m->src[4] ? m->src[4]->ne[0] : 0;
+    const int64_t n       = n_top * n_blk + n_extra;
+
+    if (n <= 0 || n > KV) {
+        return 0;
+    }
+    return n;
+}
+
 static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, const ggml_tensor * k_scale, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -2347,10 +2391,29 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         scale /= logit_softcap;
     }
 
+    // D147: sparse Flash Attention (upstream fc82583e6 + b3daa077a). When the mask
+    // keeps only a small number of KV cells, compact those into an index list and
+    // gather only them instead of walking the whole KV range.
+    const int64_t n_kv_max = mask ? ggml_vk_fa_sparse_n_kv_max(dst, (int64_t) KV) : 0;
+    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+    const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
+    // cm2 dense is fast, so it needs a larger reduction to win. With quantized K/V,
+    // sparse only breaks even around 16x (upstream measurement).
+    const int64_t sparse_min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
+    const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask &&
+                            max_bias == 0.0f && logit_softcap == 0.0f &&
+                            // the f8 native kernel and cm2 have no sparse variant in this fork
+                            (tuning_params.path == FA_SCALAR || tuning_params.path == FA_COOPMAT1) &&
+                            // binding 7 carries the D131 R9 K scales, so the two cannot be combined
+                            k_scale == nullptr &&
+                            nem0 == KV &&
+                            (int64_t) KV >= std::max<int64_t>(4096, sparse_min_ratio * n_kv_max) &&
+                            (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
+
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
+    bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
-                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, k_type_eff, v_type_eff);
+                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff);
 
     // D146: GQA token packing on coopmat1. GQA packing alone gives each query token
     // its own workgroup (N = gqa_ratio rows), so an MTP verify batch of 4 tokens reads
@@ -2363,7 +2426,9 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
             const char * env = getenv("GGML_VK_FA_TOKEN_PACK");
             return env == nullptr || std::atoi(env) != 0;
         }();
-        if (token_pack_enabled && gqa_ratio > 1 && neq1 > 1 && tuning_params.path == FA_COOPMAT1 &&
+        // D147: a sparse tile carries the index list of a single mask row, so the packed
+        // rows of several tokens cannot share it.
+        if (token_pack_enabled && !use_sparse && gqa_ratio > 1 && neq1 > 1 && tuning_params.path == FA_COOPMAT1 &&
             fa_pipeline_state.path == FA_COOPMAT1 && (fa_pipeline_state.flags & 1) == 0) {
             const uint32_t tokens = std::min<uint32_t>((uint32_t) neq1, tuning_params.block_rows / gqa_ratio);
             if (tokens >= 2) {
@@ -2409,7 +2474,19 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t Tr = CEIL_DIV(N, Br);
 
     // Try to use split_k when KV is large enough to be worth the overhead.
-    if (gqa_ratio > 1 && workgroups_x <= Br) {
+    // D147 sparse: split_kv carries n_kv_max and split_k partitions its blocks for occupancy.
+    if (use_sparse) {
+        split_kv = (uint32_t)n_kv_max;
+        const uint32_t total_blocks = CEIL_DIV((uint32_t)n_kv_max, Bc);
+        const uint32_t base_wgs = (gqa_ratio > 1 ? workgroups_x : Tr) * workgroups_y * workgroups_z;
+        if (base_wgs < shader_core_count * 2) {
+            split_k = shader_core_count * 2 / base_wgs;
+        }
+        split_k = std::max(1u, std::min(split_k, total_blocks));
+        // Match the shader's per-split block count so no split is empty.
+        const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
+        split_k = CEIL_DIV(total_blocks, per_blocks);
+    } else if (gqa_ratio > 1 && workgroups_x <= Br) {
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
@@ -2434,7 +2511,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         split_k = 1;
     }
 
-    if (split_k > 1) {
+    if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
@@ -2467,6 +2544,8 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
             << "|flags=" << fa_pipeline_state.flags
             << "|limit_occupancy_shmem=" << fa_pipeline_state.limit_occupancy_shmem
             << "|use_mask_opt=" << use_mask_opt
+            << "|use_sparse=" << use_sparse
+            << "|n_kv_max=" << n_kv_max
             << "|gqa_ratio=" << gqa_ratio
             << "|preconvert=" << fa_preconvert
             << "|f8_direct=" << fa_f8_direct
@@ -2525,6 +2604,30 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
 
+    // D147: sparse index scratch reuses prealloc_y (mutually exclusive with mask opt).
+    const uint64_t sparse_idx_size = use_sparse
+        ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3
+        : 0;
+    vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
+        ? ctx->device->pipeline_fa_sparse_compact_subgroup
+        : ctx->device->pipeline_fa_sparse_compact;
+    if (use_sparse) {
+        if (sparse_idx_size > ctx->device->properties.limits.maxStorageBufferRange) {
+            GGML_ABORT("Requested sparse FA index buffer size is too large");
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
+        if (ctx->prealloc_size_y < sparse_idx_size) {
+            ctx->prealloc_size_y = sparse_idx_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        // The index list overwrites any matmul input cached in prealloc_y.
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+        ctx->prealloc_y_last_tensor_used = nullptr;
+    }
+
     const uint32_t n_head_kv   = neq2;
     const uint32_t n_head_log2 = 1u << (uint32_t) floorf(log2f((float) n_head_kv));
     const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
@@ -2537,6 +2640,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
+    vk_subbuffer sparse_buf = use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
     // D131 R9: windowed f16 K block scales (one per 256 values), aligned with
     // the K view this call reads. Nullptr keeps binding 7 unused (flag 0).
     vk_subbuffer k_scale_buf = k_scale ? ggml_vk_tensor_subbuffer(ctx, k_scale) : q_buf;
@@ -2725,6 +2829,25 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
+    // D147: one workgroup per mask row compacts the finite KV cells into the index list.
+    if (use_sparse)
+    {
+        const vk_op_flash_attn_sparse_compact_push_constants sc_pc = {
+            KV,
+            nem1,
+            nem2,
+            (uint32_t)(mask->nb[1] / sizeof(ggml_fp16_t)),
+            (uint32_t)(mask->nb[2] / sizeof(ggml_fp16_t)),
+            (uint32_t)(mask->nb[3] / sizeof(ggml_fp16_t)),
+            (uint32_t)n_kv_max,
+        };
+
+        ggml_vk_dispatch_pipeline(ctx, subctx, sparse_compact_pipeline,
+                                  { mask_buf, sparse_buf }, sc_pc,
+                                  { nem1, nem2, nem3 });
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
     // D131 R9: the scale multiplies the finished score inside the main kernel
     // (before the partial sums land in split_k_buffer), so split_k needs no
     // changes in the reduce pass.
@@ -2760,7 +2883,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
 
         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                  {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, k_scale_buf},
+                                  {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, k_scale_buf, sparse_buf},
                                   pc, { dispatch_x, workgroups_y, workgroups_z });
 
         ggml_vk_sync_buffers(ctx, subctx);
@@ -2774,28 +2897,28 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
             workgroups_x *= pipeline->wg_denoms[0];
         }
-        // D096-C: the native FA pipeline has parameter_count=8 (debug binding 7
-        // is unused unless the kernel dump is armed); always pass 8 subbuffers.
+        // D096-C: the native FA pipeline takes 9 descriptors now (D147 added the
+        // sparse index list on binding 8); binding 7 is the f8 kernel dump buffer.
         if (fa_pipeline_state.path == FA_F8_NATIVE && fa_f8_dbg_armed) {
             const vk_subbuffer dbg_sb{ ggml_vk_fa8_dbg_buf_ref(), 0, 512 * 1024 };
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, dbg_sb},
+                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, dbg_sb, sparse_buf},
                                       pc, { workgroups_x, workgroups_y, workgroups_z });
         } else if (fa_pipeline_state.path == FA_F8_NATIVE) {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, mask_opt_buf},
+                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, mask_opt_buf, sparse_buf},
                                       pc, { workgroups_x, workgroups_y, workgroups_z });
         } else if (tuning_params.path == FA_SCALAR) {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, k_scale_buf},
+                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, k_scale_buf, sparse_buf},
                                       pc, { workgroups_x, workgroups_y, workgroups_z });
         } else {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, k_scale_buf},
+                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, k_scale_buf, sparse_buf},
                                       pc, { workgroups_x, workgroups_y, workgroups_z });
         }
         fa_f8_dbg_write = false;  // single-write: bit 25 applies to the arm call only
-        if (use_mask_opt) {
+        if (use_mask_opt || use_sparse) {
             ctx->prealloc_y_need_sync = true;
         }
     }

@@ -364,9 +364,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
         // D147: contiguous copies (tiny) rather than strided views, so backends whose unary
         // kernels predate non-contiguous rows still take them
-        lo = ggml_cont(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0));
+        // D147: single-token views are contiguous already; copy only the strided (multi-token) case
+        lo = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+        // D147: key on the ubatch, not the view: the last prefill layer narrows to the output
+        // rows, and a topology change there costs a graph re-allocation per ubatch
+        if (ubatch.n_tokens > 1 || !ggml_is_contiguous(lo)) {
+            lo = ggml_cont(ctx0, lo);
+        }
         if (inject) {
-            *inject = ggml_cont(ctx0, ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo)));
+            *inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+            if (ubatch.n_tokens > 1 || !ggml_is_contiguous(*inject)) {
+                *inject = ggml_cont(ctx0, *inject);
+            }
             cb(*inject, "hc_inject", il);
         }
     } else {
@@ -597,9 +606,13 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
                 qkvz->nb[1], qkvz->nb[1] * n_seq_tokens, 0);
         cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
-        // contiguous: z feeds a sigmoid and the gated norm, keep the old fused-friendly layout
-        ggml_tensor * z = ggml_cont(ctx0, ggml_view_2d(ctx0, qkvz, n_z, n_seq_tokens * n_seqs,
-                qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv)));
+        // contiguous: z feeds a sigmoid and the gated norm, keep the old fused-friendly layout.
+        // D147: a single-token view already is contiguous, so decode skips the copy.
+        ggml_tensor * z = ggml_view_2d(ctx0, qkvz, n_z, n_seq_tokens * n_seqs,
+                qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv));
+        if (ubatch.n_tokens > 1 || !ggml_is_contiguous(z)) {
+            z = ggml_cont(ctx0, z);
+        }
         cb(z, "z", il);
 
         return { qkv_mixed, z };
@@ -1001,9 +1014,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
         cb(ba, "beta_alpha", il);
 
-        beta  = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, n_seq_tokens * n_seqs, ba->nb[1], 0));
-        alpha = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, n_seq_tokens * n_seqs, ba->nb[1],
-                ggml_row_size(ba->type, num_v_heads)));
+        // D147: copy only when the view is strided (several tokens); decode reads it in place
+        beta  = ggml_view_2d(ctx0, ba, num_v_heads, n_seq_tokens * n_seqs, ba->nb[1], 0);
+        alpha = ggml_view_2d(ctx0, ba, num_v_heads, n_seq_tokens * n_seqs, ba->nb[1],
+                ggml_row_size(ba->type, num_v_heads));
+        if (ubatch.n_tokens > 1 || !ggml_is_contiguous(beta))  { beta  = ggml_cont(ctx0, beta);  }
+        if (ubatch.n_tokens > 1 || !ggml_is_contiguous(alpha)) { alpha = ggml_cont(ctx0, alpha); }
     } else {
         beta  = build_lora_mm(model.layers[il].ssm_beta,  cur, model.layers[il].ssm_beta_s);
         alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
