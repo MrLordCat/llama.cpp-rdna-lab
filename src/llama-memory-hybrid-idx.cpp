@@ -279,6 +279,12 @@ struct llama_memory_hybrid_idx::kpool_layout {
         uint32_t  strm    = 0; // stream holding this sequence's cells
         std::vector<std::pair<llama_pos, uint32_t>> cells; // position and stream-local cell, sorted by position
         std::vector<uint32_t> pools;
+
+        // D147: incremental update state, see kpool_layout_update()
+        bool     valid  = false;
+        uint64_t n_add  = 0; // llama_kv_cells::seq_n_add() at the last update
+        uint64_t n_rm   = 0; // llama_kv_cells::seq_n_rm() at the last update
+        size_t   j_next = 0; // where the pool scan resumes
     };
 
     std::array<seq, LLAMA_MAX_SEQ> seqs;
@@ -325,11 +331,19 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 // first one, so the layout survives a plain append and only a sequence edit regroups it.
 //
 // deviation: upstream reads `llama_kv_cells::seq_pos_get()`, the (position, cell) index added in
-// #32380. this fork's cells keep `map<position, count>` instead, so the members are collected by
-// scanning the stream's cells. the scan runs once per ubatch (not per token of the ubatch) and
-// only for sequences that hold cells, and the pool split is recomputed from it: the result is the
-// same deterministic grouping, only the resume bookkeeping is gone.
-const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_update() {
+// #32380. this fork's cells keep `map<position, count>` instead. a full rebuild scans the stream's
+// cells and sorts them, O(n_ctx log n_ctx) per ubatch (0.6 ms per decoded token at 64K), so
+// D147 keeps the layout of a sequence across ubatches the way upstream #32137 does:
+//  - untouched sequence (no cell joined or left it): keep everything;
+//  - plain append: the new members are exactly this ubatch's cells (checked with the per-sequence
+//    add/remove counters of llama_kv_cells), appended after the kept prefix;
+//  - an edit that only dropped the tail from the stale position on (speculative rollback):
+//    cut the prefix there, then append;
+//  - anything else (or no ubatch): full rebuild of that sequence.
+// The pool scan resumes from j_next, so the result equals a full rebuild; LLAMA_KPOOL_VERIFY=1
+// checks every update against one.
+const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_update(
+        const llama_ubatch * ubatch, const llama_kv_cache::slot_info * sinfo, const stale_pos_t * stale) {
     GGML_ASSERT(mem_idx != nullptr);
 
     if (!kpool_lay) {
@@ -343,6 +357,64 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     const bool     unified     = n_stream_kv == 1;
     const uint32_t n_kv        = mem_idx->get_size();
 
+    static const bool verify = getenv("LLAMA_KPOOL_VERIFY") != nullptr;
+
+    // tokens per stream of the slot info, token i sits in stream i / n_tps
+    const uint32_t n_tps = sinfo && !sinfo->empty() ? (uint32_t) sinfo->size() : 0;
+    const bool can_append = ubatch != nullptr && n_tps > 0 &&
+        (uint64_t) n_tps * sinfo->n_stream() == ubatch->n_tokens;
+
+    auto scan_full = [&](kpool_layout::seq & sq, const llama_kv_cells & cells, llama_seq_id s) {
+        sq.cells.clear();
+        sq.pools.clear();
+        sq.j_next = 0;
+
+        if (cells.seq_pos_min(s) < 0) {
+            sq.pos_min = 0;
+            return;
+        }
+
+        sq.cells.reserve(cells.seq_n(s));
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            if (cells.is_empty(j) || !cells.seq_has(j, s)) {
+                continue;
+            }
+            sq.cells.emplace_back(cells.pos_get(j), j);
+        }
+        std::sort(sq.cells.begin(), sq.cells.end());
+
+        sq.pos_min = sq.cells.empty() ? 0 : sq.cells.begin()->first;
+    };
+
+    // the ubatch's members of sequence s appended after the kept prefix; false: rebuild instead
+    auto append_ubatch = [&](kpool_layout::seq & sq, llama_seq_id s) {
+        const size_t n_old = sq.cells.size();
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
+                if (ubatch->seq_id[i][k] != s) {
+                    continue;
+                }
+                const uint32_t is = i / n_tps;
+                if ((uint32_t) sinfo->strm[is] != sq.strm) {
+                    return false;
+                }
+                sq.cells.emplace_back(ubatch->pos[i], sinfo->idxs[is][i % n_tps]);
+            }
+        }
+        std::sort(sq.cells.begin() + n_old, sq.cells.end());
+        return n_old == 0 || n_old == sq.cells.size() || !(sq.cells[n_old] < sq.cells[n_old - 1]);
+    };
+
+    auto count_ubatch = [&](llama_seq_id s) {
+        uint64_t n = 0;
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
+                n += ubatch->seq_id[i][k] == s;
+            }
+        }
+        return n;
+    };
+
     lay.n_pool_real = 0;
 
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -355,30 +427,42 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         }
 
         const auto & cells = mem_idx->get_cells(unified ? 0 : s);
+        const uint32_t strm = unified ? 0 : mem_idx->get_stream(s);
 
-        sq.strm = unified ? 0 : mem_idx->get_stream(s);
+        const uint64_t n_add = cells.seq_n_add(s);
+        const uint64_t n_rm  = cells.seq_n_rm(s);
 
-        sq.cells.clear();
-        sq.pools.clear();
-
-        if (cells.seq_pos_min(s) < 0) {
-            // the sequence holds no cells
-            sq.pos_min = 0;
-            continue;
-        }
-
-        for (uint32_t j = 0; j < n_kv; ++j) {
-            if (cells.is_empty(j) || !cells.seq_has(j, s)) {
-                continue;
+        bool keep = sq.valid && sq.strm == strm;
+        if (keep && (n_add != sq.n_add || n_rm != sq.n_rm)) {
+            keep = can_append && n_add == sq.n_add + count_ubatch(s) && !sq.cells.empty();
+            if (keep && n_rm != sq.n_rm) {
+                // only a tail drop from the stale position on can be cut, the count check below
+                // confirms that exactly those cells left
+                const llama_pos st = stale ? (*stale)[s] : POS_CLEAN;
+                keep = st != POS_CLEAN && st > sq.pos_min;
+                if (keep) {
+                    const auto cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(st, uint32_t(0)));
+                    sq.cells.erase(cut, sq.cells.end());
+                    while (!sq.pools.empty() && sq.pools.back() + kpool > sq.cells.size()) {
+                        sq.pools.pop_back();
+                    }
+                    sq.j_next = sq.pools.empty() ? 0 : sq.pools.back() + kpool;
+                }
             }
-            sq.cells.emplace_back(cells.pos_get(j), j);
+            keep = keep && append_ubatch(sq, s) &&
+                sq.cells.size() == cells.seq_n(s) && cells.seq_pos_min(s) == sq.pos_min;
         }
-        std::sort(sq.cells.begin(), sq.cells.end());
 
-        sq.pos_min = sq.cells.empty() ? 0 : sq.cells.begin()->first;
+        if (!keep) {
+            sq.strm = strm;
+            scan_full(sq, cells, s);
+        }
+        sq.valid = true;
+        sq.n_add = n_add;
+        sq.n_rm  = n_rm;
 
-        // pools start at the first valid token
-        size_t j = 0;
+        // pools start at the first valid token, resume where the last scan stopped
+        size_t j = sq.j_next;
         if (hparams_idx.indexer_kpool_by_order) {
             // consecutive cells in sequence order, whatever their positions
             for (; j + kpool <= sq.cells.size(); j += kpool) {
@@ -405,6 +489,36 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
                     ++j;
                 }
             }
+        }
+        sq.j_next = j;
+
+        if (verify) {
+            kpool_layout::seq ref;
+            ref.strm = strm;
+            scan_full(ref, cells, s);
+            std::vector<uint32_t> ref_pools;
+            size_t jr = 0;
+            if (hparams_idx.indexer_kpool_by_order) {
+                for (; jr + kpool <= ref.cells.size(); jr += kpool) {
+                    ref_pools.push_back((uint32_t) jr);
+                }
+            } else {
+                while (jr + kpool <= ref.cells.size()) {
+                    const llama_pos p0 = ref.cells[jr].first;
+                    bool ok = (p0 - ref.pos_min) % (llama_pos) kpool == 0;
+                    for (uint32_t k = 1; ok && k < kpool; ++k) {
+                        ok = ref.cells[jr + k].first == p0 + (llama_pos) k;
+                    }
+                    if (ok) {
+                        ref_pools.push_back((uint32_t) jr);
+                        jr += kpool;
+                    } else {
+                        ++jr;
+                    }
+                }
+            }
+            GGML_ASSERT(ref.cells == sq.cells && ref_pools == sq.pools && ref.pos_min == sq.pos_min &&
+                    "k-pool layout update diverged from a full rebuild");
         }
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
@@ -460,7 +574,8 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     llama_memory_hybrid_context(mem, std::move(sinfos_attn), ubatches),
     mem(mem),
     ns_ubatch(llama_memory_hybrid_idx_ns(sinfos_idx)),
-    sinfos_kpool(mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && mem->get_kpool_by_order() ? sinfos_idx : slot_info_vec_t()),
+    // D147: kept for every k-pool model, the layout update appends the ubatch's cells from it
+    sinfos_kpool(mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 ? sinfos_idx : slot_info_vec_t()),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), ubatches)) {
     // sequence edits force the touched positions to re-pool
@@ -493,7 +608,10 @@ bool llama_memory_hybrid_idx_context::apply() {
 
     // extend the pool layout with this ubatch's cells, then pick what it must re-pool
     if (res && kpool_track()) {
-        mem->kpool_layout_update();
+        // the stale positions are cleared after the first ubatch, later ones are plain appends
+        mem->kpool_layout_update(&get_ubatch(),
+                i_cur < sinfos_kpool.size() ? &sinfos_kpool[i_cur] : nullptr,
+                &mem->mem_idx_stale_get());
         if (!kpool_st) {
             kpool_st = std::make_unique<kpool_state>();
         }

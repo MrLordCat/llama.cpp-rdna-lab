@@ -1875,8 +1875,12 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   row_offset,
                             int   il);
 
+        // D147: the n-gram rows are the same for every PLE layer, so gather them once per graph
+        ggml_tensor * build_inp_ple();
+
         ggml_tensor * build_ple(
              llm_graph_input_rs * inp,
+                    ggml_tensor * emb,
                     ggml_tensor * hidden,
                             int   il);
 

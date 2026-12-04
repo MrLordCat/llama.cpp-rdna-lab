@@ -104,7 +104,12 @@ public:
     // position, see mem_idx_stale.
     struct kpool_layout;
 
-    const kpool_layout & kpool_layout_update();
+    // D147: with the ubatch just applied (and its idx-cache slots), a plain append or a tail
+    // rollback updates the layout incrementally; without, every sequence is rebuilt
+    const kpool_layout & kpool_layout_update(
+            const llama_ubatch * ubatch = nullptr,
+            const llama_kv_cache::slot_info * sinfo = nullptr,
+            const std::array<llama_pos, LLAMA_MAX_SEQ> * stale = nullptr);
     const kpool_layout & kpool_layout_get() const;
 
     // the pooled keys persist in the idx cache across batches. a sequence edit can regroup the

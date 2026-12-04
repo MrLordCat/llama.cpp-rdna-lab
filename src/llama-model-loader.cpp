@@ -1030,7 +1030,7 @@ struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string &
     return tensor;
 }
 
-const struct ggml_tensor * llama_model_loader::check_tensor_dims(const std::string & name, const std::vector<int64_t> & ne, bool required) const {
+const struct ggml_tensor * llama_model_loader::check_tensor_dims(const std::string & name, const std::vector<int64_t> & ne, bool required, bool allow_reshape) const {
     const struct ggml_tensor * cur = get_tensor_meta(name.c_str());
 
     if (cur == NULL) {
@@ -1042,10 +1042,19 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(const std::stri
 
     {
         bool is_ok = true;
-        for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
-            if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
-                is_ok = false;
-                break;
+        if (allow_reshape) {
+            // check the total number of elements only
+            int64_t nexp = 1;
+            for (size_t i = 0; i < ne.size(); ++i) {
+                nexp *= ne[i];
+            }
+            is_ok = ggml_nelements(cur) == nexp;
+        } else {
+            for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
+                if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
+                    is_ok = false;
+                    break;
+                }
             }
         }
         if (!is_ok) {
@@ -1454,7 +1463,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
-    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED));
+    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
 
     if (cur == NULL) {
         return NULL;
@@ -1464,6 +1473,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, cur);
     ggml_set_name(tensor, ggml_get_name(cur));
+    if (flags & TENSOR_ALLOW_RESHAPE) {
+        // same bytes, the requested (contiguous) shape
+        for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+            tensor->ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            tensor->nb[dim] = dim == 0 ? ggml_type_size(tensor->type)
+                            : dim == 1 ? ggml_row_size(tensor->type, tensor->ne[0])
+                            : tensor->ne[dim-1]*tensor->nb[dim-1];
+        }
+    }
 
     if (duplicated) {
         size_data += ggml_nbytes(cur);

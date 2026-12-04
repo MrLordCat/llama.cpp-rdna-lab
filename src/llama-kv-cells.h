@@ -45,6 +45,8 @@ public:
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
+            seq_n_rm_ctr[s]++;
+            seq_n_cells[s] = 0;
         }
     }
 
@@ -344,6 +346,12 @@ public:
         return seq_pos[seq_id].begin()->first;
     }
 
+    // D147: monotonic per-sequence counters of the cells that joined / left a sequence, plus the
+    // current cell count, so a consumer can tell a plain append from an edit without a scan
+    uint64_t seq_n_add(llama_seq_id seq_id) const { return seq_n_add_ctr[seq_id]; }
+    uint64_t seq_n_rm (llama_seq_id seq_id) const { return seq_n_rm_ctr[seq_id]; }
+    uint32_t seq_n    (llama_seq_id seq_id) const { return seq_n_cells[seq_id]; }
+
     // the maximum position of sequence seq_id currently present in any of the cells
     // return -1 if the sequence is not present
     llama_pos seq_pos_max(llama_seq_id seq_id) const {
@@ -498,6 +506,11 @@ private:
     //
     std::map<llama_pos, int> seq_pos[LLAMA_MAX_SEQ];
 
+    // D147: see seq_n_add() / seq_n_rm() / seq_n()
+    uint64_t seq_n_add_ctr[LLAMA_MAX_SEQ] = {};
+    uint64_t seq_n_rm_ctr [LLAMA_MAX_SEQ] = {};
+    uint32_t seq_n_cells  [LLAMA_MAX_SEQ] = {};
+
     // helper functions for updating `seq_pos`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, llama_pos p) {
@@ -507,10 +520,16 @@ private:
         if (--it->second == 0) {
             seq_pos[s].erase(it);
         }
+
+        seq_n_rm_ctr[s]++;
+        seq_n_cells[s]--;
     }
 
     void seq_pos_inc(llama_seq_id s, llama_pos p) {
         seq_pos[s][p]++;
+
+        seq_n_add_ctr[s]++;
+        seq_n_cells[s]++;
     }
 
     // remove cell i
