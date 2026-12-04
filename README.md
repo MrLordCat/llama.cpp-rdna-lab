@@ -1,7 +1,6 @@
 # llama.cpp-rdna-lab
 
 > **Project status:** Active development will be limited for the near future, and significant updates are unlikely in the short term. The cost of the AI models used for development—particularly DeepSeek—has increased, while my subscription-based model access is currently being prioritized for other projects. Maintaining several AI-heavy projects in parallel is therefore not financially practical at the moment.
->
 > The repository is not abandoned. I will continue to maintain it when necessary and may still make smaller fixes or improvements, but larger optimization and research work will resume when resources allow.
 
 Hardware-focused fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)
@@ -10,8 +9,10 @@ runtime with a local web GUI (GUI 2.0, `gui2/`), reproducible benchmark
 tooling, long-context work, and AMD-specific Vulkan and ROCm/HIP
 optimizations. The desktop application is branded **RDNA LLM Studio**.
 
-The primary workload is agentic coding with Qwen3.8-27B: large cold prompts,
-single-user requests, long contexts, tool use, vision, and speculative decode.
+The primary workload is agentic coding: large cold prompts, single-user
+requests, long contexts, tool use, vision, and speculative decode. Since
+2026-12-04 the main model is **Qwen4-35B-A3B** (MoE, 3B active, arch
+`qwen4exp`); **Qwen3.8-27B** stays the control model for regression checks.
 The main performance priority is prompt evaluation. MTP is kept only when its
 decode gain does not impose an unacceptable prefill cost.
 
@@ -22,8 +23,8 @@ decode gain does not impose an unacceptable prefill cost.
 
 ## Documents
 
-- [Performance](PERFORMANCE.md) — current peer tables, lane contracts, and
-  model quality (PPL)
+- [Performance](PERFORMANCE.md) — Qwen3.8 peer tables, lane contracts, Linux
+  reference rows, and model quality (PPL)
 - [Benchmarking](BENCHMARKS.md) — canonical benchmark methodology and history
 - [Fork Details](FORK_DETAILS.md) — fork-only features, backend fixes,
   runtime profiles
@@ -43,8 +44,9 @@ decode gain does not impose an unacceptable prefill cost.
 | --- | --- |
 | Host platform | Windows 11 on AMD AM5, Ryzen 7 7700 (Linux ROCm 10 also used for research lanes) |
 | Accelerators | 2x Radeon RX 9070 XT 16 GB (`gfx1201`) |
-| Backends | ROCm/HIP, Vulkan, and CPU (+ remote GPU via RPC) |
-| Primary model | Qwen3.8-27B Q4_K_M with MTP; MXFP4 for speed lanes |
+| Backends | Vulkan, ROCm/HIP, and CPU (+ remote GPU via RPC) |
+| Main model | Qwen4-35B-A3B UD-Q4_K_M (`qwen4exp`), with MTP |
+| Control model | Qwen3.8-27B Q4_K_M with MTP; MXFP4 / IQ4_XS for speed lanes |
 | Main objective | Maximum cold prompt evaluation without sacrificing useful decode speed |
 | Serving | OpenAI-compatible `llama-server` plus the local web GUI (GUI 2.0) |
 
@@ -53,11 +55,14 @@ Supported backends, model/format matrix and vision:
 
 ## Project Goals
 
-- Maximize Qwen3.8 prompt-evaluation throughput for agent workloads.
+- Run the main model faster than upstream llama.cpp on the same machine, for
+  both prompt evaluation and decode.
+- Maximize prompt-evaluation throughput for agent workloads.
 - Use both GPUs without moving the active working set into system RAM.
 - Make MTP improve decode while keeping long-prompt prefill close to baseline.
 - Provide a practical GUI for building, launching, monitoring, and autotuning.
-- Keep performance claims reproducible through cold, lane-locked benchmarks.
+- Keep performance claims reproducible through cold, lane-locked benchmarks
+  with fixed answer checks.
 - Keep the fork maintainable by carrying only useful backends and upstream
   changes.
 
@@ -68,8 +73,9 @@ Supported backends, model/format matrix and vision:
 - 2x AMD Radeon RX 9070 XT, 16 GB VRAM each, RDNA4 `gfx1201`
 - AMD ROCm 10.2 Python SDK (pip wheels, AMD clang 24) for ROCm builds, AMD
   Adrenalin driver 26.11.2 with its Vulkan driver
-- Main model: `Qwen3.8-27B-Q4_K_M.gguf` (UD variant
-  `Qwen3.8-27B-UD-Q4_K_M.gguf` in the tables below); Vision projector:
+- Main model: `Qwen4-35B-A3B-UD-Q4_K_M` (two GGUF shards; the second shard is
+  the 11 GB PLE n-gram table, kept in system RAM)
+- Control model: `Qwen3.8-27B-UD-Q4_K_M.gguf`; vision projector
   `mmproj-F16.gguf`
 
 The two GPUs are normally used with layer split, not tensor split. GPU1 is the
@@ -79,47 +85,72 @@ See [Active Branches](docs/BRANCHES.md) for branch status.
 
 ## Performance Summary
 
-Full tables, lane contracts and evidence links live in
-[PERFORMANCE.md](PERFORMANCE.md).
-
 ### Benchmark levels L1-L3
 
 All rows use one server slot, FlashAttention, cold prompt processing, no
-prompt-cache reuse, no prime pass, `batch 8192 / ubatch 1024`, KV
-`f8_e4m3 / f8_e4m3`, device route `ROCm1,ROCm0 -sm layer -ts 1,1`, `-ngl 999`,
+prompt-cache reuse, no prime pass, `batch 8192 / ubatch 1024`, `-ngl 999`,
 `seed 42`, temperature 0.2, top-p 0.9, `--no-warmup`. Three-tier agent
 workload: L1/L2 use a repository snapshot, L3 uses a deterministic synthetic
-context (repo-snapshot is capped at ~53K tokens).
+context (repo-snapshot is capped at ~53K tokens). Every published run must
+also answer 6 fixed long-context questions correctly.
 
 | Lane | Context | Actual prompt | Output | Context source |
 | --- | ---: | ---: | ---: | --- |
-| L1 | 16,384 | ~8.4K | 128 | repo-snapshot |
-| L2 | 49,152 | ~33.9K | 256 | repo-snapshot |
+| L1 | 16,384 | ~7.9-8.4K | 128 | repo-snapshot |
+| L2 | 49,152 | ~30.6-33.9K | 256 | repo-snapshot |
 | L3 | 98,304 | ~64.3K | 256 | synthetic |
 
+### Qwen4-35B-A3B (main model, 2026-12-04)
 
-### Windows results (2026-12-03 Vulkan, 2026-12-02 ROCm)
+Model `Qwen4-35B-A3B-UD-Q4_K_M`, two GPUs, layer split `-ts 1,1`, KV
+`f16 / f16`, `-ot per_layer_token_embd=CPU` (the PLE n-gram table stays in
+system RAM), 8 threads. Vulkan route `-dev Vulkan2,Vulkan1`, ROCm route
+`-dev ROCm1,ROCm0` with `HIP_VISIBLE_DEVICES=1,2`. Actual prompt L1 7876,
+L3 64262 tokens. Upstream is ggml-org master `59b716523` built for Vulkan on
+the same machine and run next to the fork in the same session (two runs each,
+averaged). Cells are prompt / decode tok/s.
 
-The ROCm rows were re-run on 2026-12-02 on the D145 code (`6cc04bf3e`,
-`build-rocm102`, ROCm 10.2 pip SDK,
-Clang 24, driver 26.11.2, Ryzen 7 7700 / B650E). The build compiles the WMMA
-flash-attention kernels with a VGPR threshold of 55% by default
-(`GGML_HIP_FATTN_WMMA_VGPR_THRESHOLD`, D145). Runtime profile:
-`GGML_SCHED_PIPELINE_COPIES=2`, `GGML_MMQ_RDNA4_Q4K_MAX_NE11=1024`, 8 threads;
-MTP rows add `LLAMA_SPEC_PREFILL_WINDOW=320`. Keepalive and GQA packing are
-the defaults. Every run answered its 6 fixed long-context questions correctly.
-The Vulkan rows were re-run on 2026-12-03 on the D146 code (`8d9e5f343`,
-`build-vulkan-gcc16`, same machine and driver, `-dev Vulkan2,Vulkan1`, 8 threads).
-Its defaults include keepalive, the IQ4_XS integer-dot mat-vec, f8 direct FA for
-small batches and GQA token packing. MTP rows use `LLAMA_VK_MTP_KV_LAST_F16=8`.
-Every Vulkan run also answered its 6 fixed questions correctly. Same lane contract
-as the Linux table below:
-`batch 8192 / ubatch 1024`, KV `f8_e4m3 / f8_e4m3`,
-FlashAttention, `-ngl 999`, one slot, cold prompt, `seed 42`, temp 0.2,
-top-p 0.9, `--no-warmup`, repo-snapshot L1/L2, synthetic L3. Model
-`Qwen3.8-27B-UD-Q4_K_M.gguf` (UD), single run per cell; actual prompt
-geometry L1 7901, L2 30609, L3 64287 tok for both backends (Linux L1/L2
-differ by <7%: 8450/33865).
+| Backend | Lane | Spec | Fork | Upstream | Fork vs upstream |
+| --- | --- | --- | --- | --- | --- |
+| Vulkan | L1 | none | **4770 / 92.2** | 4497 / 89.9 | +6% / +2.5% |
+| Vulkan | L3 | none | **3792 / 84.8** | 3552 / 82.2 | +7% / +3% |
+| Vulkan | L1 | MTP n1 | **4515** / 100.9 (acc 83%) | 3961 / **104.7** (acc 81%) | +14% / −4% |
+| Vulkan | L3 | MTP n1 | **3787** / 97.1 (acc 82%) | 2909 / **102.5** (acc 90%) | +30% / −5% |
+| Vulkan | L3 | MTP n2 | **3759 / 99.4** (acc 65%) | 2925 / 86.5 (acc 69%) | +29% / +15% |
+| ROCm 10.2 | L1 | none | 4738 / 72.9 | - | - |
+| ROCm 10.2 | L3 | none | 3284 / 57.5 | - | - |
+| ROCm 10.2 | L1 | MTP n2 | 3812 / 89.9 (acc 59%) | - | - |
+| ROCm 10.2 | L3 | MTP n2 | 3344 / 68.5 (acc 58%) | - | - |
+
+- Without speculation the fork is ahead of upstream on both prompt and decode.
+  With MTP the fork keeps almost all of its prefill (upstream loses 12-18% of
+  it), while the best upstream MTP decode is still 4-5% higher; closing that
+  gap is the open MTP work.
+- MTP draft length: n=1 is best at L1 on Vulkan, n=2 at L3 and on ROCm; n=3
+  is a net loss for this model. Pass `--spec-n` explicitly.
+- Vulkan is the faster backend for this model; ROCm decode is ~20% behind it
+  (more, smaller kernel launches per token).
+- Main fork changes behind these rows (D147/D148): incremental k-pool layout
+  update for the QSA indexer (the per-token cell scan cost 0.67 ms at 64K),
+  sparse FlashAttention over the indexer's top-k cells, in-place recurrent
+  state reads, the PLE n-gram gather done once per graph, fused
+  `RMS_NORM+MUL`, `SSM_CONV+SILU` and `UNARY+MUL` on Vulkan, radix `TOP_K`,
+  the `MUL_MAT_ID` prepass, and on ROCm small-copy staging plus a
+  warp-per-row MMVQ kernel for short rows.
+- Useful switches: `LLAMA_KPOOL_VERIFY=1` checks every k-pool layout update
+  against a full rebuild; `GGML_VK_FA_SPARSE_DISABLE=1` turns sparse FA off;
+  `LLAMA_TG_GRAPH_SLOTS=0` turns off draft graph reuse. Do not enable
+  `LLAMA_QWEN4EXP_MTP_EMBD_COPY=1` on 16 GB cards: the extra ~0.5 GB pushes
+  the output card into WDDM paging.
+
+### Qwen3.8-27B (control model, Windows 2026-12-02/03)
+
+Model `Qwen3.8-27B-UD-Q4_K_M.gguf`, KV `f8_e4m3 / f8_e4m3`, two GPUs. ROCm
+rows: D145 code, `-dev ROCm1,ROCm0`, profile `GGML_SCHED_PIPELINE_COPIES=2`,
+`GGML_MMQ_RDNA4_Q4K_MAX_NE11=1024`, MTP rows add
+`LLAMA_SPEC_PREFILL_WINDOW=320`. Vulkan rows: D146 code, `-dev Vulkan2,Vulkan1`,
+MTP rows use `LLAMA_VK_MTP_KV_LAST_F16=8`. Actual prompt L1 7901, L2 30609,
+L3 64287 tokens; every run answered its 6 questions correctly.
 
 | Backend | Lane | Spec | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -136,157 +167,25 @@ differ by <7%: 8450/33865).
 | Vulkan | L3 | none | 1469.00 | **26.96** | 4.807 | - |
 | Vulkan | L3 | MTP n3 | 1559.36 | **52.38** | 5.552 | 76.3% |
 
-On the same machine, Vulkan now decodes faster than ROCm without speculation
-(+3..+11%). With MTP the two are within the acceptance noise: the time per
-verify step at L2 is 57.7 ms on Vulkan against about 53 ms on ROCm. Prompt
-throughput stays 10..12% lower on Vulkan, where it is set by the coopmat
-prefill matmuls. Both backends use `f8_e4m3` KV in the table, with a
-last-8-f16 tail in the Vulkan MTP profile. Details: D146
-(`docs/research/major-topology/D146_VULKAN_ROCM_MECHANICS.md`).
+- Vulkan decodes faster than ROCm without speculation (+3..+11%); with MTP
+  the two are within acceptance noise. ROCm keeps 10-12% more prompt
+  throughput.
+- The D147/D148 work made Qwen3.8 ROCm decode ~3% faster again (2026-12-04
+  control: L1-L3 2021/29.6, 1924/28.5, 1655/27.0; MTP L2 acceptance
+  unchanged at 154/299).
+- `Qwen3.8-27B-UD-IQ4_XS` measures within a few percent of Q4_K_M on two
+  GPUs and also runs on a single 16 GB card (KV `q4_0`, decode 31.6 tok/s,
+  56 tok/s with MTP at 16K): [IQ4_XS results](docs/PERFORMANCE_IQ4_XS.md).
+- Key backend fixes behind these rows: a 50 us keepalive kernel that stops an
+  idle GPU from running its next small-kernel graph 15-20% slower in a dual
+  split (`GGML_HIP_KEEPALIVE_US`, Vulkan has its own keepalive), MTP verify
+  kernels on ROCm that no longer re-decode scales per column or re-read K/V
+  per head, and GQA packing in the FP8 WMMA flash attention.
+- Keep at least 3 GiB free on the display card at server start, and do not
+  poll `\GPU Engine\Utilization Percentage` during a run (it halves decode).
 
-**These speeds also apply to `Qwen3.8-27B-UD-IQ4_XS`.** That model is 2 GB
-smaller and measures within a few percent of Q4_K_M on two GPUs. It also runs on a
-single 16 GB card: KV `q4_0`, decode 31.6 tok/s and 56 tok/s with MTP at 16K
-context. See [IQ4_XS results](docs/PERFORMANCE_IQ4_XS.md).
-
-**ROCm MTP verify kernels (2026-12-02, D145).** MTP verifies 4 tokens per
-step. Two kernels made that cost grow faster than the weights it reads:
-Q4_K/Q5_K MMVQ re-decoded the packed scales for every column and re-summed
-the activations for every row (ALU-bound at 3-4 columns; now 1.06x of one
-column instead of 1.66x), and the FP8 WMMA flash attention re-read K/V once
-per Q head (now 2 tokens x 6 heads per tile, K/V read once per token pair;
-`GGML_ROCM_FATTN_F8_GQA_TOK=0` disables it). The draft top-k also moved to
-the GPU. One MTP n3 step drops from 59.9 / 63.4 / 69.7 ms to 52.7 / 53.7 /
-56.9 ms at L1 / L2 / L3. Decode TPS depends on the draft acceptance of the
-exact generated text; over seeds 42 / 7 / 123 it averages 49.1 / 50.9 / 52.6
-(L1 / L2 / L3; the table shows seed 42). No-MTP rows are unchanged.
-
-**ROCm dual-GPU decode fix (2026-12-01, D145).** On this platform a GPU
-that receives no command for a few milliseconds runs its next graph of small
-kernels 15-20% slower, and a layer split leaves each card idle for half of
-every decode token. ggml-hip now submits an empty kernel every 50 us to each
-participating card while graphs are running on two or more devices
-(`GGML_HIP_KEEPALIVE_US`, `0` disables). Against the 2026-09-26 ROCm 7.2 rows
-the no-MTP decode is L1 `24.70 -> 28.40` (+15.0%), L2 `25.74 -> 27.51`
-(+6.9%), L3 `24.85 -> 26.16` (+5.3%); MTP decode is L1 `36.73 -> 43.21`,
-L2 `43.75 -> 44.46`, L3 `39.09 -> 41.08`, and aggregate TPS is higher on all
-six rows. L1 no-MTP prompt TPS is 1.6% below the old row on a 6% shorter L1
-prompt. With the compiler-default WMMA register allocation
-(`GGML_HIP_FATTN_WMMA_VGPR_THRESHOLD=0`) the long rows are lower: no-MTP L3
-1396 / 24.87, MTP L2 1702 / 40.75, MTP L3 1358 / 32.15 (prompt / decode TPS).
-Details:
-`docs/research/major-topology/D145_AMD_REPOSITORY_SURVEY.md`.
-
-**ROCm decode re-measure (2026-09-26).** The ROCm rows were re-run with the
-identical lane contract and decode improved on five of six rows: L1 none
-`23.82 -> 24.70` (+3.7%), L2 none `24.00 -> 25.74` (+7.2%), L3 none
-`20.92 -> 24.85` (+18.8%), L2 MTP `36.10 -> 43.75` (+21.2%), L3 MTP
-`36.37 -> 39.09` (+7.5%). L1 MTP moved `38.22 -> 36.73` on a lower acceptance
-(`51.0% -> 46.8%`), while the L2/L3 MTP rows gained acceptance
-(`50.0% -> 68.1%`, `60.3% -> 67.5%`); MTP decode tracks acceptance, so the
-`none` rows are the clean signal.
-
-**Vulkan note (closed 2026-09-27).** A transient `spec=mtp` prompt-processing
-collapse (`110-123` tok/s on L1-L3 instead of `1607/1580/1357`) was measured on
-2026-09-26 twice in a row with no change to the load section or batch structure
-of `server.log`, and **did not reproduce** on 2026-09-27: the identical command
-returned `1361.9` tok/s at L3 next to `1365.0` for `-dev Vulkan0,Vulkan1 -ts 50,50`.
-It is therefore a driver/VRAM-budget state, not a Vulkan code issue. Two headroom levers were measured while the collapse
-was active: `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` (the backend otherwise
-prefers the `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT` type, which this driver
-can back with system RAM) took L1 from `122.8` to `1734.4` tok/s, and the
-`-dev` order decides which card carries the output layer plus ~1.4 GiB more
-("Vulkan0,Vulkan1" leaves the display card at `free 2749`, the reverse order
-at `free 1425`). Keep >=3 GiB free on the display card at server start, and do
-not poll `\GPU Engine\Utilization Percentage` while a run is active (it halves
-decode: `43.3 -> 21.9` tok/s at L2).
-
-### Linux results (2026-09-09, ROCm 10, current binary)
-
-| Format | Lane | Spec | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| MXFP4-requant (dense) | L1 | none | **2253.06** | 29.38 | **15.787** | - |
-| Q4_K_M (UD) | L1 | MTP n3 | 1836.97 | 50.13 | 18.674 | 78.1% |
-| MXFP4-requant (UD) | L1 | MTP n3 | 1825.13 | 50.99 | 18.716 | 57.6% |
-| Q4_K_M (UD) | L2 | none | 1765.82 | 23.53 | 8.517 | - |
-| MXFP4-requant (UD) | L2 | none | **2076.46** | 25.92 | **9.777** | - |
-| Q4_K_M (UD) | L2 | MTP n3 | 1712.48 | 39.94 | 10.542 | 62.9% |
-| MXFP4-requant (UD) | L2 | MTP n3 | 1666.09 | **49.195** | 10.028 | 66.0% |
-| MXFP4-hybrid-attnQ6 | L2 | none | 1769.91 | 24.26 | 8.623 | - |
-| NVFP4-native | L2 | none | 488.95 | 24.86 | 3.218 | - |
-| Q4_K_M (UD) | L3 | none | 1539.60 | 20.80 | 4.735 | - |
-| MXFP4-requant (UD) | L3 | none | **1765.49** | 22.60 | **5.362** | - |
-| Q4_K_M (UD) | L3 | MTP n3 | 1329.83 | 33.27 | 4.568 | 64.5% |
-| MXFP4-requant (UD) | L3 | MTP n3 | 1502.55 | 33.68 | 5.081 | 52.4% |
-| MXFP4-hybrid-attnQ6 | L3 | none | 1718.59 | 21.63 | 5.199 | - |
-| NVFP4-native | L3 | none | 473.85 | 21.75 | 1.736 | - |
-
-Current binary includes W24 (`nwarps=8` for MXFP4 decode) and W26 (MXFP4
-prefill routed to MMQ): MXFP4 prefill +17-21% and decode +3-5% vs before.
-MTP n3 is the decode optimum; acceptance profile `0.800/0.600/0.432` (L2),
-and all `p_min`/`n_max`/draft-up-quantization attempts are negative. MTP
-acceptance falls at L3 (52-64%) and NVFP4-native is not usable for
-prompt-heavy lanes; hybrid is quality-first. L1/L2 MTP rows were recorded on
-the W20/W24 binary (pre-W26 prefill routing); details and exact artifacts in
-[PERFORMANCE.md](PERFORMANCE.md).
-
-### Linux vs Windows (same lanes)
-
-Windows re-runs (2026-09-23) repeat every Linux row on both Windows backends
-with the same lane contract. Cells are `prompt / decode` in tok/s.
-
-| Format | Lane | Spec | Linux ROCm 10 | Windows ROCm 7.2 | Windows Vulkan |
-| --- | --- | --- | --- | --- | --- |
-| MXFP4-requant (dense) | L1 | none | **2253.06** / **29.38** | 1999.23 / 27.05 | 1746.42 / 28.06 |
-| Q4_K_M (UD) | L1 | MTP n3 | 1836.97 / **50.13** | 1810.81 / 38.22 | 1606.98 / 39.00 |
-| MXFP4-requant (UD) | L1 | MTP n3 | 1825.13 / **50.99** | 1825.71 / 44.77 | 1739.19 / 46.35 |
-| Q4_K_M (UD) | L2 | none | 1765.82 / 23.53 | **1819.46** / **24.00** | 1470.80 / 23.61 |
-| MXFP4-requant (UD) | L2 | none | **2076.46** / 25.92 | 1813.11 / 25.25 | 1577.90 / **25.95** |
-| Q4_K_M (UD) | L2 | MTP n3 | 1712.48 / **39.94** | **1744.44** / 36.10 | 1580.02 / 35.36 |
-| MXFP4-requant (UD) | L2 | MTP n3 | 1666.09 / **49.20** | **1751.81** / 41.49 | 1703.11 / 44.99 |
-| MXFP4-hybrid-attnQ6 | L2 | none | **1769.91** / 24.26 | 1756.82 / 24.44 | 1542.28 / **24.67** |
-| NVFP4-native | L2 | none | 488.95 / 24.86 | 79.05 / 24.65 | **1560.12** / **25.81** |
-| Q4_K_M (UD) | L3 | none | **1539.60** / 20.80 | 1525.66 / 20.92 | 1243.99 / **22.19** |
-| MXFP4-requant (UD) | L3 | none | **1765.49** / 22.60 | 1528.46 / 22.01 | 1322.88 / **23.48** |
-| Q4_K_M (UD) | L3 | MTP n3 | 1329.83 / 33.27 | **1472.01** / **36.37** | 1357.37 / 35.14 |
-| MXFP4-requant (UD) | L3 | MTP n3 | 1502.55 / 33.68 | 1482.71 / 36.78 | 1447.82 / **41.64** |
-| MXFP4-hybrid-attnQ6 | L3 | none | **1718.59** / 21.63 | 1484.54 / 21.35 | 1295.55 / **22.61** |
-| NVFP4-native | L3 | none | 473.85 / 21.75 | 79.71 / 22.35 | **1307.73** / **23.17** |
-
-Read this table together with the caveats:
-
-- **Linux ROCm rows used GPU peer-to-peer (P2P)**; ROCm on Windows does not
-  provide P2P, so the Windows ROCm column is a non-P2P baseline. The
-  Windows-vs-Linux delta mixes the OS/driver change with the loss of P2P for
-  cross-device layer traffic.
-- **NVFP4-native is broken on Windows ROCm**: prompt throughput collapses to
-  79 tok/s against 489 on Linux (-84%) while decode stays at parity. Windows
-  Vulkan runs the same model normally (1560/1307), so the regression is in
-  the Windows HIP path, not in the model.
-- **MXFP4 prompt throughput is 12-14% below Linux on Windows ROCm**
-  (`2076 -> 1813` at L2, `1765 -> 1528` at L3, `2253 -> 1999` at L1 dense);
-  Q4_K_M and hybrid are at parity (±3%). MXFP4 decode is within 3%.
-- **MTP acceptance is lower on Windows** (47-60% against 52-78% on Linux),
-  which costs MTP decode (`Q4_K_M L1: 50.13 -> 38.22`); the L3 MTP rows are
-  the exception and land slightly above Linux.
-- **Vulkan gives up prompt throughput** (L3 1244 vs ROCm 1526) but wins
-  decode on several rows and handles NVFP4-native far better than Windows
-  ROCm.
-- Single run per cell (r1): treat deltas below ~3% as noise.
-
-### Model quality (PPL, 512 chunks; Linux ROCm 10)
-
-| Format | bpw | PPL | Δ vs Q4_K_M |
-| --- | ---: | ---: | ---: |
-| Q4_K_M | 5.01 | **6.7802 ± 0.050** | — baseline |
-| MXFP4-native | 4.25 | 7.1391 ± 0.054 | +5.29% |
-| MXFP4-requant | 4.25 | 7.1937 ± 0.055 | +6.10% |
-| MXFP4-hybrid-attnQ6 | 4.85 | **6.9925 ± 0.054** | +3.13% |
-| NVFP4-native | 4.50 | **6.9840 ± 0.052** | +3.01% |
-
-Q4_K_M stays the production quality baseline. MXFP4/NVFP4 trade quality for
-speed — compare speed only together with this table. imatrix for FP4 formats
-is not implemented (`quantize_mxfp4` ignores `quant_weights`).
+Linux ROCm 10 reference rows, the Windows-vs-Linux comparison, MXFP4/NVFP4
+formats and model quality (PPL) are in [PERFORMANCE.md](PERFORMANCE.md).
 
 ## Reproducing the ROCm results
 
@@ -302,9 +201,11 @@ The ROCm rows need more than a default build. In short:
    `HIP_VISIBLE_DEVICES` (`1,2` on the reference machine). After checking the
    resulting device names, use `-dev ROCm1,ROCm0 -sm layer -ts 1,1` for the
    published dual-GPU profile.
-3. Set the benchmark profile via environment variables:
+3. For the Qwen3.8 rows, set the benchmark profile via environment variables:
    `GGML_SCHED_PIPELINE_COPIES=2`, `GGML_MMQ_RDNA4_Q4K_MAX_NE11=1024`,
    `LLAMA_ARG_THREADS=8`, and for MTP `LLAMA_SPEC_PREFILL_WINDOW=320`.
+   The Qwen4 rows only need `LLAMA_ARG_THREADS=8` and
+   `-ot per_layer_token_embd=CPU` on the server command line.
 
 The build was verified in a fresh build directory on Windows 11 with the
 RX 9070 XT (`gfx1201`). Builds for other GPU targets are unverified. MTP decode
@@ -323,8 +224,8 @@ python run.py
 
 In the GUI: open **Build & Setup** and configure a backend, build or select
 `llama-server`, open **Launch Server** and pick a GGUF model. Start with
-`Spec: None` for the baseline; for an MTP-enabled GGUF use depth 3 as the
-starting point. Use the recommended explicit device order in
+`Spec: None` for the baseline; for an MTP-enabled GGUF start with depth 3 for
+Qwen3.8 and depth 1-2 for Qwen4. Use the recommended explicit device order in
 **Benchmark / Autotune** — `Auto` is discovery only, not a benchmark
 contract. Full build commands and requirements: [docs/build.md](docs/build.md).
 
