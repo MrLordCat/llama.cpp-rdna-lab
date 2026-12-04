@@ -166,9 +166,9 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     if (ubatch->embd_device) {
         GGML_ASSERT(sched != nullptr);
         GGML_ASSERT(ubatch->embd_device_backend != nullptr);
-        GGML_ASSERT(n_embd == h->ne[0]);
+        GGML_ASSERT(n_embd_h == h->ne[0]);
         GGML_ASSERT(n_tokens == h->ne[1]);
-        GGML_ASSERT(n_embd == ubatch->embd_device->ne[0]);
+        GGML_ASSERT(n_embd_h == ubatch->embd_device->ne[0]);
 
         auto src = tensor_row_view(ubatch->embd_device, ubatch->embd_device_row, n_tokens);
         ggml_backend_t backend_dst = ggml_backend_sched_get_tensor_backend(sched, h);
@@ -202,9 +202,9 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
             }
         }
     } else if (ubatch->embd) {
-        GGML_ASSERT(n_embd == h->ne[0]);
+        GGML_ASSERT(n_embd_h == h->ne[0]);
 
-        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd_h*ggml_element_size(h));
     }
 }
 

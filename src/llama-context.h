@@ -390,6 +390,22 @@ private:
     llm_graph_result_ptr gf_res_prev_tg_nextn_cache;
     llm_graph_result_ptr gf_res_reserve;
 
+    // D148: extra TG (scheduler, graph) slots for MTP-related contexts. The MTP draft context
+    // alternates the 1-row draft and the (1 + accepted)-row catch-up, and the target alternates
+    // verify widths; with one graph slot every call rebuilt and re-split its graph. Each slot
+    // keeps its own scheduler, so a parked graph stays allocated and is reused as is.
+    // Front = most recently used. LLAMA_TG_GRAPH_SLOTS (draft) / LLAMA_TG_GRAPH_SLOTS_TARGET set the count.
+    struct tg_graph_slot {
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+    };
+    std::vector<tg_graph_slot> tg_graph_slots;
+    uint32_t tg_graph_slots_max      = 0;
+    size_t   tg_graph_slot_max_nodes = 0;
+
+    bool tg_graph_slots_active(const llama_ubatch & ubatch) const;
+    void tg_graph_slots_reset();
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 

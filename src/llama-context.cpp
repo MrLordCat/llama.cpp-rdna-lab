@@ -422,6 +422,17 @@ llama_context::llama_context(
             cparams.n_ubatch > sched_tg_max_seq_tokens;
     sched_drop_inactive_pp = llama_env_bool("LLAMA_TG_DROP_PP_SCHED", drop_inactive_pp_default);
 
+    // D148: graph slots default on for the qwen4exp MTP draft context only (validated there). The
+    // target's TG compute buffers grow with the context: three extra target schedulers at 98K context
+    // oversubscribed the VRAM and WDDM paging made prefill 10x slower, so the target opts in with
+    // LLAMA_TG_GRAPH_SLOTS_TARGET=N. Other MTP models opt in with LLAMA_TG_GRAPH_SLOTS=N.
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS",
+                model.arch == LLM_ARCH_QWEN4EXP ? 3u : 0u, 0u, 8u);
+    } else {
+        tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS_TARGET", 0u, 0u, 8u);
+    }
+
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
@@ -700,6 +711,22 @@ void llama_context::sched_release_inactive_pp() {
     gf_res_prev_tg.reset();
 
     LLAMA_LOG_DEBUG("%s: released inactive PP scheduler; it will be rebuilt before the next PP batch\n", __func__);
+}
+
+bool llama_context::tg_graph_slots_active(const llama_ubatch & ubatch) const {
+    GGML_UNUSED(ubatch);
+    // D148: only the decode-shaped TG scheduler of an MTP draft context or of a target that emits h_nextn
+    return tg_graph_slots_max > 0 && tg_graph_slot_max_nodes > 0 && sched_is_tg && !graph_reuse_disable &&
+           (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.embeddings_nextn);
+}
+
+void llama_context::tg_graph_slots_reset() {
+    for (auto & slot : tg_graph_slots) {
+        if (slot.sched) {
+            ggml_backend_sched_synchronize(slot.sched.get());
+        }
+    }
+    tg_graph_slots.clear();
 }
 
 void llama_context::sched_cache_nextn_tg() {
@@ -1022,6 +1049,7 @@ void llama_context::sched_reserve() {
         const uint32_t n_tokens_tg = n_seq_tokens_tg*n_seqs;
         const size_t max_nodes_tg = this->graph_max_nodes(n_tokens_tg);
         gf_res_prev_tg.reset(new llm_graph_result(max_nodes_tg));
+        tg_graph_slot_max_nodes = max_nodes_tg;
 
         // Temporarily swap sched ↔ sched_tg so graph_reserve() uses sched_tg
         sched_tg.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes_tg, false, cparams.op_offload));
@@ -1250,6 +1278,7 @@ bool llama_context::memory_update(bool optimize) {
         //       reset the graph result only if the memory module did reset the scheduler
         gf_res_prev->reset();
         if (gf_res_prev_tg) { gf_res_prev_tg->reset(); }
+        tg_graph_slots_reset();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2117,7 +2146,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // Prefill run-ahead (LLAMA_RPC_RUN_AHEAD=1): prefill ubatches only use
     // non-overlapping KV regions, so graph N+1 is data-independent from N.
@@ -2127,7 +2156,41 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // ggml_backend_sched_synchronize between ubatches (the serializing
     // barrier that capped the RPC lane at local+server wall sum).
     const bool run_ahead_prefill = getenv("LLAMA_RPC_RUN_AHEAD") != nullptr && ubatch.n_tokens > 1;
-    const bool can_reuse_graph = !run_ahead_prefill && !graph_reuse_disable && res->can_reuse(gparams);
+    bool can_reuse_graph = !run_ahead_prefill && !graph_reuse_disable && res->can_reuse(gparams);
+
+    // D148: the active graph does not fit - try the parked ones, else park it and rebuild in a free
+    // (or the least recently used) slot. The scheduler moves with its graph, so nothing is re-split.
+    if (!can_reuse_graph && !run_ahead_prefill && tg_graph_slots_active(ubatch)) {
+        for (size_t i = 0; i < tg_graph_slots.size(); ++i) {
+            auto & slot = tg_graph_slots[i];
+            if (!slot.res || !slot.sched || ggml_graph_n_nodes(slot.res->get_gf()) == 0) {
+                continue;
+            }
+            if (slot.res->can_reuse(graph_params(slot.res.get(), ubatch, mctx, gtype))) {
+                std::swap(sched, slot.sched);
+                std::swap(gf_res_prev, slot.res);
+                std::rotate(tg_graph_slots.begin(), tg_graph_slots.begin() + i, tg_graph_slots.begin() + i + 1);
+                can_reuse_graph = true;
+                break;
+            }
+        }
+        if (!can_reuse_graph && ggml_graph_n_nodes(gf) > 0) {
+            if (tg_graph_slots.size() < tg_graph_slots_max) {
+                tg_graph_slot slot;
+                slot.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                            tg_graph_slot_max_nodes, false, cparams.op_offload));
+                slot.res.reset(new llm_graph_result(tg_graph_slot_max_nodes));
+                tg_graph_slots.push_back(std::move(slot));
+            }
+            // the last slot is free or least recently used: park the active graph there and rebuild in its place
+            std::rotate(tg_graph_slots.begin(), tg_graph_slots.end() - 1, tg_graph_slots.end());
+            std::swap(sched, tg_graph_slots.front().sched);
+            std::swap(gf_res_prev, tg_graph_slots.front().res);
+        }
+        res     = gf_res_prev.get();
+        gf      = res->get_gf();
+        gparams = graph_params(res, ubatch, mctx, gtype);
+    }
 
     if (can_reuse_graph) {
         reused_graph = true;
@@ -2553,7 +2616,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = hparams.n_embd_inp();
+    // D148: an MTP draft batch carries the trunk hidden state in batch.embd, which is
+    // n_embd_out wide (the hc-wide residual for qwen4exp; == n_embd for the other MTP models)
+    const int64_t n_embd  = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? hparams.n_embd_out() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -3255,6 +3320,8 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
     gf_res_prev->reset();
+    // D148: a reserve can change the memory layout or the compute buffers, drop the parked graphs too
+    tg_graph_slots_reset();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this

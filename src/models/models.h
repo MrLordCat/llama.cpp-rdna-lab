@@ -1780,6 +1780,8 @@ struct llama_model_qwen4exp : public llama_model_base {
     // PLE predecessors are absent from a decode ubatch, so remember them here
     // (vLLM's ngram_context). next_pos guards it: a mismatch means the sequence
     // was reset or rewound, and the hash falls back to EOS padding.
+    // D148: toks holds the tokens at positions [next_pos - toks.size(), next_pos), more than the
+    // n-gram window, so a rewind (MTP rollback of rejected drafts) still finds its predecessors.
     struct ple_history {
         llama_pos                next_pos = -1;
         std::vector<llama_token> toks;
@@ -1791,6 +1793,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
     private:
+        // D148: LLM_GRAPH_TYPE_DECODER_MTP draft head (upstream graph_mtp), built by the constructor
+        void build_graph_mtp();
+
         // D147: QSA k-pool inputs, shared by the QSA layers (upstream #30613)
         class llm_graph_input_kpool;
 

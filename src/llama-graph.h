@@ -125,7 +125,10 @@ public:
 // similar to llm_graph_input_embd but with an additional hidden-state input
 class llm_graph_input_embd_h : public llm_graph_input_i {
 public:
-    llm_graph_input_embd_h(int64_t n_embd, ggml_backend_sched_t sched) : n_embd(n_embd), sched(sched) {}
+    // D148: n_embd_h is the width of the hidden-state rows (hparams.n_embd_out()), 0 = n_embd;
+    // qwen4exp hands over the hc-wide residual, wider than its token embeddings
+    llm_graph_input_embd_h(int64_t n_embd, ggml_backend_sched_t sched, int64_t n_embd_h = 0) :
+        n_embd(n_embd), n_embd_h(n_embd_h > 0 ? n_embd_h : n_embd), sched(sched) {}
     virtual ~llm_graph_input_embd_h() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -134,9 +137,10 @@ public:
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
-    ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * h      = nullptr; // F32 [n_embd_h, n_batch]
 
-    const int64_t n_embd = 0;
+    const int64_t n_embd   = 0;
+    const int64_t n_embd_h = 0;
     ggml_backend_sched_t sched = nullptr;
 };
 

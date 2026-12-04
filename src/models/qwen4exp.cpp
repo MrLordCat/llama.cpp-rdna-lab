@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdlib>
+#include <cstring>
 
 // D147: bad metadata must be catchable: GGML_ASSERT aborts the whole process (upstream qwen4exp_require_nonzero)
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -315,17 +316,34 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
+
+        // D148: the draft looks up its token embedding every step. tok_embd sits on the input device,
+        // the MTP block on the last one, so every draft/catch-up graph got an extra split and a
+        // cross-device copy (~0.2 ms each). A duplicate on the output device (where the MTP block and
+        // the LM head live) keeps the draft on one device. Opt-in (LLAMA_QWEN4EXP_MTP_EMBD_COPY=1): the
+        // duplicate costs the output card ~0.5 GB more VRAM, which on 16 GB cards pushed ROCm into WDDM
+        // paging (MTP decode 90 -> 23 t/s) and made Vulkan L1 unstable (81-103 t/s).
+        if (ml.load_mtp) {
+            nextn.embed_tokens = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS, "weight", il), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+            const char * env_copy = std::getenv("LLAMA_QWEN4EXP_MTP_EMBD_COPY");
+            const bool   do_copy  = env_copy != nullptr && std::strcmp(env_copy, "0") != 0;
+            if (nextn.embed_tokens == nullptr && do_copy) {
+                nextn.embed_tokens = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+            }
+        }
     }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {
-    // D147: the qwen4exp MTP draft head (upstream graph_mtp) is not ported yet: its hidden-state
-    // input is hc*n_embd wide, which the fork's MTP batch/handoff path (n_embd_inp wide) cannot carry.
-    // Building the trunk graph for an MTP context would silently draft garbage, so refuse loudly.
-    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
-        throw std::runtime_error("qwen4exp: MTP draft (--spec-type draft-mtp) is not supported in this build yet (D147)");
-    }
+    // D148: the graph constructor builds the MTP draft head for LLM_GRAPH_TYPE_DECODER_MTP
     return std::make_unique<graph>(*this, params);
+}
+
+// D148: per-token recurrent snapshots for the MTP rollback (as qwen35): a verify ubatch of
+// 2..1+n_rs_seq tokens per sequence writes the state after its token t to snapshot plane
+// n_seq_tokens - t (plane 0 is the final state), and a partial seq_rm reads a plane back
+static bool qwen4exp_keep_rs_snapshots(const llama_cparams & cparams, int64_t n_seq_tokens) {
+    return cparams.n_rs_seq > 0 && n_seq_tokens > 1 && (uint32_t) n_seq_tokens <= 1 + cparams.n_rs_seq;
 }
 
 // Hyper-connections replace every layer norm: the state between blocks is `hc`
@@ -450,6 +468,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
 
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
+    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
+        build_graph_mtp();
+        return;
+    }
+
     const int64_t hc = hparams.dsv4_hc_mult;
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
@@ -577,6 +600,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     // the MTP head reads the hc-wide residual, before the final mixer
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
     cb(res->t_h_nextn, "h_nextn", -1);
+    if (cparams.embeddings_nextn) {
+        // D148: the MTP handoff reads this view, so it has to be a graph node with a backend
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+    }
 
     // the final mixer is the output norm: there is no separate one
     ggml_tensor * cur = build_hc_mix(res_hc,
@@ -587,6 +614,123 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 
+    cb(cur, "result_norm", -1);
+    res->t_embd = cur;
+
+    cur = build_lora_mm(model.output, cur, model.output_s);
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+
+    ggml_build_forward_expand(gf, cur);
+}
+
+// D148: MTP draft head (upstream graph_mtp). The fork keeps the MTP block inside n_layer, so it
+// is layer n_layer - 1. Its h input is the trunk's hc-wide residual before the final mixer
+// ([hc*n_embd, T], hparams.n_embd_out()), and its h_nextn output is its own residual, which the
+// next draft step reads back as h. The draft memory holds this block alone: attention, indexer
+// and k-pool, plus an empty recurrent part.
+void llama_model_qwen4exp::graph::build_graph_mtp() {
+    GGML_ASSERT(hparams.nextn_predict_layers == 1 && "qwen4exp MTP has a single block");
+
+    const int64_t hc       = hparams.dsv4_hc_mult;
+    const int64_t n_embd_h = hparams.n_embd_out();
+    GGML_ASSERT(n_embd_h == n_embd*hc && "qwen4exp MTP hidden width mismatch");
+
+    const int il = n_layer - 1;
+    const auto & layer = model.layers[il];
+
+    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.hc_head_norm &&
+            "MTP block missing, load the model with MTP enabled");
+
+    int sections[4];
+    std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+
+    auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, sched, n_embd_h);
+
+    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp->tokens);
+
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_set_input(inp->embd);
+
+    ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
+    ggml_tensor * tok_embd   = ubatch.token ? ggml_get_rows(ctx0, tok_embd_w, inp->tokens) : inp->embd;
+    cb(tok_embd, "mtp_tok_embd", il);
+
+    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_h, n_tokens);
+    ggml_set_input(inp->h);
+    ggml_set_name(inp->h, "mtp_h_input");
+
+    // as qwen35moe: the h rows land on the MTP block's device (the device handoff copies into it)
+    const auto & dev_h = model.dev_layer(il);
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) == dev_h) {
+            ggml_backend_sched_set_tensor_backend(sched, inp->h, backend);
+            break;
+        }
+    }
+
+    ggml_tensor * h = inp->h;
+
+    res->add_input(std::move(inp));
+
+    auto * inp_hyb = build_inp_mem_hybrid();
+    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
+
+    // the draft memory has no recurrent layer, but set_input still fills its s_copy input
+    ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+
+    llm_graph_input_kpool * inp_kpool = nullptr;
+    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
+        GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
+                "the indexer cache must track the attention cache cell for cell");
+        inp_kpool = build_inp_kpool(mctx_hyb);
+    }
+
+    ggml_tensor * inp_pos     = build_inp_pos();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    // RMS per hc stream of the trunk residual; hnorm is [n_embd, hc]
+    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    cb(h_norm, "mtp_hnorm", il);
+
+    ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+    e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+    cb(e_norm, "mtp_enorm", il);
+
+    // one eh_proj per hc stream: [enorm(e) ; hnorm(h)_s] -> [n_embd, hc, n_tokens]; the streams go in
+    // as columns of one 2D matmul (a 3D batched one is ~5x slower on Vulkan for a 2-token verify)
+    ggml_tensor * eh = ggml_concat(ctx0, e_norm, h_norm, 0);
+    eh = ggml_reshape_2d(ctx0, eh, 2*n_embd, hc*n_tokens);
+    ggml_tensor * res_hc = ggml_reshape_3d(ctx0, build_lora_mm(layer.nextn.eh_proj, eh), n_embd, hc, n_tokens);
+    cb(res_hc, "mtp_eh_proj", il);
+
+    ggml_tensor * inject = nullptr;
+    ggml_tensor * cur = build_hc_mix(res_hc,
+            layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
+            layer.hc_attn_inject, layer.hc_attn_down_inject, &inject, il);
+    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+    res_hc = build_hc_combine(res_hc, cur, inject, il);
+
+    cur = build_hc_mix(res_hc,
+            layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up,
+            layer.hc_ffn_inject, layer.hc_ffn_down_inject, &inject, il);
+    cur = build_layer_ffn(cur, il);
+    cb(cur, "mtp_ffn_out", il);
+    res_hc = build_hc_combine(res_hc, cur, inject, il);
+
+    // the next draft step reads this residual as its h; a masked context extracts the output rows only
+    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+    ggml_tensor * flat_out = ggml_get_rows(ctx0, flat, inp_out_ids);
+    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
+    cb(res->t_h_nextn, "h_nextn", il);
+    ggml_build_forward_expand(gf, res->t_h_nextn);
+
+    // the MTP block's own final mixer is its output norm
+    cur = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
+            layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
+            nullptr, nullptr, nullptr, il);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
@@ -1128,19 +1272,58 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
 
-    auto attn_out = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state, il);
-
-    ggml_tensor * output    = attn_out.first;
-    ggml_tensor * new_state = attn_out.second;
-    cb(output, "attn_output", il);
-    cb(new_state, "new_state", il);
-
-    // write the new delta-net state back to the recurrent cache
     const auto kv_head = mctx_cur->get_head();
-    ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, new_state,
-                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
-                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+
+    ggml_tensor * output = nullptr;
+    if (!qwen4exp_keep_rs_snapshots(cparams, n_seq_tokens)) {
+        auto attn_out = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state, il);
+
+        output                  = attn_out.first;
+        ggml_tensor * new_state = attn_out.second;
+        cb(output, "attn_output", il);
+        cb(new_state, "new_state", il);
+
+        // write the new delta-net state back to the recurrent cache
+        ggml_build_forward_expand(gf,
+                ggml_cpy(ctx0, new_state,
+                    ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                        kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+    } else {
+        // D148 (as qwen35): the fused op returns [attn | the state after each token]; the state
+        // after token t goes to snapshot plane n_seq_tokens - t
+        ggml_tensor * gdn_out = build_delta_net_fused_keep_intermediates(
+                q_conv, k_conv, v_conv, gate, beta, state, il);
+
+        const int64_t S_v = head_v_dim;
+        const int64_t H_v = num_v_heads;
+
+        const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
+        const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
+
+        output = ggml_view_4d(ctx0, gdn_out,
+                S_v, H_v, n_seq_tokens, n_seqs,
+                ggml_row_size(gdn_out->type, S_v),
+                ggml_row_size(gdn_out->type, S_v * H_v),
+                ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+                0);
+        cb(output, "attn_output", il);
+
+        const uint32_t mem_size = mctx_cur->get_size();
+        const size_t   row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
+        for (int64_t t = 1; t <= n_seq_tokens; ++t) {
+            const uint32_t slot = (uint32_t) (n_seq_tokens - t);
+            ggml_tensor * src = ggml_view_4d(ctx0, gdn_out,
+                    S_v, S_v, H_v, n_seqs,
+                    ggml_row_size(gdn_out->type, S_v),
+                    ggml_row_size(gdn_out->type, S_v * S_v),
+                    ggml_row_size(gdn_out->type, S_v * S_v * H_v),
+                    ggml_row_size(gdn_out->type, attn_score_elems + (t - 1) * state_size_per_snap));
+            ggml_tensor * dst = ggml_view_2d(ctx0, ssm_states_all,
+                    hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                    ((size_t) slot * mem_size + kv_head) * row_size);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+        }
+    }
 
     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
@@ -1290,11 +1473,21 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
             continue;
         }
         auto & h = hist_map[seq];
-        if (h.next_pos != ubatch->pos[i]) {
-            h.toks.assign(n_gram - 1, eos);
+        // D148: a rewind keeps the tokens before it (the MTP rollback of rejected drafts
+        // re-decodes from an earlier position); a gap or a rewind past the kept tokens resets
+        const llama_pos p = ubatch->pos[i];
+        if (h.next_pos >= 0 && p <= h.next_pos && (size_t) (h.next_pos - p) <= h.toks.size()) {
+            h.toks.resize(h.toks.size() - (size_t) (h.next_pos - p));
+        } else {
+            h.toks.clear();
         }
-        h.toks.resize(n_gram - 1, eos);
-        snap[seq] = h.toks;
+        h.next_pos = p;
+
+        // the n-gram window: the last n_gram - 1 tokens, EOS-padded in front
+        std::vector<llama_token> w(n_gram - 1, eos);
+        const size_t n_have = std::min(h.toks.size(), w.size());
+        std::copy(h.toks.end() - n_have, h.toks.end(), w.end() - n_have);
+        snap[seq] = std::move(w);
     }
 
     for (int64_t i = 0; i < n_tokens; ++i) {
@@ -1346,11 +1539,20 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
         }
 
         auto & h = hist_map[seq];
-        h.toks.push_back(tok_of(i));
-        if ((int64_t) h.toks.size() > n_gram - 1) {
-            h.toks.erase(h.toks.begin(), h.toks.end() - (n_gram - 1));
+        if (h.next_pos != pos) {
+            h.toks.clear();
         }
+        h.toks.push_back(tok_of(i));
         h.next_pos = pos + 1;
+    }
+
+    // D148: keep enough tokens for any rollback (bounded by n_rs_seq), trimmed in amortized steps
+    const size_t n_keep = (size_t) (n_gram - 1) + 256;
+    for (auto & kv : hist_map) {
+        auto & toks = kv.second.toks;
+        if (toks.size() > 2*n_keep) {
+            toks.erase(toks.begin(), toks.end() - n_keep);
+        }
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -1407,13 +1609,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
             conv_input->nb[1], conv_input->nb[2],
             ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols));
 
-    ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
-            state_cols * channels, n_seqs,
-            conv_states_all->nb[1],
-            kv_head * row_size + row_offset * ggml_element_size(conv_states_all));
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    if (!qwen4exp_keep_rs_snapshots(cparams, n_seq_tokens)) {
+        ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
+                state_cols * channels, n_seqs,
+                conv_states_all->nb[1],
+                kv_head * row_size + row_offset * ggml_element_size(conv_states_all));
 
-    // D147 (as upstream build_conv_state_store): copy the strided tail straight into the cells
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
+        // D147 (as upstream build_conv_state_store): copy the strided tail straight into the cells
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
+    } else {
+        // D148: the history after token t (columns t .. t + state_cols) goes to plane n_seq_tokens - t
+        const uint32_t mem_size = mctx_cur->get_size();
+        for (int64_t t = 1; t <= n_seq_tokens; ++t) {
+            const uint32_t slot = (uint32_t) (n_seq_tokens - t);
+            ggml_tensor * src = ggml_view_3d(ctx0, conv_input,
+                    state_cols, channels, n_seqs,
+                    conv_input->nb[1], conv_input->nb[2],
+                    ggml_row_size(conv_input->type, t));
+            ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
+                    state_cols * channels, n_seqs,
+                    conv_states_all->nb[1],
+                    ((size_t) slot * mem_size + kv_head) * row_size + row_offset * ggml_element_size(conv_states_all));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+        }
+    }
 
     return conv_input;
 }
