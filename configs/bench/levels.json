@@ -6,7 +6,8 @@
     "2": {"name": "standard",     "ctx": 49152,  "prompt_tokens": 31744, "decode_tokens": 256},
     "3": {"name": "large",        "ctx": 98304,  "prompt_tokens": 66560, "decode_tokens": 256},
     "4": {"name": "very-large",   "ctx": 131072, "prompt_tokens": 97280, "decode_tokens": 256},
-    "5": {"name": "max",          "ctx": 200704, "prompt_tokens": 194560,"decode_tokens": 256}
+    "5": {"name": "max",          "ctx": 200704, "prompt_tokens": 194560,"decode_tokens": 256},
+    "6": {"name": "256k",         "ctx": 262144, "prompt_tokens": 253952,"decode_tokens": 256}
   },
   "default_context_source": "synthetic",
   "context_sources": {

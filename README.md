@@ -29,6 +29,8 @@ decode gain does not impose an unacceptable prefill cost.
 - [Fork Details](FORK_DETAILS.md) — fork-only features, backend fixes,
   runtime profiles
 - [MTP](MTP.md) — MTP behavior and practical rules
+- [Qwen4 long context](docs/LONG_CONTEXT_QWEN4.md) — sparse prefill
+  FlashAttention (Vulkan + new ROCm kernel), 8-bit indexer cache, L1-L5 results
 - [Backends & Models](docs/BACKENDS_AND_MODELS.md) — supported backends,
   model/format matrix, vision
 - [RPC Backend](docs/RPC_BACKEND.md) — remote GPU stack and measured results
@@ -138,10 +140,32 @@ averaged). Cells are prompt / decode tok/s.
   the `MUL_MAT_ID` prepass, and on ROCm small-copy staging plus a
   warp-per-row MMVQ kernel for short rows.
 - Useful switches: `LLAMA_KPOOL_VERIFY=1` checks every k-pool layout update
-  against a full rebuild; `GGML_VK_FA_SPARSE_DISABLE=1` turns sparse FA off;
+  against a full rebuild; `GGML_VK_FA_SPARSE_DISABLE=1` turns sparse FA off
+  (Vulkan; `GGML_CUDA_FA_SPARSE=0` on ROCm);
   `LLAMA_TG_GRAPH_SLOTS=0` turns off draft graph reuse. Do not enable
   `LLAMA_QWEN4EXP_MTP_EMBD_COPY=1` on 16 GB cards: the extra ~0.5 GB pushes
   the output card into WDDM paging.
+
+### Qwen4-35B-A3B long context (D151, 2026-12-05)
+
+Same model and route, KV `f8_e4m3 / f8_e4m3`. QSA keeps about 2.1K cells per
+query token; prefill FlashAttention now gathers only those cells on both
+backends (Vulkan: sparse FA extended to prefill; ROCm: new WMMA kernel, HIP had
+no sparse FA before and upstream has none for RDNA). The indexer cache is now
+K-only and q8_0 (98K context: 960 -> 255 MiB). Cells are prompt / decode tok/s;
+L1-L3 answered all 6 questions on both backends.
+
+| Lane | Prompt | Vulkan before | Vulkan D151 | ROCm dense | ROCm D151 |
+| --- | ---: | --- | --- | --- | --- |
+| L3 | 64.3K | 3438 / 85.1 | **4560-4800** / 85 | 3738 / 72.5 | **4666 / 75.5** |
+| L4 | 94.2K | 2617 / 80.3 | **4234** / 79.9 | 3233 / 67.2 | **4533 / 75.3** |
+| L5 | 189K | 1345 / 68.4 | **3711** / 70.7 | - | **4105 / 67.9** |
+
+- L5 prefill is 2.8x faster on Vulkan; ROCm is now the faster backend for
+  prompts at L4/L5. L1 is unchanged (sparse prefill starts at 4x the budget).
+- Qwen3.8 has no QSA selection, so it is unaffected (control runs unchanged).
+- Details, kernel microbenchmarks and switches:
+  [docs/LONG_CONTEXT_QWEN4.md](docs/LONG_CONTEXT_QWEN4.md).
 
 ### Qwen3.8-27B (control model, Windows 2026-12-02/03)
 

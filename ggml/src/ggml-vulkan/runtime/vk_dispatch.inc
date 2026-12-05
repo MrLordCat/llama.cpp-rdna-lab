@@ -2240,7 +2240,27 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, KV, k->type, v->type, f32acc);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    // D151: sparse prefill. A QSA mask keeps n_kv_max cells per token, shared by the
+    // gqa heads of a KV head, so GQA packing (one workgroup per token, gqa_ratio rows)
+    // lets the sparse gather run on prefill batches too: each token reads only its own
+    // picked cells instead of the whole KV range. The final sparse gate below still
+    // decides; this only allows the packing when the mask is a sparse candidate.
+    // GGML_VK_FA_SPARSE_PREFILL=0 keeps the dense prefill.
+    static const bool sparse_prefill_enabled = [] {
+        const char * env = getenv("GGML_VK_FA_SPARSE_PREFILL");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    // The per-token workgroups only pay off once KV is several times the budget.
+    static const int64_t sparse_prefill_ratio = [] {
+        const char * env = getenv("GGML_VK_FA_SPARSE_PREFILL_RATIO");
+        return env ? std::max<int64_t>(2, std::atoll(env)) : (int64_t) 4;
+    }();
+    static const bool sparse_globally_disabled = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+    const int64_t prefill_n_kv_max = (sparse_prefill_enabled && !sparse_globally_disabled && N > 8 && mask)
+        ? ggml_vk_fa_sparse_n_kv_max(dst, (int64_t) KV) : 0;
+    const bool sparse_prefill_candidate = prefill_n_kv_max > 0 &&
+                                          (int64_t) KV >= std::max<int64_t>(4096, sparse_prefill_ratio * prefill_n_kv_max);
+    if ((N <= 8 || sparse_prefill_candidate) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
@@ -2295,7 +2315,16 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // ggml_vk_fa_f8_small_direct in get_fa_tuning_params_coopmat1).
     const bool fa_f8_small_direct = k->type == GGML_TYPE_F8_E4M3 && v->type == k->type && neq1 <= 8 &&
                                     k_scale == nullptr && ggml_vk_fa_f8_small_direct();
-    const bool fa_preconvert = !fa_f8_native && !fa_f8_direct && !fa_f8_small_direct &&
+    // D151: a sparse prefill reads only the picked cells, so converting the whole
+    // quantized cache to f16 first costs more than the gather saves (Qwen4 Q4, KV f8,
+    // two cards: L3 prefill 4320 -> 4584). GGML_VK_FA_SPARSE_PREFILL_DIRECT=0 keeps
+    // the preconvert.
+    static const bool sparse_prefill_direct = [] {
+        const char * env = getenv("GGML_VK_FA_SPARSE_PREFILL_DIRECT");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    const bool sparse_prefill_raw = sparse_prefill_direct && sparse_prefill_candidate && gqa_ratio > 1;
+    const bool fa_preconvert = !fa_f8_native && !fa_f8_direct && !fa_f8_small_direct && !sparse_prefill_raw &&
                                (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F8_E4M3) &&
                                v->type == k->type && neq1 >= fa_preconvert_min_rows &&
                                getenv("GGML_VK_FA_NO_PRECONVERT") == nullptr;
@@ -2399,7 +2428,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
     // cm2 dense is fast, so it needs a larger reduction to win. With quantized K/V,
     // sparse only breaks even around 16x (upstream measurement).
-    const int64_t sparse_min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
+    const int64_t sparse_min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : ((kv_f16 || sparse_prefill_raw) ? 2 : 16);
     const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             // the f8 native kernel and cm2 have no sparse variant in this fork

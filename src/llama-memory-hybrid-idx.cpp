@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 //
 // llama_memory_hybrid_idx
@@ -56,12 +58,31 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // pooling, at read time - so a K-shift must never rotate them
         hparams_idx.rope_type = LLAMA_ROPE_TYPE_NONE;
 
+        // D151: the indexer only ever reads K; llama_kv_cache allocated a V tensor of the
+        // attention head size next to it (as large as K, never read). An MLA-shaped hparams
+        // copy makes the cache K-only. LLAMA_QSA_IDX_KEEP_V=1 restores the V tensor.
+        if (getenv("LLAMA_QSA_IDX_KEEP_V") == nullptr && !hparams_idx.is_mla()) {
+            hparams_idx.n_embd_head_k_mla_impl = hparams_idx.n_embd_head_k_full;
+            hparams_idx.n_embd_head_v_mla_impl = hparams_idx.n_embd_head_k_full;
+        }
+
         // D147: f8_e4m3 is a fork-only KV type; the indexer path gathers rows of this cache
         // (get_rows), which no backend implements for f8, so the CPU fallback aborted. The
         // cache is tiny (one 128-wide key per cell), so keep it in f16 instead.
+        // D151: with an f8 cache the indexer now takes q8_0 (8.5 bits, every backend has q8_0
+        // set_rows/get_rows; 256K context needs the room). Answers 6/6 on L1-L3, no measurable
+        // speed change. LLAMA_QSA_IDX_TYPE=q8_0|f16|... overrides the indexer cache type.
         const bool idx_f8 = type_k == GGML_TYPE_F8_E4M3 || type_v == GGML_TYPE_F8_E4M3;
-        const ggml_type type_k_idx = idx_f8 ? GGML_TYPE_F16 : type_k;
-        const ggml_type type_v_idx = idx_f8 ? GGML_TYPE_F16 : type_v;
+        ggml_type type_k_idx = idx_f8 ? GGML_TYPE_Q8_0 : type_k;
+        ggml_type type_v_idx = idx_f8 ? GGML_TYPE_Q8_0 : type_v;
+        if (const char * env = getenv("LLAMA_QSA_IDX_TYPE")) {
+            for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+                const char * name = ggml_type_name((ggml_type) t);
+                if (name && strcmp(name, env) == 0) {
+                    type_k_idx = type_v_idx = (ggml_type) t;
+                }
+            }
+        }
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type %s, %u rows per token\n", __func__, kv_size,
                 ggml_type_name(type_k_idx), (unsigned) model.hparams.indexer_kpool_row);

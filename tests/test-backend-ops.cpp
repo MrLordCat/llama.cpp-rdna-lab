@@ -9916,6 +9916,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1, {0, 1, 2, 3}, false, 512));
     // KV not a multiple of the compaction workgroup size.
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 5003, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false,  512));
+    // D151: sparse prefill - many query tokens, each with its own index list, the gqa
+    // heads of a KV head packed into one workgroup per token. Qwen4 (gqa 8) and
+    // Qwen3.x (gqa 12) shapes, ragged and full ubatch.
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 8192,  37, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false, 2048));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false, 2048));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 128, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false, 2048));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 5003,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false,  512));
+    // f8 cache (the Qwen4 default): preconverted to f16, or read raw with
+    // GGML_VK_FA_SPARSE_PREFILL_DIRECT
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 8192, 256, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, false, 2048));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 16384, 96, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, false, 2048));
 
     // Qwen3.6 production shape: D=256, GQA=6, quantized KV, masked prefill.
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
@@ -10390,6 +10401,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // 256/256 gqa12 Qwen QSA shape: the mask keeps 2048 cells of a 4096..32768 KV range.
     for (int64_t kv : {4096, 16384, 32768}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false, 2048));
+    }
+    // D151: Qwen4 QSA (256/256, gqa 8, budget 2048 + tail), f8 cache: decode and prefill
+    // ubatch at L3/L4 depths, sparse vs dense (GGML_*_FA_SPARSE*=0).
+    for (int64_t kv : {32768, 65536}) {
+        for (int64_t nb : {1, 1024}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, false, 2112));
+        }
     }
 
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
