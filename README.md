@@ -40,16 +40,18 @@ correctly.
 Test sizes: **L1** ~8K-token prompt, **L2** ~31K, **L3** ~64K, **L4** ~94K,
 **L5** ~189K.
 
-### Qwen4-35B-A3B vs upstream llama.cpp (Vulkan, two GPUs, 2026-12-04)
+### Qwen4-35B-A3B vs upstream llama.cpp (Vulkan, two GPUs)
 
 | Test | This fork, prompt / decode | Upstream, prompt / decode |
 | --- | --- | --- |
-| L1 | **4770 / 92.2** | 4497 / 89.9 |
-| L3 | **3792 / 84.8** | 3552 / 82.2 |
-| L3 with MTP (n=2) | **3759 / 99.4** | 2925 / 86.5 |
+| L1 | **5051 / 91.1** | 4497 / 89.9 |
+| L3 | **4844 / 85.6** | 3552 / 82.2 |
+| L3 with MTP (n=2) | **4825 / 102.2** | 2925 / 86.5 |
 
 Same model file (`UD-Q4_K_M`), same machine and settings, KV cache f16.
-Upstream is ggml-org master `59b716523`.
+Fork rows: 2026-12-05 (after the sparse prefill and upstream sync, MTP
+acceptance 58%). Upstream rows: ggml-org master `59b716523`, 2026-12-04; the
+best upstream MTP decode at L3 is n=1 with 2909 / 102.5.
 
 ### Long prompts (Qwen4 Q4, KV cache f8, 2026-12-05)
 
@@ -96,7 +98,7 @@ table), which stays in system RAM.
 | Variant | Files | Needs |
 | --- | --- | --- |
 | Q4 (recommended) | `UD-Q4_K_M/*-00001-of-00002.gguf` (22 GB) + `-00002` (10.7 GB) | 2x 16 GB GPU, 32 GB RAM |
-| Q6 | `UD-Q6_K_XL/*-00001-of-00002.gguf` (28.4 GB) + the Q4 shard 2 (see below) | 2x 16 GB GPU, 32 GB RAM, Vulkan |
+| Q6 | `UD-Q6_K_XL/*-00001-of-00002.gguf` (28.4 GB) + the Q4 shard 2 via `--ple` (see below) | 2x 16 GB GPU, 32 GB RAM, Vulkan |
 
 ```powershell
 pip install -U huggingface_hub
@@ -107,25 +109,16 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir model
 <summary>Q6: combine the Q6 weights with the smaller Q4 lookup table</summary>
 
 The Q6 shard 2 has a 20 GB q8_0 lookup table, which does not fit in 32 GB RAM
-next to everything else. Use the 10.7 GB table from Q4 instead. Download the
-Q6 shard 1 only, then create two hard links (no extra disk space) with
-matching names:
+next to everything else. Use the 10.7 GB table instead: download only the Q6
+shard 1 and pass the Q4 shard 2 with `--ple` when starting the server (step 3).
 
 ```powershell
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K_XL/*00001-of-00002.gguf" --local-dir models/Qwen4-35B-A3B
-$q = "models/Qwen4-35B-A3B"
-mkdir "$q/UD-Q6_K_XL-pleIQ4"
-New-Item -ItemType HardLink -Path "$q/UD-Q6_K_XL-pleIQ4/Qwen4-35B-A3B-Q6-pleIQ4-00001-of-00002.gguf" -Target "$q/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
-New-Item -ItemType HardLink -Path "$q/UD-Q6_K_XL-pleIQ4/Qwen4-35B-A3B-Q6-pleIQ4-00002-of-00002.gguf" -Target "$q/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
 ```
 
-On Linux use `ln` instead of `New-Item -ItemType HardLink`.
-
 Without the Q4 files, download `engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file`
-and `engram/set_split.py` from the same repo, run
-`python engram/set_split.py <file> 2 2`, and move the file to the shard 2
-path above (instructions in the repo's `engram/README.md`). Upstream's
-`--ple` option is not in this fork yet.
+from the same repo and pass that file to `--ple` instead. If the Q6 shard 2
+is present, the server skips it.
 </details>
 
 ### 2. Build (Vulkan)
@@ -140,10 +133,10 @@ cmake -B build-vulkan -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-vulkan -j --target llama-server
 ```
 
-**Windows** (MinGW GCC from Strawberry Perl, as in the reference build):
+**Windows** (MinGW-w64 GCC, e.g. [winlibs](https://winlibs.com/) UCRT, as in the reference build):
 
 ```powershell
-$env:PATH = "$env:VULKAN_SDK\Bin;C:\Strawberry\c\bin;$env:PATH"
+$env:PATH = "$env:VULKAN_SDK\Bin;C:\mingw64\bin;$env:PATH"   # your MinGW bin folder
 cmake -S . -B build-vulkan -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release `
   -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
 cmake --build build-vulkan -j 4 --target llama-server
@@ -179,8 +172,10 @@ replace the `\` line endings with a backtick (`` ` ``).
 
 Variations:
 
-- **Q6:** use the `UD-Q6_K_XL-pleIQ4/...-00001-of-00002.gguf` path and set
-  the environment variable `LLAMA_NO_INPUT_OFFLOAD=1` before starting.
+- **Q6:** use `-m .../UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
+  with `--ple .../UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf`
+  (the smaller lookup table, see step 1), and set the environment variable
+  `LLAMA_NO_INPUT_OFFLOAD=1` before starting.
 - **One 16 GB card:** use one device (`-dev Vulkan1 -ts 1`), keep part of the
   experts in RAM with `-ncmoe 18` (16K context) to `-ncmoe 22` (98K context),
   set `-ub 4096` and `LLAMA_NO_INPUT_OFFLOAD=1`.
