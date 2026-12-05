@@ -353,24 +353,50 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
 
     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
     const bool keep_intermediates = ggml_get_op_params_i32(dst, 0) != 0;
+
+    // D148 (upstream #31669): replay of the pending tokens (ggml_gated_delta_net_ext)
+    const ggml_tensor * src_pk  = dst->src[6];
+    const ggml_tensor * src_pv  = dst->src[7];
+    const ggml_tensor * src_pgb = dst->src[8];
+    const bool     replay = src_pk != nullptr;
+    const uint32_t n_pend = replay ? (uint32_t) ggml_get_op_params_i32(dst, 1) : 0;
+    const uint32_t keep   = replay && ggml_get_op_params_i32(dst, 2) != 0 ? 1 : 0;
+    GGML_ASSERT(!(replay && keep_intermediates));
+    const uint32_t spk1 = replay ? (uint32_t)(src_pk->nb[1]  / sizeof(float)) : 0;
+    const uint32_t spk2 = replay ? (uint32_t)(src_pk->nb[2]  / sizeof(float)) : 0;
+    const uint32_t spk3 = replay ? (uint32_t)(src_pk->nb[3]  / sizeof(float)) : 0;
+    const uint32_t spv1 = replay ? (uint32_t)(src_pv->nb[1]  / sizeof(float)) : 0;
+    const uint32_t spv2 = replay ? (uint32_t)(src_pv->nb[2]  / sizeof(float)) : 0;
+    const uint32_t spv3 = replay ? (uint32_t)(src_pv->nb[3]  / sizeof(float)) : 0;
+    const uint32_t spg1 = replay ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0;
+    const uint32_t spg2 = replay ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0;
+    const uint32_t spg3 = replay ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0;
+
     constexpr uint32_t tile_v = 32;
     constexpr uint32_t mirror_stride = 128 + 8;
     const uint32_t tiles_v = S_v / tile_v;
     const size_t scratch_size = size_t(tiles_v) * H * n_seqs * mirror_stride * tile_v * 2 * sizeof(ggml_bf16_t);
-    const bool chunked = ctx->device->pipeline_gated_delta_net_chunked &&
+    // D148: the chunked kernel replays without keep only (keep is a short verify ubatch)
+    vk_pipeline pipeline_chunked = replay ? ctx->device->pipeline_gated_delta_net_chunked_replay :
+        ctx->device->pipeline_gated_delta_net_chunked;
+    const bool chunked = pipeline_chunked && !keep &&
         !keep_intermediates && dst->src[3]->ne[0] == 1 && S_v == 128 && src_q->ne[0] == 128 && n_tokens >= 64 &&
         scratch_size <= ctx->device->properties.limits.maxStorageBufferRange;
 
-    vk_pipeline pipeline = chunked ? ctx->device->pipeline_gated_delta_net_chunked :
+    vk_pipeline pipeline = chunked ? pipeline_chunked :
         ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
-    vk_subbuffer src_buf[6] = {};
+    // D148: 6 inputs plus the 4 replay inputs; without replay those bind q (never read)
+    vk_subbuffer src_buf[10] = {};
     for (int i = 0; i < 6; i++) {
         src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i]);
+    }
+    for (int i = 6; i < 10; i++) {
+        src_buf[i] = replay ? ggml_vk_tensor_subbuffer(ctx, dst->src[i]) : src_buf[0];
     }
 
     const uint32_t sq1 = (uint32_t)(src_q->nb[1] / sizeof(float));
@@ -408,9 +434,22 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
             neq1, rq3,
             scale, 1,
         };
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf, mirror},
-            pc, {tiles_v, n_seqs, H});
+        if (replay) {
+            const vk_op_gated_delta_net_chunked_replay_push_constants pcr = {
+                pc, n_pend, 0,
+                spk1, spk2, spk3,
+                spv1, spv2, spv3,
+                spg1, spg2, spg3,
+            };
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+                 src_buf[6], src_buf[7], src_buf[8], src_buf[9], mirror},
+                pcr, {tiles_v, n_seqs, H});
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf, mirror},
+                pc, {tiles_v, n_seqs, H});
+        }
         ctx->prealloc_x_need_sync = true;
         return;
     }
@@ -422,11 +461,16 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
         sb1, sb2, sb3,
         neq1, rq3,
         scale,
-        keep_intermediates
+        keep_intermediates,
+        n_pend, keep,
+        spk1, spk2, spk3,
+        spv1, spv2, spv3,
+        spg1, spg2, spg3,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
+        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+         src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
         pc, { H, n_seqs, S_v });
 }
 

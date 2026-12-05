@@ -621,15 +621,17 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
         uint32_t new_head = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
+        // D148: scan from the last used cell down and stop once every cell of the range is gone. An MTP
+        // rollback removes the newest few cells, so this is O(removed) instead of O(kv_size) per step
+        uint32_t n_left = cells.seq_count_in(seq_id, p0, p1);
+        for (int64_t i = (int64_t) cells.used_max_p1() - 1; i >= 0 && n_left > 0; --i) {
+            if (!cells.pos_in(i, p0, p1) || !cells.seq_has(i, seq_id)) {
                 continue;
             }
 
-            if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
-                if (new_head == cells.size()) {
-                    new_head = i;
-                }
+            n_left--;
+            if (cells.seq_rm(i, seq_id)) {
+                new_head = std::min(new_head, (uint32_t) i);
             }
         }
 

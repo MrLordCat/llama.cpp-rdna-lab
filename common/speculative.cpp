@@ -93,12 +93,48 @@ static constexpr int32_t COMMON_MTP_SPARSE_CHUNK_DEFAULT  = 0;
 static constexpr bool    COMMON_MTP_DEFER_SPARSE_DEFAULT  = false;
 #endif
 
-static bool common_mtp_sparse_capture_pos(llama_pos pos, int32_t n_tokens) {
+// D148: see common_speculative_prefill_tail (speculative.h)
+int32_t common_speculative_prefill_tail::tail_start(int32_t n_prompt) const {
+    int32_t start = std::max(0, n_prompt - window);
+    if (n_ubatch > 0) {
+        start -= start % n_ubatch;
+    }
+    return start;
+}
+
+common_speculative_prefill_tail common_speculative_prefill_tail_rows(const llama_context * ctx_tgt) {
+    common_speculative_prefill_tail res;
+
+    const char * env_w = std::getenv("LLAMA_SPEC_PREFILL_WINDOW");
+    res.window = env_w ? std::max(0, std::atoi(env_w)) : 256;
+
+    bool align = false;
+    const char * env_a = std::getenv("LLAMA_SPEC_PREFILL_TAIL_ALIGN");
+    if (env_a != nullptr) {
+        align = std::atoi(env_a) != 0;
+    } else if (ctx_tgt != nullptr) {
+        // qwen4exp: a draft row costs ~0.014 ms (Vulkan), so a longer captured tail is cheaper than the
+        // extra target ubatch; qwen35 measured the opposite (D138, ~0.45 ms per row)
+        char arch[64] = {0};
+        llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch, sizeof(arch));
+        align = std::strcmp(arch, "qwen4exp") == 0;
+    }
+
+    if (align && res.window > 0 && ctx_tgt != nullptr) {
+        res.n_ubatch = (int32_t) llama_n_ubatch(ctx_tgt);
+    }
+    res.capture_all = res.window + (res.n_ubatch > 0 ? res.n_ubatch - 1 : 0);
+
+    return res;
+}
+
+static bool common_mtp_sparse_capture_pos(llama_pos pos, int32_t n_tokens, int32_t capture_all) {
     const int32_t window = [] {
         const char * env = std::getenv("LLAMA_SPEC_PREFILL_WINDOW");
         return env ? std::max(0, std::atoi(env)) : 256;
     }();
-    if (window == 0 || n_tokens <= window) {
+    // D148: capture_all >= window, the aligned tail batch is captured in full
+    if (window == 0 || n_tokens <= std::max(window, capture_all)) {
         return true;
     }
 
@@ -1020,6 +1056,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<float>> chain_h;
     bool process_enabled = true;
     bool device_handoff = false;
+    common_speculative_prefill_tail prefill_tail; // D148
     bool deferred_sparse_prefill = false;
     uint32_t deferred_device_first_row = 0;
 
@@ -1096,6 +1133,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             llama_set_embeddings_nextn_device(ctx_tgt, true);
             llama_set_embeddings_nextn_device(ctx_dft, true);
             SPC_INF("%s", "MTP device hidden-state handoff enabled\n");
+        }
+
+        // D148: must match the server's split of the final prompt batch
+        prefill_tail = common_speculative_prefill_tail_rows(ctx_tgt);
+        if (prefill_tail.n_ubatch > 0) {
+            SPC_INF("MTP prompt tail aligned to the target ubatch (%d), captured in full up to %d rows\n",
+                    prefill_tail.n_ubatch, prefill_tail.capture_all);
         }
 
         if (chain_heads) {
@@ -1289,7 +1333,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 const llama_pos cur_pos = batch_in.pos[k];
-                if (!common_mtp_sparse_capture_pos(cur_pos, n_tokens)) {
+                if (!common_mtp_sparse_capture_pos(cur_pos, n_tokens, prefill_tail.capture_all)) {
                     continue;
                 }
                 selected_end[seq_id] = k;

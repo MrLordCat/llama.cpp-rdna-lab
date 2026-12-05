@@ -119,6 +119,13 @@ static int32_t server_spec_prefill_window() {
     return value;
 }
 
+// D148: where the final MTP prompt batch starts (common_speculative_prefill_tail); with qwen4exp the tail is
+// aligned down to a target ubatch boundary, so the prompt remainder and the tail are one ubatch, not two
+static const common_speculative_prefill_tail & server_spec_prefill_tail(const llama_context * ctx) {
+    static const common_speculative_prefill_tail value = common_speculative_prefill_tail_rows(ctx);
+    return value;
+}
+
 // Upper row bound for the spec-phase timing trace. The trace was historically
 // limited to decode-sized batches (<= 16 rows); raise it to see the prompt
 // batches, where the MTP tail is extracted.
@@ -2969,8 +2976,7 @@ private:
                         if (spec && common_speculative_need_embd_nextn(spec.get())) {
                             const int32_t pos = slot.prompt.n_tokens();
                             const bool slot_has_tokens_in_batch = batch.n_tokens > n_tokens_prev;
-                            int32_t tail_start = std::max(
-                                    0, slot.task->n_tokens() - server_spec_prefill_window());
+                            const int32_t tail_start = server_spec_prefill_tail(ctx).tail_start(slot.task->n_tokens());
 
                             // Sparse history is filtered inside the already-formed logical
                             // batch. Only split at the recent-tail boundary; extra server
@@ -3028,7 +3034,7 @@ private:
                             if (should_break && spec && common_speculative_need_embd_nextn(spec.get())) {
                                 const int32_t spec_window = server_spec_prefill_window();
                                 if (spec_window > 0 &&
-                                    slot.prompt.n_tokens() >= std::max(0, slot.task->n_tokens() - spec_window)) {
+                                    slot.prompt.n_tokens() >= server_spec_prefill_tail(ctx).tail_start(slot.task->n_tokens())) {
                                     should_break = false;
                                 }
                             }

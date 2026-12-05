@@ -435,6 +435,54 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->s_copy(i);
         }
     }
+
+    set_input_rep(mctx, ubatch);
+}
+
+// D148: see llm_graph_input_rs::rep_active
+static bool llm_rs_rep_active(const llama_memory_recurrent_context * mctx, const llama_ubatch & ubatch, uint32_t n_rs_seq) {
+    if (!mctx->get_rs_replay()) {
+        return false;
+    }
+    if (ubatch.n_seq_tokens <= n_rs_seq + 1) {
+        return true;
+    }
+    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+        if (mctx->get_rs_rep(s) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// D148 (upstream #31669)
+void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
+    // an inactive ubatch (llm_graph_input_rs::rep_active) does not use the inputs, so they have no buffer
+    if (!has_rep || !rep_active) {
+        return;
+    }
+
+    const int64_t n_seqs = ubatch->n_seqs;
+
+    int32_t * reps = rep_n->buffer    ? (int32_t *) rep_n->data    : nullptr;
+    int32_t * cols = rep_cols->buffer ? (int32_t *) rep_cols->data : nullptr;
+
+    GGML_ASSERT(!reps || ggml_backend_buffer_is_host(rep_n->buffer));
+    GGML_ASSERT(!cols || ggml_backend_buffer_is_host(rep_cols->buffer));
+
+    for (int64_t s = 0; s < n_seqs; ++s) {
+        const int64_t n_rep = mctx->get_rs_rep(s);
+        GGML_ASSERT(n_rep <= n_pend);
+
+        if (reps) {
+            reps[s] = n_rep;
+        }
+
+        // the conv history is [window | pending]: the window after the kept tokens
+        for (int64_t c = 0; cols && c < n_conv; ++c) {
+            cols[s*n_conv + c] = n_rep + c;
+        }
+    }
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
@@ -453,6 +501,8 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= rs_z == mctx->get_rs_z();
     // D147 (upstream 7b74cb92d): the graph reads the cache only when the states are in place
     res &= rs_in_place == mctx->get_rs_in_place();
+    // D148
+    res &= rep_active == llm_rs_rep_active(mctx, params.ubatch, params.cparams.n_rs_seq);
 
     return res;
 }
@@ -750,6 +800,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+
+    inp_rs->set_input_rep(mctx->get_recr(), ubatch); // D148
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
@@ -773,6 +825,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     // D147 (upstream 7b74cb92d)
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq); // D148
 
     return res;
 }
@@ -796,6 +849,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+
+    inp_rs->set_input_rep(mctx->get_recr(), ubatch); // D148
 }
 
 bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
@@ -818,6 +873,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     // D147 (upstream 7b74cb92d)
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq); // D148
 
     return res;
 }
@@ -868,6 +924,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+
+    inp_rs->set_input_rep(mctx->get_recr(), ubatch); // D148
 }
 
 bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
@@ -904,6 +962,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     // D147 (upstream 7b74cb92d)
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq); // D148
 
     return res;
 }
@@ -2793,6 +2852,8 @@ ggml_tensor * llm_graph_context::build_rs(
 static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
            ggml_context * ctx0,
      const llama_ubatch & ubatch,
+    const llama_hparams & hparams,
+    const llama_cparams & cparams,
     const llama_memory_recurrent_context * mctx_cur) {
 
     auto inp = std::make_unique<llm_graph_input_rs>(mctx_cur);
@@ -2817,13 +2878,40 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->rs_in_place = mctx_cur->get_rs_in_place();
     inp->s_copy_rows = ggml_view_1d(ctx0, inp->s_copy, inp->rs_in_place ? 0 : n_seqs, 0);
 
+    // D148 (upstream #31669): replay inputs, built for every ubatch so that the graph shape stays stable
+    inp->has_rep    = mctx_cur->get_rs_replay();
+    inp->rep_active = llm_rs_rep_active(mctx_cur, ubatch, cparams.n_rs_seq);
+    if (inp->has_rep) {
+        // the widest conv window of the model: the delta-net conv, or the PLE n-gram conv (qwen4exp)
+        const int64_t n_conv_r = hparams.ssm_d_conv - 1;
+        const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
+
+        inp->n_conv = std::max(n_conv_r, n_conv_p);
+        inp->n_pend = cparams.n_rs_seq + 1;
+
+        inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
+        ggml_set_input(inp->rep_cols);
+        ggml_set_name(inp->rep_cols, "rs_rep_cols");
+
+        const auto win = [&](int64_t n) {
+            return n == inp->n_conv ? inp->rep_cols : ggml_view_2d(ctx0, inp->rep_cols, n, n_seqs, inp->rep_cols->nb[1], 0);
+        };
+
+        inp->rep_cols_r = win(n_conv_r);
+        inp->rep_cols_p = n_conv_p > 0 ? win(n_conv_p) : nullptr;
+
+        inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+        ggml_set_input(inp->rep_n);
+        ggml_set_name(inp->rep_n, "rs_rep_n");
+    }
+
     return inp;
 }
 
 llm_graph_input_rs * llm_graph_context::build_rs_inp() const {
     const auto * mctx_cur = static_cast<const llama_memory_recurrent_context *>(mctx);
 
-    auto inp = build_rs_inp_impl(ctx0, ubatch, mctx_cur);
+    auto inp = build_rs_inp_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
 
     return (llm_graph_input_rs *) res->add_input(std::move(inp));
 }
@@ -2894,7 +2982,7 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
 llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
-    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
+    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
@@ -2905,7 +2993,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
 llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
-    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
+    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
     auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
@@ -2916,7 +3004,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
 llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_iswa_context *>(mctx);
 
-    auto inp_rs = build_rs_inp_impl(ctx0, ubatch, mctx_cur->get_recr());
+    auto inp_rs = build_rs_inp_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
 
     // build iswa attention input
     const auto * attn_ctx = mctx_cur->get_attn();

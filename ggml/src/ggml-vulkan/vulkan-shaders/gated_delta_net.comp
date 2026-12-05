@@ -32,6 +32,11 @@ layout(push_constant) uniform Parameters {
     uint neq1, rq3;
     float scale;
     uint keep_intermediates;
+    // D148 (upstream #31669): replay of pending tokens, n_pend == 0 without replay
+    uint n_pend, keep;
+    uint spk1, spk2, spk3;
+    uint spv1, spv2, spv3;
+    uint spg1, spg2, spg3;
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -41,6 +46,11 @@ layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
 layout(binding = 5) readonly  buffer StateBuf { FLOAT_TYPE data_state[]; };
 layout(binding = 6)           buffer DstBuf   { FLOAT_TYPE data_dst[];   };
+// D148: pending inputs; bound to q when the op has no replay
+layout(binding = 7)  readonly buffer PKBuf   { FLOAT_TYPE data_pk[];  };
+layout(binding = 8)  readonly buffer PVBuf   { FLOAT_TYPE data_pv[];  };
+layout(binding = 9)  readonly buffer PGBBuf  { FLOAT_TYPE data_pgb[]; };
+layout(binding = 10) readonly buffer NRepBuf { int data_n_rep[];      };
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
@@ -110,6 +120,54 @@ void main() {
         s_shard[r] = FLOAT_TYPE(data_state[state_base + col * S_V + r * LANES_PER_COLUMN + lane]);
     }
 
+    if (n_pend > 0) {
+        // D148: same state update as the main loop, without the attention output
+        const uint n_rep = uint(clamp(data_n_rep[seq_id], 0, int(n_pend)));
+        for (uint t = 0; t < n_rep; t++) {
+            const uint k_off  = seq_id * spk3 + t * spk2 + iq1 * spk1;
+            const uint v_off  = seq_id * spv3 + t * spv2 + head_id * spv1;
+            const uint gb_off = seq_id * spg3 + t * spg2 + head_id * spg1;
+            const FLOAT_TYPE beta_val = FLOAT_TYPE(data_pgb[gb_off + n_pend * spg2]);
+
+            FLOAT_TYPE k_reg[ROWS_PER_LANE];
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                k_reg[r] = FLOAT_TYPE(data_pk[k_off + r * LANES_PER_COLUMN + lane]);
+            }
+
+            FLOAT_TYPE g_exp[ROWS_PER_LANE];
+            if (KDA == 0) {
+                const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_pgb[gb_off]));
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    g_exp[r] = g_val;
+                }
+            } else {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    g_exp[r] = exp(FLOAT_TYPE(data_pgb[gb_off + r * LANES_PER_COLUMN + lane]));
+                }
+            }
+
+            const FLOAT_TYPE v_val = FLOAT_TYPE(data_pv[v_off + col]);
+
+            FLOAT_TYPE kv_shard = 0.0;
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
+            }
+            FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+
+            FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+            }
+        }
+
+        if (keep != 0) {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_dst[s_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+            }
+        }
+    }
+
     uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
 
     for (uint t = 0; t < n_tokens; t++) {
@@ -172,7 +230,8 @@ void main() {
         }
     }
 
-    if (keep_intermediates == 0) {
+    // D148: replay with keep committed the state after the replay, the final state is dropped
+    if (keep_intermediates == 0 && !(n_pend > 0 && keep != 0)) {
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             data_dst[s_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
         }

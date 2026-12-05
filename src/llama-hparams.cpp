@@ -219,6 +219,13 @@ uint32_t llama_hparams::ple_conv_state() const {
     return (ple_conv_kernel - 1) * ple_ngram_size * dsv4_hc_mult * n_embd;
 }
 
+uint32_t llama_hparams::n_embd_r_replay(uint32_t n_pend) const {
+    const uint32_t n_ch = ssm_d_inner + 2*ssm_n_group*ssm_d_state;
+    const uint32_t gdn  = n_ch*((ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) + n_pend);
+    const uint32_t ple  = ple_conv_state() > 0 ? dsv4_hc_mult*n_embd*((ple_conv_kernel - 1)*ple_ngram_size + n_pend) : 0;
+    return gdn + ple;
+}
+
 bool llama_hparams::is_ple(uint32_t il) const {
     if (il < n_layer_all) {
         return is_ple_impl[il];

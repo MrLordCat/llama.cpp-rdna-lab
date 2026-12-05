@@ -1880,6 +1880,31 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   row_offset,
                             int   il);
 
+        // D148 (upstream #31669) rs_replay: the conv history [channels, state_cols + n_pend] (channels first) at
+        // row_offset of the replay row; returns [state_cols + n_seq_tokens, channels, n_seqs] like build_conv_state_at
+        ggml_tensor * build_conv_state_replay_at(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * conv_states_all,
+                    ggml_tensor * x,
+                        int64_t   state_cols,
+                        int64_t   channels,
+                        int64_t   row_offset,
+                    ggml_tensor * win_cols,
+                            int   il);
+
+        // D148 (upstream #31669) rs_replay: the gdn op replays the kept pending tokens, then runs the new ones;
+        // a short ubatch keeps its inputs pending and commits the state after the replay
+        ggml_tensor * build_gdn_replay(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * ssm_states_all,
+                    ggml_tensor * q,
+                    ggml_tensor * k,
+                    ggml_tensor * v,
+                    ggml_tensor * g,
+                    ggml_tensor * b,
+                    ggml_tensor * s,
+                            int   il);
+
         // D147: the n-gram rows are the same for every PLE layer, so gather them once per graph
         ggml_tensor * build_inp_ple();
 

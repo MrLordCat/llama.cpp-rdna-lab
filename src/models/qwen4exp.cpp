@@ -1262,7 +1262,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
 
     // repeat to match shapes when head keys != value keys; unneeded with the fused GDN
-    if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
+    // D148: the replay always runs the fused op (ggml_gated_delta_net_ext broadcasts the k heads)
+    if (num_k_heads != num_v_heads && !cparams.rs_replay && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
         GGML_ASSERT(num_v_heads % num_k_heads == 0);
         q_conv = ggml_repeat_4d(ctx0, q_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
         k_conv = ggml_repeat_4d(ctx0, k_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
@@ -1275,7 +1276,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const auto kv_head = mctx_cur->get_head();
 
     ggml_tensor * output = nullptr;
-    if (!qwen4exp_keep_rs_snapshots(cparams, n_seq_tokens)) {
+    if (cparams.rs_replay) {
+        // D148 (upstream #31669): replay the kept pending tokens instead of restoring a snapshot plane
+        output = build_gdn_replay(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+    } else if (!qwen4exp_keep_rs_snapshots(cparams, n_seq_tokens)) {
         auto attn_out = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state, il);
 
         output                  = attn_out.first;
@@ -1573,6 +1577,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         int64_t              channels,
         int64_t              row_offset,
         int                  il) {
+    if (cparams.rs_replay) {
+        // D148: the replay row is [delta-net history | PLE history], each [channels, window + n_pend]
+        const int64_t n_pend   = cparams.n_rs_seq + 1;
+        const int64_t n_ch_r   = hparams.ssm_d_inner + 2*hparams.ssm_n_group*hparams.ssm_d_state;
+        const bool    is_gdn   = row_offset == 0;
+        const int64_t off      = is_gdn ? 0 : n_ch_r*(hparams.ssm_d_conv - 1 + n_pend);
+        ggml_tensor * win_cols = is_gdn ? inp->rep_cols_r : inp->rep_cols_p;
+        return build_conv_state_replay_at(inp, conv_states_all, x, state_cols, channels, off, win_cols, il);
+    }
+
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head  = mctx_cur->get_head();
@@ -1636,6 +1650,171 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     }
 
     return conv_input;
+}
+
+// D148 (upstream #31669, build_conv_state_replay) [TAG_RECURRENT_REPLAY]: the history keeps the committed window
+// followed by the pending columns of the last ubatch, channels first. The window after the kept pending tokens
+// (columns rep_n .. rep_n + state_cols) feeds the conv; a short ubatch then stays pending behind that window,
+// a longer one commits its last state_cols columns.
+ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_replay_at(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        conv_states_all,
+        ggml_tensor *        x,
+        int64_t              state_cols,
+        int64_t              channels,
+        int64_t              row_offset,
+        ggml_tensor *        win_cols,
+        int                  il) {
+    const auto * mctx_cur = inp->mctx;
+
+    const auto kv_head = mctx_cur->get_head();
+
+    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_hist       = state_cols + cparams.n_rs_seq + 1;
+    const int64_t row_total    = conv_states_all->ne[0];
+
+    GGML_ASSERT(win_cols != nullptr && win_cols->ne[0] == state_cols);
+    GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
+    GGML_ASSERT(row_offset + channels*n_hist <= row_total);
+
+    // one gather per layer, shared by both histories of the row
+    auto it = rs_rows.find(il);
+    if (it == rs_rows.end()) {
+        it = rs_rows.emplace(il, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+    }
+    ggml_tensor * rows = it->second;
+
+    const size_t esz = ggml_element_size(rows);
+
+    // [channels, n_hist, n_seqs]
+    ggml_tensor * hist = ggml_view_3d(ctx0, rows, channels, n_hist, n_seqs,
+            channels*esz, rows->nb[1], row_offset*esz);
+    cb(hist, "conv_hist", il);
+
+    // [channels, state_cols, n_seqs]: the window after the kept pending tokens; without a replay in the
+    // ubatch (an inactive prompt ubatch) it is the committed window, columns 0 .. state_cols
+    ggml_tensor * win = inp->rep_active ? ggml_get_rows(ctx0, hist, win_cols) :
+        ggml_view_3d(ctx0, hist, channels, state_cols, n_seqs, hist->nb[1], hist->nb[2], 0);
+
+    // the small window made token-major first: a concat of two transposed inputs is ~6x slower on Vulkan
+    // (+24 ms per 1024-token ubatch), the contiguous window + transposed x is the build_conv_state_at form
+    // (a verify/decode ubatch keeps the transposed view: one launch less per history, the concat is tiny)
+    win = n_seq_tokens > (int64_t) cparams.n_rs_seq + 1 ? ggml_cont(ctx0, ggml_transpose(ctx0, win)) : ggml_transpose(ctx0, win);
+
+    // [state_cols + n_seq_tokens, channels, n_seqs], tokens on ne[0] as build_conv_state_at
+    ggml_tensor * conv_input = ggml_concat(ctx0, win, ggml_transpose(ctx0, x), 0);
+    cb(conv_input, "conv_input", il);
+
+    // keep: the new tokens stay pending behind the window, else commit the last state_cols columns
+    const int64_t n_dst = llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens) ? state_cols + n_seq_tokens : state_cols;
+
+    ggml_tensor * tail = ggml_view_3d(ctx0, conv_input, n_dst, channels, n_seqs,
+            conv_input->nb[1], conv_input->nb[2],
+            ggml_row_size(conv_input->type, state_cols + n_seq_tokens - n_dst));
+    tail = ggml_transpose(ctx0, tail); // [channels, n_dst, n_seqs]
+
+    const size_t  row_size = conv_states_all->nb[1];
+    ggml_tensor * dst = ggml_view_3d(ctx0, conv_states_all, channels, n_dst, n_seqs,
+            channels*ggml_element_size(conv_states_all), row_size,
+            kv_head*row_size + row_offset*ggml_element_size(conv_states_all));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
+
+    return conv_input;
+}
+
+// D148 (upstream #31669, build_recurrent_attn_replay)
+ggml_tensor * llama_model_qwen4exp::graph::build_gdn_replay(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        ssm_states_all,
+        ggml_tensor *        q,
+        ggml_tensor *        k,
+        ggml_tensor *        v,
+        ggml_tensor *        g,
+        ggml_tensor *        b,
+        ggml_tensor *        s,
+        int                  il) {
+    const auto * mctx_cur = inp->mctx;
+
+    const auto kv_head = mctx_cur->get_head();
+
+    const int64_t n_pend       = cparams.n_rs_seq + 1;
+    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+
+    const int64_t S_k = k->ne[0];
+    const int64_t H_k = k->ne[1];
+    const int64_t S_v = v->ne[0];
+    const int64_t H_v = v->ne[1];
+    const int64_t g0  = g->ne[0];
+
+    // the pending inputs of the cells: k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend]
+    // (the gates, then the betas)
+    ggml_tensor * spk  = mctx_cur->get_spk_l(il);
+    ggml_tensor * spv  = mctx_cur->get_spv_l(il);
+    ggml_tensor * spgb = mctx_cur->get_spgb_l(il);
+    GGML_ASSERT(spk->ne[0] == S_k*H_k*n_pend && spv->ne[0] == S_v*H_v*n_pend && spgb->ne[0] == g0*H_v*2*n_pend);
+
+    const size_t row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s());
+
+    if (!inp->rep_active) {
+        // D148: a prompt ubatch with nothing to replay: the plain gdn op (the replay variants are slower)
+        GGML_ASSERT(!llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens));
+        // fused: the k heads are not repeated under rs_replay
+        auto attn_out = build_delta_net_fused(q, k, v, g, b, s, il);
+        cb(attn_out.first, "attn_output", il);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, attn_out.second,
+                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size)));
+        return attn_out.first;
+    }
+
+    ggml_tensor * ck  = ggml_reshape_4d(ctx0, spk,  S_k, H_k,   n_pend, spk->ne[1]);
+    ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
+    ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
+
+    const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+    };
+
+    ggml_tensor * pk  = gather(spk,  ck);
+    ggml_tensor * pv  = gather(spv,  cv);
+    ggml_tensor * pgb = gather(spgb, cgb);
+
+    const bool keep = llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens);
+
+    // the gdn op replays the kept pending tokens, then runs the new tokens
+    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    cb(result, n_seq_tokens == 1 ? LLAMA_TENSOR_NAME_FGDN_AR : LLAMA_TENSOR_NAME_FGDN_CH, il);
+
+    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+            ggml_row_size(result->type, S_v),
+            ggml_row_size(result->type, S_v*H_v),
+            ggml_row_size(result->type, S_v*H_v*n_seq_tokens), 0);
+    cb(output, "attn_output", il);
+
+    // keep: the state after the replay, else the final state
+    ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
+            ggml_row_size(result->type, hparams.n_embd_s()),
+            ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state,
+            ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size)));
+
+    // keep: store the inputs of the new tokens as pending. The stores alias the rows the op reads (in place),
+    // so they are expanded after it; the Vulkan reorder keeps aliased writes after their readers
+    if (keep) {
+        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+            ggml_tensor * dst = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_seq_tokens, n_seqs, c->nb[1], c->nb[2], c->nb[3],
+                    kv_head*c->nb[3] + t0*c->nb[2]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, x, dst));
+        };
+
+        store(k, ck,  0);
+        store(v, cv,  0);
+        store(g, cgb, 0);
+        store(b, cgb, n_pend);
+    }
+
+    return output;
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple() {

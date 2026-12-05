@@ -2558,6 +2558,30 @@ extern "C" {
             struct ggml_tensor  * state,
             bool                  keep_intermediates);
 
+    // D148 (upstream #31669): gated delta net with an optional replay of pending tokens.
+    // replay (set all of pend_k, pend_v, pend_gb and n_rep, or none): first runs the pending tokens of the
+    // previous ubatch, so that a rollback only drops pending tokens instead of restoring a snapshot
+    //   pend_k  : [S_k, H_k, n_pend, n_seqs]
+    //   pend_v  : [S_v, H_v, n_pend, n_seqs]
+    //   pend_gb : [g0, H_v, 2*n_pend, n_seqs], the gates of the n_pend tokens, then their betas (in element 0)
+    //   n_rep   : I32 [n_seqs], number of pending tokens to replay (<= n_pend)
+    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by one state
+    // [S_v, S_v, H_v, n_seqs]: the state after the replay if keep is true, else the final state.
+    // op param 0 is 0 (no intermediates), op param 1 is n_pend (0 without replay), op param 2 is keep
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * pend_k,
+            struct ggml_tensor  * pend_v,
+            struct ggml_tensor  * pend_gb,
+            struct ggml_tensor  * n_rep,
+            bool                  keep);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

@@ -1086,6 +1086,9 @@ void process_shaders() {
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp",
                   merge_maps(base_dict, {{"GMEM_MIRROR", "1"}, {"V", "32"}}), true, true, false, false, "_v32_gmem");
+    // D148: rs_replay variant, replays the pending tokens before the chunked pass
+    string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp",
+                  merge_maps(base_dict, {{"GMEM_MIRROR", "1"}, {"V", "32"}, {"GDN_REPLAY", "1"}}), true, true, false, false, "_v32_gmem_replay");
 #endif
     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
     string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));

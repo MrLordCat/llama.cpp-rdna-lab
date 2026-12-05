@@ -918,6 +918,7 @@ struct vk_device_struct {
     // [size_idx][kda] where size_idx: 0=d32, 1=d64, 2=d128
     vk_pipeline pipeline_gated_delta_net[3][2];
     vk_pipeline pipeline_gated_delta_net_chunked;
+    vk_pipeline pipeline_gated_delta_net_chunked_replay; // D148
     bool coopmat_gdn_bf16 = false;
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
@@ -1624,6 +1625,11 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t neq1, rq3;
     float scale;
     uint32_t keep_intermediates;
+    // D148 (upstream #31669): replay of pending tokens, n_pend == 0 without replay
+    uint32_t n_pend, keep;
+    uint32_t spk1, spk2, spk3;
+    uint32_t spv1, spv2, spv3;
+    uint32_t spg1, spg2, spg3;
 };
 
 struct vk_op_gated_delta_net_chunked_push_constants {
@@ -1635,6 +1641,15 @@ struct vk_op_gated_delta_net_chunked_push_constants {
     uint32_t neq1, rq3;
     float scale;
     uint32_t K;
+};
+
+// D148: the chunked shader built with GDN_REPLAY (gated_delta_net_cm.glsl)
+struct vk_op_gated_delta_net_chunked_replay_push_constants {
+    vk_op_gated_delta_net_chunked_push_constants base;
+    uint32_t n_pend, keep;
+    uint32_t spk1, spk2, spk3;
+    uint32_t spv1, spv2, spv3;
+    uint32_t spg1, spg2, spg3;
 };
 
 struct vk_op_ssm_scan_push_constants {

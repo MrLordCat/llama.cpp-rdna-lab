@@ -244,6 +244,10 @@ struct llama_hparams {
     // PLE conv history rows: (kernel - 1) * ngram_size; 0 without a PLE module
     uint32_t ple_conv_state() const;
 
+    // D148 (upstream #31669) rs_replay conv row: the delta-net history [conv channels, d_conv - 1 + n_pend],
+    // then (qwen4exp) the PLE history [hc*n_embd, (ple_conv_kernel - 1)*ple_ngram_size + n_pend], channels first
+    uint32_t n_embd_r_replay(uint32_t n_pend) const;
+
     // qwen3vl deepstack
     uint32_t n_deepstack_layers = 0;
 

@@ -956,6 +956,17 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         return false;
                     }
                 }
+                // D148: replay inputs (ggml_gated_delta_net_ext)
+                if (op->src[6] != nullptr) {
+                    for (int i = 6; i < 9; i++) {
+                        if (op->src[i]->type != GGML_TYPE_F32) {
+                            return false;
+                        }
+                    }
+                    if (op->src[9]->type != GGML_TYPE_I32) {
+                        return false;
+                    }
+                }
                 return op->type == GGML_TYPE_F32;
             }
         // D147: DeepSeek-V4 / Qwen4-Exp ops ported from upstream

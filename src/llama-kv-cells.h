@@ -352,6 +352,19 @@ public:
     uint64_t seq_n_rm (llama_seq_id seq_id) const { return seq_n_rm_ctr[seq_id]; }
     uint32_t seq_n    (llama_seq_id seq_id) const { return seq_n_cells[seq_id]; }
 
+    // D148: the number of cells of sequence seq_id with a position in [p0, p1), from the position map
+    // (O(log n + positions in range)), so a removal can stop its scan once they are all gone
+    uint32_t seq_count_in(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        uint32_t n = 0;
+        for (auto it = seq_pos[seq_id].lower_bound(p0); it != seq_pos[seq_id].end() && it->first < p1; ++it) {
+            n += (uint32_t) it->second;
+        }
+        return n;
+    }
+
     // the maximum position of sequence seq_id currently present in any of the cells
     // return -1 if the sequence is not present
     llama_pos seq_pos_max(llama_seq_id seq_id) const {

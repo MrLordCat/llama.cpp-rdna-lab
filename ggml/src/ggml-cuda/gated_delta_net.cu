@@ -60,6 +60,20 @@ static __device__ __forceinline__ float ggml_gdn_exp(float x) {
     return expf(x);
 }
 
+// D148 (upstream #31669): replay, the pending tokens to run before the new ones (see ggml_gated_delta_net_ext).
+// n_rep == nullptr: no replay.
+struct gdn_replay_args {
+    const float *   pk;    // [S_v, H_k, n_pend, n_seqs]
+    const float *   pv;    // [S_v, H, n_pend, n_seqs]
+    const float *   pgb;   // [g0, H, 2*n_pend, n_seqs], gates then betas
+    const int32_t * n_rep; // [n_seqs]
+    int64_t         sk1, sk2, sk3; // head, token and seq strides in floats
+    int64_t         sv1, sv2, sv3;
+    int64_t         sg1, sg2, sg3;
+    int             n_pend;
+    bool            keep;  // write the state after the replay, not the final one
+};
+
 template <int S_v, bool KDA, bool keep_intermediates_t, bool fast_exp_t>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * __restrict__ q,
@@ -85,7 +99,8 @@ gated_delta_net_cuda(const float * __restrict__ q,
                                      int64_t       sb3,
                                      const uint3   neqk1_magic,
                                      const uint3   rq3_magic,
-                                     float         scale) {
+                                     float         scale,
+                                     const gdn_replay_args rep) {
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
     // each warp owns one column, using warp-level primitives to reduce across rows
@@ -115,6 +130,67 @@ gated_delta_net_cuda(const float * __restrict__ q,
     for (int r = 0; r < rows_per_lane; r++) {
         const int i = r * warp_size + lane;
         s_shard[r]  = curr_state[i];
+    }
+
+    if (rep.n_rep != nullptr) {
+        // D148: same update as the main loop below, without the attention output
+        const int     n_r = rep.n_rep[sequence];
+        const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
+        const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1;
+        const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
+
+        for (int t = 0; t < n_r; t++) {
+            const float * k_p   = pk + t * rep.sk2;
+            const float * g_p   = pgb + t * rep.sg2;
+            const float   v_col = pv[t * rep.sv2 + col];
+            float beta_val = lane == 0 ? pgb[(rep.n_pend + t) * rep.sg2] : 0.0f;
+            beta_val = __shfl_sync(0xffffffff, beta_val, 0, warp_size);
+
+            float k_reg[rows_per_lane];
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                k_reg[r] = k_p[r * warp_size + lane];
+            }
+
+            if constexpr (!KDA) {
+                float g_val = lane == 0 ? ggml_gdn_exp<fast_exp_t>(*g_p) : 0.0f;
+                g_val = __shfl_sync(0xffffffff, g_val, 0, warp_size);
+
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    kv_shard = fmaf(s_shard[r], k_reg[r], kv_shard);
+                }
+                const float kv_col    = warp_reduce_sum<warp_size>(kv_shard);
+                const float delta_col = fmaf(-g_val, kv_col, v_col) * beta_val;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[r] = fmaf(k_reg[r], delta_col, g_val * s_shard[r]);
+                }
+            } else {
+                float kv_shard = 0.0f;
+                float g_reg[rows_per_lane];
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    g_reg[r] = ggml_gdn_exp<fast_exp_t>(g_p[r * warp_size + lane]);
+                    const float gs = g_reg[r] * s_shard[r];
+                    kv_shard = fmaf(gs, k_reg[r], kv_shard);
+                }
+                const float kv_col    = warp_reduce_sum<warp_size>(kv_shard);
+                const float delta_col = (v_col - kv_col) * beta_val;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[r] = fmaf(k_reg[r], delta_col, g_reg[r] * s_shard[r]);
+                }
+            }
+        }
+
+        if (rep.keep) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                state[col * S_v + r * warp_size + lane] = s_shard[r];
+            }
+        }
     }
 
     const float * q_t = q + iq3 * sq3 + iq1 * sq1;
@@ -227,6 +303,10 @@ gated_delta_net_cuda(const float * __restrict__ q,
     }
 
     if constexpr (!keep_intermediates_t) {
+        // D148: replay with keep committed the state after the replay, the final state is dropped
+        if (rep.n_rep != nullptr && rep.keep) {
+            return;
+        }
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i          = r * warp_size + lane;
@@ -245,7 +325,7 @@ static void launch_gated_delta_net(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, cudaStream_t stream) {
+        float scale, const gdn_replay_args & rep, cudaStream_t stream) {
     // RDNA4 prefill can benefit from shorter token loops in this kernel; keep_intermediates path
     // stays unchunked because it writes per-token state snapshots.
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
@@ -258,7 +338,11 @@ static void launch_gated_delta_net(
 
     int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
-    const bool use_chunked_prefill = !keep_intermediates_t && GGML_CUDA_CC_IS_RDNA4(cc) && n_tokens >= 128;
+    // D148: replay with keep is only built for short verify ubatches, never chunked
+    const bool use_chunked_prefill = !keep_intermediates_t && !(rep.n_rep != nullptr && rep.keep) &&
+        GGML_CUDA_CC_IS_RDNA4(cc) && n_tokens >= 128;
+    // the first launch replays the pending tokens, later chunks continue from the state it wrote
+    gdn_replay_args rep_cur = rep;
     // Adaptive chunk size: target ~3-4 kernel launches to minimise dispatch overhead without
     // excessive register pressure per launch.  Sweep (2026-05-08, gfx1201):
     //   n_tokens<=256 => chunk=96  (3 launches) => ~32.5 TPS  (optimal)
@@ -375,25 +459,25 @@ static void launch_gated_delta_net(
                         gated_delta_net_cuda<16, KDA, keep_intermediates_t, true><<<grid_dims, block_dims, 0, stream>>>(
                             q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                             n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                         break;
                     case 32:
                         gated_delta_net_cuda<32, KDA, keep_intermediates_t, true><<<grid_dims, block_dims, 0, stream>>>(
                             q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                             n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                         break;
                     case 64:
                         gated_delta_net_cuda<64, KDA, keep_intermediates_t, true><<<grid_dims, block_dims, 0, stream>>>(
                             q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                             n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                         break;
                     case 128:
                         gated_delta_net_cuda<128, KDA, keep_intermediates_t, true><<<grid_dims, block_dims, 0, stream>>>(
                             q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                             n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                         break;
                     default:
                         GGML_ABORT("fatal error");
@@ -405,25 +489,25 @@ static void launch_gated_delta_net(
                         gated_delta_net_cuda<16, KDA, keep_intermediates_t, false><<<grid_dims, block_dims, 0, stream>>>(
                             q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                             n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                         break;
                     case 32:
                         gated_delta_net_cuda<32, KDA, keep_intermediates_t, false><<<grid_dims, block_dims, 0, stream>>>(
                             q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                             n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                         break;
                     case 64:
                         gated_delta_net_cuda<64, KDA, keep_intermediates_t, false><<<grid_dims, block_dims, 0, stream>>>(
                             q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                             n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                         break;
                     case 128:
                         gated_delta_net_cuda<128, KDA, keep_intermediates_t, false><<<grid_dims, block_dims, 0, stream>>>(
                             q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                             n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                         break;
                     default:
                         GGML_ABORT("fatal error");
@@ -436,25 +520,25 @@ static void launch_gated_delta_net(
                     gated_delta_net_cuda<16, KDA, keep_intermediates_t, false><<<grid_dims, block_dims, 0, stream>>>(
                         q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                         n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                     break;
                 case 32:
                     gated_delta_net_cuda<32, KDA, keep_intermediates_t, false><<<grid_dims, block_dims, 0, stream>>>(
                         q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                         n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                     break;
                 case 64:
                     gated_delta_net_cuda<64, KDA, keep_intermediates_t, false><<<grid_dims, block_dims, 0, stream>>>(
                         q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                         n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                     break;
                 case 128:
                     gated_delta_net_cuda<128, KDA, keep_intermediates_t, false><<<grid_dims, block_dims, 0, stream>>>(
                         q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_ptr, dst_d, H,
                         n_tokens_chunk, n_tokens, token_offset, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep_cur);
                     break;
                 default:
                     GGML_ABORT("fatal error");
@@ -534,6 +618,7 @@ static void launch_gated_delta_net(
                 n_tokens_chunk,
                 token_offset);
             state_src = state_base;
+            rep_cur   = {};
         }
     } else {
         launch_once(
@@ -612,25 +697,50 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 
     const bool keep_intermediates = (((const int32_t *) dst->op_params)[0] != 0);
 
+    // D148 (upstream #31669): replay inputs of ggml_gated_delta_net_ext
+    gdn_replay_args rep = {};
+    if (dst->src[6] != nullptr) {
+        const ggml_tensor * src_pk  = dst->src[6];
+        const ggml_tensor * src_pv  = dst->src[7];
+        const ggml_tensor * src_pgb = dst->src[8];
+
+        GGML_ASSERT(!keep_intermediates);
+        rep.pk     = (const float *) src_pk->data;
+        rep.pv     = (const float *) src_pv->data;
+        rep.pgb    = (const float *) src_pgb->data;
+        rep.n_rep  = (const int32_t *) dst->src[9]->data;
+        rep.sk1    = src_pk->nb[1] / sizeof(float);
+        rep.sk2    = src_pk->nb[2] / sizeof(float);
+        rep.sk3    = src_pk->nb[3] / sizeof(float);
+        rep.sv1    = src_pv->nb[1] / sizeof(float);
+        rep.sv2    = src_pv->nb[2] / sizeof(float);
+        rep.sv3    = src_pv->nb[3] / sizeof(float);
+        rep.sg1    = src_pgb->nb[1] / sizeof(float);
+        rep.sg2    = src_pgb->nb[2] / sizeof(float);
+        rep.sg3    = src_pgb->nb[3] / sizeof(float);
+        rep.n_pend = ggml_get_op_params_i32(dst, 1);
+        rep.keep   = ggml_get_op_params_i32(dst, 2) != 0;
+    }
+
     if (kda) {
         if (keep_intermediates) {
             launch_gated_delta_net<true, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, rep, stream);
         } else {
             launch_gated_delta_net<true, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, rep, stream);
         }
     } else {
         if (keep_intermediates) {
             launch_gated_delta_net<false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, rep, stream);
         } else {
             launch_gated_delta_net<false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, rep, stream);
         }
     }
 }

@@ -212,6 +212,17 @@ static bool llama_mtp_sparse_capture_pos(llama_pos pos, uint32_t n_tokens) {
     return stride > 0 && chunk > 0 && pos >= 0 && (uint32_t) pos % stride < chunk;
 }
 
+// D148: the largest logical batch whose NextN rows are all captured; must match
+// common_speculative_prefill_tail_rows (common/speculative.cpp): the window, or with the prompt tail aligned to
+// a ubatch boundary (LLAMA_SPEC_PREFILL_TAIL_ALIGN, default on for qwen4exp) window + n_ubatch - 1
+static uint32_t llama_mtp_capture_all(const llama_model & model, const llama_cparams & cparams) {
+    const uint32_t window = llama_env_u32_clamped(
+            "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, std::numeric_limits<uint32_t>::max());
+    const char * env = std::getenv("LLAMA_SPEC_PREFILL_TAIL_ALIGN");
+    const bool align = env ? std::atoi(env) != 0 : model.arch == LLM_ARCH_QWEN4EXP;
+    return window + (align && window > 0 ? cparams.n_ubatch - 1 : 0);
+}
+
 static bool llama_mtp_sparse_capture_active(uint32_t n_tokens) {
     const uint32_t window = llama_env_u32_clamped(
             "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, std::numeric_limits<uint32_t>::max());
@@ -264,6 +275,18 @@ llama_context::llama_context(
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model arch does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
+    }
+
+    // D148 (upstream #31669): the delta-net rollback keeps one state and the inputs of the last ubatch; the
+    // gdn op replays the kept tokens before the new ones. qwen4exp only; LLAMA_RS_REPLAY=0 keeps the
+    // per-token snapshot planes. qwen35/qwen35moe stay on the snapshots (their graphs have no replay path)
+    {
+        const char * env = getenv("LLAMA_RS_REPLAY");
+        const bool   off = env != nullptr && atoi(env) == 0;
+        cparams.rs_replay = cparams.n_rs_seq > 0 && !off && model.arch == LLM_ARCH_QWEN4EXP;
+        if (cparams.n_rs_seq > 0) {
+            LLAMA_LOG_INFO("%s: n_rs_seq = %u, rs_replay = %s\n", __func__, cparams.n_rs_seq, cparams.rs_replay ? "true" : "false");
+        }
     }
 
     cparams.n_threads        = params.n_threads;
@@ -2756,6 +2779,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const uint32_t nextn_device_capacity = 1 + (cparams.embeddings_nextn_masked ?
             std::max<uint32_t>(1, n_outputs_all) : n_tokens_all);
+    // D148: a batch up to llama_mtp_capture_all rows is captured in full (0 = every row, no sparse packing)
+    const uint32_t n_tokens_cap = n_tokens_all <= llama_mtp_capture_all(model, cparams) ? 0 : n_tokens_all;
     if (nextn_device_output.enabled && nextn_device_output.capture_enabled) {
         // Row zero carries the selected hidden state across decode calls. Rows
         // one and above are replaced by the current logical batch.
@@ -2858,7 +2883,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 uint32_t run_begin = 0;
                 while (run_begin < (uint32_t) n_rows) {
                     while (run_begin < (uint32_t) n_rows &&
-                            !llama_mtp_sparse_capture_pos(ubatch.pos[run_begin], n_tokens_all)) {
+                            !llama_mtp_sparse_capture_pos(ubatch.pos[run_begin], n_tokens_cap)) {
                         ++run_begin;
                     }
                     if (run_begin == (uint32_t) n_rows) {
@@ -2867,20 +2892,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
                     uint32_t run_end = run_begin + 1;
                     while (run_end < (uint32_t) n_rows &&
-                            llama_mtp_sparse_capture_pos(ubatch.pos[run_end], n_tokens_all)) {
+                            llama_mtp_sparse_capture_pos(ubatch.pos[run_end], n_tokens_cap)) {
                         ++run_end;
                     }
 
                     auto src_rows = nextn_tensor_row_view(t_h_nextn, run_begin, run_end - run_begin);
                     uint32_t capacity = nextn_device_capacity;
-                    if (llama_mtp_sparse_capture_active(n_tokens_all)) {
+                    if (llama_mtp_sparse_capture_active(n_tokens_cap)) {
                         // Reserve the complete packed range on the first microbatch.
                         // Growing it later would replace the staging buffer and discard
                         // rows captured by earlier microbatches of this logical batch.
                         const llama_pos logical_pos0 = ubatch.pos[0] - (llama_pos) offset;
                         capacity = 1;
                         for (uint32_t i = 0; i < n_tokens_all; ++i) {
-                            if (llama_mtp_sparse_capture_pos(logical_pos0 + (llama_pos) i, n_tokens_all)) {
+                            if (llama_mtp_sparse_capture_pos(logical_pos0 + (llama_pos) i, n_tokens_cap)) {
                                 capacity = 2 + i;
                             }
                         }
@@ -3294,6 +3319,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    if (cparams.rs_replay) {
+        // D148: the replay adds the pending gathers, the conv window gathers and the pending stores per layer
+        res += 64u*model.hparams.n_layer;
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }

@@ -275,6 +275,22 @@ public:
     // D147 (upstream 7b74cb92d): the states are read from the cache instead of a gathered copy,
     // see llama_memory_recurrent_context::get_rs_in_place
     bool rs_in_place;
+
+    // D148 (upstream #31669) rs_replay: the ubatch first replays the kept pending tokens of the last ubatch
+    bool          has_rep  = false;
+    // D148: the ubatch replays (or may replay): a verify/decode-sized ubatch always (stable graphs), a longer one
+    // only when a seq has kept pending tokens; inactive prompt ubatches run the plain gdn op
+    bool          rep_active = false;
+    int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
+    int64_t       n_pend   = 0;       // pending slots per seq
+    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
+    ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
+
+    // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers
+    ggml_tensor * rep_cols_r = nullptr;
+    ggml_tensor * rep_cols_p = nullptr;
+
+    void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {

@@ -62,6 +62,20 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
 // that can tolerate a skipped prefill prefix (currently MTP windowed prefill).
 void common_speculative_set_process_enabled(common_speculative * spec, bool enabled);
 
+// D148: rows of the final MTP prompt batch, counted from the prompt end, that the target decodes as a separate
+// batch and the draft captures in full. window (LLAMA_SPEC_PREFILL_WINDOW, default 256) by default; with the tail
+// aligned to a target ubatch boundary (LLAMA_SPEC_PREFILL_TAIL_ALIGN=1, default on for qwen4exp) up to
+// window + n_ubatch - 1, so the remainder of the prompt and the tail share one ubatch instead of two.
+// tail_start(n_prompt) is the first position of that batch, capture_all is the largest batch captured in full.
+struct common_speculative_prefill_tail {
+    int32_t window      = 256;
+    int32_t n_ubatch    = 0;   // > 0 when aligned
+    int32_t capture_all = 256;
+
+    int32_t tail_start(int32_t n_prompt) const;
+};
+common_speculative_prefill_tail common_speculative_prefill_tail_rows(const llama_context * ctx_tgt);
+
 // true if any implementation requires target post-norm embeddings to be extracted
 bool common_speculative_need_embd(common_speculative * spec);
 

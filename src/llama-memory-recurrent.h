@@ -8,6 +8,13 @@
 #include <set>
 #include <vector>
 
+// D148 (upstream #31669) [TAG_RECURRENT_REPLAY]: with rs_replay a ubatch of 2..n_rs_seq+1 tokens per seq stays
+// pending (its gdn inputs and conv columns are kept) so that a rollback only drops pending tokens; the next
+// ubatch replays the kept ones first. Shared by find_slot and the graphs.
+static inline bool llama_rs_replay_keep(uint32_t n_rs_seq, int64_t n_seq_tokens) {
+    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) n_rs_seq + 1;
+}
+
 //
 // llama_memory_recurrent
 //
@@ -24,7 +31,8 @@ public:
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+                         bool   rs_replay = false);
 
     ~llama_memory_recurrent() = default;
 
@@ -75,6 +83,9 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // D148 (upstream #31669): one state plane plus the inputs of the last ubatch, replayed in the next ubatch
+    bool rs_replay = false;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // computed before each graph build
@@ -89,6 +100,10 @@ public:
         int32_t   src  = -1; // used to know where states should be copied from
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
         int32_t   tail = -1;
+
+        // D148 rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+        uint32_t rs_pend = 0;
+        uint32_t rs_rep  = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -110,6 +125,10 @@ public:
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
+    // D148 rs_replay pending gdn inputs: k, v, and the gates then the betas
+    std::vector<ggml_tensor *> spk_l;
+    std::vector<ggml_tensor *> spv_l;
+    std::vector<ggml_tensor *> spgb_l;
 
 private:
     //const llama_model & model;
@@ -174,6 +193,12 @@ public:
 
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
+    ggml_tensor * get_spk_l (int32_t il) const; // D148
+    ggml_tensor * get_spv_l (int32_t il) const;
+    ggml_tensor * get_spgb_l(int32_t il) const;
+
+    bool     get_rs_replay() const;     // D148
+    uint32_t get_rs_rep(int i) const;   // D148: pending tokens replayed by ubatch seq i
 
     int32_t s_copy(int i) const;
 
