@@ -151,40 +151,16 @@ static int32_t server_spec_phase_timing_max_rows() {
 // docs D138): 320 raised L0 acceptance 46.2% -> 52.8% and decode +8.5%, while
 // 512 gave nothing back and only cost prefill.
 
-static int32_t server_spec_prefill_sparse_stride() {
-    static const int32_t value = [] {
-        const char * env = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_STRIDE");
-#if defined(GGML_USE_HIP)
-        return env ? std::max(0, std::atoi(env)) : 32768;
-#else
-        return env ? std::max(0, std::atoi(env)) : 0;
-#endif
-    }();
-
-    return value;
-}
-
-static int32_t server_spec_prefill_sparse_chunk() {
-    static const int32_t value = [] {
-        const char * env = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_CHUNK");
-#if defined(GGML_USE_HIP)
-        return env ? std::max(0, std::atoi(env)) : 4096;
-#else
-        return env ? std::max(0, std::atoi(env)) : 0;
-#endif
-    }();
-
-    return value;
-}
-
-static bool server_spec_prefill_capture_pos(int32_t pos, int32_t n_prompt_tokens) {
+// D149: the sparse stride/chunk defaults are per architecture (common_speculative_prefill_tail_rows)
+static bool server_spec_prefill_capture_pos(const llama_context * ctx, int32_t pos, int32_t n_prompt_tokens) {
     const int32_t window = server_spec_prefill_window();
     if (window == 0 || pos >= std::max(0, n_prompt_tokens - window)) {
         return true;
     }
 
-    const int32_t stride = server_spec_prefill_sparse_stride();
-    const int32_t chunk  = std::min(server_spec_prefill_sparse_chunk(), stride);
+    const common_speculative_prefill_tail & tail = server_spec_prefill_tail(ctx);
+    const int32_t stride = tail.sparse_stride;
+    const int32_t chunk  = std::min(tail.sparse_chunk, stride);
     return stride > 0 && chunk > 0 && pos >= 0 && pos % stride < chunk;
 }
 
@@ -597,8 +573,8 @@ struct server_slot {
                 const int64_t t_draft_start = trace_spec_phase ? ggml_time_us() : 0;
                 common_speculative_draft(spec);
                 if (trace_spec_phase) {
-                    SLT_INF(*this, "spec phase=draft rows=%zu wall=%.3f ms\n",
-                            spec_draft.size(), (ggml_time_us() - t_draft_start) / 1000.0);
+                    SLT_INF(*this, "spec phase=draft rows=%zu wall=%.3f ms t0=%lld\n",
+                            spec_draft.size(), (ggml_time_us() - t_draft_start) / 1000.0, (long long) t_draft_start);
                 }
                 n_draft_total += spec_draft.size();
 
@@ -3200,7 +3176,7 @@ private:
 
                         for (int32_t k = 0; k < batch_view.n_tokens; ++k) {
                             if (batch_view.n_seq_id[k] == 1 && batch_view.seq_id[k][0] == slot.id &&
-                                    server_spec_prefill_capture_pos(batch_view.pos[k], slot.task->n_tokens())) {
+                                    server_spec_prefill_capture_pos(ctx, batch_view.pos[k], slot.task->n_tokens())) {
                                 process_enabled = true;
                                 break;
                             }
@@ -3274,13 +3250,13 @@ private:
             const int64_t t_process_start = trace_spec_phase ? ggml_time_us() : 0;
             const bool process_ok = !spec || common_speculative_process(spec.get(), batch_view);
             if (trace_spec_phase) {
-                SRV_INF("spec phase=target rows=%d pos=%d..%d decode_return=%.3f process=%.3f total=%.3f ms\n",
+                SRV_INF("spec phase=target rows=%d pos=%d..%d decode_return=%.3f process=%.3f total=%.3f ms t0=%lld\n",
                         n_tokens,
                         (int) batch_view.pos[0],
                         (int) batch_view.pos[n_tokens - 1],
                         (t_decode_return - t_decode_start) / 1000.0,
                         (ggml_time_us() - t_process_start) / 1000.0,
-                        (ggml_time_us() - t_decode_start) / 1000.0);
+                        (ggml_time_us() - t_decode_start) / 1000.0, (long long) t_decode_start);
             }
             if (!process_ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -3425,6 +3401,11 @@ private:
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                     const bool trace_spec_phase = server_env_enabled("LLAMA_SPEC_SERVER_PHASE_TIMING");
                     const int64_t t_verify_start = trace_spec_phase ? ggml_time_us() : 0;
+                    // D149: split the verify phase into the wait for the target graph and host sampling
+                    if (trace_spec_phase) {
+                        llama_synchronize(slot.ctx);
+                    }
+                    const int64_t t_verify_wait = trace_spec_phase ? ggml_time_us() : 0;
                     auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx, slot.spec_i_batch, slot.spec_draft);
                     const int64_t t_verify_sample = trace_spec_phase ? ggml_time_us() : 0;
                     slot.spec_i_batch.clear();
@@ -3476,11 +3457,12 @@ private:
                     common_speculative_accept(slot.spec, slot.id, accepted.size() - 1);
 
                     if (trace_spec_phase) {
-                        SLT_INF(slot, "spec phase=verify draft=%zu accepted=%zu sample=%.3f accept=%.3f total=%.3f ms\n",
+                        SLT_INF(slot, "spec phase=verify draft=%zu accepted=%zu wait=%.3f ms sample=%.3f ms accept=%.3f ms total=%.3f ms t0=%lld\n",
                                 n_draft, accepted.size() - 1,
+                                (t_verify_wait - t_verify_start) / 1000.0,
                                 (t_verify_sample - t_verify_start) / 1000.0,
                                 (ggml_time_us() - t_verify_sample) / 1000.0,
-                                (ggml_time_us() - t_verify_start) / 1000.0);
+                                (ggml_time_us() - t_verify_start) / 1000.0, (long long) t_verify_start);
                     }
 
                     slot.spec_draft = std::move(accepted);

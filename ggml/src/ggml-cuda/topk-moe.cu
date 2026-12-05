@@ -86,10 +86,13 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
                                                                   const float           clamp_val,
                                                                   const float           scale_val,
                                                                   const topk_moe_config config) {
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= n_rows) {
-        return;
-    }
+    // D149: all rows of the block load their logits before any row writes, so a block that
+    // covers every row (n_rows <= blockDim.y) may write outputs that alias the logits buffer
+    // (see ggml_cuda_check_fusion_memory_ranges). Inactive rows read a valid row and exit
+    // after the barrier.
+    const int  row_in = blockIdx.x * blockDim.y + threadIdx.y;
+    const bool active = row_in < n_rows;
+    const int  row    = active ? row_in : n_rows - 1;
 
     logits += n_experts * row;
     weights += n_expert_used * row;
@@ -109,6 +112,11 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
     for (int i = 0; i < n_experts; i += WARP_SIZE) {
         const int expert  = i + threadIdx.x;
         wt[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
+    }
+
+    __syncthreads();
+    if (!active) {
+        return;
     }
 
     if (!config.delayed_softmax) {

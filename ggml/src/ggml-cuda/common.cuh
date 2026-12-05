@@ -1189,12 +1189,45 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
+        clear_chunks();
         if (instance != nullptr) {
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
         if (graph != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
+    }
+    // D149: leading chunks of a chunked capture (launched in order before `instance`).
+    // A single hipGraphLaunch of a ~3.5k-node graph keeps the GPU idle for ~1.8 ms on
+    // Windows ROCm; launching it as several smaller graphs lets the GPU start on the
+    // first chunk while the host submits the rest.
+    std::vector<cudaGraph_t>     chunk_graphs;
+    std::vector<cudaGraphExec_t> chunk_instances;
+    // D149: cross-device handoff gets baked into this graph (channel, buffer, dst, size)
+    std::vector<uintptr_t>       d149_sig;
+    // D149: handoff puts launched at the end of this graph, predicted from the copies the
+    // scheduler requested after its previous run
+    struct d149_put {
+        void *       ch;   // ggml_backend_cuda_context::d149_channel *
+        const void * src;
+        int          n16;
+        bool         consumed;
+    };
+    std::vector<d149_put>        d149_puts;
+    bool                         d149_dirty = false;
+    void clear_chunks() {
+        for (auto & inst : chunk_instances) {
+            if (inst != nullptr) {
+                CUDA_CHECK(cudaGraphExecDestroy(inst));
+            }
+        }
+        for (auto & g : chunk_graphs) {
+            if (g != nullptr) {
+                CUDA_CHECK(cudaGraphDestroy(g));
+            }
+        }
+        chunk_instances.clear();
+        chunk_graphs.clear();
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
@@ -1391,6 +1424,9 @@ struct ggml_cuda_async_host_stage_slot {
     int source_device = -1;
     int destination_device = -1;
     bool pending = false;
+    // D149: coherent pinned flag for the GPU-side handoff (stream write/wait value)
+    uint32_t * flag = nullptr;
+    uint32_t   seq  = 0;
 };
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
@@ -1409,6 +1445,28 @@ struct ggml_backend_cuda_context {
     static constexpr size_t ASYNC_HOST_STAGE_SLOTS = 8;
     std::array<ggml_cuda_async_host_stage_slot, ASYNC_HOST_STAGE_SLOTS> async_host_stage_slots;
     size_t async_host_stage_cursor = 0;
+
+    // D149: GPU-side cross-device channels (see ggml_cuda_d149_spin_handoff), owned by the
+    // destination context and keyed by the destination tensor address.
+    struct d149_channel {
+        void *     host        = nullptr; // coherent pinned staging buffer
+        size_t     capacity    = 0;
+        uint32_t * flag        = nullptr; // coherent: [0] seq (source), [1] timeout, [2] ack (destination), [3..5] trace
+        uint32_t * counter     = nullptr; // destination device memory: last consumed seq
+        uint32_t * src_counter = nullptr; // source device memory: last produced seq
+        int        src_device  = -1;
+        void *     scratch     = nullptr; // destination device memory, drains an unconsumed transfer
+        ggml_backend_cuda_context * dst_ctx = nullptr;
+    };
+    struct d149_get {
+        d149_channel * ch;
+        void *         dst;
+        int            n16;
+    };
+    std::unordered_map<void *, std::unique_ptr<d149_channel>> d149_channels;
+    std::vector<d149_get> d149_pending; // consumed (captured) by the next graph compute
+    struct ggml_cuda_graph * d149_last_graph = nullptr; // last graph computed on this context (source side)
+    const struct ggml_cgraph * d149_last_cgraph = nullptr;
 
     // D147: pinned ring for small host -> device split-input copies (see
     // ggml_backend_cuda_cpy_tensor_async). Data is snapshotted into the ring,

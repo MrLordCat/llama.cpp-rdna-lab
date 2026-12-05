@@ -108,17 +108,23 @@ common_speculative_prefill_tail common_speculative_prefill_tail_rows(const llama
     const char * env_w = std::getenv("LLAMA_SPEC_PREFILL_WINDOW");
     res.window = env_w ? std::max(0, std::atoi(env_w)) : 256;
 
-    bool align = false;
-    const char * env_a = std::getenv("LLAMA_SPEC_PREFILL_TAIL_ALIGN");
-    if (env_a != nullptr) {
-        align = std::atoi(env_a) != 0;
-    } else if (ctx_tgt != nullptr) {
-        // qwen4exp: a draft row costs ~0.014 ms (Vulkan), so a longer captured tail is cheaper than the
-        // extra target ubatch; qwen35 measured the opposite (D138, ~0.45 ms per row)
+    bool is_qwen4exp = false;
+    if (ctx_tgt != nullptr) {
         char arch[64] = {0};
         llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch, sizeof(arch));
-        align = std::strcmp(arch, "qwen4exp") == 0;
+        is_qwen4exp = std::strcmp(arch, "qwen4exp") == 0;
     }
+
+    // qwen4exp: a draft row costs ~0.014 ms (Vulkan), so a longer captured tail is cheaper than the
+    // extra target ubatch; qwen35 measured the opposite (D138, ~0.45 ms per row)
+    const char * env_a = std::getenv("LLAMA_SPEC_PREFILL_TAIL_ALIGN");
+    const bool align = env_a != nullptr ? std::atoi(env_a) != 0 : is_qwen4exp;
+
+    // D149: must match llama_mtp_sparse_defaults (src/llama-context.cpp)
+    const char * env_s = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_STRIDE");
+    const char * env_c = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_CHUNK");
+    res.sparse_stride = env_s ? std::max(0, std::atoi(env_s)) : (is_qwen4exp ? 0 : COMMON_MTP_SPARSE_STRIDE_DEFAULT);
+    res.sparse_chunk  = env_c ? std::max(0, std::atoi(env_c)) : COMMON_MTP_SPARSE_CHUNK_DEFAULT;
 
     if (align && res.window > 0 && ctx_tgt != nullptr) {
         res.n_ubatch = (int32_t) llama_n_ubatch(ctx_tgt);
@@ -128,43 +134,21 @@ common_speculative_prefill_tail common_speculative_prefill_tail_rows(const llama
     return res;
 }
 
-static bool common_mtp_sparse_capture_pos(llama_pos pos, int32_t n_tokens, int32_t capture_all) {
-    const int32_t window = [] {
-        const char * env = std::getenv("LLAMA_SPEC_PREFILL_WINDOW");
-        return env ? std::max(0, std::atoi(env)) : 256;
-    }();
+static bool common_mtp_sparse_capture_pos(llama_pos pos, int32_t n_tokens, const common_speculative_prefill_tail & tail) {
+    const int32_t window = tail.window;
     // D148: capture_all >= window, the aligned tail batch is captured in full
-    if (window == 0 || n_tokens <= std::max(window, capture_all)) {
+    if (window == 0 || n_tokens <= std::max(window, tail.capture_all)) {
         return true;
     }
 
-    const int32_t stride = [] {
-        const char * env = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_STRIDE");
-        return env ? std::max(0, std::atoi(env)) : COMMON_MTP_SPARSE_STRIDE_DEFAULT;
-    }();
-    const int32_t chunk = std::min(stride, [] {
-        const char * env = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_CHUNK");
-        return env ? std::max(0, std::atoi(env)) : COMMON_MTP_SPARSE_CHUNK_DEFAULT;
-    }());
+    const int32_t stride = tail.sparse_stride;
+    const int32_t chunk  = std::min(stride, tail.sparse_chunk);
 
     return stride > 0 && chunk > 0 && pos >= 0 && pos % stride < chunk;
 }
 
-static bool common_mtp_sparse_capture_active(int32_t n_tokens) {
-    const int32_t window = [] {
-        const char * env = std::getenv("LLAMA_SPEC_PREFILL_WINDOW");
-        return env ? std::max(0, std::atoi(env)) : 256;
-    }();
-    const int32_t stride = [] {
-        const char * env = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_STRIDE");
-        return env ? std::max(0, std::atoi(env)) : COMMON_MTP_SPARSE_STRIDE_DEFAULT;
-    }();
-    const int32_t chunk = [] {
-        const char * env = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_CHUNK");
-        return env ? std::max(0, std::atoi(env)) : COMMON_MTP_SPARSE_CHUNK_DEFAULT;
-    }();
-
-    return window > 0 && n_tokens > window && stride > 0 && chunk > 0;
+static bool common_mtp_sparse_capture_active(int32_t n_tokens, const common_speculative_prefill_tail & tail) {
+    return tail.window > 0 && n_tokens > tail.window && tail.sparse_stride > 0 && tail.sparse_chunk > 0;
 }
 
 struct common_speculative_config {
@@ -1333,7 +1317,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 const llama_pos cur_pos = batch_in.pos[k];
-                if (!common_mtp_sparse_capture_pos(cur_pos, n_tokens, prefill_tail.capture_all)) {
+                if (!common_mtp_sparse_capture_pos(cur_pos, n_tokens, prefill_tail)) {
                     continue;
                 }
                 selected_end[seq_id] = k;
@@ -1429,7 +1413,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const bool defer_sparse = device_handoff && !chain_heads &&
                     common_speculative_env_enabled(
                             "LLAMA_MTP_DEFER_SPARSE_PREFILL", COMMON_MTP_DEFER_SPARSE_DEFAULT) &&
-                    common_mtp_sparse_capture_active(n_tokens) && batch.n_tokens > 0 && batch.n_tokens < n_tokens;
+                    common_mtp_sparse_capture_active(n_tokens, prefill_tail) && batch.n_tokens > 0 && batch.n_tokens < n_tokens;
             if (defer_sparse) {
                 deferred_sparse_prefill = true;
                 deferred_device_first_row = (uint32_t) std::max(0, device_first_row);

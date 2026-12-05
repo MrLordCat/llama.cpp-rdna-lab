@@ -186,29 +186,39 @@ static bool llama_env_bool(const char * name, bool fallback) {
     return true;
 }
 
-static bool llama_mtp_sparse_capture_pos(llama_pos pos, uint32_t n_tokens) {
+// D149: sparse prefix capture defaults. HIP: stride 32768 / chunk 4096 (D138, qwen35), but stride 0 for qwen4exp,
+// whose draft rows are cheap: the sparse pass cost ~19% of L1 MTP prefill with no acceptance gain.
+// Must match common_speculative_prefill_tail_rows (common/speculative.cpp).
+static uint32_t llama_mtp_sparse_stride(const llama_model & model) {
+    const uint32_t def =
+#if defined(GGML_USE_HIP)
+            model.arch == LLM_ARCH_QWEN4EXP ? 0 : 32768;
+#else
+            0;
+    GGML_UNUSED(model);
+#endif
+    return llama_env_u32_clamped("LLAMA_SPEC_PREFILL_SPARSE_STRIDE", def, 0, std::numeric_limits<uint32_t>::max());
+}
+
+static uint32_t llama_mtp_sparse_chunk(uint32_t max_value) {
+    const uint32_t def =
+#if defined(GGML_USE_HIP)
+            4096;
+#else
+            0;
+#endif
+    return llama_env_u32_clamped("LLAMA_SPEC_PREFILL_SPARSE_CHUNK", std::min(def, max_value), 0, max_value);
+}
+
+static bool llama_mtp_sparse_capture_pos(const llama_model & model, llama_pos pos, uint32_t n_tokens) {
     const uint32_t window = llama_env_u32_clamped(
             "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, std::numeric_limits<uint32_t>::max());
     if (window == 0 || n_tokens <= window) {
         return true;
     }
 
-    const uint32_t stride = llama_env_u32_clamped(
-            "LLAMA_SPEC_PREFILL_SPARSE_STRIDE",
-#if defined(GGML_USE_HIP)
-            32768,
-#else
-            0,
-#endif
-            0, std::numeric_limits<uint32_t>::max());
-    const uint32_t chunk = std::min(stride, llama_env_u32_clamped(
-            "LLAMA_SPEC_PREFILL_SPARSE_CHUNK",
-#if defined(GGML_USE_HIP)
-            4096,
-#else
-            0,
-#endif
-            0, std::numeric_limits<uint32_t>::max()));
+    const uint32_t stride = llama_mtp_sparse_stride(model);
+    const uint32_t chunk  = std::min(stride, llama_mtp_sparse_chunk(std::numeric_limits<uint32_t>::max()));
     return stride > 0 && chunk > 0 && pos >= 0 && (uint32_t) pos % stride < chunk;
 }
 
@@ -223,25 +233,11 @@ static uint32_t llama_mtp_capture_all(const llama_model & model, const llama_cpa
     return window + (align && window > 0 ? cparams.n_ubatch - 1 : 0);
 }
 
-static bool llama_mtp_sparse_capture_active(uint32_t n_tokens) {
+static bool llama_mtp_sparse_capture_active(const llama_model & model, uint32_t n_tokens) {
     const uint32_t window = llama_env_u32_clamped(
             "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, std::numeric_limits<uint32_t>::max());
-    const uint32_t stride = llama_env_u32_clamped(
-            "LLAMA_SPEC_PREFILL_SPARSE_STRIDE",
-#if defined(GGML_USE_HIP)
-            32768,
-#else
-            0,
-#endif
-            0, std::numeric_limits<uint32_t>::max());
-    const uint32_t chunk = llama_env_u32_clamped(
-            "LLAMA_SPEC_PREFILL_SPARSE_CHUNK",
-#if defined(GGML_USE_HIP)
-            4096,
-#else
-            0,
-#endif
-            0, std::numeric_limits<uint32_t>::max());
+    const uint32_t stride = llama_mtp_sparse_stride(model);
+    const uint32_t chunk  = llama_mtp_sparse_chunk(std::numeric_limits<uint32_t>::max());
     return window > 0 && n_tokens > window && stride > 0 && chunk > 0;
 }
 
@@ -1562,14 +1558,10 @@ void llama_context::set_embeddings_nextn_device(bool enabled) {
         if (backend_output) {
             const uint32_t window = llama_env_u32_clamped(
                     "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, cparams.n_batch);
-            const uint32_t sparse_chunk = llama_env_u32_clamped(
-                    "LLAMA_SPEC_PREFILL_SPARSE_CHUNK",
-#if defined(GGML_USE_HIP)
-                    4096,
-#else
-                    0,
-#endif
-                    0, cparams.n_batch);
+            // D149: without sparse capture the largest captured batch is the (aligned) prompt tail
+            const uint32_t sparse_chunk = llama_mtp_sparse_stride(model) > 0 ?
+                    llama_mtp_sparse_chunk(cparams.n_batch) :
+                    std::min(cparams.n_batch, llama_mtp_capture_all(model, cparams));
             const uint32_t rows = 1 + (window == 0
                     ? cparams.n_batch
                     : std::max<uint32_t>(1, std::max(window, sparse_chunk)));
@@ -2883,7 +2875,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 uint32_t run_begin = 0;
                 while (run_begin < (uint32_t) n_rows) {
                     while (run_begin < (uint32_t) n_rows &&
-                            !llama_mtp_sparse_capture_pos(ubatch.pos[run_begin], n_tokens_cap)) {
+                            !llama_mtp_sparse_capture_pos(model, ubatch.pos[run_begin], n_tokens_cap)) {
                         ++run_begin;
                     }
                     if (run_begin == (uint32_t) n_rows) {
@@ -2892,20 +2884,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
                     uint32_t run_end = run_begin + 1;
                     while (run_end < (uint32_t) n_rows &&
-                            llama_mtp_sparse_capture_pos(ubatch.pos[run_end], n_tokens_cap)) {
+                            llama_mtp_sparse_capture_pos(model, ubatch.pos[run_end], n_tokens_cap)) {
                         ++run_end;
                     }
 
                     auto src_rows = nextn_tensor_row_view(t_h_nextn, run_begin, run_end - run_begin);
                     uint32_t capacity = nextn_device_capacity;
-                    if (llama_mtp_sparse_capture_active(n_tokens_cap)) {
+                    if (llama_mtp_sparse_capture_active(model, n_tokens_cap)) {
                         // Reserve the complete packed range on the first microbatch.
                         // Growing it later would replace the staging buffer and discard
                         // rows captured by earlier microbatches of this logical batch.
                         const llama_pos logical_pos0 = ubatch.pos[0] - (llama_pos) offset;
                         capacity = 1;
                         for (uint32_t i = 0; i < n_tokens_all; ++i) {
-                            if (llama_mtp_sparse_capture_pos(logical_pos0 + (llama_pos) i, n_tokens_cap)) {
+                            if (llama_mtp_sparse_capture_pos(model, logical_pos0 + (llama_pos) i, n_tokens_cap)) {
                                 capacity = 2 + i;
                             }
                         }

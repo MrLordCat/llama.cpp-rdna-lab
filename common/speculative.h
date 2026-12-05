@@ -71,6 +71,10 @@ struct common_speculative_prefill_tail {
     int32_t window      = 256;
     int32_t n_ubatch    = 0;   // > 0 when aligned
     int32_t capture_all = 256;
+    // D149: sparse prefix capture (LLAMA_SPEC_PREFILL_SPARSE_STRIDE/CHUNK); HIP default 32768/4096, except
+    // qwen4exp where a draft row is cheap and the sparse pass cost ~19% of L1 MTP prefill: stride 0 (off)
+    int32_t sparse_stride = 0;
+    int32_t sparse_chunk  = 0;
 
     int32_t tail_start(int32_t n_prompt) const;
 };

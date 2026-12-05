@@ -85,6 +85,373 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+// D149: GPU-side cross-device handoff for decode-sized split inputs (no peer access).
+// On Windows ROCm every cross-queue dependency (event or stream wait-value) is resolved by
+// the runtime on the host, and the destination graph is only expanded and submitted after
+// it resolves, and a graph launch is only expanded after its predecessor in the stream has
+// completed (~1.2 us per kernel): ~2.5 ms of idle GPUs per layer-split boundary per decode
+// step. Here the destination stream gets no runtime dependency: the first kernel of the
+// destination graph itself spins on a sequence flag in coherent pinned memory (bounded by a
+// timeout), so the graph is expanded and submitted while the source GPU still computes.
+// A channel per destination tensor keeps every kernel argument fixed, so captured graphs
+// replay without re-capture: the destination derives the expected sequence from its own
+// device counter, the source waits for the destination's ack before reusing the buffer.
+static __device__ __forceinline__ bool d149_wait_ge(const uint32_t * p, const uint32_t v, const uint64_t timeout_ticks, const int sleep) {
+    const uint64_t t0 = wall_clock64();
+    while ((int32_t) (__hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - v) < 0) {
+        if (wall_clock64() - t0 > timeout_ticks) {
+            return false;
+        }
+        if (sleep) {
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    return true;
+}
+
+static int ggml_cuda_d149_spin_sleep() {
+    static const int s = [] {
+        const char * env = getenv("GGML_ROCM_SPIN_HANDOFF_SLEEP");
+        return env ? atoi(env) : 1;
+    }();
+    return s;
+}
+
+// single block: thread 0 owns the source counter
+static __global__ void k_d149_handoff_put(const uint4 * __restrict__ src, uint4 * __restrict__ host, const int n16,
+        uint32_t * flag, uint32_t * src_counter, const uint64_t timeout_ticks) {
+    __shared__ uint32_t seq;
+    if (threadIdx.x == 0) {
+        seq = *src_counter + 1;
+        __hip_atomic_store(flag + 7, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        // the previous transfer through this buffer must have been consumed
+        if (!d149_wait_ge(flag + 2, seq - 1, timeout_ticks, 1)) {
+            __hip_atomic_store(flag + 1, 2u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        *src_counter = seq;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n16; i += blockDim.x) {
+        host[i] = src[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        __hip_atomic_store(flag, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+// single block: thread 0 owns the device counter
+static __global__ void k_d149_handoff_get(const uint4 * host, uint4 * __restrict__ dst, const int n16,
+        uint32_t * flag, uint32_t * counter, const uint64_t timeout_ticks, const int sleep) {
+    __shared__ uint32_t expected;
+    if (threadIdx.x == 0) {
+        expected = *counter + 1;
+        __hip_atomic_store(flag + 6, expected, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t t0 = wall_clock64();
+        if (!d149_wait_ge(flag, expected, timeout_ticks, sleep)) {
+            __hip_atomic_store(flag + 1, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        const uint64_t t1 = wall_clock64();
+        __hip_atomic_store(flag + 3, (uint32_t) (t1 - t0), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(flag + 4, (uint32_t) t1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        *counter = expected;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n16; i += blockDim.x) {
+        dst[i] = host[i];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        __hip_atomic_store(flag + 2, expected, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+static uint64_t ggml_cuda_d149_timeout_ticks(int device) {
+    // 1 s of the device wall clock (stays below the 2 s Windows TDR)
+    static uint64_t ticks[GGML_CUDA_MAX_DEVICES] = {};
+    if (ticks[device] == 0) {
+        int khz = 0;
+        if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device) != hipSuccess || khz <= 0) {
+            (void) hipGetLastError();
+            khz = 100000;
+        }
+        ticks[device] = (uint64_t) khz * 1000ull;
+        GGML_LOG_INFO("ROCm spin handoff: device %d wall clock %d kHz\n", device, khz);
+    }
+    return ticks[device];
+}
+
+// trace: wall clock at the end of the destination graph
+static __global__ void k_d149_stamp(uint32_t * flag) {
+    __hip_atomic_store(flag + 5, (uint32_t) wall_clock64(), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+static bool ggml_cuda_d149_trace() {
+    static const bool trace = getenv("GGML_TRACE_ROCM_SPIN_DECISIONS") != nullptr;
+    return trace;
+}
+
+static void ggml_cuda_d149_launch_stamp(ggml_backend_cuda_context * ctx) {
+    static const bool trace = getenv("GGML_TRACE_ROCM_SPIN_STAMP") != nullptr;
+    if (trace && !ctx->d149_pending.empty()) {
+        k_d149_stamp<<<1, 1, 0, ctx->stream()>>>(ctx->d149_pending.front().ch->flag);
+    }
+}
+
+// called at the start of the destination graph evaluation (captured into the graph)
+static void ggml_cuda_d149_launch_pending_gets(ggml_backend_cuda_context * ctx) {
+    for (const auto & g : ctx->d149_pending) {
+        k_d149_handoff_get<<<1, 1024, 0, ctx->stream()>>>((const uint4 *) g.ch->host, (uint4 *) g.dst, g.n16,
+            g.ch->flag, g.ch->counter, ggml_cuda_d149_timeout_ticks(ctx->device), ggml_cuda_d149_spin_sleep());
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static void ggml_cuda_d149_pending_signature(const ggml_backend_cuda_context * ctx, std::vector<uintptr_t> & sig) {
+    sig.clear();
+    for (const auto & g : ctx->d149_pending) {
+        sig.push_back((uintptr_t) g.ch);
+        sig.push_back((uintptr_t) g.ch->host);
+        sig.push_back((uintptr_t) g.dst);
+        sig.push_back((uintptr_t) g.n16);
+    }
+}
+
+static bool ggml_cuda_d149_spin_handoff(ggml_backend_cuda_context * ctx_src, ggml_backend_cuda_context * ctx_dst,
+        const ggml_tensor * src, ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_ROCM_SPIN_HANDOFF");
+        const bool on = env == nullptr || atoi(env) != 0;
+        if (on) {
+            GGML_LOG_INFO("ROCm cross-device spin handoff enabled (GGML_ROCM_SPIN_HANDOFF=0 disables)\n");
+        }
+        return on;
+    }();
+    // larger (prompt) copies keep the regular path: the destination would spin for the whole
+    // source graph, and the host round trip is negligible there
+    static const size_t max_bytes = [] {
+        const char * env = getenv("GGML_ROCM_SPIN_HANDOFF_MAX_BYTES");
+        return env ? (size_t) std::max(0LL, atoll(env)) : (size_t) 1024*1024;
+    }();
+    const size_t nbytes = ggml_nbytes(dst);
+    if (!enabled || nbytes == 0 || nbytes > max_bytes || nbytes % 16 != 0 ||
+            (uintptr_t) src->data % 16 != 0 || (uintptr_t) dst->data % 16 != 0 ||
+            !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || ggml_nbytes(src) != nbytes) {
+        return false;
+    }
+
+    auto & ch_ptr = ctx_dst->d149_channels[dst->data];
+    if (!ch_ptr) {
+        ch_ptr = std::make_unique<ggml_backend_cuda_context::d149_channel>();
+    }
+    auto & ch = *ch_ptr;
+    if (ch.src_device >= 0 && ch.src_device != ctx_src->device) {
+        return false; // one producer device per channel
+    }
+    static const bool trace = getenv("GGML_TRACE_ROCM_SPIN_HANDOFF") != nullptr;
+    if (ch.flag != nullptr) {
+        const uint32_t err = ((volatile uint32_t *) ch.flag)[1];
+        if (err != 0) {
+            GGML_ABORT("ROCm cross-device spin handoff timed out (%s side; set GGML_ROCM_SPIN_HANDOFF=0)",
+                err == 1 ? "destination" : "source");
+        }
+        if (trace) {
+            const volatile uint32_t * f = ch.flag;
+            GGML_LOG_INFO("GGML_TRACE_ROCM_SPIN_HANDOFF: dst=%d tensor=%s seq=%u spin_ms=%.3f flag_to_end_ms=%.3f\n", ctx_dst->device, dst->name,
+                f[0], f[3] / 1e5, (uint32_t) (f[5] - f[4]) / 1e5);
+        }
+    } else {
+        void * p = nullptr;
+        if (hipHostMalloc(&p, 64, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
+            (void) hipGetLastError();
+            return false;
+        }
+        ch.flag = (uint32_t *) p;
+        for (int i = 0; i < 16; ++i) {
+            ((volatile uint32_t *) ch.flag)[i] = 0;
+        }
+        ggml_cuda_set_device(ctx_dst->device);
+        CUDA_CHECK(cudaMalloc((void **) &ch.counter, 256));
+        CUDA_CHECK(cudaMemset(ch.counter, 0, 256));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ggml_cuda_set_device(ctx_src->device);
+        CUDA_CHECK(cudaMalloc((void **) &ch.src_counter, 256));
+        CUDA_CHECK(cudaMemset(ch.src_counter, 0, 256));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ch.src_device = ctx_src->device;
+        ch.dst_ctx = ctx_dst;
+    }
+    if (ch.capacity < nbytes) {
+        if (ch.host != nullptr) {
+            // captured graphs on both sides may reference the old buffer: the destination's
+            // pending signature contains the address, the source's predicted puts are dropped
+            ggml_cuda_set_device(ctx_dst->device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            ggml_cuda_set_device(ctx_src->device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaFreeHost(ch.host));
+            ch.host = nullptr;
+            ch.capacity = 0;
+            if (ch.scratch != nullptr) {
+                ggml_cuda_set_device(ctx_dst->device);
+                CUDA_CHECK(cudaFree(ch.scratch));
+                ch.scratch = nullptr;
+            }
+#ifdef USE_CUDA_GRAPH
+            for (auto & it : ctx_src->cuda_graphs) {
+                auto & puts = it.second->d149_puts;
+                const size_t n0 = puts.size();
+                puts.erase(std::remove_if(puts.begin(), puts.end(), [&](const ggml_cuda_graph::d149_put & p) { return p.ch == &ch; }), puts.end());
+                if (puts.size() != n0) {
+                    it.second->d149_dirty = true;
+                }
+            }
+#endif
+        }
+        const size_t cap = std::max<size_t>(nbytes, 128*1024);
+        if (hipHostMalloc(&ch.host, cap, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
+            (void) hipGetLastError();
+            ch.host = nullptr;
+            return false;
+        }
+        ch.capacity = cap;
+    }
+
+    const int n16 = (int) (nbytes / 16);
+
+#ifdef USE_CUDA_GRAPH
+    // D149: the source graph that just ran may already contain this put (predicted from its
+    // previous run); otherwise launch it now and record it so the next capture includes it
+    ggml_cuda_graph * last = ctx_src->d149_last_graph;
+    bool predicted = false;
+    if (last != nullptr) {
+        for (auto & p : last->d149_puts) {
+            if (!p.consumed && p.ch == &ch && p.src == src->data && p.n16 == n16) {
+                p.consumed = true;
+                predicted  = true;
+                break;
+            }
+        }
+    }
+#else
+    const bool predicted = false;
+#endif
+    if (ggml_cuda_d149_trace()) {
+        const volatile uint32_t * f = ch.flag;
+        GGML_LOG_INFO("D149 handoff: %s ch=%p src=%s(%p) dst=%s n16=%d last=%p flag=%u ack=%u get_exp=%u put_seq=%u err=%u\n",
+            predicted ? "predicted" : "standalone", (void *) &ch, src->name, src->data, dst->name, n16,
+            (void *) ctx_src->d149_last_graph, f[0], f[2], f[6], f[7], f[1]);
+    }
+    if (!predicted) {
+        ggml_cuda_set_device(ctx_src->device);
+        k_d149_handoff_put<<<1, 1024, 0, ctx_src->stream()>>>((const uint4 *) src->data, (uint4 *) ch.host, n16,
+            ch.flag, ch.src_counter, ggml_cuda_d149_timeout_ticks(ctx_src->device));
+        CUDA_CHECK(cudaGetLastError());
+        // submit the source side now; the destination does not wait on it through the runtime
+        (void) hipStreamQuery(ctx_src->stream());
+#ifdef USE_CUDA_GRAPH
+        static const bool predict = [] {
+            const char * env = getenv("GGML_ROCM_SPIN_HANDOFF_PREDICT");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        const ggml_cgraph * lcg = ctx_src->d149_last_cgraph;
+        bool in_last = false;
+        for (int i = lcg ? lcg->n_nodes - 1 : -1; i >= 0 && !in_last; --i) {
+            in_last = lcg->nodes[i]->data == src->data;
+        }
+        if (predict && last != nullptr && in_last) {
+            last->d149_puts.push_back({ &ch, src->data, n16, true });
+            last->d149_dirty = true;
+            if (ggml_cuda_d149_trace()) {
+                GGML_LOG_INFO("D149 handoff: append graph=%p n_puts=%zu\n", (void *) last, last->d149_puts.size());
+            }
+        }
+#endif
+    }
+
+    ctx_dst->d149_pending.push_back({ &ch, dst->data, n16 });
+    return true;
+}
+
+#ifdef USE_CUDA_GRAPH
+// D149: source side, before the next graph compute on this context. Predicted puts of the
+// previous graph that the scheduler did not request are drained on the destination (keeps the
+// sequence counters in lockstep) and dropped from the prediction.
+static void ggml_cuda_d149_finalize_last_graph(ggml_backend_cuda_context * ctx) {
+    ggml_cuda_graph * last = ctx->d149_last_graph;
+    ctx->d149_last_graph = nullptr;
+    if (last == nullptr || last->d149_puts.empty()) {
+        return;
+    }
+    bool dropped = false;
+    for (auto & p : last->d149_puts) {
+        if (!p.consumed) {
+            auto * ch = (ggml_backend_cuda_context::d149_channel *) p.ch;
+            if (ggml_cuda_d149_trace()) {
+                GGML_LOG_INFO("D149 handoff: drain graph=%p ch=%p src=%p n16=%d\n", (void *) last, p.ch, p.src, p.n16);
+            }
+            ggml_backend_cuda_context * dctx = ch->dst_ctx;
+            ggml_cuda_set_device(dctx->device);
+            if (ch->scratch == nullptr) {
+                CUDA_CHECK(cudaMalloc(&ch->scratch, ch->capacity));
+            }
+            k_d149_handoff_get<<<1, 1024, 0, dctx->stream()>>>((const uint4 *) ch->host, (uint4 *) ch->scratch, p.n16,
+                ch->flag, ch->counter, ggml_cuda_d149_timeout_ticks(dctx->device), 1);
+            CUDA_CHECK(cudaGetLastError());
+            (void) hipStreamQuery(dctx->stream());
+            p.ch = nullptr;
+            dropped = true;
+        }
+        p.consumed = false;
+    }
+    if (dropped) {
+        last->d149_puts.erase(std::remove_if(last->d149_puts.begin(), last->d149_puts.end(),
+            [](const ggml_cuda_graph::d149_put & p) { return p.ch == nullptr; }), last->d149_puts.end());
+        last->d149_dirty = true;
+    }
+    ggml_cuda_set_device(ctx->device);
+}
+
+// launched at the end of the source graph evaluation (captured into the graph); a prediction
+// whose source is no longer a node of this graph is dropped (never launched, never drained)
+static void ggml_cuda_d149_launch_predicted_puts(ggml_backend_cuda_context * ctx, ggml_cuda_graph * graph, const ggml_cgraph * cgraph,
+        const bool capturing) {
+    auto & puts = graph->d149_puts;
+    for (auto & p : puts) {
+        bool found = false;
+        for (int i = cgraph->n_nodes - 1; i >= 0 && !found; --i) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            found = n->data == p.src && ggml_nbytes(n) >= (size_t) p.n16 * 16;
+        }
+        if (!found) {
+            if (ggml_cuda_d149_trace()) {
+                GGML_LOG_INFO("D149 handoff: drop graph=%p ch=%p src=%p\n", (void *) graph, p.ch, p.src);
+            }
+            p.ch = nullptr;
+            continue;
+        }
+        if (ggml_cuda_d149_trace()) {
+            GGML_LOG_INFO("D149 handoff: launch predicted graph=%p ch=%p src=%p n16=%d\n", (void *) graph, p.ch, p.src, p.n16);
+        }
+        const auto * ch = (const ggml_backend_cuda_context::d149_channel *) p.ch;
+        k_d149_handoff_put<<<1, 1024, 0, ctx->stream()>>>((const uint4 *) p.src, (uint4 *) ch->host, p.n16,
+            ch->flag, ch->src_counter, ggml_cuda_d149_timeout_ticks(ctx->device));
+    }
+    puts.erase(std::remove_if(puts.begin(), puts.end(), [](const ggml_cuda_graph::d149_put & p) { return p.ch == nullptr; }), puts.end());
+    CUDA_CHECK(cudaGetLastError());
+    if (!capturing && !puts.empty()) {
+        // a destination graph spins on these puts without the runtime knowing: they must be
+        // submitted now, or the host may block on the destination before the source is flushed
+        (void) hipStreamQuery(ctx->stream());
+    }
+}
+#endif
+#endif
+
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
@@ -186,6 +553,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                 }();
                 static const bool trace_async_host_stage =
                     getenv("GGML_TRACE_ROCM_ASYNC_CROSS_DEVICE_STAGE") != nullptr;
+                if (ggml_cuda_d149_spin_handoff(cuda_ctx_src, cuda_ctx_dst, src, dst)) {
+                    return true;
+                }
                 if (!async_host_stage) {
                     return false;
                 }
@@ -230,18 +600,68 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                     slot.capacity = nbytes;
                 }
 
+                // D149: GPU-side handoff. The source stream writes a sequence number into
+                // coherent pinned memory after the D2H copy and the destination command
+                // processor waits on it (hipStreamWriteValue32 / hipStreamWaitValue32), so the
+                // destination graph is queued ahead and starts without a host round trip. A
+                // cross-device event wait on Windows ROCm is resolved by the runtime on the host.
+                // GGML_ROCM_CROSS_DEVICE_WAIT_VALUE=0 restores the event wait.
+                static const bool wait_value = [] {
+                    const char * env = getenv("GGML_ROCM_CROSS_DEVICE_WAIT_VALUE");
+                    if (env != nullptr && atoi(env) == 0) {
+                        return false;
+                    }
+                    for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
+                        int supported = 0;
+                        if (hipDeviceGetAttribute(&supported, hipDeviceAttributeCanUseStreamWaitValue, d) != hipSuccess || !supported) {
+                            (void) hipGetLastError();
+                            GGML_LOG_INFO("ROCm cross-device wait-value handoff unsupported on device %d\n", d);
+                            return false;
+                        }
+                    }
+                    GGML_LOG_INFO("ROCm cross-device wait-value handoff enabled\n");
+                    return true;
+                }();
+                if (wait_value && slot.flag == nullptr) {
+                    void * flag = nullptr;
+                    if (hipHostMalloc(&flag, 256, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
+                        (void) hipGetLastError();
+                        flag = nullptr;
+                    }
+                    slot.flag = (uint32_t *) flag;
+                    if (slot.flag != nullptr) {
+                        *(volatile uint32_t *) slot.flag = 0;
+                        slot.seq = 0;
+                    }
+                }
+                bool use_wait_value = wait_value && slot.flag != nullptr;
+
                 ggml_cuda_set_device(cuda_ctx_src->device);
                 if (slot.source_ready == nullptr) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&slot.source_ready, cudaEventDisableTiming));
                 }
                 CUDA_CHECK(cudaMemcpyAsync(slot.host, src->data, nbytes, cudaMemcpyDeviceToHost, cuda_ctx_src->stream()));
                 CUDA_CHECK(cudaEventRecord(slot.source_ready, cuda_ctx_src->stream()));
+                if (use_wait_value) {
+                    slot.seq++;
+                    const hipError_t wst = hipStreamWriteValue32(cuda_ctx_src->stream(), slot.flag, slot.seq, 0);
+                    if (wst != hipSuccess) {
+                        (void) hipGetLastError();
+                        GGML_LOG_WARN("ROCm hipStreamWriteValue32 failed (%s); using the event wait\n", hipGetErrorString(wst));
+                        use_wait_value = false;
+                    } else {
+                        // submit now: the destination waits on this write in its own queue
+                        (void) hipStreamQuery(cuda_ctx_src->stream());
+                    }
+                }
 
                 ggml_cuda_set_device(cuda_ctx_dst->device);
                 if (slot.destination_done == nullptr) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&slot.destination_done, cudaEventDisableTiming));
                 }
-                cudaError_t async_status = cudaStreamWaitEvent(cuda_ctx_dst->stream(), slot.source_ready, 0);
+                cudaError_t async_status = use_wait_value
+                    ? hipStreamWaitValue32(cuda_ctx_dst->stream(), slot.flag, slot.seq, hipStreamWaitValueGte, 0xFFFFFFFFu)
+                    : cudaStreamWaitEvent(cuda_ctx_dst->stream(), slot.source_ready, 0);
                 if (async_status == cudaSuccess) {
                     async_status = cudaMemcpyAsync(
                         dst->data, slot.host, nbytes, cudaMemcpyHostToDevice, cuda_ctx_dst->stream());
@@ -290,9 +710,22 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_timeline_enabled();
+static void ggml_cuda_timeline_sync(int dev, int64_t h_begin, int64_t h_end);
+#endif
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_timeline_enabled()) {
+        const int64_t t0 = ggml_time_us();
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        ggml_cuda_timeline_sync(cuda_ctx->device, t0, ggml_time_us());
+        return;
+    }
+#endif
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
     GGML_UNUSED(backend);

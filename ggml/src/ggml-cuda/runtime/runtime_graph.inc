@@ -423,8 +423,14 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     };
 
     bool is_ok = true;
-    // exception for topk-moe, as each row is read entirely before writing
-    if (ggml_nrows(cgraph->nodes[node_idx]) == 1 && is_topk_moe) {
+    // exception for topk-moe, as each row is read entirely before writing; D149: up to 4 rows
+    // run in one block that loads every row before the first write (topk_moe_cuda barrier),
+    // which covers MTP verify batches. GGML_CUDA_TOPK_MOE_ALIAS_ROWS=1 restores the old limit.
+    static const int64_t topk_alias_rows = [] {
+        const char * env = getenv("GGML_CUDA_TOPK_MOE_ALIAS_ROWS");
+        return env ? (int64_t) std::max(1, atoi(env)) : (int64_t) 4;
+    }();
+    if (ggml_nrows(cgraph->nodes[node_idx]) <= std::min<int64_t>(topk_alias_rows, 4) && is_topk_moe) {
         return true;
     }
 
@@ -1219,11 +1225,36 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
     };
 
+#ifdef USE_CUDA_GRAPH
+    // D149: chunked capture (see ggml_cuda_graph::chunk_graphs). Sizes count launched nodes.
+    // GGML_HIP_GRAPH_CHUNK_NODES = later chunk size (0 = one graph), GGML_HIP_GRAPH_CHUNK_FIRST =
+    // first chunk size (small, so the GPU starts early).
+    static const int chunk_nodes_next = [] {
+        const char * env = getenv("GGML_HIP_GRAPH_CHUNK_NODES");
+        return env ? std::max(0, atoi(env)) : 0;
+    }();
+    static const int chunk_nodes_first = [] {
+        const char * env = getenv("GGML_HIP_GRAPH_CHUNK_FIRST");
+        return env ? std::max(1, atoi(env)) : std::max(1, chunk_nodes_next / 2);
+    }();
+    const int chunk_min_tail = chunk_nodes_next / 4;
+    const bool chunk_capture = use_cuda_graph && cuda_graph_update_required && chunk_nodes_next > 0 &&
+        cgraph->n_nodes > chunk_nodes_first + chunk_min_tail && stream_ctx.concurrent_events.empty();
+    int chunk_launched = 0;
+    int chunk_limit = chunk_nodes_first;
+    std::vector<cudaGraph_t> captured_chunks;
+#endif
+
     while (!graph_evaluated_or_captured) {
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
+
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+            // D149: cross-device handoff waits run first inside this graph
+            ggml_cuda_d149_launch_pending_gets(cuda_ctx);
+#endif
 
             if (stream_ctx.concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;
@@ -1344,6 +1375,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                     continue;
                 }
+
+#ifdef USE_CUDA_GRAPH
+                // D149: cut the capture into chunks at clean node boundaries (no fused GDN
+                // pair pending, no forked streams).
+                if (chunk_capture) {
+                    if (chunk_launched >= chunk_limit && !is_concurrent_event_active &&
+                            ggml_cuda_gdn_pair_skip_set.empty() && cgraph->n_nodes - i > chunk_min_tail) {
+                        cudaGraph_t chunk = nullptr;
+                        CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &chunk));
+                        captured_chunks.push_back(chunk);
+                        CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                        chunk_launched = 0;
+                        chunk_limit = chunk_nodes_next;
+                    }
+                    chunk_launched++;
+                }
+#endif
 
                 double node_pre_sync_ms = 0.0;
                 bool node_pre_sync_applied = false;
@@ -1502,6 +1550,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+#ifdef USE_CUDA_GRAPH
+            ggml_cuda_d149_launch_predicted_puts(cuda_ctx, cuda_ctx->cuda_graph(graph_key), cgraph,
+                use_cuda_graph && cuda_graph_update_required);
+#endif
+            ggml_cuda_d149_launch_stamp(cuda_ctx);
+#endif
             if (trace_node_events && !trace_event_recs.empty()) {
                 double graph_sum_ms = 0.0;
                 for (const auto & r : trace_event_recs) {
@@ -1543,6 +1598,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaGraphDestroy(graph->graph));
                 graph->graph = nullptr;
             }
+            graph->clear_chunks();
+            graph->chunk_graphs = std::move(captured_chunks);
+            graph->chunk_instances.assign(graph->chunk_graphs.size(), nullptr);
+            if (ggml_cuda_graph_trace_state_enabled()) {
+                GGML_LOG_INFO("%s: dev=%d nodes=%d captured chunks=%zu (+1)\n", __func__, cuda_ctx->device,
+                    cgraph->n_nodes, graph->chunk_graphs.size());
+            }
 
             CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
             graph_evaluated_or_captured = true; // CUDA graph has been captured
@@ -1564,8 +1626,36 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (cuda_graph_update_required) { // Update graph executable
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
         }
+        // D149: leading chunks (re-instantiated after every capture; captures are rare).
+        // ROCm on Windows batches submissions until a flush; a stream query after each
+        // chunk submits it so the GPU starts while the host launches the next chunk.
+        // GGML_HIP_GRAPH_FLUSH: 0 = never, 1 = after leading chunks, 2 = also after the last
+        // (default: a destination graph queued behind a spin handoff must be submitted before
+        // the host blocks elsewhere, otherwise its expansion starts only at the next sync).
+        static const int graph_flush = [] {
+            const char * env = getenv("GGML_HIP_GRAPH_FLUSH");
+            return env ? atoi(env) : 2;
+        }();
+        for (size_t c = 0; c < graph->chunk_graphs.size(); ++c) {
+            if (graph->chunk_instances[c] == nullptr) {
+                CUDA_CHECK(cudaGraphInstantiate(&graph->chunk_instances[c], graph->chunk_graphs[c], NULL, NULL, 0));
+            }
+            CUDA_CHECK(cudaGraphLaunch(graph->chunk_instances[c], cuda_ctx->stream()));
+            if (graph_flush >= 1) {
+                (void) cudaStreamQuery(cuda_ctx->stream());
+            }
+        }
         // Launch graph
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+        // D149: graphs with handoff puts/gets are always submitted (the other GPU spins on them)
+        const bool must_flush = !graph->d149_puts.empty() || !graph->d149_sig.empty();
+#else
+        const bool must_flush = false;
+#endif
+        if (graph_flush >= 2 || must_flush) {
+            (void) cudaStreamQuery(cuda_ctx->stream());
+        }
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
@@ -1593,6 +1683,114 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     return graph->is_enabled();
 }
 #endif // USE_CUDA_GRAPH
+
+#include <deque>
+#include <mutex>
+#if defined(GGML_USE_HIP)
+// D149: GPU/host timeline trace (GGML_TRACE_CUDA_TIMELINE=1). Each graph compute records a
+// start/end event pair; GPU times are mapped to host time through an anchor event recorded
+// while the stream is idle. Prints host launch begin/end and GPU start/end in microseconds
+// since the first anchor, resolved lazily (no sync on the hot path except anchoring).
+struct ggml_cuda_timeline_rec {
+    int dev; int nodes; int64_t h_begin; int64_t h_end; hipEvent_t s; hipEvent_t e;
+};
+static bool ggml_cuda_timeline_enabled() {
+    static const bool enabled = getenv("GGML_TRACE_CUDA_TIMELINE") != nullptr;
+    return enabled;
+}
+static std::mutex ggml_cuda_timeline_mtx;
+static std::deque<ggml_cuda_timeline_rec> ggml_cuda_timeline_pending;
+static std::vector<hipEvent_t> ggml_cuda_timeline_pool[GGML_CUDA_MAX_DEVICES];
+static hipEvent_t ggml_cuda_timeline_anchor[GGML_CUDA_MAX_DEVICES] = {};
+static int64_t ggml_cuda_timeline_anchor_host[GGML_CUDA_MAX_DEVICES] = {};
+static int64_t ggml_cuda_timeline_epoch = 0;
+
+static hipEvent_t ggml_cuda_timeline_event(int dev) {
+    auto & pool = ggml_cuda_timeline_pool[dev];
+    if (!pool.empty()) {
+        hipEvent_t ev = pool.back();
+        pool.pop_back();
+        return ev;
+    }
+    hipEvent_t ev = nullptr;
+    CUDA_CHECK(hipEventCreateWithFlags(&ev, hipEventDefault));
+    return ev;
+}
+
+static void ggml_cuda_timeline_resolve(bool all) {
+    while (!ggml_cuda_timeline_pending.empty()) {
+        auto & r = ggml_cuda_timeline_pending.front();
+        ggml_cuda_set_device(r.dev);
+        if (!all && hipEventQuery(r.e) == hipErrorNotReady) {
+            break;
+        }
+        CUDA_CHECK(hipEventSynchronize(r.e));
+        float s_ms = 0.0f, e_ms = 0.0f;
+        CUDA_CHECK(hipEventElapsedTime(&s_ms, ggml_cuda_timeline_anchor[r.dev], r.s));
+        CUDA_CHECK(hipEventElapsedTime(&e_ms, ggml_cuda_timeline_anchor[r.dev], r.e));
+        // absolute ggml_time_us() values, comparable with host-side logs
+        const int64_t base = ggml_cuda_timeline_anchor_host[r.dev];
+        GGML_LOG_INFO("GGML_TIMELINE graph dev=%d nodes=%d h_begin=%lld h_end=%lld g_start=%lld g_end=%lld\n",
+            r.dev, r.nodes, (long long) r.h_begin, (long long) r.h_end,
+            (long long) (base + (int64_t) (s_ms * 1000.0f)), (long long) (base + (int64_t) (e_ms * 1000.0f)));
+        ggml_cuda_timeline_pool[r.dev].push_back(r.s);
+        ggml_cuda_timeline_pool[r.dev].push_back(r.e);
+        ggml_cuda_timeline_pending.pop_front();
+    }
+}
+
+static void ggml_cuda_timeline_begin(ggml_backend_cuda_context * ctx, ggml_cuda_timeline_rec & rec, int nodes) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_timeline_mtx);
+    const int dev = ctx->device;
+    const int64_t now = ggml_time_us();
+    // (re)anchor every 2 s on a dedicated idle stream of the device (same device clock)
+    static hipStream_t anchor_stream[GGML_CUDA_MAX_DEVICES] = {};
+    if (ggml_cuda_timeline_anchor[dev] == nullptr || now - ggml_cuda_timeline_anchor_host[dev] > 2000000) {
+        // all pending records of this device must be resolved against the old anchor first
+        ggml_cuda_timeline_resolve(true);
+        ggml_cuda_set_device(dev);
+        if (ggml_cuda_timeline_anchor[dev] == nullptr) {
+            CUDA_CHECK(hipEventCreateWithFlags(&ggml_cuda_timeline_anchor[dev], hipEventDefault));
+            CUDA_CHECK(hipStreamCreateWithFlags(&anchor_stream[dev], hipStreamNonBlocking));
+        }
+        CUDA_CHECK(hipEventRecord(ggml_cuda_timeline_anchor[dev], anchor_stream[dev]));
+        while (hipEventQuery(ggml_cuda_timeline_anchor[dev]) == hipErrorNotReady) {}
+        ggml_cuda_timeline_anchor_host[dev] = ggml_time_us();
+        if (ggml_cuda_timeline_epoch == 0) {
+            ggml_cuda_timeline_epoch = ggml_cuda_timeline_anchor_host[dev];
+        }
+    }
+    (void) hipGetLastError();
+    rec.dev = dev;
+    rec.nodes = nodes;
+    rec.s = ggml_cuda_timeline_event(dev);
+    rec.e = ggml_cuda_timeline_event(dev);
+    rec.h_begin = ggml_time_us();
+    CUDA_CHECK(hipEventRecord(rec.s, ctx->stream()));
+}
+
+static void ggml_cuda_timeline_end(ggml_backend_cuda_context * ctx, ggml_cuda_timeline_rec & rec) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_timeline_mtx);
+    CUDA_CHECK(hipEventRecord(rec.e, ctx->stream()));
+    rec.h_end = ggml_time_us();
+    if (ggml_cuda_timeline_anchor[rec.dev] == nullptr) {
+        // never anchored (stream was busy): drop
+        ggml_cuda_timeline_pool[rec.dev].push_back(rec.s);
+        ggml_cuda_timeline_pool[rec.dev].push_back(rec.e);
+        return;
+    }
+    ggml_cuda_timeline_pending.push_back(rec);
+    ggml_cuda_timeline_resolve(false);
+}
+
+static void ggml_cuda_timeline_sync(int dev, int64_t h_begin, int64_t h_end) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_timeline_mtx);
+    if (ggml_cuda_timeline_epoch == 0) {
+        return;
+    }
+    GGML_LOG_INFO("GGML_TIMELINE sync dev=%d h_begin=%lld h_end=%lld\n", dev, (long long) h_begin, (long long) h_end);
+}
+#endif
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
@@ -1634,6 +1832,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     bool instance_before = false;
 
 #ifdef USE_CUDA_GRAPH
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+    ggml_cuda_d149_finalize_last_graph(cuda_ctx);
+#endif
     graph_key = ggml_cuda_graph_get_key(cgraph);
     if (trace_graph_host_timing) {
         t_key_us = ggml_time_us();
@@ -1655,6 +1856,21 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
         if (graph_compatible) {
             properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+            {
+                // D149: the handoff gets are part of the captured graph
+                static thread_local std::vector<uintptr_t> sig;
+                ggml_cuda_d149_pending_signature(cuda_ctx, sig);
+                if (sig != graph->d149_sig) {
+                    graph->d149_sig = sig;
+                    properties_changed = true;
+                }
+                if (graph->d149_dirty) {
+                    graph->d149_dirty = false;
+                    properties_changed = true;
+                }
+            }
+#endif
             if (trace_graph_host_timing) {
                 t_props_us = ggml_time_us();
             }
@@ -1717,6 +1933,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 cuda_graph_update_required ? 1 : 0);
     }
 
+#if defined(GGML_USE_HIP) && defined(_WIN32) && defined(USE_CUDA_GRAPH)
+    if (ggml_cuda_d149_trace()) {
+        GGML_LOG_INFO("D149 compute dev=%d graph=%p nodes=%d enabled=%d compat=%d changed=%d use=%d update=%d gets=%zu puts=%zu\n",
+            cuda_ctx->device, (void *) cuda_ctx->cuda_graph(graph_key), cgraph->n_nodes, graph_enabled ? 1 : 0, graph_compatible ? 1 : 0,
+            properties_changed ? 1 : 0, use_cuda_graph ? 1 : 0, cuda_graph_update_required ? 1 : 0,
+            cuda_ctx->d149_pending.size(), cuda_ctx->cuda_graph(graph_key)->d149_puts.size());
+    }
+#endif
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -1769,12 +1993,54 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif
 
+#if defined(GGML_USE_HIP)
+    ggml_cuda_timeline_rec timeline_rec = {};
+    const bool timeline = ggml_cuda_timeline_enabled() && !(use_cuda_graph && cuda_graph_update_required);
+    if (timeline) {
+        ggml_cuda_timeline_begin(cuda_ctx, timeline_rec, cgraph->n_nodes);
+    }
+    // D149: launch/completion latency probe. Spins on events after the launch to
+    // find when the GPU reached the start marker and the end of the graph, in
+    // host time. Synchronous: diagnostic only (GGML_TRACE_CUDA_GRAPH_LATENCY=1).
+    static const bool trace_graph_latency = getenv("GGML_TRACE_CUDA_GRAPH_LATENCY") != nullptr;
+    static thread_local cudaEvent_t lat_ev[GGML_CUDA_MAX_DEVICES][2] = {};
+    int64_t lat_t0 = 0;
+    if (trace_graph_latency && !(use_cuda_graph && cuda_graph_update_required)) {
+        if (lat_ev[cuda_ctx->device][0] == nullptr) {
+            CUDA_CHECK(hipEventCreateWithFlags(&lat_ev[cuda_ctx->device][0], hipEventDefault));
+            CUDA_CHECK(hipEventCreateWithFlags(&lat_ev[cuda_ctx->device][1], hipEventDefault));
+        }
+        CUDA_CHECK(hipStreamSynchronize(cuda_ctx->stream()));
+        lat_t0 = ggml_time_us();
+        CUDA_CHECK(hipEventRecord(lat_ev[cuda_ctx->device][0], cuda_ctx->stream()));
+    }
+#endif
+
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
 
 #if defined(GGML_USE_HIP)
     if (device_trace_slot != nullptr) {
         CUDA_CHECK(cudaEventRecord(device_trace_slot->end, cuda_ctx->stream()));
         device_trace_slot->pending = true;
+    }
+    if (timeline) {
+        ggml_cuda_timeline_end(cuda_ctx, timeline_rec);
+    }
+    if (lat_t0 != 0) {
+        const int64_t t_launched = ggml_time_us();
+        CUDA_CHECK(hipEventRecord(lat_ev[cuda_ctx->device][1], cuda_ctx->stream()));
+        while (hipEventQuery(lat_ev[cuda_ctx->device][0]) == hipErrorNotReady) {}
+        const int64_t t_started = ggml_time_us();
+        while (hipEventQuery(lat_ev[cuda_ctx->device][1]) == hipErrorNotReady) {}
+        const int64_t t_done = ggml_time_us();
+        CUDA_CHECK(hipStreamSynchronize(cuda_ctx->stream()));
+        const int64_t t_sync = ggml_time_us();
+        float dev_ms = 0.0f;
+        CUDA_CHECK(hipEventElapsedTime(&dev_ms, lat_ev[cuda_ctx->device][0], lat_ev[cuda_ctx->device][1]));
+        GGML_LOG_INFO("GGML_TRACE_CUDA_GRAPH_LATENCY: dev=%d nodes=%d use=%d launch_ms=%.3f start_seen_ms=%.3f done_seen_ms=%.3f sync_ms=%.3f device_ms=%.3f\n",
+            cuda_ctx->device, cgraph->n_nodes, use_cuda_graph ? 1 : 0,
+            (t_launched - lat_t0) / 1000.0, (t_started - lat_t0) / 1000.0, (t_done - lat_t0) / 1000.0,
+            (t_sync - lat_t0) / 1000.0, dev_ms);
     }
 #endif
 
@@ -1792,6 +2058,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             (t_end_us - t_props_us) / 1000.0,
             (t_end_us - t_start_us) / 1000.0);
     }
+
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+    if (!use_cuda_graph && !cuda_ctx->d149_pending.empty()) {
+        // D149: direct execution with handoff gets: submit (a later put waits for their ack)
+        (void) hipStreamQuery(cuda_ctx->stream());
+    }
+    cuda_ctx->d149_pending.clear();
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->d149_last_graph  = cuda_ctx->cuda_graph(graph_key);
+    cuda_ctx->d149_last_cgraph = cgraph;
+#endif
+#endif
 
     // D143 graph guard completes validation before this split reports success.
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)

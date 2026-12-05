@@ -164,6 +164,35 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         if (slot.host != nullptr) {
             CUDA_CHECK(cudaFreeHost(slot.host));
         }
+        if (slot.flag != nullptr) {
+            CUDA_CHECK(cudaFreeHost(slot.flag));
+        }
+    }
+    if (!d149_channels.empty()) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (auto & it : d149_channels) {
+            auto & ch = *it.second;
+            if (ch.host != nullptr) {
+                CUDA_CHECK(cudaFreeHost(ch.host));
+            }
+            if (ch.flag != nullptr) {
+                CUDA_CHECK(cudaFreeHost(ch.flag));
+            }
+            if (ch.counter != nullptr) {
+                CUDA_CHECK(cudaFree(ch.counter));
+            }
+            if (ch.scratch != nullptr) {
+                CUDA_CHECK(cudaFree(ch.scratch));
+            }
+            if (ch.src_counter != nullptr) {
+                ggml_cuda_set_device(ch.src_device);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaFree(ch.src_counter));
+                ggml_cuda_set_device(device);
+            }
+        }
+        d149_channels.clear();
     }
 #if defined(GGML_USE_HIP)
     for (auto & slot : graph_device_trace_slots) {
