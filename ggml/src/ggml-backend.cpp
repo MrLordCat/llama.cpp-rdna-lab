@@ -1638,10 +1638,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
 
+    // D153: first non-CPU backend that runs a split of this graph (see the MoE full copy below)
+    int first_gpu_backend_id = -1;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        if (first_gpu_backend_id < 0 && split->graph.n_nodes > 0 &&
+                ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            first_gpu_backend_id = split_backend_id;
+        }
         const int64_t t_split_start_us   = measure_split_timing ? ggml_time_us() : 0;
         const int64_t t_copy_start_us    = measure_split_timing ? ggml_time_us() : 0;
         int64_t       t_copy_us          = 0;
@@ -1736,6 +1743,34 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                     ggml_backend_synchronize(input_backend);
 
+                    // D153: a large batch routes to (almost) every expert. Reading the ids back stalls this thread
+                    // until the split backend has finished all queued work, which costs more than copying the
+                    // unused experts, so queue the whole tensor instead. This relies on set_tensor_async into a
+                    // compute buffer being ordered after the work already queued on the backend (CUDA/HIP stream,
+                    // Vulkan compute queue): input_cpy shares memory with earlier graph tensors.
+                    // Only on a GPU that is not the first one of the graph: there the stall also keeps this thread
+                    // from feeding the earlier GPU(s) with the next ubatch. On the first GPU (-ncmoe on the first
+                    // layers) the stall is short and the partial copy moves ~30% fewer bytes over a bus that is
+                    // the limit, so it wins. GGML_SCHED_MOE_FULL_COPY_RATIO=0 disables the full copy,
+                    // GGML_SCHED_MOE_FULL_COPY_FIRST=1 also uses it on the first GPU. D153.
+                    {
+                        static const int64_t full_copy_ratio = getenv("GGML_SCHED_MOE_FULL_COPY_RATIO") ?
+                            atoll(getenv("GGML_SCHED_MOE_FULL_COPY_RATIO")) : 4;
+                        static const bool full_copy_first = getenv("GGML_SCHED_MOE_FULL_COPY_FIRST") != nullptr &&
+                            atoi(getenv("GGML_SCHED_MOE_FULL_COPY_FIRST")) != 0;
+                        const ggml_tensor * ids_shape = node->src[2];
+                        const int64_t n_routed = ids_shape->ne[0] * ids_shape->ne[1];
+                        if (full_copy_ratio > 0 && split_backend->iface.set_tensor_async != NULL &&
+                                (full_copy_first || split_backend_id != first_gpu_backend_id) &&
+                                n_routed >= full_copy_ratio * n_expert) {
+                            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                            continue;
+                        }
+                    }
+
+                    // note: the ids read-back below also synchronizes the split backend, which keeps these copies
+                    // from overwriting input_cpy while an earlier split still uses that compute-buffer memory
+
                     // get the ids
                     ggml_tensor * ids_tensor = node->src[2];
                     ggml_backend_t ids_backend = split_backend;
@@ -1754,6 +1789,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
                         ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids.data(), 0, ggml_nbytes(ids_tensor));
                         ggml_backend_synchronize(ids_backend);
+                        if (ids_backend != split_backend) {
+                            ggml_backend_synchronize(split_backend); // see the note above
+                        }
 
                         // find the used experts
                         used_ids.clear();

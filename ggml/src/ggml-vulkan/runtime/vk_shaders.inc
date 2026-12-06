@@ -1517,6 +1517,11 @@ static void ggml_vk_load_shaders(vk_device& device) {
         }
     }
 
+    if (device->buffer_device_address && device->shader_int64) {
+        // D153: the shader binds no descriptors, parameter_count only satisfies the pipeline layout
+        ggml_vk_create_pipeline(device, device->pipeline_repad_blocks, "repad_blocks", repad_blocks_len, repad_blocks_data, "main", 1, sizeof(vk_op_repad_blocks_push_constants), {256, 1, 1}, {}, 1);
+    }
+
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
     } else {

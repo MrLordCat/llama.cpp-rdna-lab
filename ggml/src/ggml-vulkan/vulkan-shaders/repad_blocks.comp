@@ -1,0 +1,39 @@
+#version 450
+
+// D153: expand quant blocks to the padded device layout (Q3_K/Q6_K: +2 bytes per block) on the GPU.
+// The source is pinned host memory read over PCIe through its device address, the destination is the
+// tensor in VRAM, so an offloaded weight upload needs no CPU repack and no device synchronization.
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, buffer_reference_align = 2) readonly buffer SrcU16 { uint16_t v[]; };
+layout(buffer_reference, buffer_reference_align = 2) writeonly buffer DstU16 { uint16_t v[]; };
+
+layout(push_constant) uniform parameter {
+    uint64_t src;      // device address of the first host block
+    uint64_t dst;      // device address of the first padded device block
+    uint     n_blocks;
+    uint     src_u16;  // host block size in 16-bit words
+    uint     dst_u16;  // device block size in 16-bit words
+} p;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+    if (idx >= p.n_blocks * p.dst_u16) {
+        return;
+    }
+    const uint b = idx / p.dst_u16;
+    const uint w = idx - b * p.dst_u16;
+
+    DstU16 d = DstU16(p.dst);
+    if (w < p.src_u16) {
+        SrcU16 s = SrcU16(p.src);
+        d.v[idx] = s.v[b * p.src_u16 + w];
+    } else {
+        d.v[idx] = uint16_t(0);
+    }
+}

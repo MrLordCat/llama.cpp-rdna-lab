@@ -3460,6 +3460,26 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_set_name(cur, name);
         }
 
+        // MoE experts kept in host memory (-ot/-ncmoe) are copied to a GPU for large batches (op offload); the
+        // scheduler sends them to its first GPU, which with a layer split makes that GPU wait for the layer's
+        // own GPU inside every ubatch and serializes the pipeline. Run them on the GPU that owns the layer.
+        static const bool moe_offload_layer_dev = [] {
+            const char * v = getenv("LLAMA_MOE_OFFLOAD_LAYER_DEV");
+            return v == nullptr || atoi(v) != 0;
+        }();
+        if (moe_offload_layer_dev && il >= 0 && ubatch.n_tokens >= 32 && cur->op == GGML_OP_MUL_MAT_ID &&
+                cur->src[0]->buffer != nullptr && ggml_backend_buffer_is_host(cur->src[0]->buffer)) {
+            const auto & dev_layer = model.dev_layer(il);
+            for (const auto & backend : backends) {
+                if (ggml_backend_get_device(backend.get()) == dev_layer &&
+                        ggml_backend_dev_type(dev_layer) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                        ggml_backend_supports_op(backend.get(), cur) && ggml_backend_offload_op(backend.get(), cur)) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                    break;
+                }
+            }
+        }
+
         // norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // FIXME: fix in ggml_backend_sched
         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer;

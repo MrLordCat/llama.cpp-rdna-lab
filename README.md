@@ -15,15 +15,19 @@ The fork is built and measured on two RX 9070 XT 16 GB cards under Windows
 ## What you get
 
 - **Qwen4-35B-A3B** (the main model) fits in two 16 GB cards with a 98K
-  context window. It reads prompts at about **4,500-4,800 tokens per second**
-  and writes about **80-90 tokens per second**.
-- **Long prompts stay fast.** A 189K-token prompt is read at 3,700-4,100
+  context window. It reads prompts at about **4,400-5,300 tokens per second**
+  and writes about **80-90 tokens per second**, or **100-110** with MTP.
+- **Long prompts stay fast.** A 189K-token prompt is read at about 4,000-4,100
   tokens/s; before this fork's sparse attention work it was 1,345.
 - The **Q6 version** of Qwen4 (higher quality than Q4) now also runs fully on
-  two 16 GB cards, at the same speed as Q4.
-- Faster than upstream llama.cpp on the same machine, for both prompt reading
-  and writing. With MTP speculative decoding the fork keeps almost all of its
-  prompt speed, while upstream loses 12-18%.
+  two 16 GB cards, at nearly the same speed as Q4.
+- **Experts in system RAM are cheap now.** If the model does not fit, keeping
+  some experts in RAM (`-ncmoe`, `-ot`) costs far less than before: up to 2.5x
+  faster prompt reading than the old copy path.
+- Faster than upstream llama.cpp on the same machine: up to 35% faster prompt
+  reading without MTP, and with MTP speculative decoding the fork keeps its
+  prompt speed (upstream loses 12-18%) while writing as fast as upstream's
+  best MTP mode.
 - Two backends: **Vulkan** (simplest, recommended) and **ROCm/HIP** (AMD's
   compute stack; an additional sparse-attention kernel was written for it).
 - An OpenAI-compatible server (`llama-server`) that works with chat UIs and
@@ -44,45 +48,49 @@ Test sizes: **L1** ~8K-token prompt, **L2** ~31K, **L3** ~64K, **L4** ~94K,
 
 | Test | This fork, prompt / decode | Upstream, prompt / decode |
 | --- | --- | --- |
-| L1 | **5051 / 91.1** | 4497 / 89.9 |
-| L3 | **4844 / 85.6** | 3552 / 82.2 |
-| L3 with MTP (n=2) | **4825 / 102.2** | 2925 / 86.5 |
+| L1 | **5129 / 93.5** | 4497 / 89.9 |
+| L3 | **4801 / 84.1** | 3552 / 82.2 |
+| L3 with MTP (n=2) | **4785 / 102.5** | 2925 / 86.5 |
 
-Same model file (`UD-Q4_K_M`), same machine and settings, KV cache f16.
-Fork rows: 2026-12-05 (after the sparse prefill and upstream sync, MTP
-acceptance 58%). Upstream rows: ggml-org master `59b716523`, 2026-12-04; the
-best upstream MTP decode at L3 is n=1 with 2909 / 102.5.
+Same model file (`UD-Q4_K_M`), same machine, settings and benchmark runner,
+KV cache f16. Fork rows: 2026-12-06. Upstream rows: ggml-org master
+`59b716523`, 2026-12-04; the best upstream MTP decode at L3 is n=1 with
+2909 / 102.5. In a warm server the fork's MTP n=2 writes 107-110 tokens/s at
+L1-L3 ([details](docs/RESULTS.md)).
 
-### Long prompts (Qwen4 Q4, KV cache f8, 2026-12-05)
+### Long prompts (Qwen4 Q4, KV cache f8, 2026-12-06)
 
 | Test | Before sparse prefill | Vulkan now | ROCm now |
 | --- | --- | --- | --- |
-| L3 (64K) | 3438 / 85 | **4560-4800 / 85** | 4666 / 75.5 |
-| L4 (94K) | 2617 / 80 | 4234 / 80 | **4533 / 75.3** |
-| L5 (189K) | 1345 / 68 | 3711 / 71 | **4105 / 68** |
+| L3 (64K) | 3438 / 85 | **4615 / 85** | 4586 / 79 |
+| L4 (94K) | 2617 / 80 | **4777 / 80** | 4462 / 77 |
+| L5 (189K) | 1345 / 68 | 4013 / **72** | **4107** / 69.5 |
 
 Qwen4 already picks only about 2,100 of the past tokens that matter for each
 new token. The fork now computes attention over just those tokens while
 reading the prompt, so long prompts barely slow down.
 
-### Qwen4-35B-A3B Q6 (Vulkan, two GPUs, KV f8, 2026-12-05)
+### Qwen4-35B-A3B Q6 (two GPUs, KV f8, 2026-12-06)
 
-| Test | Prompt / decode |
-| --- | --- |
-| L1 | 4588-4689 / 88-90 |
-| L2 | 4704-4829 / 80-81 |
-| L3 | 4544-4737 / 81-83 |
+| Test | Vulkan, prompt / decode | ROCm, prompt / decode |
+| --- | --- | --- |
+| L1 | **4489 / 89** | 3984 / 75 |
+| L2 | **4801 / 80** | 4051 / 73 |
+| L3 | **4748 / 82** | 3956 / 71 |
 
-Before the 2026-12-05 changes, Q6 had to keep part of the model in system RAM
-and managed 1,711 / 70 at L3. Use Vulkan for Q6: ROCm leaves about 1 GB less
-free memory per card, so it still needs that offload at L3 (2,316 / 69.5).
+Before 2026-12-05, Q6 had to keep part of the model in system RAM and managed
+1,711 / 70 at L3. Vulkan now runs it fully on the GPUs. ROCm leaves about 1 GB
+less free memory per card, so it keeps one expert layer in RAM; since the
+2026-12-06 copy fix that costs about 15% (L3 was 2,316 before).
 
 ### Other setups
 
 - **One 16 GB card, Qwen4 Q4** (part of the model in system RAM): L1 1543 /
-  38, L2 1660 / 35.5, L3 1189 / 32.6.
-- **Qwen3.8-27B** (dense model, kept as a control): ROCm L1 2015 / 28.5, with
-  MTP 1822 / 56.4. It also fits on one 16 GB card as IQ4_XS.
+  38, L2 1660 / 35.5, L3 1189 / 32.6 (2026-12-05, before the expert copy fix;
+  not re-measured yet).
+- **Qwen3.8-27B** (dense model, kept as a control, 2026-12-06): ROCm L1
+  1996 / 30.9, with MTP 1833 / 61.5; Vulkan L1 1795 / 32.6. It also fits on
+  one 16 GB card as IQ4_XS.
 
 All settings, more tests and the ROCm numbers: [docs/RESULTS.md](docs/RESULTS.md).
 
@@ -175,12 +183,16 @@ Variations:
 - **Q6:** use `-m .../UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
   with `--ple .../UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf`
   (the smaller lookup table, see step 1), and set the environment variable
-  `LLAMA_NO_INPUT_OFFLOAD=1` before starting.
+  `LLAMA_NO_INPUT_OFFLOAD=1` before starting. On ROCm instead use
+  `-ts 20,22 -ot "blk\.0\.ffn_.*_exps=CPU" --no-mmap`.
+- **Model does not fit:** keep the experts of the first N layers in RAM with
+  `-ncmoe N` and add `--no-mmap` (faster copies). Put the card in the faster
+  PCIe slot first in `-dev`: the copied experts go to the first card.
 - **One 16 GB card:** use one device (`-dev Vulkan1 -ts 1`), keep part of the
   experts in RAM with `-ncmoe 18` (16K context) to `-ncmoe 22` (98K context),
   set `-ub 4096` and `LLAMA_NO_INPUT_OFFLOAD=1`.
 - **Faster writing with MTP:** add `--spec-type draft-mtp --spec-draft-n-max 2`
-  (n=1 is best for short prompts on Vulkan).
+  (n=1 is as good for short prompts).
 - **Shorter context, more quality:** `-c 16384` with
   `--cache-type-k f16 --cache-type-v f16`.
 
@@ -197,8 +209,9 @@ python run.py
 ## FAQ
 
 **Vulkan or ROCm?** Start with Vulkan: it is easier to build, writes faster
-(about 85 vs 75 tokens/s on Qwen4) and leaves more free VRAM. ROCm reads very
-long prompts (94K+) a bit faster.
+without MTP (about 84-91 vs 77-83 tokens/s on Qwen4) and leaves more free
+VRAM. With MTP both write 106-110 tokens/s, and both read long prompts at
+about the same speed.
 
 **What is `f8_e4m3` KV cache?** The model's memory of the conversation is
 stored with 8 bits per value instead of 16. That halves its size, which is
@@ -213,11 +226,12 @@ up the GPU; later requests reach full speed.
 
 **Out of memory or sudden slowdown?** On Windows a full GPU silently spills
 into system RAM and gets 5-15x slower. Lower `-c`, use f8 KV, or offload a few
-expert layers with `-ncmoe N`. Keep about 1 GB free on each card, and more on
+expert layers with `-ncmoe N --no-mmap` (since 2026-12-06 this is much
+cheaper than before). Keep about 1 GB free on each card, and more on
 the card that drives your monitor.
 
 **Can I run 256K context?** It is configured but not measured yet. At 189K
-(L5) the model still reads at 3,700-4,100 tokens/s and writes at about 70.
+(L5) the model still reads at 4,000-4,100 tokens/s and writes at about 70.
 
 ## Documents
 

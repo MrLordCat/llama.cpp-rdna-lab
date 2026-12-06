@@ -20,37 +20,48 @@ also answer 6 fixed long-context questions correctly.
 | L2 | 49,152 | ~30.6-33.9K | 256 | repo-snapshot |
 | L3 | 98,304 | ~64.3K | 256 | synthetic |
 
-### Qwen4-35B-A3B (main model, 2026-12-04)
+### Qwen4-35B-A3B (main model, 2026-12-06)
 
 Model `Qwen4-35B-A3B-UD-Q4_K_M`, two GPUs, layer split `-ts 1,1`, KV
 `f16 / f16`, `-ot per_layer_token_embd=CPU` (the PLE n-gram table stays in
 system RAM), 8 threads. Vulkan route `-dev Vulkan2,Vulkan1`, ROCm route
 `-dev ROCm1,ROCm0` with `HIP_VISIBLE_DEVICES=1,2`. Actual prompt L1 7876,
-L3 64262 tokens. Upstream is ggml-org master `59b716523` built for Vulkan on
-the same machine and run next to the fork in the same session (two runs each,
-averaged). Cells are prompt / decode tok/s.
+L2 30584, L3 64262 tokens. One server per row runs L1-L3 after a warm-up shot
+(`build_logs/d147-iq4xs/answers_generic.py`); every row answered its 6
+questions correctly (30/30). Cells are prompt / decode tok/s, MTP acceptance
+in brackets.
 
-| Backend | Lane | Spec | Fork | Upstream | Fork vs upstream |
-| --- | --- | --- | --- | --- | --- |
-| Vulkan | L1 | none | **4770 / 92.2** | 4497 / 89.9 | +6% / +2.5% |
-| Vulkan | L3 | none | **3792 / 84.8** | 3552 / 82.2 | +7% / +3% |
-| Vulkan | L1 | MTP n1 | **4515** / 100.9 (acc 83%) | 3961 / **104.7** (acc 81%) | +14% / −4% |
-| Vulkan | L3 | MTP n1 | **3787** / 97.1 (acc 82%) | 2909 / **102.5** (acc 90%) | +30% / −5% |
-| Vulkan | L3 | MTP n2 | **3759 / 99.4** (acc 65%) | 2925 / 86.5 (acc 69%) | +29% / +15% |
-| ROCm 10.2 | L1 | none | 4738 / 72.9 | - | - |
-| ROCm 10.2 | L3 | none | 3284 / 57.5 | - | - |
-| ROCm 10.2 | L1 | MTP n2 | 3812 / 89.9 (acc 59%) | - | - |
-| ROCm 10.2 | L3 | MTP n2 | 3344 / 68.5 (acc 58%) | - | - |
+| Backend | Spec | L1 | L2 | L3 |
+| --- | --- | --- | --- | --- |
+| Vulkan | none | 4831 / 91.4 | **5285** / 90.2 | **5119** / 84.3 |
+| Vulkan | MTP n1 | 4543 / **108.7** (90%) | 5129 / 106.0 (81%) | 4917 / 102.4 (82%) |
+| Vulkan | MTP n2 | 4517 / 107.9 (60%) | 5149 / **109.9** (63%) | 5038 / **109.1** (66%) |
+| ROCm 10.2 | none | 4723 / 82.6 | 4596 / 80.7 | 4450 / 77.4 |
+| ROCm 10.2 | MTP n2 | 4626 / 108.0 (64%) | 4696 / 109.1 (64%) | 4574 / 106.5 (64%) |
 
-- Without speculation the fork is ahead of upstream on both prompt and decode.
-  With MTP the fork keeps almost all of its prefill (upstream loses 12-18% of
-  it), while the best upstream MTP decode is still 4-5% higher; closing that
-  gap is the open MTP work.
-- MTP draft length: n=1 is best at L1 on Vulkan, n=2 at L3 and on ROCm; n=3
-  is a net loss for this model. Pass `--spec-n` explicitly.
-- Vulkan is the faster backend for this model; ROCm decode is ~20% behind it
-  (more, smaller kernel launches per token).
-- Main fork changes behind these rows (D147/D148): incremental k-pool layout
+**Fork vs upstream** (Vulkan). Upstream is ggml-org master `59b716523` built on
+the same machine (2026-12-04, two runs each, averaged). For this comparison the
+fork rows use the same single-level runner as upstream (`qm_run.ps1`, no warm-up
+shot, 2026-12-06).
+
+| Lane | Spec | Fork | Upstream | Fork vs upstream |
+| --- | --- | --- | --- | --- |
+| L1 | none | **5129 / 93.5** | 4497 / 89.9 | +14% / +4% |
+| L3 | none | **4801 / 84.1** | 3552 / 82.2 | +35% / +2% |
+| L3 | MTP n1 | **4816** / 100.4 (77%) | 2909 / **102.5** (90%) | +66% / −2% |
+| L3 | MTP n2 | **4785 / 102.5** (58%) | 2925 / 86.5 (69%) | +64% / +18% |
+
+- The fork is ahead of upstream on prompt everywhere and on decode without
+  speculation. With MTP the fork keeps its prompt speed (upstream loses
+  12-18%); its best MTP decode now matches upstream's best (n2 102.5 vs n1
+  102.5 at L3).
+- MTP decode follows acceptance: the same build gives 109 tok/s at L3 when the
+  draft hits 66% (warm server) and 102.5 at 58% (single cold run).
+- MTP draft length: n=1 and n=2 are equal at L1, n=2 is best at L2/L3 and on
+  ROCm; n=3 is a net loss for this model. Pass `--spec-n` explicitly.
+- ROCm now reaches Vulkan with MTP (106-109 tok/s) and is 8-9% behind without
+  it; on 2026-12-04 it was 20% behind.
+- Main fork changes behind these rows (D147-D153): incremental k-pool layout
   update for the QSA indexer (the per-token cell scan cost 0.67 ms at 64K),
   sparse FlashAttention over the indexer's top-k cells, in-place recurrent
   state reads, the PLE n-gram gather done once per graph, fused
@@ -64,52 +75,80 @@ averaged). Cells are prompt / decode tok/s.
   `LLAMA_QWEN4EXP_MTP_EMBD_COPY=1` on 16 GB cards: the extra ~0.5 GB pushes
   the output card into WDDM paging.
 
-### Qwen4-35B-A3B long context (D151, 2026-12-05)
+### Qwen4-35B-A3B long context (D151, re-run 2026-12-06)
 
 Same model and route, KV `f8_e4m3 / f8_e4m3`. QSA keeps about 2.1K cells per
 query token; prefill FlashAttention now gathers only those cells on both
 backends (Vulkan: sparse FA extended to prefill; ROCm: new WMMA kernel, HIP had
 no sparse FA before and upstream has none for RDNA). The indexer cache is now
 K-only and q8_0 (98K context: 960 -> 255 MiB). Cells are prompt / decode tok/s;
-L1-L3 answered all 6 questions on both backends.
+L3-L5 run in one server per backend (`qm_run.ps1 -Level 3,4,5`, no answer
+harness for L4/L5).
 
-| Lane | Prompt | Vulkan before | Vulkan D151 | ROCm dense | ROCm D151 |
+| Lane | Prompt | Vulkan before D151 | Vulkan now | ROCm dense | ROCm now |
 | --- | ---: | --- | --- | --- | --- |
-| L3 | 64.3K | 3438 / 85.1 | **4560-4800** / 85 | 3738 / 72.5 | **4666 / 75.5** |
-| L4 | 94.2K | 2617 / 80.3 | **4234** / 79.9 | 3233 / 67.2 | **4533 / 75.3** |
-| L5 | 189K | 1345 / 68.4 | **3711** / 70.7 | - | **4105 / 67.9** |
+| L3 | 64.3K | 3438 / 85.1 | **4615 / 85.3** | 3738 / 72.5 | 4586 / 78.9 |
+| L4 | 94.2K | 2617 / 80.3 | **4777 / 80.2** | 3233 / 67.2 | 4462 / 77.1 |
+| L5 | 189K | 1345 / 68.4 | 4013 / **72.1** | - | **4107** / 69.5 |
 
-- L5 prefill is 2.8x faster on Vulkan; ROCm is now the faster backend for
-  prompts at L4/L5. L1 is unchanged (sparse prefill starts at 4x the budget).
+- L5 prefill is 3x faster on Vulkan than before D151. Both backends now read
+  long prompts at about the same speed; Vulkan writes faster.
+- 2026-12-05 values for comparison: Vulkan L4 4234, L5 3711; ROCm L3 4666,
+  L4 4533, L5 4105. L1 is unchanged by D151 (sparse prefill starts at 4x the
+  budget).
 - Qwen3.8 has no QSA selection, so it is unaffected (control runs unchanged).
 - Details, kernel microbenchmarks and switches:
   [docs/LONG_CONTEXT_QWEN4.md](LONG_CONTEXT_QWEN4.md).
 
-### Qwen4-35B-A3B Q6 hybrid (D151, 2026-12-05)
+### Qwen4-35B-A3B Q6 hybrid (D151, re-run 2026-12-06)
 
 Experts and attention from `UD-Q6_K_XL` shard 1 (28.4 GB), PLE n-gram table
 from `UD-Q4_K_M` shard 2 (IQ4_NL, 10.7 GB) instead of the 20.3 GB q8_0 one,
 which does not fit next to the model in 32 GB RAM. Both shards are hard links
 named `Qwen4-35B-A3B-Q6-pleIQ4-0000{1,2}-of-00002.gguf`. KV `f8_e4m3`, other
-settings as above. Cells are prompt / decode tok/s, two runs each.
+settings as above. One server (98K context) per backend runs L1-L3; both
+answered all 6 questions. Cells are prompt / decode tok/s.
 
-| Lane | Vulkan, all on GPU | ROCm |
+| Lane | Vulkan, all on GPU | ROCm, `blk.0` experts in RAM |
 | --- | --- | --- |
-| L1 | 4588-4689 / 88-90 | 4054 / 83.0 (`-ts 20,22`) |
-| L2 | 4704-4829 / 80-81 | 4191 / 81.6 (`-ts 20,22`) |
-| L3 | 4544-4737 / 81-83 (`LLAMA_NO_INPUT_OFFLOAD=1`) | 2316 / 69.5 (`-ts 19,23 -ot blk\.39\.ffn_.*_exps=CPU --no-mmap`) |
+| L1 | 4489 / 89.1 | 3984 / 74.8 |
+| L2 | 4801 / 80.4 | 4051 / 73.3 |
+| L3 | 4748 / 81.8 | 3956 / 70.9 |
 
-- Vulkan answered all 6 questions (one server, 98K context).
-- Before D151 the Q6 model needed expert offload at L3 and reached
-  1711-1727 / 70.4; the smaller indexer cache freed enough VRAM to keep it all
-  on the GPUs.
-- ROCm leaves about 1 GB less VRAM per card than Vulkan (15.1-15.4 vs
-  16.3 GB), so L3 needs one expert layer in system RAM; the copy over PCIe
-  per ubatch is the limit. Use Vulkan for Q6.
-- Without `LLAMA_NO_INPUT_OFFLOAD=1` Vulkan L3 overflows VRAM (~290 tok/s).
+- Vulkan: `LLAMA_NO_INPUT_OFFLOAD=1`; without it L3 overflows VRAM
+  (~290 tok/s). 2026-12-05: 4588-4689 / 4704-4829 / 4544-4737.
+- ROCm: `-ts 20,22 -ot blk\.0\.ffn_.*_exps=CPU --no-mmap`. ROCm leaves about
+  1 GB less VRAM per card than Vulkan (15.1-15.4 vs 16.3 GB), so one expert
+  layer stays in system RAM and is copied to the GPU every ubatch. After D153
+  this costs ~15% instead of half: L3 was 2316 / 69.5 with `blk.39` offloaded.
+  Pick the first layer, on the first card (here the PCIe x16 slot); a late
+  layer on the second card (x4) gave 2655. Vulkan is still faster for Q6.
+- Before D151 the Q6 model needed expert offload on Vulkan too and reached
+  1711-1727 / 70.4 at L3.
 - The first run after switching models can be cold (L1 1700-3100); repeat it.
 
-### Qwen4-35B-A3B on one 16 GB card (Vulkan, 2026-12-05)
+### Experts in system RAM (`-ncmoe` / `-ot`, D153, 2026-12-06)
+
+When part of the experts stays in RAM, their weights are copied to the GPU every
+ubatch during prefill. D153 fixed the copy path: the copy goes to the GPU that
+owns the layer, both Vulkan cards read the pinned host memory by DMA, Q6_K/Q3_K
+are expanded on the GPU instead of the CPU, and on the second GPU the whole
+tensor is queued without stalling on the router ids. Q4, two GPUs, L1, prompt
+tok/s; answers 6/6 for every new path.
+
+| Offload | Vulkan before | Vulkan D153 | ROCm before | ROCm D153 |
+| --- | ---: | ---: | ---: | ---: |
+| `-ot blk\.38\.ffn_.*_exps=CPU` (562 MB) | ~2640 | **4855** | 2809 | **4627** |
+| `-ot blk\.3[2-8]\.ffn_down_exps=CPU` (Q6_K) | 1772 | **4491** | 2445 | **3493** |
+| `-ncmoe 6` | 2104 | **2944** | 3719 | 3697 |
+
+- The PCIe link is not the limit by itself: measured host-to-GPU 14.4 GB/s on
+  the x4 slot and 28.5 GB/s on the x16 slot (pinned).
+- With `-ncmoe` put the card in the faster slot first: Vulkan `-ncmoe 6` with
+  `-dev Vulkan1,Vulkan2` (x16 first) gives 3665.
+- Details and switches: [D153](research/experiments/D153_offloaded_expert_upload.md).
+
+### Qwen4-35B-A3B on one 16 GB card (Vulkan, 2026-12-05, before D153)
 
 `UD-Q4_K_M`, one RX 9070 XT (not driving a display), `LLAMA_NO_INPUT_OFFLOAD=1`,
 `-ub 4096`, part of the experts in system RAM via `-ncmoe`. Their weights are
@@ -125,6 +164,21 @@ copied to the GPU every ubatch during prefill, so a larger ubatch pays off.
   context (98K x 4096 tokens is about 0.8 GB). `-ub 8192` runs into paging.
 - L3 uses about 21 GB of system RAM (PLE table + 22 expert layers); L4 on one
   card will likely run out of 32 GB RAM.
+
+### Qwen3.8-27B (control model, Windows 2026-12-06)
+
+Same settings as the table below, re-run on the current code; 24/24 answers.
+Cells are prompt / decode tok/s, acceptance in brackets.
+
+| Backend | Spec | L1 | L2 | L3 |
+| --- | --- | --- | --- | --- |
+| ROCm 10.2 | none | **1996** / 30.9 | **1911** / 29.7 | **1654** / 28.1 |
+| ROCm 10.2 | MTP n3 | **1833 / 61.5** (65%) | **1878** / 51.1 (52%) | **1615 / 54.0** (61%) |
+| Vulkan | none | 1795 / **32.6** | 1723 / **30.4** | 1498 / 27.6 |
+| Vulkan | MTP n3 | 1799 / 46.8 (49%) | 1823 / **52.4** (64%) | 1590 / 51.5 (72%) |
+
+Prompt is within -1..+2% of the 2026-12-02/03 rows; ROCm decode is 7-9% faster,
+Vulkan decode 3%. Full table with aggregates: [PERFORMANCE.md](../PERFORMANCE.md).
 
 ### Qwen3.8-27B (control model, Windows 2026-12-02/03)
 

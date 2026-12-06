@@ -232,7 +232,7 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     size += 32;  // Behave like the CPU buffer type
     void * ptr = nullptr;
     try {
-        ptr = ggml_vk_host_malloc(vk_instance.devices[0], size);
+        ptr = ggml_vk_host_malloc(vk_instance.devices[0], size, /*share_with_devices =*/ true);
     } catch (vk::SystemError& e) {
         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory (%s)\n", e.what());
         // fallback to cpu buffer
@@ -333,6 +333,70 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
     return &ctx->device->buffer_type;
 }
 
+// D153: upload a Q3_K/Q6_K tensor (padded device block layout) from pinned host memory without a CPU repack:
+// one shader reads the host blocks through their device address and writes the padded blocks into VRAM on
+// the compute queue. Without it the upload synchronizes the device and repacks on the CPU, which stalls the
+// scheduler on every ubatch when such experts are offloaded (-ot/-ncmoe). Returns false when not applicable.
+static bool ggml_vk_repad_upload_async(ggml_backend_vk_context * ctx, ggml_tensor * tensor, const void * data, size_t offset,
+                                       size_t size, size_t n_copies) {
+    static const bool disabled = getenv("GGML_VK_NO_GPU_REPAD") != nullptr;
+    vk_device & device = ctx->device;
+    if (disabled || !device->pipeline_repad_blocks || n_copies != 1) {
+        return false;
+    }
+    const size_t hbs = ggml_type_size(tensor->type);
+    const size_t dbs = ggml_vk_device_type_size(tensor->type);
+    if (offset % hbs != 0 || size % hbs != 0 || hbs % 2 != 0 || dbs % 2 != 0) {
+        return false;
+    }
+
+    vk_buffer src_buf = nullptr;
+    size_t src_offset = 0;
+    ggml_vk_host_get(device, data, src_buf, src_offset, /*allow_shared =*/ true);
+    if (src_buf == nullptr || src_buf->bda_addr == 0) {
+        return false;
+    }
+    ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    vk_buffer dst_buf = ((ggml_backend_vk_buffer_context *) buffer->context)->dev_buffer;
+    if (dst_buf->bda_addr == 0) {
+        return false;
+    }
+
+    vk_pipeline & pipeline = device->pipeline_repad_blocks;
+    if (!pipeline->compiled) {
+        pipeline->needed = true;
+        ggml_vk_load_shaders(device);
+        if (!pipeline->compiled) {
+            return false;
+        }
+    }
+
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    ggml_vk_sync_buffers(ctx, compute_ctx);
+
+    const uint64_t src_addr = src_buf->bda_addr + src_offset;
+    const uint64_t dst_addr = dst_buf->bda_addr + vk_tensor_view_offset(tensor) + offset / hbs * dbs;
+    const size_t   n_blocks = size / hbs;
+    const size_t   chunk    = 8u << 20; // blocks per dispatch, keeps the thread index in 32 bits
+
+    for (size_t b0 = 0; b0 < n_blocks; b0 += chunk) {
+        const size_t nb = std::min(chunk, n_blocks - b0);
+        const vk_op_repad_blocks_push_constants pc = {
+            src_addr + b0 * hbs, dst_addr + b0 * dbs, (uint32_t) nb, (uint32_t) (hbs / 2), (uint32_t) (dbs / 2), 0,
+        };
+        const uint64_t threads = (uint64_t) nb * (dbs / 2);
+        const uint32_t groups  = (uint32_t) ((threads + 255) / 256);
+        const uint32_t gx      = std::min<uint32_t>(groups, 65535);
+        const uint32_t gy      = (groups + gx - 1) / gx;
+        compute_ctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+        compute_ctx->s->buffer->buf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->pipeline);
+        compute_ctx->s->buffer->buf.dispatch(gx, gy, 1);
+    }
+
+    ggml_vk_sync_buffers(ctx, compute_ctx);
+    return true;
+}
+
 static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
@@ -344,6 +408,9 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     }
 
     if (ggml_nbytes(tensor) != ggml_vk_device_size(tensor)) {
+        if (ggml_vk_repad_upload_async(ctx, tensor, data, offset, size, n_copies)) {
+            return;
+        }
         ggml_vk_synchronize(ctx);
         ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
         ggml_backend_vk_buffer_set_tensor_2d(buffer, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
@@ -354,7 +421,12 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     vk_context cpy_ctx;
 
-    if (ctx->device->async_use_transfer_queue) {
+    // D153: a compute-buffer destination (scheduler split input, e.g. offloaded expert weights) shares memory with
+    // other graph tensors, so the write must stay ordered after the work already queued on this backend. The
+    // transfer queue does not wait for that work; the compute queue does.
+    const bool dst_compute = ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+
+    if (ctx->device->async_use_transfer_queue && !dst_compute) {
         if (ctx->transfer_ctx.expired()) {
             cpy_ctx = ggml_vk_create_context(ctx, ctx->transfer_cmd_pool);
             ctx->transfer_ctx = cpy_ctx;
@@ -370,7 +442,9 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     auto dst_offset = vk_tensor_view_offset(tensor) + offset;
 
-    bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+    // set_tensor_async: the caller keeps data valid until synchronize, so a shared pinned source may be DMA-read
+    bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies,
+                                             /*sync_staging =*/ false, /*allow_shared =*/ true);
 
     if (!ret) {
         const size_t staging_size = size * n_copies;
@@ -596,10 +670,18 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         if (ggml_vk_device_size(src) != ggml_nbytes(src)) {
             return false;
         }
+        // D153: a pinned source is read by DMA when the command runs, not now. The scheduler queues user inputs
+        // through this path without a barrier and the user overwrites them for the next ubatch, so they must
+        // take the synchronous copy (this was hidden while the host buffer was pinned only on devices[0]).
+        if (src->flags & GGML_TENSOR_FLAG_INPUT) {
+            return false;
+        }
 
+        // weights never change, so they may come from a shared pinned allocation (DMA at run time)
+        const bool src_static = ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
         vk_buffer pinned_buf = nullptr;
         size_t pinned_offset = 0;
-        ggml_vk_host_get(ctx->device, src->data, pinned_buf, pinned_offset);
+        ggml_vk_host_get(ctx->device, src->data, pinned_buf, pinned_offset, src_static);
         if (pinned_buf == nullptr) {
             return false;
         }
@@ -619,7 +701,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
         return ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
                                           vk_tensor_view_offset(dst),
-                                          src->data, ggml_nbytes(src));
+                                          src->data, ggml_nbytes(src), /*sync_staging =*/ false, src_static);
     }
 
     GGML_UNUSED(backend_src);

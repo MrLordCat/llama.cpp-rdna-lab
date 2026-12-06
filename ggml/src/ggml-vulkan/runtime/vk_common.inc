@@ -57,6 +57,17 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher();
 #include <future>
 #include <thread>
 
+#if defined(_WIN32) && !defined(_MSC_VER)
+// D153: VirtualAlloc for the shared pinned host memory (vk_transfer.inc)
+# ifndef NOMINMAX
+#  define NOMINMAX 1
+# endif
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN 1
+# endif
+# include <windows.h>
+#endif
+
 #if defined(_MSC_VER)
 # define NOMINMAX 1
 # include <windows.h>
@@ -949,6 +960,7 @@ struct vk_device_struct {
     // D147: sparse FA index compaction (upstream fc82583e6 / b3daa077a)
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
+    vk_pipeline pipeline_repad_blocks; // D153: host -> padded device quant blocks (BDA, no descriptors)
     bool fa_sparse_compact_use_subgroups = false;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
@@ -960,6 +972,11 @@ struct vk_device_struct {
     std::vector<vk_pipeline_ref> all_pipelines;
 
     std::vector<std::tuple<void*, size_t, vk_buffer>> pinned_memory;
+    std::vector<const void *> pinned_import_failed; // foreign pinned allocations that could not be imported
+    // D153: shared OS pinned allocations imported into this device. Only ggml_vk_host_get(..., allow_shared = true)
+    // sees them (weight uploads and set_tensor_async), because a DMA read happens when the command runs and the
+    // scheduler expects other host-to-device copies to behave like a snapshot.
+    std::vector<std::tuple<void*, size_t, vk_buffer>> pinned_imports;
 
     vk::Fence fence;
     vk_buffer sync_staging;
@@ -1867,6 +1884,15 @@ struct vk_op_flash_attn_mask_opt_push_constants {
 };
 
 // D147: sparse FA index compaction (upstream fc82583e6)
+struct vk_op_repad_blocks_push_constants {
+    uint64_t src;
+    uint64_t dst;
+    uint32_t n_blocks;
+    uint32_t src_u16;
+    uint32_t dst_u16;
+    uint32_t pad;
+};
+
 struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t KV;
     uint32_t nem1;

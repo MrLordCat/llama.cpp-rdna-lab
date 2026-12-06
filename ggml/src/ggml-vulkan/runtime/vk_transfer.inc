@@ -413,8 +413,83 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
     return ctx->device->pipeline_dequant_mul_mat_vec_id_f32[dmmv_wg][a_type];
 }
 
-static void * ggml_vk_host_malloc(vk_device& device, size_t size) {
+// D153: shared pinned host memory (host buffer type). It is allocated from the OS and imported into every device
+// (VK_EXT_external_memory_host), so each device copies from it by DMA instead of a CPU memcpy into its staging
+// buffer. Importing the *mapped memory of another Vulkan device* instead is not valid and corrupted the weights.
+// Sizes are padded to 64 KiB so every device's import alignment fits.
+static constexpr size_t GGML_VK_HOST_MALLOC_ALIGN = 64 * 1024;
+
+static std::mutex g_vk_os_pinned_mutex;
+static std::vector<std::pair<void *, size_t>> g_vk_os_pinned; // OS allocations shared by all devices
+
+static void * ggml_vk_os_pinned_alloc(size_t size) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    void * p = nullptr;
+    return posix_memalign(&p, GGML_VK_HOST_MALLOC_ALIGN, size) == 0 ? p : nullptr;
+#endif
+}
+
+static void ggml_vk_os_pinned_release(void * ptr) {
+#ifdef _WIN32
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    free(ptr);
+#endif
+}
+
+static bool ggml_vk_os_pinned_find(const void * ptr, void *& base, size_t & size) {
+    std::lock_guard<std::mutex> guard(g_vk_os_pinned_mutex);
+    for (const auto & e : g_vk_os_pinned) {
+        if ((const uint8_t *) ptr >= (const uint8_t *) e.first && (const uint8_t *) ptr < (const uint8_t *) e.first + e.second) {
+            base = e.first;
+            size = e.second;
+            return true;
+        }
+    }
+    return false;
+}
+
+static vk_buffer ggml_vk_import_host(vk_device & device, void * ptr, size_t size) {
+    const size_t align = device->min_imported_host_pointer_alignment;
+    if (!device->external_memory_host || align == 0 || ((uintptr_t) ptr % align) != 0 || (size % align) != 0) {
+        return {};
+    }
+    try {
+        return ggml_vk_create_buffer(device, size,
+            { vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached }, ptr);
+    } catch (const vk::SystemError & e) {
+        GGML_LOG_WARN("ggml_vulkan: %s: import of pinned host memory failed (%s)\n", device->name.c_str(), e.what());
+    }
+    return {};
+}
+
+static void * ggml_vk_host_malloc(vk_device& device, size_t size, bool share_with_devices = false) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
+    static const bool no_import = getenv("GGML_VK_NO_PINNED_IMPORT") != nullptr;
+    if (share_with_devices && !no_import && device->external_memory_host) {
+        const size_t padded = (size + GGML_VK_HOST_MALLOC_ALIGN - 1) / GGML_VK_HOST_MALLOC_ALIGN * GGML_VK_HOST_MALLOC_ALIGN;
+        void * ptr = ggml_vk_os_pinned_alloc(padded);
+        vk_buffer buf = ptr ? ggml_vk_import_host(device, ptr, padded) : vk_buffer{};
+        if (buf) {
+            {
+                std::lock_guard<std::recursive_mutex> guard(device->mutex);
+                device->pinned_memory.push_back(std::make_tuple(ptr, padded, buf));
+            }
+            {
+                std::lock_guard<std::mutex> guard(g_vk_os_pinned_mutex);
+                g_vk_os_pinned.emplace_back(ptr, padded);
+            }
+            // the other devices import it lazily, see ggml_vk_host_import_foreign
+            return ptr;
+        }
+        if (ptr) {
+            ggml_vk_os_pinned_release(ptr);
+        }
+        // fall back to device memory pinned for this device only
+    }
+
     vk_buffer buf = ggml_vk_create_buffer(device, size,
         {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
          vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
@@ -427,8 +502,10 @@ static void * ggml_vk_host_malloc(vk_device& device, size_t size) {
         return nullptr;
     }
 
-    std::lock_guard<std::recursive_mutex> guard(device->mutex);
-    device->pinned_memory.push_back(std::make_tuple(buf->ptr, size, buf));
+    {
+        std::lock_guard<std::recursive_mutex> guard(device->mutex);
+        device->pinned_memory.push_back(std::make_tuple(buf->ptr, size, buf));
+    }
 
     return buf->ptr;
 }
@@ -438,6 +515,41 @@ static void ggml_vk_host_free(vk_device& device, void* ptr) {
         return;
     }
     VK_LOG_MEMORY("ggml_vk_host_free(" << ptr << ")");
+
+    void * os_base = nullptr;
+    size_t os_size = 0;
+    if (ggml_vk_os_pinned_find(ptr, os_base, os_size) && os_base == ptr) {
+        // shared OS allocation: unregister it (no new lazy imports), drop its import on every device, then
+        // release the pages
+        {
+            std::lock_guard<std::mutex> guard(g_vk_os_pinned_mutex);
+            g_vk_os_pinned.erase(std::remove_if(g_vk_os_pinned.begin(), g_vk_os_pinned.end(),
+                [ptr](const std::pair<void *, size_t> & e) { return e.first == ptr; }), g_vk_os_pinned.end());
+        }
+        for (size_t d = 0; d < GGML_VK_MAX_DEVICES; d++) {
+            vk_device other = vk_instance.devices[d];
+            if (!other) {
+                continue;
+            }
+            std::lock_guard<std::recursive_mutex> other_guard(other->mutex);
+            for (auto * list : { &other->pinned_memory, &other->pinned_imports }) {
+                for (size_t i = 0; i < list->size(); i++) {
+                    if (std::get<0>((*list)[i]) == ptr) {
+                        vk_buffer imported = std::get<2>((*list)[i]);
+                        ggml_vk_destroy_buffer(imported);
+                        list->erase(list->begin() + i);
+                        break;
+                    }
+                }
+            }
+            auto & failed = other->pinned_import_failed;
+            failed.erase(std::remove(failed.begin(), failed.end(), ptr), failed.end());
+        }
+        ggml_vk_os_pinned_release(ptr);
+        return;
+    }
+
+    // device-only pinned memory (never imported elsewhere)
     std::lock_guard<std::recursive_mutex> guard(device->mutex);
 
     vk_buffer buf;
@@ -461,7 +573,32 @@ static void ggml_vk_host_free(vk_device& device, void* ptr) {
     device->pinned_memory.erase(device->pinned_memory.begin() + index);
 }
 
-static void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf, size_t& buf_offset) {
+// ptr is not pinned for this device: if it lies in a shared OS allocation (a device initialized after the
+// allocation), import it here. Called with this device's mutex held; takes no other device mutex.
+static void ggml_vk_host_import_foreign(const vk_device& device, const void * ptr, vk_buffer& buf, size_t& buf_offset) {
+    void * addr = nullptr;
+    size_t size = 0;
+    if (!device->external_memory_host || !ggml_vk_os_pinned_find(ptr, addr, size)) {
+        return;
+    }
+    auto & failed = device->pinned_import_failed;
+    if (std::find(failed.begin(), failed.end(), addr) != failed.end()) {
+        return;
+    }
+    vk_device dev = device;
+    vk_buffer imported = ggml_vk_import_host(dev, addr, size);
+    if (!imported) {
+        failed.push_back(addr);
+        return;
+    }
+    device->pinned_imports.push_back(std::make_tuple(addr, size, imported));
+    buf = imported;
+    buf_offset = (const uint8_t *) ptr - (const uint8_t *) addr;
+}
+
+// allow_shared: the caller keeps the data unchanged until the device has run the command (static weights, or
+// set_tensor_async whose contract says so), so a shared OS allocation may be read by DMA from this device
+static void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf, size_t& buf_offset, bool allow_shared = false) {
     std::lock_guard<std::recursive_mutex> guard(device->mutex);
     buf = nullptr;
     buf_offset = 0;
@@ -471,9 +608,21 @@ static void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffe
         if (ptr >= addr && ptr < endr) {
             buf = std::get<2>(device->pinned_memory[i]);
             buf_offset = ((const uint8_t *)ptr) - addr;
-            break;
+            return;
         }
     }
+    if (!allow_shared) {
+        return;
+    }
+    for (const auto & e : device->pinned_imports) {
+        const uint8_t * addr = (const uint8_t *) std::get<0>(e);
+        if ((const uint8_t *) ptr >= addr && (const uint8_t *) ptr < addr + std::get<1>(e)) {
+            buf = std::get<2>(e);
+            buf_offset = (const uint8_t *) ptr - addr;
+            return;
+        }
+    }
+    ggml_vk_host_import_foreign(device, ptr, buf, buf_offset);
 }
 
 static vk_subbuffer ggml_vk_tensor_subbuffer(
@@ -687,12 +836,12 @@ static void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, si
     }
 }
 
-static bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging = false) {
+static bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging = false, bool allow_shared = false) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d_async(" << width << ", " << height << ")");
     // Check if src is pinned memory
     vk_buffer buf = nullptr;
     size_t buf_offset = 0;
-    ggml_vk_host_get(dst->device, src, buf, buf_offset);
+    ggml_vk_host_get(dst->device, src, buf, buf_offset, allow_shared);
 
     if (buf != nullptr) {
         // Memory is pinned, use as staging buffer
@@ -755,9 +904,9 @@ static bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, siz
     return true;
 }
 
-static bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t size, bool sync_staging = false) {
+static bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t size, bool sync_staging = false, bool allow_shared = false) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_async(" << size << ")");
-    return ggml_vk_buffer_write_2d_async(subctx, dst, offset, src, size, size, size, 1, sync_staging);
+    return ggml_vk_buffer_write_2d_async(subctx, dst, offset, src, size, size, size, 1, sync_staging, allow_shared);
 }
 
 static void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height) {

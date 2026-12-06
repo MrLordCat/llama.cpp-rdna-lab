@@ -1,8 +1,9 @@
 # Current Performance
 
-Latest snapshot: **2026-12-03** for Windows Vulkan Q4_K_M and **2026-12-02**
-for Windows ROCm 10.2 Q4_K_M. The dated
-sections retain the earlier Windows and Linux measurements.
+Latest snapshot: **2026-12-06** for Windows ROCm 10.2 and Vulkan Q4_K_M
+(Qwen3.8 control, [below](#windows-qwen38-q4_k_m-l1-l3-2026-12-06)). The
+dated sections retain the earlier Windows and Linux measurements. The Qwen4
+main-model tables are in [docs/RESULTS.md](docs/RESULTS.md).
 
 September reference machine: 2x AMD Radeon RX 9070 XT (16 GB, `gfx1201`), AMD Ryzen 7
 5800X3D, 64 GB RAM, dual-GPU layer split.
@@ -27,6 +28,35 @@ prompt-cache reuse, no prime pass. Compare `none` and `MTP` only inside the
 same model, backend, lane, and KV policy. Model quality (PPL) for each format
 is listed in [Model Quality](#model-quality) — performance must not be
 compared without it, because MXFP4/NVFP4 trade quality for speed.
+
+## Windows Qwen3.8 Q4_K_M L1-L3 (2026-12-06)
+
+Re-run of both tables below on the current code (after D151-D153), same machine,
+model, lane contract and runtime profiles (ROCm: `GGML_SCHED_PIPELINE_COPIES=2`,
+`GGML_MMQ_RDNA4_Q4K_MAX_NE11=1024`, MTP `LLAMA_SPEC_PREFILL_WINDOW=320`; Vulkan MTP
+`LLAMA_VK_MTP_KV_LAST_F16=8`). KV `f8_e4m3`, one server for L1-L3 with a warm-up
+shot (`build_logs/d147-iq4xs/answers_generic.py`). Every run answered its 6
+questions correctly (24/24).
+
+| Backend | Lane | Mode | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| ROCm 10.2 | L1 | none | **1996.02** | 30.90 | **15.800** | - |
+| ROCm 10.2 | L1 | MTP n3 | **1833.06** | **61.47** | **20.024** | 84/129 (65.1%) |
+| ROCm 10.2 | L2 | none | **1910.62** | 29.66 | **10.384** | - |
+| ROCm 10.2 | L2 | MTP n3 | **1877.62** | 51.06 | **12.010** | 154/299 (51.5%) |
+| ROCm 10.2 | L3 | none | **1653.65** | **28.05** | **5.333** | - |
+| ROCm 10.2 | L3 | MTP n3 | **1615.04** | **54.04** | **5.747** | 165/269 (61.3%) |
+| Vulkan | L1 | none | 1795.06 | **32.61** | 15.372 | - |
+| Vulkan | L1 | MTP n3 | 1798.82 | 46.81 | 17.960 | 75/153 (49.0%) |
+| Vulkan | L2 | none | 1722.67 | **30.41** | 9.776 | - |
+| Vulkan | L2 | MTP n3 | 1822.69 | **52.43** | 11.811 | 168/261 (64.4%) |
+| Vulkan | L3 | none | 1497.50 | 27.64 | 4.905 | - |
+| Vulkan | L3 | MTP n3 | 1590.14 | 51.53 | 5.639 | 174/243 (71.6%) |
+
+Compared with the 2026-12-02/03 tables: prompt is within -1..+2% (ROCm -1%,
+Vulkan +1..2%); ROCm decode is +7..+9% without speculation and +6..+9% with MTP;
+Vulkan decode is +3% without speculation, MTP follows acceptance. Qwen3.8 has no
+QSA selection and no offloaded experts, so D151 and D153 do not touch its paths.
 
 ## Windows ROCm 10.2 Q4_K_M L1-L3 (2026-12-02)
 
