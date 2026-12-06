@@ -96,3 +96,7 @@ private:
 };
 
 size_t llama_path_max();
+
+// D156: asynchronous read-ahead hint for arbitrary [addr, addr + size) ranges of file-mapped memory
+// (PrefetchVirtualMemory / posix_madvise WILLNEED). Ranges should be page-aligned.
+void llama_prefetch_memory(const std::vector<std::pair<const void *, size_t>> & ranges);

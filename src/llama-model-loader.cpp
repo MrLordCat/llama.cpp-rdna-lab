@@ -1470,7 +1470,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // avoid using a host buffer when using mmap
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        // D156: MoE experts kept on the host are uploaded to a GPU for every large ubatch; leave them in the
+        // pinned host buffer even with mmap, so the PLE table can stay file-mapped (LLAMA_PLE_STREAM) while
+        // the experts take the fast pinned upload path (D153). LLAMA_PIN_CPU_EXPERTS=1/0 forces it on/off.
+        static const bool pin_cpu_experts = [] {
+            const char * v = getenv("LLAMA_PIN_CPU_EXPERTS");
+            if (v != nullptr) {
+                return atoi(v) != 0;
+            }
+            const char * s = getenv("LLAMA_PLE_STREAM");
+            return s != nullptr && atoi(s) != 0;
+        }();
+        const bool keep_pinned = pin_cpu_experts && strstr(t_meta->name, "_exps") != nullptr;
+        if (use_mmap && !keep_pinned && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");

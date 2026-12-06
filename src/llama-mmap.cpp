@@ -967,3 +967,33 @@ const bool llama_mlock::SUPPORTED = false;
 size_t llama_path_max() {
     return PATH_MAX;
 }
+
+void llama_prefetch_memory(const std::vector<std::pair<const void *, size_t>> & ranges) {
+    if (ranges.empty()) {
+        return;
+    }
+#if defined(_WIN32) && _WIN32_WINNT >= 0x602
+    using prefetch_fn = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const prefetch_fn pPrefetchVirtualMemory = (prefetch_fn)(void *)
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+    if (!pPrefetchVirtualMemory) {
+        return;
+    }
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries(ranges.size());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        entries[i].VirtualAddress = (PVOID) ranges[i].first;
+        entries[i].NumberOfBytes  = (SIZE_T) ranges[i].second;
+    }
+    if (!pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("warning: PrefetchVirtualMemory failed: %s\n", llama_format_win_err(GetLastError()).c_str());
+        }
+    }
+#elif defined(_POSIX_MAPPED_FILES)
+    for (const auto & r : ranges) {
+        posix_madvise((void *) r.first, r.second, POSIX_MADV_WILLNEED);
+    }
+#endif
+}

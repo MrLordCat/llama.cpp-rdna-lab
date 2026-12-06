@@ -1250,7 +1250,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // D156: LLAMA_PLE_STREAM=1 keeps CPU-resident tables (the Qwen4 PLE table) on disk: no whole-file
+    // prefetch at map time and no re-warm after load; the model graph prefetches only the rows it needs.
+    // LLAMA_NO_MMAP_PREFETCH=1 only skips the map-time prefetch.
+    const bool ple_stream = std::getenv("LLAMA_PLE_STREAM") != nullptr && atoi(std::getenv("LLAMA_PLE_STREAM")) != 0;
+    ml.init_mappings(!ple_stream && std::getenv("LLAMA_NO_MMAP_PREFETCH") == nullptr, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -1446,7 +1450,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // table (Qwen4 per_layer_token_embd, 11 GB, -ot ...=CPU) otherwise page-faults from
             // disk on every ubatch (measured 754 ms per 1024-token ubatch, prompt 704 vs 1372 t/s
             // with --no-mmap). Upstream gets the same effect by prefetching only non-lazy ranges.
-            const bool prefetch_kept = !merged.empty() && std::getenv("LLAMA_NO_PREFETCH_KEPT") == nullptr;
+            const bool prefetch_kept = !merged.empty() && std::getenv("LLAMA_NO_PREFETCH_KEPT") == nullptr && !ple_stream;
 
             if (keep_mmapped_weights) {
                 if (prefetch_kept) {

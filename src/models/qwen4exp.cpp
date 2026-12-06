@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-mmap.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1561,6 +1562,45 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+
+    // D156: with the PLE table read from disk (file-mapped, not cached in RAM), hand the OS every page this
+    // ubatch gathers in one asynchronous request. Without it, get_rows faults page by page on 8 threads:
+    // a low queue depth plus fault read-ahead held the NVMe at ~300 MB/s and prefill at 40% of the RAM case.
+    static const bool ple_prefetch = [] {
+        for (const char * name : { "LLAMA_PLE_STREAM", "LLAMA_PLE_PREFETCH" }) {
+            const char * v = getenv(name);
+            if (v != nullptr && atoi(v) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    const ggml_tensor * table = pmodel.per_layer_tok_embd;
+    if (ple_prefetch && table->data != nullptr && table->buffer != nullptr &&
+            ggml_backend_buffer_is_host(table->buffer)) {
+        constexpr uintptr_t page = 4096;
+        const uintptr_t base = (uintptr_t) table->data;
+        const size_t    nb1  = table->nb[1];
+        std::vector<uintptr_t> pages;
+        pages.reserve(idx.size() * 2);
+        for (const int32_t r : idx) {
+            const uintptr_t a = base + (uintptr_t) r * nb1;
+            for (uintptr_t p = a / page; p <= (a + nb1 - 1) / page; ++p) {
+                pages.push_back(p);
+            }
+        }
+        std::sort(pages.begin(), pages.end());
+        std::vector<std::pair<const void *, size_t>> ranges;
+        for (size_t i = 0; i < pages.size();) {
+            size_t j = i + 1;
+            while (j < pages.size() && pages[j] <= pages[j - 1] + 1) {
+                ++j;
+            }
+            ranges.emplace_back((const void *) (pages[i] * page), (size_t) (pages[j - 1] - pages[i] + 1) * page);
+            i = j;
+        }
+        llama_prefetch_memory(ranges);
+    }
 }
 
 // Fetch one conv history out of the recurrent row and write the updated tail

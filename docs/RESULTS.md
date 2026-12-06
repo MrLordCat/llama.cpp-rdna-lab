@@ -20,7 +20,33 @@ also answer 6 fixed long-context questions correctly.
 | L2 | 49,152 | ~30.6-33.9K | 256 | repo-snapshot |
 | L3 | 98,304 | ~64.3K | 256 | synthetic |
 
-### Qwen4-35B-A3B (main model, 2026-12-06)
+### Qwen4-35B-A3B Q6, full quality (main model, D156, 2026-12-06)
+
+Both original `UD-Q6_K_XL` shards (28.4 GB + 20.3 GB q8_0 PLE table), KV
+`f8_e4m3`, server context 98K, `-ot per_layer_token_embd=CPU`, no `--no-mmap`,
+`LLAMA_PLE_STREAM=1` (the table is streamed from disk: per-ubatch prefetch of
+the exact rows, no whole-file prefetch). Other settings as below. One server
+per backend runs L1-L3; every row answered its 6 questions. Cells are
+prompt / decode tok/s.
+
+| Lane | Vulkan, all on GPU | ROCm, `blk.0` experts in RAM |
+| --- | --- | --- |
+| L1 | 3732-3845 / 83-87 | 3475 / 73.3 |
+| L2 | 4375-4402 / 78-81 | 3778 / 72.3 |
+| L3 | 4490-4499 / 80-82 | 3782 / 69.9 |
+
+- Vulkan: also `LLAMA_NO_INPUT_OFFLOAD=1`. MTP n2 at a 16K context: L1
+  3940 / 104.1 (acceptance 60%). At 49K/98K contexts the MTP head does not
+  fit in VRAM and prefill collapses to 300-470 tok/s; run Q6 without MTP there.
+- ROCm: `-ts 20,22 -ot blk\.0\.ffn_.*_exps=CPU`. With `LLAMA_PLE_STREAM=1`
+  the offloaded experts are loaded into pinned memory (`ROCm_Host`) while the
+  table stays file-mapped; before that fix ROCm reached 2881/3301/3351.
+- Minimum free physical RAM during the Vulkan run: 2.6 GB (reclaimable file
+  cache). Against the Q6 hybrid below, streaming costs 5-14% prefill on
+  Vulkan and gives full Q6 quality (hybrid KLD 0.030 vs full Q6, D155).
+- Details: [D156](research/experiments/D156_ple_table_from_disk.md).
+
+### Qwen4-35B-A3B Q4 (2026-12-06)
 
 Model `Qwen4-35B-A3B-UD-Q4_K_M`, two GPUs, layer split `-ts 1,1`, KV
 `f16 / f16`, `-ot per_layer_token_embd=CPU` (the PLE n-gram table stays in
@@ -75,7 +101,7 @@ shot, 2026-12-06).
   `LLAMA_QWEN4EXP_MTP_EMBD_COPY=1` on 16 GB cards: the extra ~0.5 GB pushes
   the output card into WDDM paging.
 
-### Qwen4-35B-A3B long context (D151, re-run 2026-12-06)
+### Qwen4-35B-A3B Q4 long context (D151, re-run 2026-12-06)
 
 Same model and route, KV `f8_e4m3 / f8_e4m3`. QSA keeps about 2.1K cells per
 query token; prefill FlashAttention now gathers only those cells on both
@@ -100,7 +126,10 @@ harness for L4/L5).
 - Details, kernel microbenchmarks and switches:
   [docs/LONG_CONTEXT_QWEN4.md](LONG_CONTEXT_QWEN4.md).
 
-### Qwen4-35B-A3B Q6 hybrid (D151, re-run 2026-12-06)
+### Qwen4-35B-A3B Q6 hybrid (D151, re-run 2026-12-06, superseded by D156)
+
+Kept for reference: faster than full Q6 but with lower quality (KLD 0.030
+against full Q6, [D155](research/experiments/D155_q6_hybrid_ple_kld.md)).
 
 Experts and attention from `UD-Q6_K_XL` shard 1 (28.4 GB), PLE n-gram table
 from `UD-Q4_K_M` shard 2 (IQ4_NL, 10.7 GB) instead of the 20.3 GB q8_0 one,
