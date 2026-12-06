@@ -19,8 +19,10 @@ The fork is built and measured on two RX 9070 XT 16 GB cards under Windows
   and writes about **80-90 tokens per second**, or **100-110** with MTP.
 - **Long prompts stay fast.** A 189K-token prompt is read at about 4,000-4,100
   tokens/s; before this fork's sparse attention work it was 1,345.
-- The **Q6 version** of Qwen4 (higher quality than Q4) now also runs fully on
-  two 16 GB cards, at nearly the same speed as Q4.
+- The **Q6 version** of Qwen4 now also runs fully on two 16 GB cards, at
+  nearly the same speed as Q4. With 32 GB RAM it runs as a hybrid with a
+  smaller lookup table, which keeps only part of the Q6 quality gain (see the
+  [note](#qwen4-35b-a3b-q6-two-gpus-kv-f8-2026-12-06)).
 - **Experts in system RAM are cheap now.** If the model does not fit, keeping
   some experts in RAM (`-ncmoe`, `-ot`) costs far less than before: up to 2.5x
   faster prompt reading than the old copy path.
@@ -83,6 +85,17 @@ Before 2026-12-05, Q6 had to keep part of the model in system RAM and managed
 less free memory per card, so it keeps one expert layer in RAM; since the
 2026-12-06 copy fix that costs about 15% (L3 was 2,316 before).
 
+> [!IMPORTANT]
+> **This is not the full Q6 quality.** With 32 GB of system RAM the original
+> Q6 lookup table (q8_0, 20 GB) does not fit, so these numbers use the smaller
+> Q4 table (IQ4_NL, 10.7 GB). That table costs a noticeable part of the Q6
+> advantage: measured against full Q6 (wikitext, KL divergence), this hybrid
+> loses about 60% of what Q4_K_M loses (KLD 0.030 vs 0.049; same top token
+> 92.9% vs 91.0%). Perplexity hides this (all within 0.6%). Re-quantizing the
+> table to 5 bits barely helps (KLD 0.025 at 14.3 GB). Only the q8_0 table
+> gives real Q6 quality, and that needs about 48 GB+ of system RAM. Details:
+> [D155](docs/research/experiments/D155_q6_hybrid_ple_kld.md).
+
 ### Other setups
 
 - **One 16 GB card, Qwen4 Q4** (part of the model in system RAM): L1 1543 /
@@ -106,7 +119,8 @@ table), which stays in system RAM.
 | Variant | Files | Needs |
 | --- | --- | --- |
 | Q4 (recommended) | `UD-Q4_K_M/*-00001-of-00002.gguf` (22 GB) + `-00002` (10.7 GB) | 2x 16 GB GPU, 32 GB RAM |
-| Q6 | `UD-Q6_K_XL/*-00001-of-00002.gguf` (28.4 GB) + the Q4 shard 2 via `--ple` (see below) | 2x 16 GB GPU, 32 GB RAM, Vulkan |
+| Q6 (hybrid, see note above) | `UD-Q6_K_XL/*-00001-of-00002.gguf` (28.4 GB) + the Q4 shard 2 via `--ple` (see below) | 2x 16 GB GPU, 32 GB RAM, Vulkan |
+| Q6 (full quality) | both `UD-Q6_K_XL` shards (28.4 + 20.3 GB) | 2x 16 GB GPU, 48 GB+ RAM (not tested here) |
 
 ```powershell
 pip install -U huggingface_hub
@@ -119,6 +133,10 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir model
 The Q6 shard 2 has a 20 GB q8_0 lookup table, which does not fit in 32 GB RAM
 next to everything else. Use the 10.7 GB table instead: download only the Q6
 shard 1 and pass the Q4 shard 2 with `--ple` when starting the server (step 3).
+
+**Quality cost:** this hybrid is better than Q4 but clearly below full Q6
+(see the note under the Q6 results). If you have 48 GB+ RAM, use both Q6
+shards without `--ple` instead.
 
 ```powershell
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K_XL/*00001-of-00002.gguf" --local-dir models/Qwen4-35B-A3B
