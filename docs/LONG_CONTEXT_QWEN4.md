@@ -39,6 +39,13 @@ and upstream has it only for NVIDIA, CDNA and GCN, not RDNA.
 - Decode / MTP verify: split over the list plus a combine kernel.
 - A sparse FA node no longer reserves an f16 copy of the cache in its output allocation.
 
+**Chunked QSA prefill (D159)** (`src/models/qwen4exp.cpp`): the selection and attention run in slices of
+`LLAMA_QSA_CHUNK` tokens, which bounds the `[n_kv, n_tokens]` mask and the `[n_pool, n_tokens]` indexer
+scores, the two largest compute tensors of a long prefill ubatch. The default is 1024; a positive value is
+rounded down to a multiple of 256, `0` (or a negative value) means the whole ubatch, and a non-numeric value
+warns and uses 1024. Only single-stream KV (`ne[3] == 1`) is chunked. At 98K with `-ub 4096` chunking lowered
+prefill by ~18% against an unchunked graph that fits; the unchunked path is only worth it when it fits.
+
 **Indexer cache** (`src/llama-memory-hybrid-idx.cpp`): the cache allocated a V tensor as
 large as K that is never read; it is now K-only. With an f8 KV cache the indexer cache
 uses q8_0 instead of f16. Size at 98K context (both cards): 960 MiB -> 255 MiB; at 256K
@@ -87,3 +94,4 @@ L6 (256K) has not been measured yet.
 | `GGML_CUDA_FA_SPARSE_TRACE=1` | ROCm: log every sparse FA call |
 | `LLAMA_QSA_IDX_TYPE=<type>` | indexer cache type (default q8_0 with an f8 KV cache) |
 | `LLAMA_QSA_IDX_KEEP_V=1` | allocate the unused indexer V tensor again |
+| `LLAMA_QSA_CHUNK=<n>` | prefill selection/attention slice in tokens (default 1024, rounded down to a multiple of 256; `0` = whole ubatch); bounds the `[n_kv, n_tokens]` mask and indexer scores (D159) |

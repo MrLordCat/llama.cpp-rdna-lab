@@ -1,6 +1,7 @@
 # Environment variable registry (RDNA4 research tree)
 
-State as of commit `f704ad8f2` (2026-08-14, phase-3 debt cleanup). This file is
+State as of commit `f704ad8f2` (2026-08-14, phase-3 debt cleanup), plus the
+D158-D160 Vulkan memory tiers (2026-12-10). This file is
 the single registry of the surviving env-var surface. The debt cleanup removed
 the diagnostic scaffolding; see "Removed by the phase-3 cleanup" below.
 
@@ -97,6 +98,57 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_MAX_NODES_PER_SUBMIT` | submission batching |
 | `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | graph optimization toggle |
 
+## Vulkan - host KV cache and MoE experts (D158-D160)
+
+Attention KV in host RAM (D158, `src/llama-kv-cache.cpp`):
+
+| Var | Purpose |
+| --- | --- |
+| `LLAMA_VK_KV_HOST_LAYERS=N` | keep the last N KV layers in host RAM (default: off; capped at the model's KV layer count, disabled when `LLAMA_KV_DEVICE` is set) |
+| `LLAMA_VK_KV_HOST_DIRECT=1` | import that memory into the owning GPU (`VulkanN_Host_Direct`, `VK_EXT_external_memory_host`), so FA and `SET_ROWS` stay on that card with no scheduler copies (default: plain host buffer type) |
+| `LLAMA_VK_KV_HOST_POSITION=first` | take the first N KV layers instead of the last |
+| `LLAMA_VK_KV_HOST_MODE` | `k`, `v` or `none`: move only K, only V, or nothing (default `kv`) |
+| `LLAMA_VK_KV_HOST_INDEXER=1` | also move caches with their own hparams (the QSA indexer) to host; presence check, `=0` counts (default: VRAM) |
+| `LLAMA_VK_KV_HOST_MTP=1` | also move the MTP draft cache to host; presence check (default: VRAM) |
+| `LLAMA_VK_KV_HOST_AUTO_Q8` | opt-in automatic placement (8 layers, direct) for the Qwen3.8-27B-like models (64 layers, 5120 embd, 16 KV layers) with q8_0 KV at a cache of >= 131072 cells (130K context), when `LLAMA_VK_KV_HOST_LAYERS` is unset; `LLAMA_DISABLE_VK_KV_HOST_AUTO` (presence) clears this and the q4_0 auto path (3 layers) |
+| `GGML_VK_KV_HOST_STAGE_MIN=N` | stage host K/V in VRAM for FA calls with at least N query rows (default 16, `0` = never stage) |
+| `GGML_VK_KV_HOST_PREFETCH=0` | disable (default on) the transfer-queue prefetch of the next layer's host K/V span, falling back to synchronous staging |
+| `GGML_VK_KV_POOL_CACHE=0` | disable the per-layer VRAM cache of 4-cell decode blocks and read host memory in place (default on) |
+| `GGML_VK_KV_POOL_CACHE_SLOTS=N` | 4-cell blocks per layer (default 2048; effective `max(N, index list length, update workgroup)`, rounded up to 32) |
+
+MoE experts in host RAM (D159, `src/llama-model-loader.cpp`, `vk_dispatch.inc`, `vk_backend_execution.inc`):
+
+| Var | Purpose |
+| --- | --- |
+| `LLAMA_VK_EXPERTS_HOST=<regex>` | matching `_exps` tensors of a Vulkan device go to its host-direct buffer (default `$^` = nothing; an invalid regex fails the load; Q3_K/Q6_K need mmap, they are stored padded) |
+| `GGML_VK_EXPERT_CACHE_SLOTS=N` | decode-cache experts per tensor, per device: `Vulkan2=192,Vulkan0=128`, a bare number is the default (default 128; effective `min(N, n_experts)`, needs 16..512, otherwise no cache) |
+| `GGML_VK_EXPERT_CACHE_WARM=0` | disable (default on) the prefill warm-up that enters the experts of the last ~8 tokens cold |
+| `GGML_VK_EXPERT_CACHE_FILL=0` | disable (default on) the fill warm-up: the `slots` experts routed most by the whole ubatch (plus the last 8 tokens) replace the cache at the first tensor of a layer |
+| `GGML_VK_EXPERT_PREFETCH=0` | copy each host tensor synchronously into VRAM before its prefill matmul instead of the default transfer-queue ring |
+| `GGML_VK_EXPERT_PREFETCH_DEPTH=N` | ring slots, default 3, clamped to 1..8 |
+| `GGML_VK_EXPERT_PREFETCH_NEXT=1` | opt-in: also copy the next graph's first tensors; measured neutral/negative with a layer split |
+
+MoE experts on disk (D159/D160, `vk_disk.inc`):
+
+| Var | Purpose |
+| --- | --- |
+| `LLAMA_VK_EXPERTS_DISK=<regex>` | matching `_exps` tensors stay in the model file and are read on demand (default `$^`; needs a discrete GPU with `VK_AMD_device_coherent_memory`, which is only enabled when this variable is set) |
+| `GGML_VK_EXPERTS_DISK_UNBUFFERED=1` | bypass the OS file cache (default off; Windows `FILE_FLAG_NO_BUFFERING`, 4 KiB-aligned bounce reads) |
+| `GGML_VK_EXPERTS_DISK_PARTIAL=0` | disable partial prefill reads (default on: only the experts not already in the layer's decode cache are read) |
+| `GGML_VK_EXPERTS_DISK_THREADS=N` | read threads for one decode request (default 4, clamped 1..64; `1` reads in the requesting thread) |
+| `GGML_VK_EXPERTS_DISK_PIECE=N` | read piece in KiB (default 4096, clamped 4..1048576) |
+| `GGML_VK_EXPERTS_DISK_DQD=N` | decode reads in flight per thread (default 4, clamped 1..64) |
+| `GGML_VK_EXPERTS_DISK_QD=N` | prefill reads in flight (default 8, clamped 1..64) |
+| `GGML_VK_EXPERTS_DISK_SPIN=N` | GPU polls per wait (default 1000000, clamped 1000..100000000); a timeout aborts and names this variable |
+| `GGML_VK_EXPERTS_DISK_RING=N` | pinned prefill ring slots (default 2, clamped 1..8) |
+| `GGML_VK_EXPERTS_DISK_STATS` | presence: decode statistics every 1024 layer calls, prefill every 48 tensors, and totals at exit |
+
+Reporting:
+
+| Var | Purpose |
+| --- | --- |
+| `GGML_VK_MEM_REPORT=<MiB>` | log backend allocations of at least 64 MiB and a per-tag device table each time the device-local total grows by that step (`<= 1` means 256 MiB); the same counters back the memory breakdown's `backend` and `peak` columns |
+
 ## ROCm/HIP - observability
 
 `GGML_TRACE_*`: CUDA graph state/timing/alloc/diff, node timing, pool,
@@ -123,6 +175,7 @@ These are diagnostic-only and have no effect on results.
 | `LLAMA_DELTA_NET_*` | Delta-Net chunk policy |
 | `LLAMA_CHECKPOINT_TIMING` | checkpoint timing trace |
 | `LLAMA_KEEP_MMAPPED_WEIGHTS` | keep whole model file mappings after load (disables the default release of ranges copied to device buffers) |
+| `LLAMA_QSA_CHUNK=N` | qwen4exp QSA prefill selects and attends in slices of N tokens (default 1024; a positive value rounds down to a multiple of 256, `0` = whole ubatch, non-numeric warns and uses 1024); bounds the `[n_kv, n_tokens]` mask and `[n_pool, n_tokens]` indexer scores of a long prefill ubatch (D159: ~18% less 98K prefill at ub 4096 when the unchunked graph fits) |
 
 ## Bench harness (`scripts/agent_workload_bench.py`)
 
@@ -172,9 +225,21 @@ DFlash was rejected (its draft path cost more VRAM than MTP at long context)
 and removed from the tree on 2026-09-24; history kept, see
 docs/local/CLEANUP_2026-09-24.md for the removal.
 
+## Removed by the D158-D160 audit (2026-12-10)
+
+- `GGML_VK_KV_HOST_SPARSE_ANY` - host-resident K/V read in place always takes the sparse path; the off switch had no remaining use
+- `GGML_VK_KV_STAGE_REUSE` - the staged K/V span is always reused while it is valid (chunked QSA attends the same span several times)
+- `GGML_VK_EXPERT_CACHE_STEP` - the legacy two-dispatch path (`expert_cache_update.comp` + `expert_cache_copy.comp`) disagreed with the alternating meta halves and is gone; `expert_cache_step.comp` is the only path
+- `GGML_VK_EXPERTS_DISK_DEBUG` - per-request debug print of the disk channel, superseded by `GGML_VK_EXPERTS_DISK_STATS`
+- `GGML_VK_DEVICE_COHERENT` - enabling `VK_AMD_device_coherent_memory` is gated by `LLAMA_VK_EXPERTS_DISK` alone (the disk tier is its only user)
+- `LLAMA_RESERVE_DUMP` - temporary compute-buffer and largest-tensor dump in `llama_context::graph_reserve`
+- `LLAMA_VK_KV_HOST_SHARED_BUFT` - one host-direct buffer type per GPU only; the D036 single-buffer type cannot serve a layer split
+
+The D-notes keep the history: D158 and D159 mark these switches as removed instead of deleting them.
+
 ## Notes
 
 - Full raw name list (180 GGML_* entries) can be regenerated with:
-  `grep -rnoE 'getenv\("GGML_[A-Z0-9_]+"\)' ggml/src/ggml-vulkan ggml/src/ggml-cuda ggml/src/ggml-hip`
+  `rg -noE 'getenv\("GGML_[A-Z0-9_]+"\)' ggml/src/ggml-vulkan ggml/src/ggml-cuda ggml/src/ggml-hip`
 - The registry intentionally omits upstream `GGML_CUDA_*` tuning switches
   unrelated to the RDNA4 research lanes unless they appear in the lanes' docs.

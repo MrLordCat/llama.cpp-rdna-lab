@@ -1,4 +1,5 @@
 // Backend synchronization, graph execution, fusion, optimization, and events.
+
 static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
 
@@ -59,6 +60,26 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
         ctx->compute_ctx.reset();
+    }
+
+    // D158: KV prefetch copies are waited for by compute batches; make sure of it before the transfer
+    // command pool is reset
+    if (ctx->kvpf_copy_sem.s && ctx->kvpf_copy_sem.value > ctx->kvpf_copy_waited) {
+        vk::SemaphoreWaitInfo swi{ vk::SemaphoreWaitFlags{}, 1, &ctx->kvpf_copy_sem.s, &ctx->kvpf_copy_sem.value };
+        VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "kv_prefetch synchronize");
+        ctx->kvpf_copy_waited = ctx->kvpf_copy_sem.value;
+    }
+    // D159: expert prefetch copies, same reason
+    // (copies for the next graph live in their own pools and are not waited for here)
+    if (ctx->expf_copy_sem.s && ctx->expf_sync_value > ctx->expf_copy_waited) {
+        vk::SemaphoreWaitInfo swi{ vk::SemaphoreWaitFlags{}, 1, &ctx->expf_copy_sem.s, &ctx->expf_sync_value };
+        VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "expert_prefetch synchronize");
+        ctx->expf_copy_waited = ctx->expf_sync_value;
+    }
+    // D159: stages replaced on growth are idle now (the disk tier frees its staging at its own idle points)
+    ctx->expert_stage_retired.clear();
+    if (ctx->disk_io) {
+        ggml_vk_disk_stage_retired_clear(ctx->disk_io.get());
     }
 }
 
@@ -1021,6 +1042,684 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+// D158: transfer-queue prefetch of host-resident KV for prefill FA (default on, GGML_VK_KV_HOST_PREFETCH=0 disables).
+//
+// With the KV cache in host memory, a prefill FA call copies the layer's K/V span into VRAM first
+// (ggml_vk_flash_attn, kv_host_stage), on the compute queue between two ops. Here that copy runs on the
+// transfer (SDMA) queue while the layers before the attention layer compute:
+//   - graph start: signal the compute queue (earlier writes to the host KV are done), copy the first span;
+//   - before the first SET_ROWS into a staged span (the FA if there is none): end the batch; the next batch
+//     waits for that layer's copy;
+//   - such SET_ROWS also writes the new rows into the stage (the copy may have read the host rows before
+//     they were written);
+//   - after the FA: end the batch, signal that the stage is free, copy the next layer's span.
+// One stage (K + V) per backend, about the size of the synchronous staging scratch.
+static bool ggml_vk_kv_prefetch_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_VK_KV_HOST_PREFETCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static void ggml_vk_kv_prefetch_init_semaphores(ggml_backend_vk_context * ctx) {
+    if (ctx->kvpf_copy_sem.s) {
+        return;
+    }
+    vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+    vk::SemaphoreCreateInfo ci{};
+    ci.setPNext(&tci);
+    ctx->kvpf_copy_sem = { ctx->device->device.createSemaphore(ci), 0 };
+    ctx->kvpf_done_sem = { ctx->device->device.createSemaphore(ci), 0 };
+}
+
+// Host wait until every submitted copy and every submitted stage reader has finished.
+static void ggml_vk_kv_prefetch_wait_idle(ggml_backend_vk_context * ctx) {
+    if (!ctx->kvpf_copy_sem.s) {
+        return;
+    }
+    const vk::Semaphore sems[2] = { ctx->kvpf_copy_sem.s, ctx->kvpf_done_sem.s };
+    const uint64_t vals[2] = { ctx->kvpf_copy_sem.value, ctx->kvpf_done_sem.value };
+    vk::SemaphoreWaitInfo swi{ vk::SemaphoreWaitFlags{}, 2, sems, vals };
+    VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "kv_prefetch wait_idle");
+}
+
+// Submit the open compute batch (if any) so that work recorded so far is ordered before what follows.
+static void ggml_vk_kv_prefetch_flush(ggml_backend_vk_context * ctx) {
+    if (ctx->compute_ctx.expired()) {
+        return;
+    }
+    vk_context c = ctx->compute_ctx.lock();
+    ggml_vk_ctx_end(c);
+    for (auto & cpy : c->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    for (auto & mset : c->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+    // out_memcpys are device -> host reads that ggml_vk_synchronize copies only after the fence; a batch
+    // flushed here is submitted without a host wait, so it must not carry any (see the get_tensor paths).
+    if (!c->out_memcpys.empty()) {
+        GGML_ABORT("%s: %zu device -> host copies pending in a flushed batch", __func__, c->out_memcpys.size());
+    }
+    c->in_memcpys.clear();
+    c->memsets.clear();
+    ggml_vk_submit(c, {});
+    ctx->submit_pending = true;
+    ctx->compute_ctx.reset();
+}
+
+// Signal kvpf_done_sem once everything submitted to the compute queue so far has finished.
+static uint64_t ggml_vk_kv_prefetch_signal_compute(ggml_backend_vk_context * ctx) {
+    const uint64_t value = ++ctx->kvpf_done_sem.value;
+    vk::TimelineSemaphoreSubmitInfo tl_info{ 0, nullptr, 1, &value };
+    vk::SubmitInfo si{ 0, nullptr, nullptr, 0, nullptr, 1, &ctx->kvpf_done_sem.s };
+    si.setPNext(&tl_info);
+    {
+        std::lock_guard<std::mutex> guard(queue_mutex);
+        ctx->device->compute_queue.queue.submit({ si }, {});
+    }
+    ctx->submit_pending = true;
+    return value;
+}
+
+// Copy layer li's K/V spans into the stage on the transfer queue after kvpf_done_sem reaches wait_done.
+static void ggml_vk_kv_prefetch_issue(ggml_backend_vk_context * ctx, size_t li, uint64_t wait_done) {
+    vk_kv_prefetch_layer & l = ctx->kvpf_layers[li];
+    vk_context t = ggml_vk_create_context(ctx, ctx->transfer_cmd_pool);
+    ggml_vk_ctx_begin(ctx->device, t);
+    ggml_vk_buffer_copy_async(t, ctx->kvpf_stage_k, 0, l.k_host, l.k_off, l.k_size);
+    ggml_vk_buffer_copy_async(t, ctx->kvpf_stage_v, 0, l.v_host, l.v_off, l.v_size);
+    ggml_vk_ctx_end(t);
+    vk_submission & s = t->seqs.back().back();
+    s.wait_semaphores.push_back({ ctx->kvpf_done_sem.s, wait_done });
+    l.copy_value = ++ctx->kvpf_copy_sem.value;
+    s.signal_semaphores.push_back({ ctx->kvpf_copy_sem.s, l.copy_value });
+    ggml_vk_submit(t, {});
+}
+
+// Before the first node of layer li that needs the stage: new batch that waits for the copy.
+static void ggml_vk_kv_prefetch_begin_layer(ggml_backend_vk_context * ctx, int li) {
+    const vk_kv_prefetch_layer & l = ctx->kvpf_layers[li];
+    GGML_ASSERT(l.copy_value != 0);
+    ggml_vk_kv_prefetch_flush(ctx);
+    vk_context c = ggml_vk_get_compute_ctx(ctx);
+    c->s->wait_semaphores.push_back({ ctx->kvpf_copy_sem.s, l.copy_value });
+}
+
+// After layer li's FA: stage free once the batch finishes, then copy the next layer's span.
+static void ggml_vk_kv_prefetch_end_layer(ggml_backend_vk_context * ctx, int li) {
+    ggml_vk_kv_prefetch_flush(ctx);
+    const uint64_t done = ggml_vk_kv_prefetch_signal_compute(ctx);
+    if ((size_t) li + 1 < ctx->kvpf_layers.size()) {
+        ggml_vk_kv_prefetch_issue(ctx, li + 1, done);
+    }
+}
+
+// Find the prefill FA nodes reading host-resident K/V, the SET_ROWS nodes writing into those spans, size the
+// stage and start the first copy. Layers that do not fit the pattern keep the synchronous staging.
+static void ggml_vk_kv_prefetch_plan(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph) {
+    ctx->kvpf_active = false;
+    ctx->kvpf_layers.clear();
+    ctx->kvpf_writers.clear();
+#if defined(GGML_VULKAN_CHECK_RESULTS)
+    return;
+#endif
+    if (!ggml_vk_kv_prefetch_enabled() || !ctx->device->async_use_transfer_queue || ctx->device->uma ||
+        vk_perf_logger_enabled || ggml_vk_kv_host_stage_min() <= 0) {
+        return;
+    }
+
+    const size_t align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    const auto is_host = [](const ggml_tensor * t) {
+        return t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer);
+    };
+    // binding of a host-resident tensor as ggml_vk_tensor_subbuffer(ctx, t, true) computes it
+    const auto host_binding = [&](const ggml_tensor * t, vk_subbuffer & sb, size_t & misalign) {
+        size_t off = 0;
+        sb = {};
+        ggml_vk_host_get(ctx->device, t->data, sb.buffer, off);
+        misalign = off & (align - 1);
+        sb.offset = off - misalign;
+        sb.size = ggml_vk_device_size(t) + misalign;
+        return sb.buffer != nullptr;
+    };
+    const auto overlaps = [](const vk_subbuffer & a, const vk_subbuffer & b) {
+        return a.buffer == b.buffer && a.offset < b.offset + b.size && b.offset < a.offset + a.size;
+    };
+
+    std::vector<vk_kv_prefetch_layer> layers;
+    std::vector<vk_kv_prefetch_writer> writers;
+    size_t need_k = 0;
+    size_t need_v = 0;
+    int prev_fa = -1;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * fa = cgraph->nodes[i];
+        if (fa->op != GGML_OP_FLASH_ATTN_EXT || (fa->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(fa) ||
+            fa->buffer == nullptr) {
+            continue;
+        }
+        const ggml_tensor * q = fa->src[0];
+        const ggml_tensor * k = fa->src[1];
+        const ggml_tensor * v = fa->src[2];
+        if (q->ne[1] < ggml_vk_kv_host_stage_min() || fa->src[5] != nullptr || !is_host(k) || !is_host(v)) {
+            continue;
+        }
+        vk_subbuffer ks, vs;
+        size_t k_mis = 0, v_mis = 0;
+        if (!host_binding(k, ks, k_mis) || !host_binding(v, vs, v_mis) || k_mis != 0 || v_mis != 0) {
+            continue;
+        }
+
+        vk_kv_prefetch_layer l;
+        l.fa = fa;
+        l.fa_idx = i;
+        l.wait_idx = i;
+        l.k_host = ks.buffer;
+        l.k_off = ks.offset;
+        l.k_size = ks.size;
+        l.v_host = vs.buffer;
+        l.v_off = vs.offset;
+        l.v_size = vs.size;
+
+        bool ok = true;
+        std::vector<vk_kv_prefetch_writer> lw;
+        for (int j = 0; j < i && ok; j++) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (n->op != GGML_OP_SET_ROWS || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !is_host(n)) {
+                continue;
+            }
+            vk_subbuffer ds;
+            size_t d_mis = 0;
+            if (!host_binding(n, ds, d_mis)) {
+                continue;
+            }
+            for (int s = 0; s < 2; s++) {
+                const vk_subbuffer & span = s ? vs : ks;
+                if (!overlaps(ds, span)) {
+                    continue;
+                }
+                // The mirror write has to run in this layer's batch (after the previous FA) and land inside the
+                // stage. f32/f16 caches can take the fused ROPE+SET_ROWS path, which has no mirror.
+                if (j <= prev_fa || ds.offset < span.offset || n->type == GGML_TYPE_F32 || n->type == GGML_TYPE_F16) {
+                    ok = false;
+                    break;
+                }
+                vk_kv_prefetch_writer w;
+                w.node = n;
+                w.layer = (int) layers.size();
+                w.is_v = s == 1;
+                w.stage_offset = ds.offset - span.offset;
+                lw.push_back(w);
+                l.wait_idx = std::min(l.wait_idx, j);
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        need_k = std::max(need_k, l.k_size);
+        need_v = std::max(need_v, l.v_size);
+        writers.insert(writers.end(), lw.begin(), lw.end());
+        layers.push_back(l);
+        prev_fa = i;
+    }
+    if (layers.empty()) {
+        return;
+    }
+
+    ggml_vk_kv_prefetch_init_semaphores(ctx);
+
+    // Grow the stage in 16 MiB steps so a long prefill reallocates only every few ubatches; reallocating
+    // waits until no copy and no FA uses the old stage.
+    const size_t step = 16u << 20;
+    const auto ensure = [&](vk_buffer & stage, size_t need) {
+        if (stage && stage->size >= need) {
+            return true;
+        }
+        ggml_vk_kv_prefetch_wait_idle(ctx);
+        ggml_vk_destroy_buffer(stage);
+        try {
+            stage = ggml_vk_create_buffer_device_tagged("kv_prefetch_stage", ctx->device, CEIL_DIV(need, step) * step);
+        } catch (const vk::SystemError &) {
+            stage = nullptr;
+            return false;
+        }
+        return true;
+    };
+    if (!ensure(ctx->kvpf_stage_k, need_k) || !ensure(ctx->kvpf_stage_v, need_v)) {
+        GGML_LOG_WARN("ggml_vulkan: %s: KV prefetch stage allocation failed, using synchronous staging\n", ctx->name.c_str());
+        return;
+    }
+
+    if (!ctx->kvpf_logged) {
+        ctx->kvpf_logged = true;
+        GGML_LOG_INFO("ggml_vulkan: %s: KV prefetch on the transfer queue (%zu layers, %zu SET_ROWS mirrors, stage %zu + %zu MiB)\n",
+                      ctx->name.c_str(), layers.size(), writers.size(),
+                      (size_t) (ctx->kvpf_stage_k->size >> 20), (size_t) (ctx->kvpf_stage_v->size >> 20));
+    }
+
+    ctx->kvpf_wait_layer.assign(cgraph->n_nodes, -1);
+    ctx->kvpf_fa_layer.assign(cgraph->n_nodes, -1);
+    for (size_t li = 0; li < layers.size(); li++) {
+        ctx->kvpf_wait_layer[layers[li].wait_idx] = (int) li;
+        ctx->kvpf_fa_layer[layers[li].fa_idx] = (int) li;
+    }
+    ctx->kvpf_layers = std::move(layers);
+    ctx->kvpf_writers = std::move(writers);
+    ctx->kvpf_active = true;
+
+    // The first copy waits for everything already submitted (writes of earlier ubatches into the host KV,
+    // stage readers of the previous graph). An open batch holds no such work.
+    const uint64_t done = ggml_vk_kv_prefetch_signal_compute(ctx);
+    ggml_vk_kv_prefetch_issue(ctx, 0, done);
+}
+
+// D159: MoE expert tensors in host-direct memory (LLAMA_VK_EXPERTS_HOST).
+// - expert_groups: per ids tensor the host weight tensors it routes (gate, up, down), built once per graph so
+//   the decode cache does not scan the graph on every MUL_MAT_ID;
+// - prefill (MUL_MAT_ID with more than 8 tokens): every host tensor is copied into a ring of
+//   GGML_VK_EXPERT_PREFETCH_DEPTH VRAM slots (default 3) on the transfer queue, up to depth tensors ahead of
+//   the matmul reading it; GGML_VK_EXPERT_PREFETCH=0 copies synchronously before each matmul instead.
+static int ggml_vk_expert_prefetch_depth() {
+    static const int v = [] {
+        const char * on = getenv("GGML_VK_EXPERT_PREFETCH");
+        if (on != nullptr && atoi(on) == 0) {
+            return 0;
+        }
+        return (int) ggml_vk_disk_env_clamp("GGML_VK_EXPERT_PREFETCH_DEPTH", 3, 1, 8);
+    }();
+    return v;
+}
+
+static bool ggml_vk_expert_prefetch_next_enabled() {
+    static const bool v = [] {
+        // measured neutral/negative with layer split (D159): opt-in
+        const char * env = getenv("GGML_VK_EXPERT_PREFETCH_NEXT");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return v;
+}
+
+// Copy host[off, off + size) into ring slot `slot` after compute reached wait_done and the slot's previous copy finished.
+static uint64_t ggml_vk_expert_copy_to_slot(ggml_backend_vk_context * ctx, int slot, vk_buffer host, size_t off, size_t size,
+                                            uint64_t wait_done, bool spec, vk::Semaphore disk_sem = {}, uint64_t disk_value = 0) {
+    vk_command_pool * pool = &ctx->transfer_cmd_pool;
+    int p = 0;
+    if (spec) {
+        if (!ctx->expf_spec_pool_init) {
+            ctx->expf_spec_pool[0].init(ctx->device, &ctx->device->transfer_queue);
+            ctx->expf_spec_pool[1].init(ctx->device, &ctx->device->transfer_queue);
+            ctx->expf_spec_pool_init = true;
+        }
+        p = (int) (ctx->expf_graph_count & 1);
+        pool = &ctx->expf_spec_pool[p];
+        if (ctx->expf_spec_pool_seq[p] != ctx->expf_graph_count) {
+            // the pool's copies are from two graphs back and were consumed by the previous graph
+            if (ctx->expf_spec_pool_last[p] != 0) {
+                vk::SemaphoreWaitInfo swi{ vk::SemaphoreWaitFlags{}, 1, &ctx->expf_copy_sem.s, &ctx->expf_spec_pool_last[p] };
+                VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "expert_prefetch spec pool");
+            }
+            ggml_vk_command_pool_cleanup(ctx->device, *pool);
+            ctx->expf_spec_pool_seq[p] = ctx->expf_graph_count;
+        }
+    }
+    if (ctx->expf_slot_last.size() <= (size_t) slot) {
+        ctx->expf_slot_last.resize(slot + 1, 0);
+    }
+    vk_context t = ggml_vk_create_context(ctx, *pool);
+    ggml_vk_ctx_begin(ctx->device, t);
+    ggml_vk_buffer_copy_async(t, ctx->expf_ring[slot], 0, host, off, size);
+    ggml_vk_ctx_end(t);
+    vk_submission & s = t->seqs.back().back();
+    s.wait_semaphores.push_back({ ctx->kvpf_done_sem.s, wait_done });
+    if (ctx->expf_slot_last[slot] != 0) {
+        s.wait_semaphores.push_back({ ctx->expf_copy_sem.s, ctx->expf_slot_last[slot] });
+    }
+    if (disk_sem) {
+        // D159 disk tier: the host thread has read the tensor into the pinned slot
+        s.wait_semaphores.push_back({ disk_sem, disk_value });
+    }
+    const uint64_t v = ++ctx->expf_copy_sem.value;
+    s.signal_semaphores.push_back({ ctx->expf_copy_sem.s, v });
+    ggml_vk_submit(t, {});
+    ctx->expf_slot_last[slot] = v;
+    if (spec) {
+        ctx->expf_spec_pool_last[p] = v;
+    } else {
+        ctx->expf_sync_value = v;
+    }
+    return v;
+}
+
+static void ggml_vk_expert_prefetch_issue(ggml_backend_vk_context * ctx, size_t j, uint64_t wait_done) {
+    auto & it = ctx->expf_items[j];
+    if (it.file != nullptr) {
+        // D159 disk tier: the host thread reads the tensor into the next pinned slot once the copy that read the
+        // slot last has finished; the copy into the VRAM ring waits for the read
+        vk_disk_io * io = ctx->disk_io.get();
+        const int p = io->pin_next;
+        io->pin_next = (p + 1) % (int) io->pin.size();
+        vk_disk_job job;
+        job.kind = 1;
+        job.f[0] = it.file;
+        job.off[0] = it.file_off;
+        job.size = it.size;
+        job.dst[0] = (uint8_t *) io->pin[p]->ptr;
+        const size_t skip = ggml_vk_disk_prefill_skip(it.file, it.file_off, it.size);
+        job.skip_aligned = skip != SIZE_MAX;
+        job.skip = job.skip_aligned ? skip : 0;
+        if (!it.gather.empty()) {
+            // read the runs of experts that are not in the decode cache
+            const uint32_t n_exp = (uint32_t) it.w->ne[2];
+            std::vector<char> cached(n_exp, 0);
+            for (const auto & g : it.gather) {
+                cached[g.first] = 1;
+            }
+            job.partial = true;
+            job.peb = it.eb;
+            for (uint32_t e = 0; e < n_exp;) {
+                if (cached[e]) {
+                    e++;
+                    continue;
+                }
+                uint32_t e1 = e;
+                while (e1 < n_exp && !cached[e1]) {
+                    e1++;
+                }
+                job.runs.emplace_back(e, e1 - e);
+                e = e1;
+            }
+        }
+        job.wait_copy = io->pin_last[p];
+        job.signal = ++io->sem_value;
+        job.keep = io->pin[p];
+        const size_t job_skip = job.skip;
+        ggml_vk_disk_push(io, std::move(job));
+        const size_t src_off = job_skip;
+        it.copy_value = ggml_vk_expert_copy_to_slot(ctx, it.slot, io->pin[p], src_off, it.size, wait_done, false, io->sem, io->sem_value);
+        io->pin_last[p] = it.copy_value;
+        return;
+    }
+    it.copy_value = ggml_vk_expert_copy_to_slot(ctx, it.slot, it.host, it.off, it.size, wait_done, false);
+}
+
+static void ggml_vk_expert_prefetch_begin(ggml_backend_vk_context * ctx, int j) {
+    const auto & it = ctx->expf_items[j];
+    GGML_ASSERT(it.copy_value != 0);
+    ggml_vk_kv_prefetch_flush(ctx);
+    vk_context c = ggml_vk_get_compute_ctx(ctx);
+    c->s->wait_semaphores.push_back({ ctx->expf_copy_sem.s, it.copy_value });
+}
+
+static void ggml_vk_expert_prefetch_end(ggml_backend_vk_context * ctx, int j) {
+    ggml_vk_kv_prefetch_flush(ctx);
+    const uint64_t done = ggml_vk_kv_prefetch_signal_compute(ctx);
+    const size_t depth = (size_t) ggml_vk_expert_prefetch_depth();
+    const size_t n = ctx->expf_items.size();
+    const size_t next = (size_t) j + depth;
+    if (next < n) {
+        ggml_vk_expert_prefetch_issue(ctx, next, done);
+    } else if (ggml_vk_expert_prefetch_next_enabled() && n >= depth && next - n < n && ctx->expf_items[next - n].file == nullptr) {
+        // the freed slot takes item (next - n) of the next graph, assumed to be this graph again
+        const auto & src = ctx->expf_items[next - n];
+        ggml_backend_vk_context::expert_pf_spec sp;
+        sp.host = src.host;
+        sp.off = src.off;
+        sp.size = src.size;
+        sp.slot = ctx->expf_items[j].slot;
+        sp.copy_value = ggml_vk_expert_copy_to_slot(ctx, sp.slot, sp.host, sp.off, sp.size, done, true);
+        ctx->expf_spec.push_back(sp);
+    }
+}
+
+static void ggml_vk_expert_plan(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph) {
+    ctx->expf_active = false;
+    ctx->expf_off_reason.clear();
+    ctx->expf_items.clear();
+    ctx->expert_groups.clear();
+    ctx->expf_graph_count++;
+    // copies issued for this graph by the previous one; matched against the plan below
+    std::vector<ggml_backend_vk_context::expert_pf_spec> spec = std::move(ctx->expf_spec);
+    ctx->expf_spec.clear();
+    if (ctx->device->uma) {
+        ctx->expf_off_reason = "unified memory";
+        return;
+    }
+    const auto is_host = [](const ggml_tensor * t) {
+        return ggml_vk_tensor_off_vram(t);
+    };
+
+    std::vector<ggml_backend_vk_context::expert_pf_item> items;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op != GGML_OP_MUL_MAT_ID || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !is_host(n->src[0])) {
+            continue;
+        }
+        auto & g = ctx->expert_groups[n->src[2]];
+        bool dup = false;
+        for (int k = 0; k < g.nt; k++) {
+            dup = dup || g.w[k] == n->src[0];
+        }
+        if (!dup && g.nt < 3) {
+            g.w[g.nt++] = n->src[0];
+        }
+        // mat-vec calls use the decode cache for up to GGML_VK_EXPERT_IDS_MAX ids; beyond that a host-tier
+        // tensor has no other source than the ring either (otherwise host_prepare copies the tensor synchronously)
+        if (ggml_vk_mat_vec_id_supported(n) && n->src[2]->ne[0] * n->src[2]->ne[1] <= GGML_VK_EXPERT_IDS_MAX) {
+            continue;
+        }
+        bool found = false;
+        for (auto & it : items) {
+            if (it.w == n->src[0]) {
+                it.last = i;
+                found = true;
+            }
+        }
+        if (!found) {
+            ggml_backend_vk_context::expert_pf_item it;
+            it.w = n->src[0];
+            it.first = it.last = i;
+            items.push_back(it);
+        }
+    }
+
+#if defined(GGML_VULKAN_CHECK_RESULTS)
+    ctx->expf_off_reason = "GGML_VULKAN_CHECK_RESULTS";
+    return;
+#endif
+    const int depth = ggml_vk_expert_prefetch_depth();
+    if (items.empty()) {
+        ctx->expf_off_reason = "the graph has no routed experts to prefetch";
+        return;
+    }
+    if (depth == 0) {
+        ctx->expf_off_reason = "GGML_VK_EXPERT_PREFETCH=0";
+        return;
+    }
+    if (!ctx->device->async_use_transfer_queue) {
+        ctx->expf_off_reason = "the device has no separate transfer queue";
+        return;
+    }
+    if (vk_perf_logger_enabled) {
+        ctx->expf_off_reason = "GGML_VK_PERF_LOGGER";
+        return;
+    }
+    // items must not overlap: item j + depth reuses the slot of item j after j's last reader
+    size_t need = 0;
+    size_t need_disk = 0;
+    for (size_t j = 0; j < items.size(); j++) {
+        auto & it = items[j];
+        if (j > 0 && it.first <= items[j - 1].last) {
+            ctx->expf_off_reason = "expert tensors of the graph overlap, the ring slots would alias";
+            return;
+        }
+        if (ggml_vk_tensor_is_disk(it.w)) {
+            // D159 disk tier: read from the file into a pinned slot by the host thread
+            if (!ggml_vk_disk_lookup(it.w, it.file, it.file_off)) {
+                GGML_ABORT("ggml_vulkan: disk tier: no file registered for %s", it.w->name);
+            }
+            // D160: the source holds the device block layout (padded Q3_K/Q6_K copy, see llama-model-loader)
+            it.size = ggml_vk_device_size(it.w);
+            need_disk = std::max(need_disk, it.size);
+        } else {
+            const vk_subbuffer sb = ggml_vk_tensor_subbuffer(ctx, it.w);
+            it.host = sb.buffer;
+            it.off = sb.offset;
+            it.size = sb.size;
+        }
+        need = std::max(need, it.size);
+    }
+
+    ggml_vk_kv_prefetch_init_semaphores(ctx);
+    if (!ctx->expf_copy_sem.s) {
+        vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+        vk::SemaphoreCreateInfo ci{};
+        ci.setPNext(&tci);
+        ctx->expf_copy_sem = { ctx->device->device.createSemaphore(ci), 0 };
+    }
+
+    const size_t n_slots = std::min((size_t) depth, items.size());
+    bool realloc = ctx->expf_ring.size() < n_slots;
+    for (const auto & b : ctx->expf_ring) {
+        realloc = realloc || b->size < need;
+    }
+    if (realloc) {
+        // wait until no copy and no reader uses the old slots
+        const vk::Semaphore sems[2] = { ctx->expf_copy_sem.s, ctx->kvpf_done_sem.s };
+        const uint64_t vals[2] = { ctx->expf_copy_sem.value, ctx->kvpf_done_sem.value };
+        vk::SemaphoreWaitInfo swi{ vk::SemaphoreWaitFlags{}, 2, sems, vals };
+        VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "expert_prefetch realloc");
+        ctx->expf_ring.clear();
+        try {
+            // only the slots the plan uses (n_slots <= depth; slots are taken modulo depth, and a wrap past
+            // n_slots only happens through a matched speculative copy, which needs a full-depth ring)
+            for (size_t s = 0; s < n_slots; s++) {
+                ctx->expf_ring.push_back(ggml_vk_create_buffer_device(ctx->device, ggml_vk_align_size(need, 16u << 20)));
+            }
+        } catch (const vk::SystemError &) {
+            ctx->expf_ring.clear();
+            ctx->expf_off_reason = "the VRAM ring allocation failed";
+            GGML_LOG_WARN("ggml_vulkan: %s: expert prefetch ring allocation failed, copying synchronously\n", ctx->name.c_str());
+            return;
+        }
+        GGML_LOG_INFO("ggml_vulkan: %s: expert prefetch on the transfer queue: %d x %.1f MiB ring, %zu tensors per graph\n",
+                      ctx->name.c_str(), depth, (double) ctx->expf_ring[0]->size / (1024.0 * 1024.0), items.size());
+    }
+    if (need_disk > 0) {
+        // D159 disk tier: pinned ring the host thread reads whole tensors into (GGML_VK_EXPERTS_DISK_RING slots, default 2)
+        vk_disk_io * io = ggml_vk_disk_io_get(ctx);
+        io->copy_sem = ctx->expf_copy_sem.s;
+        static const int n_pin = (int) ggml_vk_disk_env_clamp("GGML_VK_EXPERTS_DISK_RING", 2, 1, 8);
+        bool grow = io->pin.size() < (size_t) n_pin;
+        for (const auto & b : io->pin) {
+            grow = grow || b->size < need_disk;
+        }
+        if (grow) {
+            // the thread and the copies must be done with the old slots
+            const uint64_t v = ctx->expf_copy_sem.value;
+            vk::SemaphoreWaitInfo swi{ vk::SemaphoreWaitFlags{}, 1, &ctx->expf_copy_sem.s, &v };
+            VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "disk tier pinned ring realloc");
+            io->pin.clear();
+            for (int p = 0; p < n_pin; p++) {
+                // + 8 KiB: an aligned unbuffered read window starts up to 4 KiB before the tensor
+                io->pin.push_back(ggml_vk_create_buffer_check(ctx->device, ggml_vk_align_size(need_disk + 8192, 16u << 20),
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent));
+            }
+            io->pin_last.assign(n_pin, 0);
+            io->pin_next = 0;
+            GGML_LOG_INFO("ggml_vulkan: %s: disk tier prefill: %d x %.1f MiB pinned ring\n", ctx->name.c_str(), n_pin,
+                          (double) io->pin[0]->size / (1024.0 * 1024.0));
+        }
+        // Partial reads (GGML_VK_EXPERTS_DISK_PARTIAL, default on): the experts already in a layer's decode cache
+        // are copied VRAM -> ring, only the others come from the file. The host reads the cache maps once per
+        // graph; a tensor's cache slots change only at its own warm-up, which runs after its gather.
+        static const bool partial = [] {
+            const char * env = getenv("GGML_VK_EXPERTS_DISK_PARTIAL");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (partial && !ctx->expert_caches.empty()) {
+            bool synced = false;
+            std::map<const void *, std::vector<int32_t>> maps; // by cache (first tensor data)
+            for (auto & it : items) {
+                if (it.file == nullptr) {
+                    continue;
+                }
+                const vk_expert_cache * c = nullptr;
+                int k = -1;
+                for (const auto & cc : ctx->expert_caches) {
+                    for (int t = 0; t < cc.nt; t++) {
+                        if (cc.data[t] == it.w->data) {
+                            c = &cc;
+                            k = t;
+                        }
+                    }
+                }
+                const size_t eb = (size_t) it.w->nb[2] / ggml_type_size(it.w->type) * ggml_vk_device_type_size(it.w->type);
+                if (c == nullptr || c->expert_bytes[k] != eb || (ggml_vk_disk_unbuffered() && eb % 4096 != 0) ||
+                    (size_t) c->n_exp * eb != it.size) {
+                    continue;
+                }
+                auto mit = maps.find(c->data[0]);
+                if (mit == maps.end()) {
+                    if (!synced) {
+                        // the previous graph's decode steps and warm-ups must have finished
+                        ggml_vk_synchronize(ctx);
+                        synced = true;
+                    }
+                    std::vector<int32_t> m(c->n_exp);
+                    vk_buffer meta = c->meta;
+                    ggml_vk_buffer_read(meta, ((size_t) c->parity * c->half() + c->map_off()) * sizeof(int32_t), m.data(),
+                                        m.size() * sizeof(int32_t));
+                    mit = maps.emplace(c->data[0], std::move(m)).first;
+                }
+                for (uint32_t e = 0; e < c->n_exp; e++) {
+                    const int32_t s = mit->second[e];
+                    if (s >= 0 && (uint32_t) s < c->slots) {
+                        it.gather.emplace_back(e, (uint32_t) s);
+                    }
+                }
+                it.gather_src = c->w[k];
+                it.eb = eb;
+            }
+        }
+    }
+
+    // reuse the copies the previous graph started if they are this graph's first tensors
+    size_t n_ready = 0;
+    bool match = !realloc && !spec.empty() && spec.size() <= items.size();
+    for (size_t k = 0; match && k < spec.size(); k++) {
+        match = items[k].file == nullptr && spec[k].host == items[k].host && spec[k].off == items[k].off && spec[k].size == items[k].size;
+    }
+    ctx->expf_base = match ? ctx->expf_base_next : 0;
+    for (size_t j = 0; j < items.size(); j++) {
+        items[j].slot = (int) ((ctx->expf_base + j) % (size_t) depth);
+    }
+    if (match) {
+        for (size_t k = 0; k < spec.size(); k++) {
+            GGML_ASSERT(spec[k].slot == items[k].slot);
+            items[k].copy_value = spec[k].copy_value;
+        }
+        n_ready = spec.size();
+    }
+    ctx->expf_base_next = (int) ((ctx->expf_base + items.size()) % (size_t) depth);
+
+    ctx->expf_begin.assign(cgraph->n_nodes, -1);
+    ctx->expf_end.assign(cgraph->n_nodes, -1);
+    for (size_t j = 0; j < items.size(); j++) {
+        ctx->expf_begin[items[j].first] = (int) j;
+        ctx->expf_end[items[j].last] = (int) j;
+    }
+    ctx->expf_items = std::move(items);
+    ctx->expf_active = true;
+
+    // the slots may still be read by the previous graph: wait for everything submitted so far
+    const uint64_t done = ggml_vk_kv_prefetch_signal_compute(ctx);
+    for (size_t j = n_ready; j < n_slots; j++) {
+        ggml_vk_expert_prefetch_issue(ctx, j, done);
+    }
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -1063,6 +1762,34 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     int submit_node_idx = 0; // index to first node in a batch
 
     ggml_vk_submit_transfer_ctx(ctx);
+
+    // D158: host-resident KV spans of prefill FA calls are copied on the transfer queue
+    ggml_vk_kv_prefetch_plan(ctx, cgraph);
+
+    // D159: expert caches run their update + copy once per graph; expert groups and prefill prefetch
+    ctx->expert_graph_seq++;
+    ggml_vk_expert_plan(ctx, cgraph);
+
+    // D158: a graph that writes host memory with anything but SET_ROWS (K shift, cache copies) may change
+    // cached KV blocks; drop the decode block caches. SET_ROWS invalidates the blocks it writes.
+    if (!ctx->kv_pool_caches.empty()) {
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (n->op == GGML_OP_SET_ROWS || ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                n->buffer == nullptr || !ggml_backend_buffer_is_host(n->buffer)) {
+                continue;
+            }
+            for (auto & c : ctx->kv_pool_caches) {
+                c.reset = true;
+            }
+            if (!ctx->kv_pool_cache_reset_logged) {
+                ctx->kv_pool_cache_reset_logged = true;
+                GGML_LOG_INFO("ggml_vulkan: %s: decode block caches reset: %s (%s) writes host memory; the next decode re-reads the selected blocks from host memory over PCIe\n",
+                              ctx->name.c_str(), n->name, ggml_op_name(n->op));
+            }
+            break;
+        }
+    }
 
     vk_context compute_ctx;
     if (vk_perf_logger_enabled) {
@@ -1122,6 +1849,21 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     uint64_t total_flops = 0;
     uint64_t flops_per_submit = std::min(uint64_t(200'000'000'000), ctx->last_total_flops / 40u);
     for (int i = 0; i < cgraph->n_nodes; i++) {
+        // D158: the batch starting at this node waits for the layer's KV copy
+        if (ctx->kvpf_active && ctx->kvpf_wait_layer[i] >= 0) {
+            ggml_vk_kv_prefetch_begin_layer(ctx, ctx->kvpf_wait_layer[i]);
+            first_node_in_batch = true;
+            submitted_nodes = 0;
+            batch_flops = 0;
+        }
+        // D159: the batch starting at this node waits for the expert tensor's copy
+        if (ctx->expf_active && ctx->expf_begin[i] >= 0) {
+            ggml_vk_expert_prefetch_begin(ctx, ctx->expf_begin[i]);
+            first_node_in_batch = true;
+            submitted_nodes = 0;
+            batch_flops = 0;
+        }
+
         if (first_node_in_batch) {
             submit_node_idx = i;
         }
@@ -1400,12 +2142,41 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
             submit_count++;
         }
+        if (ctx->kvpf_active) {
+            // D158: a fusion must not swallow a node where the prefetch switches batches
+            for (int f = 1; f <= ctx->num_additional_fused_ops; f++) {
+                GGML_ASSERT(ctx->kvpf_wait_layer[i + f] < 0 && ctx->kvpf_fa_layer[i + f] < 0);
+            }
+            if (ctx->kvpf_fa_layer[i] >= 0) {
+                ggml_vk_kv_prefetch_end_layer(ctx, ctx->kvpf_fa_layer[i]);
+                first_node_in_batch = true;
+                submitted_nodes = 0;
+                batch_flops = 0;
+            }
+        }
+        if (ctx->expf_active) {
+            // D159: the matmul reading the slot is a fusion head; the slot is free once its batch ends
+            int end_item = ctx->expf_end[i];
+            for (int f = 1; f <= ctx->num_additional_fused_ops; f++) {
+                GGML_ASSERT(ctx->expf_begin[i + f] < 0);
+                end_item = std::max(end_item, ctx->expf_end[i + f]);
+            }
+            if (end_item >= 0) {
+                ggml_vk_expert_prefetch_end(ctx, end_item);
+                first_node_in_batch = true;
+                submitted_nodes = 0;
+                batch_flops = 0;
+            }
+        }
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;
         ctx->fused_ops_write_mask = 0;
     }
 
     ctx->last_total_flops = total_flops;
+    // D158: the plan points at this graph's tensors
+    ctx->kvpf_active = false;
+    ctx->expf_active = false;
 
     if (vk_perf_logger_enabled) {
         // End the command buffer and submit/wait

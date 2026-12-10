@@ -1,0 +1,39 @@
+#version 450
+
+// D158: drop the cached blocks that a SET_ROWS into the host-resident KV cache writes to
+// (kv_pool_cache_update.comp keeps the block <-> slot maps). Threads hitting the same block write the
+// same values.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer IX { uint data_ix[]; };
+layout(binding = 1) buffer S { int data_meta[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;        // number of row indices
+    uint idx64;    // indices are int64 (low word used)
+    uint ix_off;   // first index, in uint32 units
+    uint row0;     // cache row of dst row 0
+    uint n_blocks;
+    uint ref_off;
+    uint slot_off;
+    uint map_off;
+} p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+    const uint row = data_ix[p.ix_off + (p.idx64 != 0u ? 2u * i : i)] + p.row0;
+    const uint b = row >> 2;
+    if (b >= p.n_blocks) {
+        return;
+    }
+    const int s = data_meta[p.map_off + b];
+    if (s >= 0) {
+        data_meta[p.map_off + b] = -1;
+        data_meta[p.slot_off + uint(s)] = -1;
+        data_meta[p.ref_off + uint(s)] = 0;
+    }
+}

@@ -49,7 +49,7 @@ main: server is listening on http://127.0.0.1:8080 - starting the main loop
 srv  update_slots: all slots are idle
 ^Csrv    operator(): operator(): cleaning up before exit...
 
-llama_memory_breakdown_print: | memory breakdown [MiB] | total   free     self   model   context   compute    unaccounted |
-llama_memory_breakdown_print: |   - CUDA0 (RTX 4090)   | 24077 =  945 + (19187 = 17904 +     384 +     898) +        3945 |
-llama_memory_breakdown_print: |   - Host               |                 58271 = 58259 +       0 +      12                |
+llama_memory_breakdown_print: | memory breakdown [MiB] | total   free     self   model   context   compute   backend    unaccounted | peak  |
+llama_memory_breakdown_print: |   - CUDA0 (RTX 4090)   | 24077 =  945 + (19187 = 17904 +     384 +     898 +       0) +        3945 | 24100 |
+llama_memory_breakdown_print: |   - Host               |                 58271 = 58259 +       0 +      12 +       0                |       |
 ```

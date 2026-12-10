@@ -1,0 +1,62 @@
+#version 450
+
+// D159: disk tier of MoE experts. After expert_cache_step (mode 0) stored the miss list of a layer, one thread
+// posts the missed experts to the host through `req` and waits for the reply in `rep` (both AMD device-coherent,
+// device-uncached host memory, separate buffers as in the channel probe); the host thread has then read them
+// from the file into the staging buffer and expert_cache_step (mode 1, sources indexed by miss) copies them
+// into the cache slots.
+//
+// req (uint32): [0] end seq, [2] GPU wait timeouts, [3] polls of the last wait, [4] seq and [5] reply seen at
+// the last timeout, [16] begin seq, [17] miss count, [18..] experts.
+// rep (uint32): [0] reply seq.
+// The begin/end pair lets the host detect a request it read while the next one was written: a layer without
+// misses does not wait for the reply.
+// The miss count is capped at 64: a decode call routes at most 64 ids (alias of GGML_VK_EXPERT_IDS_MAX in
+// vk_dispatch.inc), which is the size of the host staging regions.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer S { int data_meta[]; };
+layout(binding = 1) coherent volatile buffer Q { uint req[]; };
+layout(binding = 2) coherent volatile buffer R { uint rep[]; };
+
+layout(push_constant) uniform parameter {
+    uint seq;
+    uint list_off;
+    uint max_spin;
+    uint atomic_read; // always 0: plain volatile load. Do not remove the atomic branch although it is never taken:
+                      // without it the AMD driver compiler hoists the poll out of the loop (100M "polls" in ~2 ms,
+                      // every wait times out), see D159.
+} p;
+
+uint rd_rep(uint i) {
+    return p.atomic_read != 0u ? atomicAdd(rep[i], 0u) : rep[i];
+}
+
+void main() {
+    const uint nm = min(uint(data_meta[p.list_off]), 64u);
+    req[16] = p.seq;
+    memoryBarrierBuffer();
+    req[17] = nm;
+    for (uint m = 0u; m < nm; m++) {
+        req[18u + m] = uint(data_meta[p.list_off + 1u + 2u * m]);
+    }
+    memoryBarrierBuffer();
+    req[0] = p.seq;
+    memoryBarrierBuffer();
+    if (nm == 0u) {
+        return;
+    }
+    uint i = 0u;
+    uint last = 0u;
+    while ((last = rd_rep(0u)) != p.seq) {
+        if (++i >= p.max_spin) {
+            req[2] = req[2] + 1u;
+            req[4] = p.seq;
+            req[5] = last;
+            break;
+        }
+    }
+    req[3] = i;
+    memoryBarrierBuffer();
+}

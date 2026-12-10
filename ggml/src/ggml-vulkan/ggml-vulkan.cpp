@@ -6,6 +6,7 @@
 #include "runtime/vk_shaders.inc"
 #include "runtime/vk_device.inc"
 #include "runtime/vk_transfer.inc"
+#include "runtime/vk_disk.inc"
 #include "runtime/vk_dispatch.inc"
 #include "runtime/vk_op_pipeline.inc"
 #include "runtime/vk_ops.inc"

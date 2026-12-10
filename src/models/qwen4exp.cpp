@@ -905,7 +905,7 @@ llama_model_qwen4exp::graph::llm_graph_input_kpool * llama_model_qwen4exp::graph
 
 // D147: a pool is scored by one pooled key - the mean of its raw indexer keys, normed and rotated
 // to its first member's M-RoPE position - then the top pools and the incomplete tail are kept.
-ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+llama_model_qwen4exp::graph::qsa_prep llama_model_qwen4exp::graph::build_qsa_prep(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         llm_graph_input_kpool *                 inp_kpool,
         ggml_tensor *                           cur,
@@ -970,16 +970,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             ext_factor, attn_factor, beta_fast, beta_slow);
     cb(q, "indexer_q", il);
 
-    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim), which
-    // is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
-    cb(score, "indexer_score", il);
-
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
-
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
@@ -991,10 +981,98 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (type_mask != GGML_TYPE_F32) {
         keep = ggml_cast(ctx0, keep, type_mask);
     }
-    ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+
+    qsa_prep p;
+    p.q          = q;
+    p.pooled     = pooled;
+    p.keep       = keep;
+    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim), which
+    // is the lightning indexer with every head weight set to that scale
+    p.weights    = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    p.n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+    return p;
+}
+
+// the selection of tokens [t0, t0 + nt) of the ubatch: [n_kv, nt]
+ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_range(
+        llm_graph_input_kpool * inp_kpool,
+        const qsa_prep &        p,
+        int64_t                 t0,
+        int64_t                 nt,
+        int                     il) {
+    ggml_tensor * q         = p.q;
+    ggml_tensor * pool_mask = inp_kpool->pool_mask;
+    ggml_tensor * tail_idxs = inp_kpool->tail_idxs;
+    ggml_tensor * weights   = p.weights;
+    if (t0 != 0 || nt != n_tokens) {
+        q         = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], t0*q->nb[2]);
+        pool_mask = ggml_view_2d(ctx0, pool_mask, pool_mask->ne[0], nt, pool_mask->nb[1], t0*pool_mask->nb[1]);
+        tail_idxs = ggml_view_2d(ctx0, tail_idxs, tail_idxs->ne[0], nt, tail_idxs->nb[1], t0*tail_idxs->nb[1]);
+        weights   = ggml_view_2d(ctx0, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
+    }
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, p.pooled, weights, pool_mask); // [n_pool, nt]
+    cb(score, "indexer_score", il);
+
+    ggml_tensor * top_k = ggml_top_k(ctx0, score, p.n_top_pool); // [n_top_pool, nt], unordered
+    cb(top_k, "indexer_top_k", il);
+
+    ggml_tensor * sel  = ggml_top_k_mask(ctx0, p.keep, top_k, score, inp_kpool->pool_idxs, tail_idxs); // [n_kv, nt]
     cb(sel, "indexer_sel", il);
 
     return sel;
+}
+
+// D159: QSA attention over slices of `chunk` query tokens. Each slice builds its own selection and runs
+// flash attention over the whole cache with it, so the compute buffer holds the mask and the scores of
+// one slice instead of the whole ubatch (at 98K context and ubatch 4096: 768 + 385 MiB -> 192 + 96 MiB).
+// The nodes are expanded slice by slice so that the allocator can reuse the memory of the previous slice.
+ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_chunked(
+        llm_graph_input_attn_kv * inp,
+        llm_graph_input_kpool *   inp_kpool,
+        const qsa_prep &          p,
+        ggml_tensor *             q_cur,
+        ggml_tensor *             k_cur,
+        ggml_tensor *             v_cur,
+        float                     kq_scale,
+        int64_t                   chunk,
+        int                       il) {
+    GGML_ASSERT(inp->self_k_rot == nullptr && inp->self_v_rot == nullptr);
+
+    ggml_build_forward_expand(gf, q_cur);
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    const auto * mctx_cur = inp->mctx;
+    {
+        const auto & k_idxs = inp->get_k_idxs();
+        const auto & v_idxs = inp->get_v_idxs();
+
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    }
+
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    GGML_ASSERT(k->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(q_cur));
+
+    ggml_tensor * out = nullptr;
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
+        const int64_t nt = std::min<int64_t>(chunk, n_tokens - t0);
+
+        ggml_tensor * sel = build_qsa_sel_range(inp_kpool, p, t0, nt, il);
+        GGML_ASSERT(sel->ne[0] == k->ne[2]);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], nt, 1, 1);
+        cb(sel, "kq_mask_qsa", il);
+
+        ggml_tensor * q = ggml_view_3d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], nt, q_cur->nb[1], q_cur->nb[2], t0*q_cur->nb[2]);
+        ggml_tensor * o = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, kq_scale, il);
+        out = out ? ggml_concat(ctx0, out, o, 1) : o;
+        ggml_build_forward_expand(gf, out);
+    }
+    cb(out, "kqv_out", il);
+
+    return out;
 }
 
 // D147: dense GQA self-attention over the cells that the QSA mask keeps.
@@ -1045,6 +1123,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     return cur;
 }
 
+// D159: LLAMA_QSA_CHUNK (default 1024, 0 = whole ubatch): select and attend in slices of that many
+// tokens when the ubatch is larger. Parsed once; a non-numeric value warns and falls back to the
+// default, and a positive value is rounded down to a multiple of 256.
+static int64_t qsa_chunk_tokens() {
+    static const int64_t chunk = [] {
+        const char * env = getenv("LLAMA_QSA_CHUNK");
+        if (env == nullptr || env[0] == '\0') {
+            return (int64_t) 1024;
+        }
+        char * end = nullptr;
+        const long long v = strtoll(env, &end, 10);
+        if (end == env || *end != '\0') {
+            LLAMA_LOG_WARN("LLAMA_QSA_CHUNK: '%s' is not an integer, using 1024\n", env);
+            return (int64_t) 1024;
+        }
+        return v <= 0 ? (int64_t) 0 : std::max<int64_t>(256, (int64_t) v / 256 * 256);
+    }();
+
+    static const bool logged = [&] {
+        LLAMA_LOG_INFO("qwen4exp: QSA prefill chunk = %d tokens%s\n", (int) chunk,
+                chunk == 0 ? " (whole ubatch)" : "");
+        return true;
+    }();
+    (void) logged;
+
+    return chunk;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -1059,8 +1165,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
+    // D159: chunked QSA prefill, see qsa_chunk_tokens()
+    const int64_t qsa_chunk = qsa_chunk_tokens();
+    const bool qsa_chunked = qsa && qsa_chunk > 0 && n_tokens > qsa_chunk && inp->mctx->get_k(ctx0, il)->ne[3] == 1;
+
     // D147: the selection replaces the dense kq_mask, so it is built before the projections
-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, sections, il) : nullptr;
+    qsa_prep prep;
+    ggml_tensor * sel = nullptr;
+    if (qsa) {
+        prep = build_qsa_prep(mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+        if (!qsa_chunked) {
+            sel = build_qsa_sel_range(inp_kpool, prep, 0, n_tokens, il);
+        }
+    }
 
     // Order: joint QG projection, QG split, Q norm, KV projection, K norm, RoPE, attention
 
@@ -1117,7 +1234,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // Attention computation
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (sel) {
+    if (qsa_chunked) {
+        cur = build_attn_qsa_chunked(inp, inp_kpool, prep, Qcur, Kcur, Vcur, kq_scale, qsa_chunk, il);
+    } else if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, kq_scale, il);
     } else {
         cur = build_attn(inp,

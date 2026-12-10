@@ -19,6 +19,15 @@ LAUNCH = (
 
 ARGV = ["D:/build/bin/llama-server.exe", "-m", "m.gguf", "-c", "32768", "-ngl", "999"]
 
+#: the same launch after D159: the table gained the backend term and the peak
+LAUNCH_NEW = (
+    "load_tensors:      Vulkan0 model buffer size =  4615.84 MiB\n"
+    "llama_kv_cache:    Vulkan0 KV buffer size =  1280.00 MiB\n"
+    "common_memory_breakdown_print: | memory breakdown [MiB] | total free self model context compute backend unaccounted | peak |\n"
+    "common_memory_breakdown_print: |   - Vulkan0 (RX 9070 XT) | 16304 = 8817 +"
+    " (6264 =  4615 +    1629 +      19 +      36) +        1221 | 17234 |\n"
+)
+
 
 def store_at(tmp_path) -> MemoryStore:
     return MemoryStore(tmp_path / "memory.json")
@@ -41,6 +50,17 @@ def test_it_survives_the_gui_being_restarted(tmp_path):
     measurement, record, exact = store_at(tmp_path).recall(ARGV)
     assert exact and record is not None
     assert measurement.vram[0].model_mib == 4615.84
+
+def test_the_backend_term_and_peak_survive_the_store(tmp_path):
+    store = store_at(tmp_path)
+    store.remember(ARGV, parse_text(LAUNCH_NEW))
+
+    measurement, record, exact = store_at(tmp_path).recall(ARGV)
+    assert exact and record is not None
+    device = measurement.vram[0]
+    assert device.backend_mib == 36.0
+    assert device.peak_mib == 17234
+    assert device.used_mib == 4615.84 + 1280.00 + 19 + 36
 
 
 def test_only_the_kv_cache_moves_with_the_context(tmp_path):

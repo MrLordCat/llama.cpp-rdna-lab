@@ -547,15 +547,35 @@ static void ggml_vk_queue_command_pools_cleanup(vk_device& device) {
     }
 }
 
-static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags) {
-    std::vector<uint32_t> indices;
+static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags, bool * amd_fallback = nullptr) {
+    // D159: AMD device-coherent/uncached types (VK_AMD_device_coherent_memory) are only a preference: they are
+    // skipped for ordinary allocations, but used when nothing else fits. amd_fallback is only passed for the last
+    // requested flag set, so a normal fallback (e.g. plain device-local) is tried first.
+    const vk::MemoryPropertyFlags amd = vk::MemoryPropertyFlagBits::eDeviceCoherentAMD | vk::MemoryPropertyFlagBits::eDeviceUncachedAMD;
+    const auto matches = [&](uint32_t i) {
+        const vk::MemoryType memory_type = mem_props->memoryTypes[i];
+        return (mem_req->memoryTypeBits & ((uint64_t)1 << i)) &&
+               (flags & memory_type.propertyFlags) == flags &&
+               mem_props->memoryHeaps[memory_type.heapIndex].size >= mem_req->size;
+    };
 
+    std::vector<uint32_t> indices;
     for (uint32_t i = 0; i < mem_props->memoryTypeCount; ++i) {
-        vk::MemoryType memory_type = mem_props->memoryTypes[i];
-        if ((mem_req->memoryTypeBits & ((uint64_t)1 << i)) &&
-            (flags & memory_type.propertyFlags) == flags &&
-            mem_props->memoryHeaps[memory_type.heapIndex].size >= mem_req->size) {
+        if ((mem_props->memoryTypes[i].propertyFlags & amd) && !(flags & amd)) {
+            continue;
+        }
+        if (matches(i)) {
             indices.push_back(i);
+        }
+    }
+    if (indices.empty() && !(flags & amd) && amd_fallback != nullptr) {
+        for (uint32_t i = 0; i < mem_props->memoryTypeCount; ++i) {
+            if ((mem_props->memoryTypes[i].propertyFlags & amd) && matches(i)) {
+                indices.push_back(i);
+            }
+        }
+        if (!indices.empty() && amd_fallback) {
+            *amd_fallback = true;
         }
     }
     return indices;
@@ -583,8 +603,10 @@ static float ggml_vk_memory_priority_for_allocation(size_t size) {
     return small_priority;
 }
 
-static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
-                                       void *import_ptr = nullptr) {
+// D159: `tag` names the allocation in vk_mem_stats; the ggml_vk_create_buffer* macros below pass the caller's __func__
+static vk_buffer ggml_vk_create_buffer_tagged(const char * tag, vk_device& device, size_t size,
+                                              const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
+                                              void *import_ptr = nullptr) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -645,21 +667,31 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         }
         vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
 
-        uint32_t memory_type_idx;
-        vk::MemoryPropertyFlags property_flags = *req_flags_list.begin();
-        for (memory_type_idx = 0; memory_type_idx < 32; ++memory_type_idx) {
-            if (!(host_pointer_props.memoryTypeBits & (1u << memory_type_idx))) {
+        const vk::MemoryPropertyFlags req = *req_flags_list.begin();
+        const vk::MemoryPropertyFlags amd = vk::MemoryPropertyFlagBits::eDeviceCoherentAMD | vk::MemoryPropertyFlagBits::eDeviceUncachedAMD;
+        const auto import_ok = [&](uint32_t i) {
+            return (host_pointer_props.memoryTypeBits & (1u << i)) && (mem_req.memoryTypeBits & (1u << i)) &&
+                   (mem_props.memoryTypes[i].propertyFlags & req) == req;
+        };
+        uint32_t memory_type_idx = 32;
+        // D159: an AMD device-uncached type is only a preference for imports too
+        for (uint32_t i = 0; i < 32 && memory_type_idx == 32; ++i) {
+            if (!import_ok(i) || ((mem_props.memoryTypes[i].propertyFlags & amd) && !(req & amd))) {
                 continue;
             }
-            if (!(mem_req.memoryTypeBits & (1u << memory_type_idx))) {
-                continue;
-            }
-
-            vk::MemoryType memory_type = mem_props.memoryTypes[memory_type_idx];
-            // check for visible+coherent+cached. Other flags (e.g. devicelocal) are allowed
-            if ((memory_type.propertyFlags & property_flags) == property_flags) {
-                property_flags = memory_type.propertyFlags;
-                break;
+            memory_type_idx = i;
+        }
+        if (memory_type_idx == 32) {
+            for (uint32_t i = 0; i < 32 && memory_type_idx == 32; ++i) {
+                if (!import_ok(i)) {
+                    continue;
+                }
+                static std::once_flag once;
+                std::call_once(once, [&] {
+                    GGML_LOG_WARN("ggml_vulkan: %s: host import falls back to an AMD device-coherent/uncached memory type\n",
+                                  device->name.c_str());
+                });
+                memory_type_idx = i;
             }
         }
         if (memory_type_idx == 32) {
@@ -681,18 +713,31 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
             const auto & req_flags = *it;
 
-            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
+            // the unfiltered AMD fallback is only for the last (most tolerant) requested set
+            const bool last_set = (it + 1 == req_flags_list.end());
+            bool amd_fallback = false;
+            const std::vector<uint32_t> memory_type_indices =
+                ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags, last_set ? &amd_fallback : nullptr);
 
             if (memory_type_indices.empty()) {
                 continue;
             }
-            buf->memory_property_flags = req_flags;
+            if (amd_fallback) {
+                static std::once_flag once;
+                std::call_once(once, [&] {
+                    GGML_LOG_WARN("ggml_vulkan: %s: no plain memory type matches %s (next to a large allocation), "
+                                  "falling back to an AMD device-coherent/uncached type\n",
+                                  device->name.c_str(), vk::to_string(req_flags).c_str());
+                });
+            }
 
             bool done = false;
 
             for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
                 try {
                     buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
+                    // the actual type decides the host-visibility mapping and the accounting below
+                    buf->memory_property_flags = mem_props.memoryTypes[*mtype_it].propertyFlags;
                     done = true;
                     break;
                 } catch (const vk::SystemError& e) {
@@ -738,12 +783,17 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
 
     device->memory_logger->log_allocation(buf, size);
 
+    buf->tag = tag;
+    buf->acct_size = import_ptr ? size : (size_t) mem_req.size;
+    buf->acct_dev = bool(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+    device->mem_stats.add(device->name, tag, buf->acct_dev, buf->acct_size);
+
     return buf;
 }
 
-static vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::MemoryPropertyFlags req_flags, vk::MemoryPropertyFlags fallback_flags = vk::MemoryPropertyFlags(0)) {
+static vk_buffer ggml_vk_create_buffer_check_tagged(const char * tag, vk_device& device, size_t size, vk::MemoryPropertyFlags req_flags, vk::MemoryPropertyFlags fallback_flags = vk::MemoryPropertyFlags(0)) {
     try {
-        return ggml_vk_create_buffer(device, size, {req_flags, fallback_flags});
+        return ggml_vk_create_buffer_tagged(tag, device, size, {req_flags, fallback_flags});
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: Memory allocation of size " << size << " failed." << std::endl;
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
@@ -751,31 +801,31 @@ static vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk:
     }
 }
 
-static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+static vk_buffer ggml_vk_create_buffer_device_tagged(const char * tag, vk_device& device, size_t size) {
     vk_buffer buf;
     try {
         if (device->prefer_host_memory) {
-            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+            buf = ggml_vk_create_buffer_tagged(tag, device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
         } else if (device->uma) {
             // Fall back to host memory type
-            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
+            buf = ggml_vk_create_buffer_tagged(tag, device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
                                                        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
         } else if (device->disable_host_visible_vidmem) {
             if (device->allow_sysmem_fallback) {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
+                buf = ggml_vk_create_buffer_tagged(tag, device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
                                                            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
             } else {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal});
+                buf = ggml_vk_create_buffer_tagged(tag, device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal});
             }
         } else {
             // use rebar if available, otherwise fallback to device only visible memory
             if (device->allow_sysmem_fallback) {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                buf = ggml_vk_create_buffer_tagged(tag, device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                            vk::MemoryPropertyFlagBits::eDeviceLocal,
                                                            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
             } else {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                buf = ggml_vk_create_buffer_tagged(tag, device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                            vk::MemoryPropertyFlagBits::eDeviceLocal});
             }
         }
@@ -787,6 +837,11 @@ static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
 
     return buf;
 }
+
+// D159: untagged calls are accounted under the calling function
+#define ggml_vk_create_buffer(...)        ggml_vk_create_buffer_tagged(__func__, __VA_ARGS__)
+#define ggml_vk_create_buffer_check(...)  ggml_vk_create_buffer_check_tagged(__func__, __VA_ARGS__)
+#define ggml_vk_create_buffer_device(...) ggml_vk_create_buffer_device_tagged(__func__, __VA_ARGS__)
 
 static void ggml_vk_destroy_buffer(vk_buffer& buf) {
     if (buf == nullptr) {

@@ -122,6 +122,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
                 device->memory_priority = true;
             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                 device->external_memory_host = true;
+            } else if (strcmp("VK_AMD_device_coherent_memory", properties.extensionName) == 0 && getenv("LLAMA_VK_EXPERTS_DISK")) {
+                // D159: GPU <-> host channel in device-uncached host memory (disk tier of MoE experts)
+                device->coherent_memory = true;
 #if defined(VK_EXT_shader_64bit_indexing)
             } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                 device->shader_64b_indexing = true;
@@ -355,6 +358,16 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_EXT_memory_priority");
         }
 
+        VkPhysicalDeviceCoherentMemoryFeaturesAMD coherent_memory_features;
+        coherent_memory_features.pNext = nullptr;
+        coherent_memory_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD;
+        coherent_memory_features.deviceCoherentMemory = VK_FALSE;
+        if (device->coherent_memory) {
+            last_struct->pNext = (VkBaseOutStructure *)&coherent_memory_features;
+            last_struct = (VkBaseOutStructure *)&coherent_memory_features;
+            device_extensions.push_back("VK_AMD_device_coherent_memory");
+        }
+
         VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_features;
         subgroup_size_control_features.pNext = nullptr;
         subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
@@ -448,6 +461,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
 #endif
 
         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
+        device->coherent_memory = device->coherent_memory && coherent_memory_features.deviceCoherentMemory;
 
 #if defined(VK_EXT_cooperative_matrix_maintenance1) && defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT) && defined(VK_KHR_shader_bfloat16)
         device->coopmat_gdn_bf16 = coopmat_m1_features.cooperativeMatrixPerElementOperations &&

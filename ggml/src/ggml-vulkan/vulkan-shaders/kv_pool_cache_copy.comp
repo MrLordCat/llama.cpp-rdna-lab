@@ -1,0 +1,52 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// D158: copy the blocks queued by kv_pool_cache_update.comp from the host-resident KV cache into the
+// VRAM block cache (4 rows of K and 4 rows of V per block, 16 bytes per invocation).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer S { int data_meta[]; };
+layout(binding = 1) readonly buffer HK { uvec4 data_hk[]; };
+layout(binding = 2) readonly buffer HV { uvec4 data_hv[]; };
+layout(binding = 3) writeonly buffer CK { uvec4 data_ck[]; };
+layout(binding = 4) writeonly buffer CV { uvec4 data_cv[]; };
+
+layout(push_constant) uniform parameter {
+    uint miss_off;
+    uint k_row;  // K row size in uvec4
+    uint v_row;  // V row size in uvec4
+    uint k_rows; // rows readable through the host K binding
+    uint v_rows;
+} p;
+
+void main() {
+    const uint M = uint(data_meta[1]);
+    const uint kb = 4u * p.k_row;
+    const uint per_block = kb + 4u * p.v_row;
+    const uint total = M * per_block;
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint u = gl_GlobalInvocationID.x; u < total; u += stride) {
+        const uint m = u / per_block;
+        uint w = u - m * per_block;
+        const uint b = uint(data_meta[p.miss_off + 2u * m]);
+        const uint s = uint(data_meta[p.miss_off + 2u * m + 1u]);
+        if (w < kb) {
+            const uint r = w / p.k_row;
+            const uint x = w - r * p.k_row;
+            const uint src = b * 4u + r;
+            if (src < p.k_rows) {
+                data_ck[(s * 4u + r) * p.k_row + x] = data_hk[src * p.k_row + x];
+            }
+        } else {
+            w -= kb;
+            const uint r = w / p.v_row;
+            const uint x = w - r * p.v_row;
+            const uint src = b * 4u + r;
+            if (src < p.v_rows) {
+                data_cv[(s * 4u + r) * p.v_row + x] = data_hv[src * p.v_row + x];
+            }
+        }
+    }
+}

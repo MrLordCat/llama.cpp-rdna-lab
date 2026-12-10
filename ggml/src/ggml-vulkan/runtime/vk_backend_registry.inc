@@ -10,6 +10,11 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
 
     ggml_backend_vk_context * ctx = new ggml_backend_vk_context;
     ggml_vk_init(ctx, dev_num);
+    {
+        // D158: lets the host-direct free_buffer find the block caches that reference a freed allocation
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        ctx->device->backend_ctxs.push_back(ctx);
+    }
 
     ggml_backend_t vk_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_vk_guid(),
@@ -1111,6 +1116,13 @@ static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_ba
     if (buft->iface.get_name == ggml_backend_vk_host_direct_buffer_type_name) {
         return true;
     }
+    if (buft->iface.get_name == ggml_backend_vk_host_direct_dev_buffer_type_name ||
+        buft->iface.get_name == ggml_backend_vk_disk_buffer_type_name) {
+        // D158: per-device host-direct memory is imported into one device only (D159: disk tier, read by one device)
+        ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+        ggml_backend_vk_buffer_type_context * buft_ctx = (ggml_backend_vk_buffer_type_context *)buft->context;
+        return buft_ctx->device->idx == ctx->device;
+    }
     if (buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
         return false;
     }
@@ -1119,6 +1131,38 @@ static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_ba
     ggml_backend_vk_buffer_type_context * buft_ctx = (ggml_backend_vk_buffer_type_context *)buft->context;
 
     return buft_ctx->device->idx == ctx->device;
+}
+
+ggml_backend_buffer_type_t ggml_backend_vk_host_direct_buffer_type_for_device(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_backend_reg(dev) != ggml_backend_vk_reg()) {
+        return nullptr;
+    }
+    ggml_vk_instance_init();
+    const auto * ctx = (const ggml_backend_vk_device_context *) dev->context;
+    vk_device device = ggml_vk_get_device(ctx->device);
+    if (!device->external_memory_host) {
+        GGML_LOG_WARN("ggml_vulkan: %s: VK_EXT_external_memory_host is missing, host-direct memory would not be shared\n",
+                device->name.c_str());
+    }
+    return ggml_backend_vk_host_direct_dev_buft(ctx->device, dev);
+}
+
+ggml_backend_buffer_type_t ggml_backend_vk_disk_buffer_type_for_device(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_backend_reg(dev) != ggml_backend_vk_reg()) {
+        return nullptr;
+    }
+    ggml_vk_instance_init();
+    const auto * ctx = (const ggml_backend_vk_device_context *) dev->context;
+    vk_device device = ggml_vk_get_device(ctx->device);
+    if (!device->coherent_memory || device->uma) {
+        static std::once_flag once;
+        std::call_once(once, [&] {
+            GGML_LOG_WARN("ggml_vulkan: %s: the disk tier of MoE experts needs a discrete GPU with VK_AMD_device_coherent_memory, "
+                          "LLAMA_VK_EXPERTS_DISK tensors stay in the default buffers\n", device->name.c_str());
+        });
+        return nullptr;
+    }
+    return ggml_backend_vk_disk_dev_buft(ctx->device, dev);
 }
 
 static int64_t ggml_vk_get_op_batch_size(const ggml_tensor * op) {
@@ -1324,8 +1368,35 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+// D159, memory breakdown: device-local bytes the backend allocated on `dev` outside ggml buffers (expert caches,
+// rings, prealloc and staging buffers) now and summed over the peaks of each kind, the device-local peak of
+// everything this process allocated on `dev`, and the pinned host bytes of the same internal buffers.
+static void ggml_backend_vk_dev_internal_memory(ggml_backend_dev_t dev, size_t * dev_internal, size_t * dev_internal_peak,
+                                                size_t * dev_total_peak, size_t * host_internal) {
+    *dev_internal = *dev_internal_peak = *dev_total_peak = *host_internal = 0;
+    if (dev == nullptr || dev->iface.get_name != ggml_backend_vk_device_get_name) {
+        return;
+    }
+    const size_t idx = ((ggml_backend_vk_device_context *) dev->context)->device;
+    if (idx >= GGML_VK_MAX_DEVICES || vk_instance.devices[idx] == nullptr) {
+        return;
+    }
+    vk_instance.devices[idx]->mem_stats.internal(*dev_internal, *dev_internal_peak, *dev_total_peak, *host_internal);
+}
+
+// D159: a disk-tier buffer holds no memory (vk_disk.inc)
+static bool ggml_backend_vk_buft_is_disk(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && buft->iface.get_name == ggml_backend_vk_disk_buffer_type_name;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_internal_memory") == 0) {
+        return (void *) ggml_backend_vk_dev_internal_memory;
+    }
+    if (strcmp(name, "ggml_backend_buft_is_disk") == 0) {
+        return (void *) ggml_backend_vk_buft_is_disk;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;
     }

@@ -1517,6 +1517,40 @@ static void ggml_vk_load_shaders(vk_device& device) {
         }
     }
 
+    {
+        // D158: decode block cache. The update shader keeps per-entry and per-slot state in shared memory:
+        // 8 * maxn + maxc / 4 + 4 * wg bytes.
+        const uint32_t wg = std::min({512u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
+        const uint32_t shmem = device->properties.limits.maxComputeSharedMemorySize;
+        const uint32_t maxc = shmem >= 49152 ? 8192u : 4096u;
+        const uint32_t fixed = maxc / 4u + 4u * wg + 64u;
+        // 32 KiB (AMD on Windows) leaves room for 3584 entries; the QSA list is 2051
+        const uint32_t maxn = shmem > fixed ? std::min(4096u, ((shmem - fixed) / 8u) & ~255u) : 0u;
+        if (maxn >= 1024 && wg >= 64) {
+            device->kv_pool_cache_wg = wg;
+            device->kv_pool_cache_maxn = maxn;
+            device->kv_pool_cache_maxc = maxc;
+            ggml_vk_create_pipeline(device, device->pipeline_kv_pool_cache_update, "kv_pool_cache_update", kv_pool_cache_update_len, kv_pool_cache_update_data, "main", 5, sizeof(vk_op_kv_pool_cache_update_push_constants), {1, 1, 1}, {wg, maxn, maxc}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_kv_pool_cache_copy, "kv_pool_cache_copy", kv_pool_cache_copy_len, kv_pool_cache_copy_data, "main", 5, sizeof(vk_op_kv_pool_cache_copy_push_constants), {1, 1, 1}, {}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_kv_pool_cache_inval, "kv_pool_cache_inval", kv_pool_cache_inval_len, kv_pool_cache_inval_data, "main", 2, sizeof(vk_op_kv_pool_cache_inval_push_constants), {256, 1, 1}, {}, 1, true);
+        }
+    }
+
+    {
+        // D159: the expert cache pipelines need their own capability check: expert_cache_step keeps 7 * 512 ints
+        // plus the miss count in shared memory and runs 256-wide workgroups.
+        const uint32_t expert_wg = 256;
+        const uint32_t shmem = device->properties.limits.maxComputeSharedMemorySize;
+        const uint32_t need_shm = 7u * 512u * sizeof(int32_t) + sizeof(uint32_t);
+        if (device->properties.limits.maxComputeWorkGroupInvocations >= expert_wg &&
+            device->properties.limits.maxComputeWorkGroupSize[0] >= expert_wg && shmem >= need_shm) {
+            ggml_vk_create_pipeline(device, device->pipeline_expert_cache_step, "expert_cache_step", expert_cache_step_len, expert_cache_step_data, "main", 9, sizeof(vk_op_expert_cache_step_push_constants), {1, 1, 1}, {}, 1, true);
+            if (device->coherent_memory) {
+                ggml_vk_create_pipeline(device, device->pipeline_expert_disk_request, "expert_disk_request", expert_disk_request_len, expert_disk_request_data, "main", 3, sizeof(vk_op_expert_disk_request_push_constants), {1, 1, 1}, {}, 1, true);
+            }
+        }
+    }
+
     if (device->buffer_device_address && device->shader_int64) {
         // D153: the shader binds no descriptors, parameter_count only satisfies the pipeline layout
         ggml_vk_create_pipeline(device, device->pipeline_repad_blocks, "repad_blocks", repad_blocks_len, repad_blocks_data, "main", 1, sizeof(vk_op_repad_blocks_push_constants), {256, 1, 1}, {}, 1);

@@ -45,10 +45,14 @@ _ALLOCATION = re.compile(
 )
 
 # |   - Vulkan1 (RX 9070 XT)      | 16304 = 8721 + (6341 = 5035 + 1284 + 20) + 1241 |
+# D159 adds a backend term and a peak column:
+# |   - Vulkan1 (RX 9070 XT)      | 16304 = 8721 + (6341 = 5035 + 1284 + 20 + 36) + 1241 | 17234 |
 _BREAKDOWN = re.compile(
     r"\|\s+- (?P<name>\S+) \((?P<description>[^)]*)\)\s+\|\s+"
     r"(?P<total>\d+) =\s*(?P<free>-?\d+) \+ \(\s*(?P<self>\d+) =\s*(?P<model>-?\d+) \+"
-    r"\s*(?P<context>-?\d+) \+\s*(?P<compute>-?\d+)\) \+\s*(?P<unaccounted>-?\d+)"
+    r"\s*(?P<context>-?\d+) \+\s*(?P<compute>-?\d+)"
+    r"(?: \+\s*(?P<backend>-?\d+))?\) \+\s*(?P<unaccounted>-?\d+)"
+    r"(?:\s*\|\s*(?P<peak>\d+)\s*\|)?"
 )
 
 # | memory breakdown [MiB]        | total   free   self ...  -- the table's
@@ -89,10 +93,15 @@ class DeviceUse:
     state_mib: float = 0.0
     output_mib: float = 0.0
     compute_mib: float = 0.0
+    #: memory the backend allocated outside ggml's buffers (caches, rings,
+    #: scratch); the D159 table reports it as its own term
+    backend_mib: float = 0.0
     total_mib: int | None = None
     #: what the driver took beyond ggml's own accounting: fragmentation, the
     #: buffers no allocator claims, and anything else sharing the card
     overhead_mib: float | None = None
+    #: the process's device-memory peak as the backend measured it
+    peak_mib: int | None = None
 
     @property
     def is_vram(self) -> bool:
@@ -101,7 +110,7 @@ class DeviceUse:
     @property
     def used_mib(self) -> float:
         """The sum ggml asked for. What a next run of the same shape needs."""
-        return self.model_mib + self.kv_mib + self.state_mib + self.output_mib + self.compute_mib
+        return self.model_mib + self.kv_mib + self.state_mib + self.output_mib + self.compute_mib + self.backend_mib
 
     @property
     def parts(self) -> tuple[tuple[str, float], ...]:
@@ -111,6 +120,7 @@ class DeviceUse:
             ("KV cache", self.kv_mib),
             ("recurrent state", self.state_mib),
             ("compute", self.compute_mib),
+            ("backend", self.backend_mib),
             ("output", self.output_mib),
         )
         return tuple(sorted((p for p in named if p[1] > 0), key=lambda p: -p[1]))
@@ -158,6 +168,8 @@ class _Accumulator:
     total_mib: int | None = None
     overhead_mib: float | None = None
     breakdown_compute: float | None = None
+    breakdown_backend: float | None = None
+    breakdown_peak: int | None = None
 
     def add(self, kind: str, mib: float) -> None:
         self.sums[kind] = self.sums.get(kind, 0.0) + mib
@@ -207,6 +219,7 @@ class Reader:
             # log; the newest one describes the run being asked about
             for entry in self._devices.values():
                 entry.total_mib = entry.overhead_mib = entry.breakdown_compute = None
+                entry.breakdown_backend = entry.breakdown_peak = None
             self._complete = True
             return
 
@@ -218,6 +231,8 @@ class Reader:
             entry.total_mib = int(row["total"])
             entry.overhead_mib = float(row["unaccounted"])
             entry.breakdown_compute = float(row["compute"])
+            entry.breakdown_backend = float(row["backend"]) if row["backend"] else None
+            entry.breakdown_peak = int(row["peak"]) if row["peak"] else None
 
     def result(self) -> Measurement:
         return Measurement(
@@ -244,6 +259,8 @@ def _freeze(entry: _Accumulator) -> DeviceUse:
         description=entry.description,
         total_mib=entry.total_mib,
         overhead_mib=entry.overhead_mib,
+        peak_mib=entry.breakdown_peak,
+        backend_mib=entry.breakdown_backend or 0.0,
         **values,
     )
     # some builds never print a compute buffer line and only own up to it in

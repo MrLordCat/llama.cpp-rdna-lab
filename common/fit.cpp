@@ -831,13 +831,33 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
-    std::vector<std::array<std::string, 9>> table_data;
-    table_data.reserve(devices.size());
-    const std::string template_header = "%s: | %s | %s   %s    %s   %s   %s   %s    %s |\n";
-    const std::string template_gpu    = "%s: | %s | %s = %s + (%s = %s + %s + %s) + %s |\n";
-    const std::string template_other  = "%s: | %s | %s   %s    %s = %s + %s + %s    %s |\n";
+    // D159: backends may report memory they allocate outside ggml buffers ("backend": caches, rings, scratch)
+    // and the device-memory peak of this process ("peak"); disk-tier buffer types hold no device memory.
+    using internal_fn_t = void (*)(ggml_backend_dev_t, size_t *, size_t *, size_t *, size_t *);
+    using is_disk_fn_t  = bool (*)(ggml_backend_buffer_type_t);
+    auto internal_memory = [](ggml_backend_dev_t dev, size_t & cur, size_t & peak_sum, size_t & total_peak, size_t & host) {
+        cur = peak_sum = total_peak = host = 0;
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto fn = reg ? (internal_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_internal_memory") : nullptr;
+        if (fn) {
+            fn(dev, &cur, &peak_sum, &total_peak, &host);
+        }
+        return fn != nullptr;
+    };
+    auto buft_is_disk = [](ggml_backend_buffer_type_t buft) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto fn = reg ? (is_disk_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_is_disk") : nullptr;
+        return fn != nullptr && fn(buft);
+    };
 
-    table_data.push_back({template_header, "memory breakdown [MiB]", "total", "free", "self", "model", "context", "compute", "unaccounted"});
+    std::vector<std::array<std::string, 11>> table_data;
+    table_data.reserve(devices.size() + 1 + memory_breakdown.size());
+    const std::string template_header = "%s: | %s | %s   %s    %s   %s   %s   %s   %s    %s | %s |\n";
+    const std::string template_gpu    = "%s: | %s | %s = %s + (%s = %s + %s + %s + %s) + %s | %s |\n";
+    const std::string template_other  = "%s: | %s | %s   %s    %s = %s + %s + %s + %s    %s | %s |\n";
+
+    table_data.push_back({template_header, "memory breakdown [MiB]", "total", "free", "self", "model", "context", "compute", "backend", "unaccounted", "peak"});
 
     constexpr size_t MiB = 1024 * 1024;
     const std::vector<std::string> desc_prefixes_strip = {"NVIDIA ", "GeForce ", "Tesla ", "AMD ", "Radeon ", "Instinct "};
@@ -861,6 +881,11 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
         }
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (dev) {
+            if (buft_is_disk(buft)) {
+                // D159: a disk-tier buffer type holds no memory at all, not even on the host
+                seen_buffer_types.insert(buft);
+                continue;
+            }
             int i_dev = -1;
             for (size_t i = 0; i < devices.size(); i++) {
                 if (devices[i] == dev) {
@@ -878,6 +903,8 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
         }
     }
 
+    size_t host_internal_sum = 0;
+
     // print memory breakdown for each device:
     for (size_t i = 0; i < devices.size(); i++) {
         ggml_backend_dev_t dev = devices[i];
@@ -894,7 +921,12 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
         size_t free, total;
         ggml_backend_dev_memory(dev, &free, &total);
 
-        const size_t self = mb.model + mb.context + mb.compute;
+        size_t internal_cur, internal_peak_sum, total_peak, host_internal;
+        const bool has_internal = internal_memory(dev, internal_cur, internal_peak_sum, total_peak, host_internal);
+        GGML_UNUSED(internal_peak_sum);
+        host_internal_sum += host_internal;
+
+        const size_t self = mb.model + mb.context + mb.compute + internal_cur;
         const int64_t unaccounted = static_cast<int64_t>(total) - static_cast<int64_t>(free) - static_cast<int64_t>(self);
 
         table_data.push_back({
@@ -906,12 +938,15 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
             std::to_string(mb.model / MiB),
             std::to_string(mb.context / MiB),
             std::to_string(mb.compute / MiB),
-            std::to_string(unaccounted / static_cast<int64_t>(MiB))});
+            // devices without the backend proc still take part in the equation
+            has_internal ? std::to_string(internal_cur / MiB) : "0",
+            std::to_string(unaccounted / static_cast<int64_t>(MiB)),
+            has_internal ? std::to_string(total_peak / MiB) : "-"});
     }
 
     // print memory breakdown for host:
     {
-        const size_t self = mb_host.model + mb_host.context + mb_host.compute;
+        const size_t self = mb_host.model + mb_host.context + mb_host.compute + host_internal_sum;
         table_data.push_back({
             template_other,
             "  - Host",
@@ -921,7 +956,9 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
             std::to_string(mb_host.model / MiB),
             std::to_string(mb_host.context / MiB),
             std::to_string(mb_host.compute / MiB),
-            ""}); // unaccounted
+            std::to_string(host_internal_sum / MiB),
+            "",  // unaccounted
+            ""}); // peak
     }
 
     // print memory breakdown for all remaining buffer types:
@@ -942,7 +979,9 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
             std::to_string(mb.model / MiB),
             std::to_string(mb.context / MiB),
             std::to_string(mb.compute / MiB),
-            ""}); // unaccounted
+            "0", // backend: no backend process reports memory for a bare buffer type
+            "",  // unaccounted
+            ""}); // peak
         seen_buffer_types.insert(buft);
     }
 
@@ -958,7 +997,7 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
     for (const auto & td : table_data) {
         LOG_INF(td[0].c_str(),
             __func__, td[1].c_str(), td[2].c_str(), td[3].c_str(), td[4].c_str(), td[5].c_str(),
-            td[6].c_str(), td[7].c_str(), td[8].c_str());
+            td[6].c_str(), td[7].c_str(), td[8].c_str(), td[9].c_str(), td[10].c_str());
     }
 }
 

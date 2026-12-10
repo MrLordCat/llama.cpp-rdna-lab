@@ -341,7 +341,9 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
     // disable spirv-opt for coopmat shaders for https://github.com/ggml-org/llama.cpp/issues/10734
     // disable spirv-opt for bf16 shaders for https://github.com/ggml-org/llama.cpp/issues/15344
     // disable spirv-opt for rope shaders for https://github.com/ggml-org/llama.cpp/issues/16860
-    if (!coopmat && name.find("bf16") == std::string::npos && name.find("rope") == std::string::npos) {
+    // disable spirv-opt for expert_disk_request (D159): it hoisted the volatile poll of the host reply out of the loop
+    if (!coopmat && name.find("bf16") == std::string::npos && name.find("rope") == std::string::npos &&
+        name != "expert_disk_request") {
         cmd.push_back("-O");
     }
 
@@ -890,6 +892,13 @@ void process_shaders() {
     // D147: sparse Flash Attention index compaction (upstream fc82583e6 / b3daa077a)
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
+    // D158: VRAM block cache for decode FA over a host-resident KV cache
+    string_to_spv("kv_pool_cache_update", "kv_pool_cache_update.comp", {});
+    string_to_spv("kv_pool_cache_copy", "kv_pool_cache_copy.comp", {});
+    string_to_spv("kv_pool_cache_inval", "kv_pool_cache_inval.comp", {});
+    // D159: VRAM cache of host-resident MoE experts
+    string_to_spv("expert_cache_step", "expert_cache_step.comp", {});
+    string_to_spv("expert_disk_request", "expert_disk_request.comp", {});
     string_to_spv("repad_blocks", "repad_blocks.comp", {});
 
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});

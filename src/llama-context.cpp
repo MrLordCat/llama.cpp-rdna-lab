@@ -4173,6 +4173,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            // the PP and TG schedulers hold their compute buffers at the same time (whichever is active)
+            for (const auto * s : { &sched_tg, &sched_tg_nextn_cache }) {
+                if (*s) {
+                    ret[buft].compute += ggml_backend_sched_get_buffer_size(s->get(), backend);
+                }
+            }
         }
     }
     return ret;

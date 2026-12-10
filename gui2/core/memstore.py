@@ -213,8 +213,10 @@ def _device_json(device: DeviceUse) -> dict:
         "state": round(device.state_mib, 2),
         "output": round(device.output_mib, 2),
         "compute": round(device.compute_mib, 2),
+        "backend": round(device.backend_mib, 2),
         "total": device.total_mib,
         "overhead": device.overhead_mib,
+        "peak": device.peak_mib,
     }
 
 
@@ -227,8 +229,10 @@ def _device_from(data: dict) -> DeviceUse:
         state_mib=float(data.get("state", 0.0)),
         output_mib=float(data.get("output", 0.0)),
         compute_mib=float(data.get("compute", 0.0)),
+        backend_mib=float(data.get("backend", 0.0)),
         total_mib=data.get("total"),
         overhead_mib=data.get("overhead"),
+        peak_mib=data.get("peak"),
     )
 
 

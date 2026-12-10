@@ -1,0 +1,274 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// D159: one dispatch per MoE layer and token for the VRAM cache of host-resident experts: the CLOCK policy
+// runs once over the small state (map, owner, ref: ~2 KB) and the missed experts are copied in the same
+// dispatch (a separate copy pass would need a second dispatch and two barriers).
+// Every workgroup runs the same CLOCK policy on the small state (map, owner, ref: ~2 KB) read from half
+// `rd` of the state buffer, so all of them know the misses without a grid-wide sync; workgroup 0 writes
+// the new state into half `wr` (the host swaps the halves every call) and the ids rewritten to slots.
+// Then all workgroups copy the missed experts from host memory into their slots for up to three tensors.
+//
+// State half (int32): [0] hand, [1] misses of the call, map[n_exp] at 4 (-1 = not cached),
+// owner[slots] after it (-1 = free), ref[slots] after that.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer I { int data_ids[]; };
+layout(binding = 1) buffer S { int data_meta[]; };
+layout(binding = 2) writeonly buffer O { int data_out[]; };
+layout(binding = 3) readonly buffer H0 { uvec4 data_h0[]; };
+layout(binding = 4) readonly buffer H1 { uvec4 data_h1[]; };
+layout(binding = 5) readonly buffer H2 { uvec4 data_h2[]; };
+layout(binding = 6) writeonly buffer C0 { uvec4 data_c0[]; };
+layout(binding = 7) writeonly buffer C1 { uvec4 data_c1[]; };
+layout(binding = 8) writeonly buffer C2 { uvec4 data_c2[]; };
+
+layout(push_constant) uniform parameter {
+    uint n0;     // ids per token
+    uint n1;     // tokens
+    uint nbi1;   // token stride of the ids, in ints
+    uint n_exp;
+    uint slots;
+    uint rd;     // offset of the state half to read, in ints
+    uint wr;     // offset of the state half to write
+    uint words0; // uvec4 per expert of each tensor (0 = absent)
+    uint words1;
+    uint words2;
+    uint mode;     // 0: policy + copy, 1: copy the miss list stored by the last mode-0/2 call (prefill warm-up),
+                   // 2: cold policy + copy (prefill warm-up: hits keep their reference bit, new experts enter
+                   //    with ref 0 so they are evicted before anything decode touched)
+                   // 3: fill policy, no copy (prefill warm-up, one workgroup): the cache keeps the `slots` experts
+                   //    routed most often by all n1 tokens (cached ones win ties, unrouted ones never enter);
+                   //    mode 1 then copies the miss list
+    uint ids_base; // first id read: ids are read at ids_base + idx, written to the slot ids at idx
+    uint list_off; // miss list in the state buffer: [0] count, then (expert, slot) pairs
+    uint by_miss;  // bit t: source t holds the missed experts in miss order (disk staging), not all experts
+} p;
+
+const uint MAXE = 512;
+const uint MAXS = 512;
+const uint MAXM = 512;
+
+shared int s_map[MAXE];
+shared int s_owner[MAXS];
+shared int s_ref[MAXS];
+shared uint s_now[MAXS];
+shared uint s_me[MAXM];
+shared uint s_ms[MAXM];
+shared uint s_nm;
+shared uint s_cnt[MAXE];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const bool writer = gl_WorkGroupID.x == 0u;
+    const uint map_off = 4u;
+    const uint owner_off = 4u + p.n_exp;
+    const uint ref_off = owner_off + p.slots;
+
+    if (p.mode == 1u) {
+        if (tid == 0u) {
+            s_nm = min(uint(data_meta[p.list_off]), MAXM);
+        }
+        barrier();
+        for (uint m = tid; m < s_nm; m += 256u) {
+            s_me[m] = uint(data_meta[p.list_off + 1u + 2u * m]);
+            s_ms[m] = uint(data_meta[p.list_off + 2u + 2u * m]);
+        }
+        barrier();
+    } else {
+    for (uint e = tid; e < p.n_exp; e += 256u) {
+        s_map[e] = data_meta[p.rd + map_off + e];
+    }
+    for (uint s = tid; s < p.slots; s += 256u) {
+        s_owner[s] = data_meta[p.rd + owner_off + s];
+        s_ref[s] = data_meta[p.rd + ref_off + s];
+        s_now[s] = 0u;
+    }
+    barrier();
+
+    if (p.mode == 3u) {
+        for (uint e = tid; e < p.n_exp; e += 256u) {
+            s_cnt[e] = 0u;
+        }
+        barrier();
+        const uint n = p.n0 * p.n1;
+        for (uint i = tid; i < n; i += 256u) {
+            const uint t = i / p.n0;
+            const int e = data_ids[p.ids_base + t * p.nbi1 + (i - t * p.n0)];
+            if (e >= 0 && uint(e) < p.n_exp) {
+                // the experts of the last 8 tokens (closest to what decode routes next) always enter
+                atomicAdd(s_cnt[e], t + 8u >= p.n1 ? 65537u : 1u);
+            }
+        }
+        barrier();
+        // score: routed count first, cached experts win ties; s_now[e] = 1 if e is kept or enters
+        for (uint e = tid; e < p.n_exp; e += 256u) {
+            s_cnt[e] = s_cnt[e] * 2u + (s_map[e] >= 0 ? 1u : 0u);
+        }
+        barrier();
+        for (uint e = tid; e < p.n_exp; e += 256u) {
+            const uint se = s_cnt[e];
+            uint rank = 0u;
+            for (uint f = 0u; f < p.n_exp; f++) {
+                const uint sf = s_cnt[f];
+                rank += (sf > se || (sf == se && f < e)) ? 1u : 0u;
+            }
+            s_now[e] = (se > 0u && rank < p.slots) ? 1u : 0u;
+        }
+        barrier();
+        if (tid == 0u) {
+            for (uint e = 0u; e < p.n_exp; e++) {
+                const int s = s_map[e];
+                if (s >= 0 && s_now[e] == 0u) {
+                    s_owner[s] = -1;
+                    s_ref[s] = 0;
+                    s_map[e] = -1;
+                }
+            }
+            uint nm = 0u;
+            uint s = 0u;
+            for (uint e = 0u; e < p.n_exp; e++) {
+                if (s_now[e] != 0u && s_map[e] < 0) {
+                    while (s < p.slots && s_owner[s] >= 0) {
+                        s++;
+                    }
+                    if (s >= p.slots || nm >= MAXM) {
+                        break;
+                    }
+                    s_owner[s] = int(e);
+                    s_ref[s] = 0;
+                    s_map[e] = int(s);
+                    s_me[nm] = e;
+                    s_ms[nm] = s;
+                    nm++;
+                }
+            }
+            s_nm = nm;
+            if (writer) {
+                data_meta[p.wr] = data_meta[p.rd];
+                data_meta[p.wr + 1u] = int(nm);
+                data_meta[p.list_off] = int(nm);
+            }
+        }
+    } else if (tid == 0u) {
+        uint hand = uint(data_meta[p.rd]);
+        uint nm = 0u;
+        for (uint t = 0u; t < p.n1; t++) {
+            for (uint j = 0u; j < p.n0; j++) {
+                const uint idx = t * p.nbi1 + j;
+                const int e = data_ids[p.ids_base + idx];
+                int out_s = 0;
+                if (e >= 0 && uint(e) < p.n_exp) {
+                    int s = s_map[e];
+                    if (s < 0 && nm >= MAXM) {
+                        // no room in the miss list: leave the expert uncached (only reachable in warm-up)
+                    } else if (s >= 0) {
+                        if (p.mode != 2u) {
+                            s_ref[s] = 1;
+                        }
+                        s_now[s] = 1u;
+                    } else {
+                        // CLOCK: second chance; at most two laps since n0 * n1 < slots
+                        for (uint step = 0u; step < 2u * p.slots + 1u; step++) {
+                            const uint c = hand;
+                            hand = hand + 1u == p.slots ? 0u : hand + 1u;
+                            if (s_now[c] != 0u) {
+                                continue;
+                            }
+                            if (s_ref[c] != 0) {
+                                s_ref[c] = 0;
+                                continue;
+                            }
+                            s = int(c);
+                            break;
+                        }
+                        const int old = s_owner[s];
+                        if (old >= 0) {
+                            s_map[old] = -1;
+                        }
+                        s_owner[s] = e;
+                        s_map[e] = s;
+                        s_ref[s] = p.mode == 2u ? 0 : 1;
+                        s_now[s] = 1u;
+                        s_me[nm] = uint(e);
+                        s_ms[nm] = uint(s);
+                        nm++;
+                    }
+                    out_s = max(s, 0);
+                }
+                if (writer) {
+                    data_out[idx] = out_s;
+                }
+            }
+        }
+        s_nm = nm;
+        if (writer) {
+            data_meta[p.wr] = int(hand);
+            data_meta[p.wr + 1u] = int(nm);
+            data_meta[p.list_off] = int(nm);
+        }
+    }
+    barrier();
+
+    if (writer) {
+        for (uint e = tid; e < p.n_exp; e += 256u) {
+            data_meta[p.wr + map_off + e] = s_map[e];
+        }
+        for (uint s = tid; s < p.slots; s += 256u) {
+            data_meta[p.wr + owner_off + s] = s_owner[s];
+            data_meta[p.wr + ref_off + s] = s_ref[s];
+        }
+        for (uint m = tid; m < s_nm; m += 256u) {
+            data_meta[p.list_off + 1u + 2u * m] = int(s_me[m]);
+            data_meta[p.list_off + 2u + 2u * m] = int(s_ms[m]);
+        }
+    }
+    }
+
+    // copy the misses: 4 independent uvec4 loads per thread and step keep many PCIe reads in flight
+    const uint nm = s_nm;
+    const uint per = p.words0 + p.words1 + p.words2;
+    const uint total = nm * per;
+    const uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint base = gl_WorkGroupID.x * 256u + tid; base < total; base += 4u * stride) {
+        uvec4 v[4];
+        uint dst[4];
+        uint which[4];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            const uint u = base + k * stride;
+            which[k] = 3u;
+            if (u < total) {
+                const uint m = u / per;
+                uint w = u - m * per;
+                const uint e = s_me[m];
+                const uint s = s_ms[m];
+                if (w < p.words0) {
+                    v[k] = data_h0[((p.by_miss & 1u) != 0u ? m : e) * p.words0 + w];
+                    dst[k] = s * p.words0 + w;
+                    which[k] = 0u;
+                } else if (w < p.words0 + p.words1) {
+                    w -= p.words0;
+                    v[k] = data_h1[((p.by_miss & 2u) != 0u ? m : e) * p.words1 + w];
+                    dst[k] = s * p.words1 + w;
+                    which[k] = 1u;
+                } else {
+                    w -= p.words0 + p.words1;
+                    v[k] = data_h2[((p.by_miss & 4u) != 0u ? m : e) * p.words2 + w];
+                    dst[k] = s * p.words2 + w;
+                    which[k] = 2u;
+                }
+            }
+        }
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            if (which[k] == 0u) {
+                data_c0[dst[k]] = v[k];
+            } else if (which[k] == 1u) {
+                data_c1[dst[k]] = v[k];
+            } else if (which[k] == 2u) {
+                data_c2[dst[k]] = v[k];
+            }
+        }
+    }
+}

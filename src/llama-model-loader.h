@@ -84,6 +84,7 @@ struct llama_model_loader {
     bool load_mtp;
 
     llama_files files;
+    std::vector<std::string> file_paths; // D159: path of files[i] (empty when opened from a FILE *)
     llama_ftype ftype;
     llama_fver  fver;
 

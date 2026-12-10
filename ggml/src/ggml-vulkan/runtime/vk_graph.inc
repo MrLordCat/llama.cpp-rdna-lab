@@ -106,7 +106,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
         if (ctx->prealloc_x != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_x);
         }
-        ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_x);
+        ctx->prealloc_x = ggml_vk_create_buffer_device_tagged("prealloc_x", ctx->device, ctx->prealloc_size_x);
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
@@ -114,7 +114,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
         if (ctx->prealloc_y != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_y);
         }
-        ctx->prealloc_y = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_y);
+        ctx->prealloc_y = ggml_vk_create_buffer_device_tagged("prealloc_y", ctx->device, ctx->prealloc_size_y);
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
     if (ctx->prealloc_split_k == nullptr || (ctx->prealloc_size_split_k > 0 && ctx->prealloc_split_k->size < ctx->prealloc_size_split_k)) {
@@ -123,28 +123,30 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
         if (ctx->prealloc_split_k != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_split_k);
         }
-        ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_split_k);
+        ctx->prealloc_split_k = ggml_vk_create_buffer_device_tagged("prealloc_split_k", ctx->device, ctx->prealloc_size_split_k);
     }
     if (ctx->prealloc_fa_k16 == nullptr || (ctx->prealloc_size_fa_k16 > 0 && ctx->prealloc_fa_k16->size < ctx->prealloc_size_fa_k16)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(fa_k16_size: " << ctx->prealloc_size_fa_k16 << ")");
         if (ctx->prealloc_fa_k16 != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_fa_k16);
         }
-        ctx->prealloc_fa_k16 = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_fa_k16);
+        ctx->kv_stage_valid = false;
+        ctx->prealloc_fa_k16 = ggml_vk_create_buffer_device_tagged("prealloc_fa_k16", ctx->device, ctx->prealloc_size_fa_k16);
     }
     if (ctx->prealloc_fa_v16 == nullptr || (ctx->prealloc_size_fa_v16 > 0 && ctx->prealloc_fa_v16->size < ctx->prealloc_size_fa_v16)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(fa_v16_size: " << ctx->prealloc_size_fa_v16 << ")");
         if (ctx->prealloc_fa_v16 != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_fa_v16);
         }
-        ctx->prealloc_fa_v16 = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_fa_v16);
+        ctx->kv_stage_valid = false;
+        ctx->prealloc_fa_v16 = ggml_vk_create_buffer_device_tagged("prealloc_fa_v16", ctx->device, ctx->prealloc_size_fa_v16);
     }
     if (ctx->prealloc_fa_mask16 == nullptr || (ctx->prealloc_size_fa_mask16 > 0 && ctx->prealloc_fa_mask16->size < ctx->prealloc_size_fa_mask16)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(fa_mask16_size: " << ctx->prealloc_size_fa_mask16 << ")");
         if (ctx->prealloc_fa_mask16 != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_fa_mask16);
         }
-        ctx->prealloc_fa_mask16 = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_fa_mask16);
+        ctx->prealloc_fa_mask16 = ggml_vk_create_buffer_device_tagged("prealloc_fa_mask16", ctx->device, ctx->prealloc_size_fa_mask16);
     }
     if (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(add_partials_size: " << ctx->prealloc_add_rms_partials << ")");
@@ -152,7 +154,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
         if (ctx->prealloc_add_rms_partials != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
         }
-        ctx->prealloc_add_rms_partials = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_add_rms_partials);
+        ctx->prealloc_add_rms_partials = ggml_vk_create_buffer_device_tagged("prealloc_add_rms_partials", ctx->device, ctx->prealloc_size_add_rms_partials);
     }
 }
 
@@ -208,7 +210,8 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         // checked against the written list. Two nodes overlap in memory if they come from the same
         // buffer and the tensor or view ranges overlap.
         auto const &overlaps_unsynced = [&](const ggml_tensor *node, const std::vector<const ggml_tensor *> &unsynced_nodes) -> bool {
-            if (unsynced_nodes.size() == 0) {
+            // D159: disk-tier weights are never written and have no device memory
+            if (unsynced_nodes.size() == 0 || ggml_vk_tensor_is_disk(node)) {
                 return false;
             }
             auto tensor_storage = [&](const ggml_tensor * tensor, vk_buffer & buffer, size_t & base, size_t & size) {
@@ -293,9 +296,13 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
             if (ctx->fused_ops_write_mask & (1 << i)) {
                 ctx->unsynced_nodes_written.push_back(cur_node);
+                // D159: a write into host memory may change a staged KV span
+                if (cur_node->buffer != nullptr && ggml_backend_buffer_is_host(cur_node->buffer)) {
+                    ctx->kv_stage_valid = false;
+                }
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
-                if (!cur_node->src[j]) {
+                if (!cur_node->src[j] || ggml_vk_tensor_is_disk(cur_node->src[j])) {
                     continue;
                 }
                 ctx->unsynced_nodes_read.push_back(cur_node->src[j]);
@@ -773,6 +780,7 @@ static void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->unsynced_nodes_read.clear();
     ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
     ctx->prealloc_fa_k16_need_sync = ctx->prealloc_fa_v16_need_sync = ctx->prealloc_fa_mask16_need_sync = false;
+    ctx->kv_stage_valid = false;
     ctx->prealloc_size_fa_k16 = 0;
     ctx->prealloc_size_fa_v16 = 0;
     ctx->prealloc_size_fa_mask16 = 0;
@@ -843,6 +851,37 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     }
     ctx->descriptor_pools.clear();
     ctx->descriptor_sets.clear();
+
+    // D158: decode block caches, KV prefetch stage and semaphores (idle after the synchronize above)
+    ctx->kv_pool_caches.clear();
+    ctx->expert_caches.clear();
+    // D159 disk tier: stops the host thread (the device is idle; requests still queued were never submitted)
+    ctx->disk_io.reset();
+    ggml_vk_destroy_buffer(ctx->expert_stage);
+    if (ctx->expf_copy_sem.s) {
+        // copies issued for a next graph are not waited for by synchronize
+        vk::SemaphoreWaitInfo swi{ vk::SemaphoreWaitFlags{}, 1, &ctx->expf_copy_sem.s, &ctx->expf_copy_sem.value };
+        VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "expert_prefetch cleanup");
+    }
+    if (ctx->expf_spec_pool_init) {
+        ctx->expf_spec_pool[0].destroy(ctx->device->device);
+        ctx->expf_spec_pool[1].destroy(ctx->device->device);
+        ctx->expf_spec_pool_init = false;
+    }
+    ctx->expf_spec.clear();
+    ctx->expf_ring.clear();
+    if (ctx->expf_copy_sem.s) {
+        ctx->device->device.destroySemaphore(ctx->expf_copy_sem.s);
+        ctx->expf_copy_sem = {};
+    }
+    ggml_vk_destroy_buffer(ctx->kvpf_stage_k);
+    ggml_vk_destroy_buffer(ctx->kvpf_stage_v);
+    if (ctx->kvpf_copy_sem.s) {
+        ctx->device->device.destroySemaphore(ctx->kvpf_copy_sem.s);
+        ctx->device->device.destroySemaphore(ctx->kvpf_done_sem.s);
+        ctx->kvpf_copy_sem = {};
+        ctx->kvpf_done_sem = {};
+    }
 
     ctx->compute_cmd_pool.destroy(ctx->device->device);
     if (ctx->device->async_use_transfer_queue) {

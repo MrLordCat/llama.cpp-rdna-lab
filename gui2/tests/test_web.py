@@ -402,6 +402,32 @@ def test_a_finished_run_reports_its_own_buffers_instead_of_the_estimate():
     # 6014.84 of buffers plus 1221 the driver kept, against a 16304 MiB card
     assert "Card in use: Vulkan0 at 44%" in html
 
+def test_a_run_with_a_backend_term_is_measured_the_same_way():
+    from fasthtml.common import to_xml
+
+    from gui2.core.devices import Scan
+    from gui2.core.gguf import read_facts
+    from gui2.core.measured import parse_text
+    from gui2.core.runspec import DEFAULTS
+    from gui2.web import server_page
+
+    measurement = parse_text(
+        "load_tensors:      Vulkan0 model buffer size =  4615.84 MiB\n"
+        "llama_kv_cache:    Vulkan0 KV buffer size =  1380.00 MiB\n"
+        "common_memory_breakdown_print: | memory breakdown [MiB]   | total   free    self"
+        "   model   context   compute   backend    unaccounted | peak  |\n"
+        "common_memory_breakdown_print: |   - Vulkan0 (RX 9070 XT) | 16304 = 8817 +"
+        " (6264 =  4615 +    1629 +      19 +      36) +        1221 | 17234 |\n"
+    )
+    known = server_page.Reading(measurement, "a run of these settings 3 minutes ago")
+    html = to_xml(server_page.memory_panel(
+        DEFAULTS, read_facts("nothing.gguf"), Scan(), "vulkan", known))
+
+    assert "Measured, not estimated" in html
+    assert "5.9 GiB" in html, "the backend term must not be dropped from the total"
+    # 6050.84 of buffers plus 1221 the driver kept, against a 16304 MiB card
+    assert "Card in use: Vulkan0 at 45%" in html
+
 
 def test_the_same_run_from_a_different_build_directory_still_counts():
     from gui2.web.server_page import same_run

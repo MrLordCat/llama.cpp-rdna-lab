@@ -1,0 +1,172 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// D158: VRAM cache of 4-cell KV blocks for decode flash attention when the KV cache lives in host memory.
+//
+// One workgroup per FA call. Input: row 0 of the sparse index list (ascending cell indices, -1 padded,
+// flash_attn_sparse_compact.comp). For each selected block: a hit keeps its slot; a miss takes a slot from
+// the CLOCK hand (skipping slots hit or taken in this call, second chance through the reference bit) and is
+// queued as a (block, slot) pair for kv_pool_cache_copy.comp. Output: the index list rewritten to cache rows
+// (slot * 4 + cell % 4) and the mask row gathered into cache-row order, so flash attention reads K, V and
+// the mask with the same index and needs no changes.
+//
+// State (int32, binding 2): [0] hand, [1] queued misses, ref[C] at ref_off, slot -> block at slot_off,
+// block -> slot at map_off, (block, slot) pairs at miss_off. The host resets it with fills.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint WG = 512;
+layout(constant_id = 1) const uint MAXN = 4096; // longest index list
+layout(constant_id = 2) const uint MAXC = 8192; // most cache slots
+
+layout(binding = 0) readonly buffer I { int data_idx[]; };
+layout(binding = 1) readonly buffer M { float16_t data_m[]; };
+layout(binding = 2) buffer S { int data_meta[]; };
+layout(binding = 3) writeonly buffer OI { int data_oidx[]; };
+layout(binding = 4) writeonly buffer OM { float16_t data_om[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;        // index list length (n_kv_max)
+    uint C;        // cache slots, C >= WG and C >= n
+    uint n_blocks; // block -> slot map entries
+    uint ref_off;
+    uint slot_off;
+    uint map_off;
+    uint miss_off;
+} p;
+
+shared int  sh_slot[MAXN];
+shared uint sh_miss[MAXN];
+shared uint sh_hit[MAXC / 32];
+shared uint sh_taken[MAXC / 32];
+shared uint sh_scan[WG];
+shared uint sh_nmiss;
+shared uint sh_final;
+
+const int SLOT_NONE   = -1; // padding entry, or a block outside the map
+const int SLOT_MISS   = -2; // leader without a slot yet
+const int SLOT_FOLLOW = -3; // same block as the previous entry
+
+bool bit_set(const uint w, const uint s) {
+    return ((w >> (s & 31u)) & 1u) != 0u;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    for (uint w = tid; w < (p.C + 31u) / 32u; w += WG) {
+        sh_hit[w] = 0u;
+        sh_taken[w] = 0u;
+    }
+    if (tid == 0u) {
+        sh_nmiss = 0u;
+        sh_final = 0u;
+    }
+    barrier();
+
+    // 1. One lookup per block: the list is ascending, so the cells of a block are adjacent.
+    for (uint i = tid; i < p.n; i += WG) {
+        const int c = data_idx[i];
+        int slot = SLOT_NONE;
+        if (c >= 0) {
+            const int b = c >> 2;
+            const bool leader = i == 0u || (data_idx[i - 1u] >> 2) != b;
+            if (!leader) {
+                slot = SLOT_FOLLOW;
+            } else if (uint(b) < p.n_blocks) {
+                const int s = data_meta[p.map_off + uint(b)];
+                if (s >= 0) {
+                    slot = s;
+                    atomicOr(sh_hit[uint(s) >> 5], 1u << (uint(s) & 31u));
+                    data_meta[p.ref_off + uint(s)] = 1;
+                } else {
+                    sh_miss[atomicAdd(sh_nmiss, 1u)] = i;
+                    slot = SLOT_MISS;
+                }
+            }
+        }
+        sh_slot[i] = slot;
+    }
+    barrier();
+
+    // 2. CLOCK, at most two laps from the hand. A slot is free when it was neither hit nor taken in this
+    //    call and its reference bit is clear; on the second lap the first one has cleared every bit.
+    const uint M = sh_nmiss;
+    const uint hand = uint(data_meta[0]);
+    uint assigned = 0u;
+    for (uint base = 0u; base < 2u * p.C && assigned < M; base += WG) {
+        const uint pos = base + tid;
+        const uint s = (hand + pos) % p.C;
+        bool free_slot = false;
+        if (pos < 2u * p.C) {
+            free_slot = !bit_set(sh_hit[s >> 5], s) && !bit_set(sh_taken[s >> 5], s) &&
+                        (pos >= p.C || data_meta[p.ref_off + s] == 0);
+        }
+        sh_scan[tid] = free_slot ? 1u : 0u;
+        barrier();
+        for (uint off = 1u; off < WG; off <<= 1) {
+            uint add = 0u;
+            if (tid >= off) {
+                add = sh_scan[tid - off];
+            }
+            barrier();
+            sh_scan[tid] += add;
+            barrier();
+        }
+        const uint total = sh_scan[WG - 1u];
+        const uint rank = sh_scan[tid] - (free_slot ? 1u : 0u);
+        if (free_slot && assigned + rank < M) {
+            const uint k = assigned + rank;
+            const uint e = sh_miss[k];
+            const int b = data_idx[e] >> 2;
+            const int old = data_meta[p.slot_off + s];
+            if (old >= 0) {
+                data_meta[p.map_off + uint(old)] = -1;
+            }
+            data_meta[p.map_off + uint(b)] = int(s);
+            data_meta[p.slot_off + s] = b;
+            data_meta[p.miss_off + 2u * k] = b;
+            data_meta[p.miss_off + 2u * k + 1u] = int(s);
+            sh_slot[e] = int(s);
+            atomicOr(sh_taken[s >> 5], 1u << (s & 31u));
+            if (k == M - 1u) {
+                sh_final = pos + 1u;
+            }
+        }
+        assigned = min(M, assigned + total);
+        barrier();
+    }
+
+    // 3. The hand clears the reference bits it passed (slots taken now start clear); hits keep theirs.
+    const uint passed = sh_final;
+    for (uint pos = tid; pos < passed; pos += WG) {
+        const uint s = (hand + pos) % p.C;
+        if (!bit_set(sh_hit[s >> 5], s)) {
+            data_meta[p.ref_off + s] = 0;
+        }
+    }
+    if (tid == 0u) {
+        data_meta[0] = int((hand + passed) % p.C);
+        data_meta[1] = int(assigned);
+    }
+
+    // 4. Rewrite the list to cache rows and gather the mask into the same order.
+    for (uint i = tid; i < p.n; i += WG) {
+        const int c = data_idx[i];
+        int out_idx = -1;
+        if (c >= 0) {
+            uint j = i;
+            while (j > 0u && sh_slot[j] == SLOT_FOLLOW) {
+                j--;
+            }
+            const int s = sh_slot[j];
+            if (s >= 0) {
+                out_idx = s * 4 + (c & 3);
+                data_om[uint(out_idx)] = data_m[uint(c)];
+            }
+        }
+        data_oidx[i] = out_idx;
+    }
+}

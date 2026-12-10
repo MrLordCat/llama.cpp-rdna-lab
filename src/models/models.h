@@ -1838,14 +1838,42 @@ struct llama_model_qwen4exp : public llama_model_base {
                           float   kq_scale,
                             int   il);
 
-        // D147: QSA selection - the top-k pools of compress_ratio cells plus the incomplete tail,
-        // as a [n_kv, n_tokens] mask (upstream #30640/#30965/#31243)
-        ggml_tensor * build_qsa_sel(
+        // D159: the QSA selection in two steps, so that selection and attention can run over slices of
+        // the ubatch: the [n_kv, n_tokens] mask and the [n_pool, n_tokens] indexer scores are the
+        // largest compute tensors at long context (LLAMA_QSA_CHUNK)
+        struct qsa_prep {
+            ggml_tensor * q          = nullptr; // [idx_dim, n_idx_h, n_tokens]
+            ggml_tensor * pooled     = nullptr; // [idx_dim, 1, n_pool]
+            ggml_tensor * keep       = nullptr; // [n_kv] base mask
+            ggml_tensor * weights    = nullptr; // [n_idx_h, n_tokens] indexer head weights
+            int64_t       n_top_pool = 0;
+        };
+
+        qsa_prep build_qsa_prep(
   const llama_memory_hybrid_idx_context * mctx_hyb,
                  llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int * sections,
+                            int   il);
+
+        // the selection of tokens [t0, t0 + nt) of the ubatch: [n_kv, nt]
+        ggml_tensor * build_qsa_sel_range(
+                 llm_graph_input_kpool * inp_kpool,
+                const qsa_prep & p,
+                        int64_t   t0,
+                        int64_t   nt,
+                            int   il);
+
+        ggml_tensor * build_attn_qsa_chunked(
+        llm_graph_input_attn_kv * inp,
+                 llm_graph_input_kpool * inp_kpool,
+                const qsa_prep & p,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                          float   kq_scale,
+                        int64_t   chunk,
                             int   il);
 
         llm_graph_input_kpool * build_inp_kpool(

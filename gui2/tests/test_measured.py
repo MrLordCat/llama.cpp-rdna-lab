@@ -40,6 +40,17 @@ common_memory_breakdown_print: |   - RPC0 (192.168.1.60:50052) | 10267 = 1759218
 common_memory_breakdown_print: |   - Host                      |                            688 =   682 +       0 +       6                |
 """
 
+#: D159 added the backend term and the process peak; this table is one card
+#: with 36 MiB of backend allocations and another that reports none at all
+BREAKDOWN_NEW = """\
+common_memory_breakdown_print: | memory breakdown [MiB]        | total             free    self   model   context   compute   backend    unaccounted | peak  |
+common_memory_breakdown_print: |   - Vulkan1 (RX 9070 XT)      | 16304 =           8721 + (6341 =  5035 +    1284 +      20 +      36) +        1241 | 17234 |
+common_memory_breakdown_print: |   - Vulkan0 (RX 9070 XT)      | 16304 =           8817 + (6264 =  4615 +    1629 +      19 +       0) +        1221 | -     |
+common_memory_breakdown_print: |   - Host                      |                            688 =   682 +       0 +       6 +      12                |       |
+"""
+
+FULL_NEW = LOAD + DRAFT + BREAKDOWN_NEW
+
 FULL = LOAD + DRAFT + BREAKDOWN
 
 
@@ -160,3 +171,25 @@ def test_a_quiet_card_is_reported_without_a_note():
     assert list(notes(parse_text(LOAD + BREAKDOWN))) != []
     assert small.is_vram
     assert small.used_mib == 1024.0
+
+def test_the_backend_term_and_the_peak_are_read_from_the_new_table():
+    # D159: self = model + context + compute + backend, then unaccounted, then
+    # the process's peak. The old table has neither, and both still parse.
+    card = parse_text(FULL_NEW).find("Vulkan1")
+
+    assert card.backend_mib == 36.0
+    assert round(card.used_mib) == 6341 + 36
+    assert card.peak_mib == 17234
+    assert card.overhead_mib == 1241.0
+    assert ("backend", 36.0) in card.parts
+
+    quiet = parse_text(FULL_NEW).find("Vulkan0")
+    assert quiet.backend_mib == 0.0
+    assert quiet.peak_mib is None
+
+def test_the_old_table_has_no_backend_term_or_peak():
+    card = parse_text(FULL).find("Vulkan1")
+
+    assert card.backend_mib == 0.0
+    assert card.peak_mib is None
+    assert round(card.used_mib) == 6341

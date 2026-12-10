@@ -1647,7 +1647,11 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     uint64_t x_buf_offset = 0;
     vk_buffer d_Y;
     uint64_t y_buf_offset = 0;
-    if (!src0_uma) {
+    if (ctx->mmid_x_override.buffer) {
+        // D159: host-resident experts staged in VRAM
+        d_Qx = ctx->mmid_x_override.buffer;
+        qx_buf_offset = ctx->mmid_x_override.offset;
+    } else if (!src0_uma) {
         d_Qx = src0_buf_ctx->dev_buffer;
         qx_buf_offset = vk_tensor_view_offset(src0);
         GGML_ASSERT(d_Qx != nullptr);
@@ -1885,9 +1889,10 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 
     vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
-    vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
+    // D159: host-resident experts read through the VRAM expert cache with remapped ids
+    vk_subbuffer d_Qx = ctx->mmid_x_override.buffer ? ctx->mmid_x_override : ggml_vk_tensor_subbuffer(ctx, src0);
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
-    vk_subbuffer d_ids = ggml_vk_tensor_subbuffer(ctx, ids);
+    vk_subbuffer d_ids = ctx->mmid_ids_override.buffer ? ctx->mmid_ids_override : ggml_vk_tensor_subbuffer(ctx, ids);
     vk_subbuffer d_F0 = d_D;
     vk_subbuffer d_X, d_Y;
 
@@ -2011,17 +2016,487 @@ static bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int no
     return ggml_vk_mat_vec_id_supported(cgraph->nodes[node_idx]);
 }
 
+// D159: MoE expert weights in a host-direct buffer (LLAMA_VK_EXPERTS_HOST). Calls with few tokens use a VRAM
+// cache of GGML_VK_EXPERT_CACHE_SLOTS experts per tensor (default 128; per device: "Vulkan2=192,Vulkan0=128",
+// a bare number sets the default): expert_cache_step.comp maps the routed experts to slots, rewrites the ids
+// and pulls the misses over PCIe, the mat-vec kernel reads the cache. Larger calls copy the whole tensor into
+// a VRAM stage first.
+static uint32_t ggml_vk_expert_cache_slots_env(const std::string & dev_name) {
+    const char * env = getenv("GGML_VK_EXPERT_CACHE_SLOTS");
+    if (env == nullptr) {
+        return 128u;
+    }
+    uint32_t def = 128u;
+    std::string s(env);
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t end = s.find(',', pos);
+        if (end == std::string::npos) {
+            end = s.size();
+        }
+        const std::string item = s.substr(pos, end - pos);
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos) {
+            if (!item.empty()) {
+                def = (uint32_t) std::max(0, atoi(item.c_str()));
+            }
+        } else if (item.substr(0, eq) == dev_name) {
+            return (uint32_t) std::max(0, atoi(item.c_str() + eq + 1));
+        }
+        pos = end + 1;
+    }
+    return def;
+}
+
+// D159: the host-resident expert tensors that are routed by `ids` in this graph (gate, up, down of one layer)
+static int ggml_vk_expert_group(const ggml_cgraph * cgraph, const ggml_tensor * ids, const ggml_tensor * grp[3]) {
+    int n = 0;
+    for (int i = 0; i < cgraph->n_nodes && n < 3; i++) {
+        const ggml_tensor * nd = cgraph->nodes[i];
+        if (nd->op != GGML_OP_MUL_MAT_ID || nd->src[2] != ids || !ggml_vk_tensor_off_vram(nd->src[0])) {
+            continue;
+        }
+        bool dup = false;
+        for (int k = 0; k < n; k++) {
+            dup = dup || grp[k] == nd->src[0];
+        }
+        if (!dup) {
+            grp[n++] = nd->src[0];
+        }
+    }
+    return n;
+}
+
+static vk_expert_cache * ggml_vk_expert_cache_get(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * const grp[3], int nt,
+                                                  std::string * why = nullptr) {
+    for (auto & c : ctx->expert_caches) {
+        for (int t = 0; t < c.nt; t++) {
+            if (c.data[t] == grp[0]->data) {
+                return &c;
+            }
+        }
+    }
+    const uint32_t n_exp = (uint32_t) grp[0]->ne[2];
+    const uint32_t slots = std::min(ggml_vk_expert_cache_slots_env(ctx->name), n_exp);
+    if (ctx->device->pipeline_expert_cache_step == nullptr) {
+        if (why) {
+            *why = "expert_cache_step is not available on this device (workgroup or shared memory limits)";
+        }
+        return nullptr;
+    }
+    if (slots < 16 || n_exp > GGML_VK_EXPERT_MISS_MAX || slots > GGML_VK_EXPERT_MISS_MAX) {
+        if (why) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "GGML_VK_EXPERT_CACHE_SLOTS gives %u slots for %u experts, the cache needs 16..%u",
+                     slots, n_exp, GGML_VK_EXPERT_MISS_MAX);
+            *why = buf;
+        }
+        return nullptr;
+    }
+    // D160: one expert in the device block layout: Q3_K/Q6_K are padded in VRAM, in host-direct memory and in
+    // their disk-tier copy
+    const auto expert_bytes_dev = [](const ggml_tensor * w) {
+        return (size_t) w->nb[2] / ggml_type_size(w->type) * ggml_vk_device_type_size(w->type);
+    };
+    for (int t = 0; t < nt; t++) {
+        const ggml_tensor * w = grp[t];
+        if ((uint32_t) w->ne[2] != n_exp || w->nb[2] % ggml_type_size(w->type) != 0 || expert_bytes_dev(w) % 16 != 0 || w->ne[3] != 1 ||
+            (size_t) n_exp * w->nb[2] != ggml_nbytes(w)) {
+            if (why) {
+                *why = std::string("the expert tensor ") + w->name + " has no plain per-expert layout";
+            }
+            return nullptr;
+        }
+    }
+    vk_expert_cache c;
+    c.nt = nt;
+    c.n_exp = n_exp;
+    c.slots = slots;
+    for (int t = 0; t < nt; t++) {
+        if (ggml_vk_tensor_is_disk(grp[t])) {
+            if (!ggml_vk_disk_lookup(grp[t], c.file[t], c.file_off[t])) {
+                GGML_ABORT("ggml_vulkan: disk tier: no file registered for %s", grp[t]->name);
+            }
+            c.disk_mask |= 1u << t;
+        }
+    }
+    size_t total = 0;
+    try {
+        for (int t = 0; t < nt; t++) {
+            c.data[t] = grp[t]->data;
+            c.expert_bytes[t] = expert_bytes_dev(grp[t]);
+            c.w[t] = ggml_vk_create_buffer_device(ctx->device, (size_t) slots * c.expert_bytes[t]);
+            total += c.w[t]->size;
+        }
+        c.meta = ggml_vk_create_buffer_device(ctx->device, ((size_t) c.list_off() + 1 + 2 * GGML_VK_EXPERT_MISS_MAX) * sizeof(int32_t));
+        c.ids = ggml_vk_create_buffer_device(ctx->device, 64 * 1024); // rewritten ids: <= 64 KiB of input (see the caller)
+        ggml_vk_buffer_memset_async(subctx, c.ids, 0, 0u, c.ids->size);
+    } catch (const vk::SystemError &) {
+        GGML_LOG_WARN("ggml_vulkan: %s: expert cache allocation failed\n", ctx->name.c_str());
+        if (why) {
+            *why = "the VRAM allocation of the cache failed";
+        }
+        return nullptr;
+    }
+    // compile the per-token pipelines now instead of on the first MoE call (the disk request only for a disk cache)
+    {
+        vk_device & dev = ctx->device;
+        bool load = false;
+        for (vk_pipeline * p : { &dev->pipeline_expert_cache_step, &dev->pipeline_expert_disk_request }) {
+            const bool want = p != &dev->pipeline_expert_disk_request || c.disk_mask != 0;
+            if (want && *p && !(*p)->compiled) {
+                (*p)->needed = true;
+                load = true;
+            }
+        }
+        if (load) {
+            ggml_vk_load_shaders(dev);
+        }
+    }
+    // both state halves: hand/misses 0, map and owner -1, ref 0
+    for (size_t h = 0; h < 2; h++) {
+        const size_t b = h * c.half() * sizeof(int32_t);
+        ggml_vk_buffer_memset_async(subctx, c.meta, b, 0u, (size_t) c.map_off() * sizeof(int32_t));
+        ggml_vk_buffer_memset_async(subctx, c.meta, b + (size_t) c.map_off() * sizeof(int32_t), 0xFFFFFFFFu,
+                                    ((size_t) c.ref_off() - c.map_off()) * sizeof(int32_t));
+        ggml_vk_buffer_memset_async(subctx, c.meta, b + (size_t) c.ref_off() * sizeof(int32_t), 0u, (size_t) slots * sizeof(int32_t));
+    }
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    GGML_LOG_INFO("ggml_vulkan: %s: expert cache for %s experts: %u of %u experts, %d tensors, %.1f MiB per layer (%s), memory flags %s\n",
+                  ctx->name.c_str(), c.disk_mask ? "disk" : "host", slots, n_exp, nt, (double) total / (1024.0 * 1024.0), grp[0]->name,
+                  vk::to_string(c.w[0]->memory_property_flags).c_str());
+    ctx->expert_caches.push_back(std::move(c));
+    return &ctx->expert_caches.back();
+}
+
+// D159: prefill warm-up of the decode cache. The prefill MUL_MAT_ID has the whole expert tensor in VRAM (`src`),
+// so the experts routed by the last tokens of the ubatch are put into the cache VRAM -> VRAM: the first host
+// tensor of the layer runs the CLOCK policy (mode 0), the others copy the same miss list (mode 1).
+// GGML_VK_EXPERT_CACHE_WARM=0 disables it.
+static void ggml_vk_expert_cache_warm(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph,
+                                      const ggml_tensor * src0, const ggml_tensor * ids, const vk_subbuffer & src);
+
+// D159 disk tier (vk_disk.inc): after expert_cache_step (mode 0) stored the layer's miss list, the request shader
+// hands it to the host thread and waits; the thread reads the missed experts of the disk tensors into the
+// staging buffer (miss m of tensor t at stage_off[t] + m * expert_bytes[t]); expert_cache_step (mode 1) copies
+// them into their slots.
+static void ggml_vk_expert_disk_fetch(ggml_backend_vk_context * ctx, vk_context & subctx, const vk_expert_cache * c,
+                                      const vk_subbuffer cs[3], const uint32_t wd[3], uint32_t n_ids) {
+    vk_disk_io * io = ggml_vk_disk_io_get(ctx);
+    // regions for GGML_VK_EXPERT_IDS_MAX misses (the most a decode call routes) keep the offsets fixed
+    size_t off[3] = {};
+    size_t total = 0;
+    for (int t = 0; t < c->nt; t++) {
+        if (c->disk_mask & (1u << t)) {
+            off[t] = total;
+            total = ggml_vk_align_size(total + GGML_VK_EXPERT_IDS_MAX * c->expert_bytes[t], 256);
+        }
+    }
+    vk_buffer st = ggml_vk_disk_stage(ctx, io, total);
+
+    vk_disk_job job;
+    job.kind = 0;
+    if (++io->seq == 0) {
+        ++io->seq;
+    }
+    job.seq = io->seq;
+    job.n_exp = c->n_exp;
+    job.nt = c->nt;
+    for (int t = 0; t < c->nt; t++) {
+        if (c->disk_mask & (1u << t)) {
+            job.f[t] = c->file[t];
+            job.off[t] = c->file_off[t];
+            job.eb[t] = c->expert_bytes[t];
+            job.dst[t] = (uint8_t *) st->ptr + off[t];
+        }
+    }
+    job.keep = st;
+    ggml_vk_disk_push(io, std::move(job));
+
+    const vk_subbuffer meta{ c->meta, 0, c->meta->size };
+    const vk_subbuffer req{ io->chan_req, 0, io->chan_req->size };
+    const vk_subbuffer rep{ io->chan_rep, 0, io->chan_rep->size };
+    const vk_op_expert_disk_request_push_constants rpc = { io->seq, c->list_off(), io->max_spin, 0u };
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_expert_disk_request, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_expert_disk_request, { meta, req, rep }, rpc, { 1, 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    vk_subbuffer hs[3] = { meta, meta, meta };
+    uint32_t by_miss = 0;
+    for (int t = 0; t < c->nt; t++) {
+        if (c->disk_mask & (1u << t)) {
+            hs[t] = vk_subbuffer{ st, off[t], GGML_VK_EXPERT_IDS_MAX * c->expert_bytes[t] };
+            by_miss |= 1u << t;
+        }
+    }
+    const vk_op_expert_cache_step_push_constants spc = {
+        0u, 0u, 0u, c->n_exp, c->slots, 0u, 0u, wd[0], wd[1], wd[2], 1u, 0u, c->list_off(), by_miss,
+    };
+    const uint64_t max_words = (uint64_t) n_ids * (wd[0] + wd[1] + wd[2]);
+    const uint32_t n_wg = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(CEIL_DIV(max_words, 256 * 4), 1024));
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_expert_cache_step, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_expert_cache_step,
+                              { meta, meta, meta, hs[0], hs[1], hs[2], cs[0], cs[1], cs[2] }, spc, { n_wg, 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+}
+
+static void ggml_vk_expert_host_prepare(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph,
+                                        const ggml_tensor * src0, const ggml_tensor * ids, bool mat_vec) {
+    // D159: disk-tier tensors have no buffer to bind; they are only read through the cache or the prefill ring
+    const bool disk = ggml_vk_tensor_is_disk(src0);
+    vk_subbuffer hw = disk ? vk_subbuffer{} : ggml_vk_tensor_subbuffer(ctx, src0);
+
+    if (mat_vec && ids->ne[0] * ids->ne[1] <= GGML_VK_EXPERT_IDS_MAX && ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0 &&
+        (size_t) ids->ne[1] * ids->nb[1] <= 64 * 1024) {
+        const ggml_tensor * grp[3] = {};
+        int nt = 0;
+        if (auto git = ctx->expert_groups.find(ids); git != ctx->expert_groups.end()) {
+            nt = git->second.nt;
+            for (int t = 0; t < nt; t++) {
+                grp[t] = git->second.w[t];
+            }
+        } else {
+            nt = ggml_vk_expert_group(cgraph, ids, grp);
+        }
+        std::string cache_why;
+        vk_expert_cache * c = nt > 0 ? ggml_vk_expert_cache_get(ctx, subctx, grp, nt, &cache_why) : nullptr;
+        int k = -1;
+        for (int t = 0; c && t < c->nt; t++) {
+            if (c->data[t] == src0->data) {
+                k = t;
+            }
+        }
+        // every id of the call needs its own slot (CLOCK skips slots taken in the call)
+        if (c && k >= 0 && (uint64_t) c->slots > (uint64_t) (ids->ne[0] * ids->ne[1])) {
+            const vk_subbuffer ids_out{ c->ids, 0, c->ids->size };
+            if (c->prepared_seq != ctx->expert_graph_seq) {
+                // one step for all tensors of the layer, at its first MUL_MAT_ID
+                c->prepared_seq = ctx->expert_graph_seq;
+                const vk_subbuffer ids_in = ggml_vk_tensor_subbuffer(ctx, ids);
+                const vk_subbuffer meta{ c->meta, 0, c->meta->size };
+                // update + copy in one dispatch, state halves swapped per call
+                vk_subbuffer hs[3] = { meta, meta, meta };
+                vk_subbuffer cs[3] = { meta, meta, meta };
+                uint32_t ws[3] = { 0, 0, 0 };
+                uint32_t wd[3] = { 0, 0, 0 }; // disk tier: copied after the host thread read them
+                for (int t = 0; t < c->nt; t++) {
+                    cs[t] = vk_subbuffer{ c->w[t], 0, c->w[t]->size };
+                    if (c->disk_mask & (1u << t)) {
+                        wd[t] = (uint32_t) (c->expert_bytes[t] / 16);
+                        continue;
+                    }
+                    for (int g = 0; g < nt; g++) {
+                        if (grp[g]->data == c->data[t]) {
+                            hs[t] = ggml_vk_tensor_subbuffer(ctx, grp[g]);
+                        }
+                    }
+                    GGML_ASSERT(hs[t].buffer != c->meta);
+                    ws[t] = (uint32_t) (c->expert_bytes[t] / 16);
+                }
+                const uint32_t rd = c->parity * c->half();
+                const uint32_t wr = (c->parity ^ 1u) * c->half();
+                c->parity ^= 1u;
+                const vk_op_expert_cache_step_push_constants spc = {
+                    (uint32_t) ids->ne[0], (uint32_t) ids->ne[1], (uint32_t) (ids->nb[1] / sizeof(int32_t)), c->n_exp, c->slots,
+                    rd, wr, ws[0], ws[1], ws[2], 0u, 0u, c->list_off(), 0u,
+                };
+                const uint64_t max_words = (uint64_t) (ids->ne[0] * ids->ne[1]) * (ws[0] + ws[1] + ws[2]);
+                const uint32_t n_wg = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(CEIL_DIV(max_words, 256 * 4), 1024));
+                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_expert_cache_step, 1);
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_expert_cache_step,
+                                          { ids_in, meta, ids_out, hs[0], hs[1], hs[2], cs[0], cs[1], cs[2] }, spc, { n_wg, 1, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+                if (c->disk_mask) {
+                    ggml_vk_expert_disk_fetch(ctx, subctx, c, cs, wd, (uint32_t) (ids->ne[0] * ids->ne[1]));
+                }
+            }
+            ctx->mmid_x_override = vk_subbuffer{ c->w[k], 0, c->w[k]->size };
+            ctx->mmid_ids_override = ids_out;
+            return;
+        }
+        // no cache: the mat-vec kernel reads the routed experts from host memory in place
+        if (disk) {
+            GGML_ABORT("ggml_vulkan: %s: no VRAM expert cache for the disk-tier tensor %s: %s", ctx->name.c_str(), src0->name,
+                       c ? "the tensor is not part of the cache of its routing group" : cache_why.c_str());
+        }
+        ctx->mmid_x_override = hw;
+        return;
+    }
+
+    // Large call: the transfer queue has copied the tensor into a ring slot (ggml_vk_expert_plan) ...
+    if (ctx->expf_active) {
+        for (auto & it : ctx->expf_items) {
+            if (it.w == src0 && it.copy_value != 0) {
+                GGML_ASSERT(disk ? it.file != nullptr : (it.host == hw.buffer && it.off == hw.offset && it.size == hw.size));
+                if (!it.gather.empty() && !it.gathered) {
+                    // D159 disk tier, partial read: fill the gaps with the experts of the decode cache, before the
+                    // warm-up below changes the cache
+                    std::vector<VkBufferCopy> rg;
+                    rg.reserve(it.gather.size());
+                    for (const auto & g : it.gather) {
+                        rg.push_back({ (VkDeviceSize) g.second * it.eb, (VkDeviceSize) g.first * it.eb, (VkDeviceSize) it.eb });
+                    }
+                    ggml_vk_sync_buffers(ctx, subctx);
+                    vkCmdCopyBuffer(subctx->s->buffer->buf, (VkBuffer) it.gather_src->buffer, (VkBuffer) ctx->expf_ring[it.slot]->buffer,
+                                    (uint32_t) rg.size(), rg.data());
+                    ggml_vk_sync_buffers(ctx, subctx);
+                    it.gathered = true;
+                }
+                ctx->mmid_x_override = vk_subbuffer{ ctx->expf_ring[it.slot], 0, it.size };
+                ggml_vk_expert_cache_warm(ctx, subctx, cgraph, src0, ids, ctx->mmid_x_override);
+                return;
+            }
+        }
+    }
+    // ... or copy it now into the VRAM stage, sized for the largest host expert tensor of the graph.
+    if (disk) {
+        GGML_ABORT("ggml_vulkan: %s: the disk-tier tensor %s needs the expert prefetch on the transfer queue (%s)",
+                   ctx->name.c_str(), src0->name, ctx->expf_off_reason.c_str());
+    }
+    if (!ctx->expert_stage || ctx->expert_stage->size < hw.size) {
+        size_t need = hw.size;
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (n->op == GGML_OP_MUL_MAT_ID && n->src[0]->buffer && ggml_backend_buffer_is_host(n->src[0]->buffer)) {
+                need = std::max(need, ggml_nbytes(n->src[0]));
+            }
+        }
+        // the old stage may still be referenced by recorded work: freed at the next synchronize
+        if (ctx->expert_stage) {
+            ctx->expert_stage_retired.push_back(ctx->expert_stage);
+        }
+        ctx->expert_stage = ggml_vk_create_buffer_device(ctx->device, ggml_vk_align_size(need, 1u << 20));
+        GGML_LOG_INFO("ggml_vulkan: %s: stage for host experts: %.1f MiB\n", ctx->name.c_str(),
+                      (double) ctx->expert_stage->size / (1024.0 * 1024.0));
+    }
+    ggml_vk_sync_buffers(ctx, subctx);
+    ggml_vk_buffer_copy_async(subctx, ctx->expert_stage, 0, hw.buffer, hw.offset, hw.size);
+    ggml_vk_sync_buffers(ctx, subctx);
+    ctx->mmid_x_override = vk_subbuffer{ ctx->expert_stage, 0, hw.size };
+    ggml_vk_expert_cache_warm(ctx, subctx, cgraph, src0, ids, ctx->mmid_x_override);
+}
+
+static void ggml_vk_expert_cache_warm(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph,
+                                      const ggml_tensor * src0, const ggml_tensor * ids, const vk_subbuffer & src) {
+    static const bool on = [] {
+        const char * env = getenv("GGML_VK_EXPERT_CACHE_WARM");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!on || ctx->device->pipeline_expert_cache_step == nullptr || ids->nb[0] != sizeof(int32_t) ||
+        ids->nb[1] % sizeof(int32_t) != 0 || ids->ne[0] <= 0 || ids->ne[0] > 64 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return;
+    }
+    const ggml_tensor * grp[3] = {};
+    int nt = 0;
+    if (auto git = ctx->expert_groups.find(ids); git != ctx->expert_groups.end()) {
+        nt = git->second.nt;
+        for (int t = 0; t < nt; t++) {
+            grp[t] = git->second.w[t];
+        }
+    } else {
+        nt = ggml_vk_expert_group(cgraph, ids, grp);
+    }
+    vk_expert_cache * c = nt > 0 ? ggml_vk_expert_cache_get(ctx, subctx, grp, nt) : nullptr;
+    int k = -1;
+    for (int t = 0; c && t < c->nt; t++) {
+        if (c->data[t] == src0->data) {
+            k = t;
+        }
+    }
+    if (!c || k < 0) {
+        return;
+    }
+    const uint32_t n0 = (uint32_t) ids->ne[0];
+    // GGML_VK_EXPERT_CACHE_FILL (default 1): the first tensor of the layer refills the whole cache with the
+    // experts routed most often by the ubatch (mode 3, one workgroup), every tensor copies the miss list (mode 1).
+    // Without it only the experts of the last 8 tokens enter (mode 2).
+    static const bool fill = [] {
+        const char * env = getenv("GGML_VK_EXPERT_CACHE_FILL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (fill && c->n_exp <= GGML_VK_EXPERT_MISS_MAX && c->slots <= GGML_VK_EXPERT_MISS_MAX) {
+        const vk_subbuffer meta{ c->meta, 0, c->meta->size };
+        const vk_subbuffer ids_in = ggml_vk_tensor_subbuffer(ctx, ids);
+        if (c->prepared_seq != ctx->expert_graph_seq) {
+            c->prepared_seq = ctx->expert_graph_seq;
+            const uint32_t rd = c->parity * c->half();
+            const uint32_t wr = (c->parity ^ 1u) * c->half();
+            c->parity ^= 1u;
+            const vk_op_expert_cache_step_push_constants fpc = {
+                n0, (uint32_t) ids->ne[1], (uint32_t) (ids->nb[1] / sizeof(int32_t)), c->n_exp, c->slots, rd, wr,
+                0u, 0u, 0u, 3u, 0u, c->list_off(), 0u,
+            };
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_expert_cache_step, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_expert_cache_step,
+                                      { ids_in, meta, meta, meta, meta, meta, meta, meta, meta }, fpc, { 1, 1, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const uint32_t words = (uint32_t) (c->expert_bytes[k] / 16);
+        const vk_op_expert_cache_step_push_constants cpc = {
+            0u, 0u, 0u, c->n_exp, c->slots, 0u, 0u, words, 0u, 0u, 1u, 0u, c->list_off(), 0u,
+        };
+        const uint32_t n_wg = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(CEIL_DIV((uint64_t) c->slots * words, 256 * 4), 1024));
+        const vk_subbuffer cw{ c->w[k], 0, c->w[k]->size };
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_expert_cache_step, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_expert_cache_step,
+                                  { meta, meta, meta, src, meta, meta, cw, meta, meta }, cpc, { n_wg, 1, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        return;
+    }
+    // all ids of the call need distinct slots; T * n0 ids stay within GGML_VK_EXPERT_WARM_IDS (the step state
+    // holds GGML_VK_EXPERT_MISS_MAX misses)
+    // last 8 tokens (<= 64 experts): their experts enter cold (mode 2), see expert_cache_step.comp
+    const uint32_t T = (uint32_t) std::min<int64_t>(ids->ne[1], std::min<uint32_t>({ (c->slots - 1) / n0, GGML_VK_EXPERT_WARM_IDS / n0, 8u }));
+    if (T == 0) {
+        return;
+    }
+    const uint32_t nbi1 = (uint32_t) (ids->nb[1] / sizeof(int32_t));
+    const uint32_t ids_base = (uint32_t) (ids->ne[1] - T) * nbi1;
+    if ((size_t) T * ids->nb[1] > c->ids->size) {
+        return;
+    }
+    uint32_t mode = 1, rd = 0, wr = 0;
+    if (c->prepared_seq != ctx->expert_graph_seq) {
+        c->prepared_seq = ctx->expert_graph_seq;
+        mode = 2;
+        rd = c->parity * c->half();
+        wr = (c->parity ^ 1u) * c->half();
+        c->parity ^= 1u;
+    }
+    const vk_subbuffer meta{ c->meta, 0, c->meta->size };
+    const vk_subbuffer ids_in = ggml_vk_tensor_subbuffer(ctx, ids);
+    const vk_subbuffer ids_out{ c->ids, 0, c->ids->size };
+    const uint32_t words = (uint32_t) (c->expert_bytes[k] / 16);
+    const vk_op_expert_cache_step_push_constants spc = {
+        n0, T, nbi1, c->n_exp, c->slots, rd, wr, words, 0u, 0u, mode, ids_base, c->list_off(), 0u,
+    };
+    const uint32_t n_wg = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(CEIL_DIV((uint64_t) n0 * T * words, 256 * 4), 1024));
+    const vk_subbuffer cw{ c->w[k], 0, c->w[k]->size };
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_expert_cache_step, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_expert_cache_step,
+                              { ids_in, meta, ids_out, src, meta, meta, cw, meta, meta }, spc, { n_wg, 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+}
+
 static void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
     ggml_tensor * src2 = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
-    if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+    const bool mat_vec = ggml_vk_use_mul_mat_vec_id(cgraph, node_idx);
+    const bool host_w = !ctx->device->uma && ggml_vk_tensor_off_vram(src0);
+    if (host_w) {
+        ggml_vk_expert_host_prepare(ctx, subctx, cgraph, src0, src2, mat_vec);
+    }
+    if (mat_vec) {
         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
         ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst);
     }
+    ctx->mmid_x_override = {};
+    ctx->mmid_ids_override = {};
 }
 
 static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type) {
@@ -2167,6 +2642,137 @@ static int64_t ggml_vk_fa_sparse_n_kv_max(const ggml_tensor * dst, int64_t KV) {
         return 0;
     }
     return n;
+}
+
+// D158: decode FA over a host-resident KV cache reads the selected cells through a VRAM cache of 4-cell blocks
+// per layer (kv_pool_cache_update.comp, kv_pool_cache_copy.comp): consecutive tokens select mostly the same
+// blocks, so only the new ones cross PCIe. GGML_VK_KV_POOL_CACHE=0 reads host memory in place instead.
+// GGML_VK_KV_POOL_CACHE_SLOTS=N sets the blocks per layer; a cache gets max(N, index list length, update
+// workgroup size) rounded up to 32 slots, so the list always fits (default N = 2048).
+// Only the first KV stream uses the cache: SET_ROWS writes the whole cache tensor, which cannot be mapped to
+// another stream's block range (see ggml_vk_kv_pool_cache_invalidate).
+static bool ggml_vk_kv_pool_cache_enabled() {
+    static const bool on = [] {
+        const char * env = getenv("GGML_VK_KV_POOL_CACHE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return on;
+}
+
+// kv_pool_cache_copy.comp moves rows as uvec4 words, so a host K/V row must be a multiple of 16 bytes
+// (% 16 == 0 is checked at the use_pool_cache guard in ggml_vk_flash_attn).
+static constexpr uint32_t KV_POOL_CACHE_WORD_BYTES = 16;
+
+static uint32_t ggml_vk_kv_pool_cache_slots_env() {
+    static const uint32_t slots = [] {
+        const char * env = getenv("GGML_VK_KV_POOL_CACHE_SLOTS");
+        return env ? (uint32_t) std::max(0, atoi(env)) : 2048u;
+    }();
+    return slots;
+}
+
+// The cache of the layer whose K/V spans start at k_sb / v_sb (cell 0), created on first use.
+static vk_kv_pool_cache * ggml_vk_kv_pool_cache_get(ggml_backend_vk_context * ctx, const ggml_tensor * k, const ggml_tensor * v,
+                                                    const vk_subbuffer & k_sb, const vk_subbuffer & v_sb, uint32_t n_list) {
+    for (auto & c : ctx->kv_pool_caches) {
+        if (c.k_host == k_sb.buffer && c.k_off == k_sb.offset && c.v_host == v_sb.buffer && c.v_off == v_sb.offset &&
+            c.k_row == k->nb[1] && c.v_row == v->nb[1] && c.slots >= n_list) {
+            return &c;
+        }
+    }
+
+    // cells from cell 0 of the view to the end of the cache tensor: every index the list can hold
+    const auto rows_to_end = [](const ggml_tensor * t) -> size_t {
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        const size_t off = t->view_src ? t->view_offs : 0;
+        const size_t bytes = ggml_nbytes(base);
+        return bytes > off ? (bytes - off) / t->nb[1] : 0;
+    };
+    const size_t rows = std::min(rows_to_end(k), rows_to_end(v));
+    uint32_t slots = std::max({ ggml_vk_kv_pool_cache_slots_env(), n_list, ctx->device->kv_pool_cache_wg });
+    slots = (slots + 31u) & ~31u;
+    if (rows == 0 || rows > (size_t) INT32_MAX || slots > ctx->device->kv_pool_cache_maxc) {
+        return nullptr;
+    }
+
+    vk_kv_pool_cache c;
+    c.k_host = k_sb.buffer;
+    c.v_host = v_sb.buffer;
+    c.k_off = k_sb.offset;
+    c.v_off = v_sb.offset;
+    c.k_row = k->nb[1];
+    c.v_row = v->nb[1];
+    c.n_blocks = (uint32_t) ((rows + 3) / 4);
+    c.slots = slots;
+    const size_t meta_words = (size_t) c.miss_off() + 2 * (size_t) ctx->device->kv_pool_cache_maxn;
+    try {
+        c.kc = ggml_vk_create_buffer_device(ctx->device, (size_t) slots * 4 * c.k_row);
+        c.vc = ggml_vk_create_buffer_device(ctx->device, (size_t) slots * 4 * c.v_row);
+        c.mask = ggml_vk_create_buffer_device(ctx->device, (size_t) slots * 4 * sizeof(ggml_fp16_t));
+        c.meta = ggml_vk_create_buffer_device(ctx->device, meta_words * sizeof(int32_t));
+    } catch (const vk::SystemError &) {
+        GGML_LOG_WARN("ggml_vulkan: %s: decode block cache allocation failed, reading host KV in place\n", ctx->name.c_str());
+        return nullptr;
+    }
+    c.reset = true;
+
+    if (!ctx->kv_pool_cache_logged) {
+        ctx->kv_pool_cache_logged = true;
+        GGML_LOG_INFO("ggml_vulkan: %s: decode block cache for host KV: %u blocks x 4 cells per layer (K %zu + V %zu bytes per cell, %.1f MiB)\n",
+                      ctx->name.c_str(), slots, c.k_row, c.v_row,
+                      (double) (c.kc->size + c.vc->size + c.mask->size + c.meta->size) / (1024.0 * 1024.0));
+    }
+    ctx->kv_pool_caches.push_back(std::move(c));
+    return &ctx->kv_pool_caches.back();
+}
+
+// Bring the blocks selected in row 0 of the sparse list (prealloc_y[0, n_list)) into the cache and point FA at it:
+// K/V bind the cache, the list at list_out_off holds cache rows, the mask binding holds the mask in that order.
+static void ggml_vk_kv_pool_cache_apply(ggml_backend_vk_context * ctx, vk_context & subctx, vk_kv_pool_cache & c, uint32_t n_list,
+                                        uint32_t KV, size_t list_out_off, vk_subbuffer & k_buf, vk_subbuffer & v_buf,
+                                        vk_subbuffer & mask_buf, vk_subbuffer & sparse_buf) {
+    const uint64_t gen = ggml_vk_host_direct_generation.load();
+    if (c.reset || c.generation != gen) {
+        // header + reference bits -> 0, slot -> block and block -> slot -> -1
+        const size_t zero_bytes = (size_t) c.slot_off() * sizeof(int32_t);
+        ggml_vk_buffer_memset_async(subctx, c.meta, 0, 0u, zero_bytes);
+        ggml_vk_buffer_memset_async(subctx, c.meta, zero_bytes, 0xFFFFFFFFu, ((size_t) c.miss_off() - c.slot_off()) * sizeof(int32_t));
+        ggml_vk_sync_buffers(ctx, subctx);
+        c.reset = false;
+        c.generation = gen;
+    }
+
+    const vk_subbuffer list_in{ ctx->prealloc_y, 0, (uint64_t) n_list * sizeof(int32_t) };
+    const vk_subbuffer list_out{ ctx->prealloc_y, list_out_off, (uint64_t) n_list * sizeof(int32_t) };
+    const vk_subbuffer meta{ c.meta, 0, c.meta->size };
+    const vk_subbuffer remask{ c.mask, 0, c.mask->size };
+    const vk_subbuffer kc{ c.kc, 0, c.kc->size };
+    const vk_subbuffer vc{ c.vc, 0, c.vc->size };
+    // host rows the copy may read: the FA span covers cells [0, KV)
+    const vk_subbuffer hk{ k_buf.buffer, k_buf.offset, (uint64_t) KV * c.k_row };
+    const vk_subbuffer hv{ v_buf.buffer, v_buf.offset, (uint64_t) KV * c.v_row };
+    GGML_ASSERT(hk.offset + hk.size <= hk.buffer->size && hv.offset + hv.size <= hv.buffer->size);
+
+    const vk_op_kv_pool_cache_update_push_constants upc = {
+        n_list, c.slots, c.n_blocks, c.ref_off(), c.slot_off(), c.map_off(), c.miss_off(),
+    };
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_kv_pool_cache_update, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_kv_pool_cache_update,
+                              { list_in, mask_buf, meta, list_out, remask }, upc, { 1, 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    const vk_op_kv_pool_cache_copy_push_constants cpc = {
+        c.miss_off(), (uint32_t) (c.k_row / KV_POOL_CACHE_WORD_BYTES), (uint32_t) (c.v_row / KV_POOL_CACHE_WORD_BYTES), KV, KV,
+    };
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_kv_pool_cache_copy, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_kv_pool_cache_copy,
+                              { meta, hk, hv, kc, vc }, cpc, { 64, 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    k_buf = kc;
+    v_buf = vc;
+    mask_buf = remask;
+    sparse_buf = list_out;
 }
 
 static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, const ggml_tensor * k_scale, ggml_tensor * dst) {
@@ -2398,6 +3004,41 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         nbv3_eff = f16_bytes(nbv3);
     }
 
+    // D158: the KV cache may live in pinned host memory (host-direct buffer). Every FA workgroup reads its own
+    // K/V tiles, so a prefill with many query rows would pull the same rows over PCIe once per query tile. Copy
+    // the KV span into VRAM once instead (reusing the pre-dequant scratch, which this path never needs); calls
+    // with few query rows (decode, MTP verify) keep reading host memory directly.
+    // GGML_VK_KV_HOST_STAGE_MIN=N: stage when the call has >= N query rows (default 16, 0 = never stage).
+    // With GGML_VK_KV_HOST_PREFETCH the transfer queue has already copied the span (kv_prefetched).
+    const int64_t kv_host_stage_min = ggml_vk_kv_host_stage_min();
+    const auto kv_is_host = [&](const ggml_tensor * t) {
+        return !ctx->device->uma && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer);
+    };
+    const vk_kv_prefetch_layer * kv_prefetched = ggml_vk_kv_prefetch_layer_for_fa(ctx, dst);
+    const bool kv_host_stage = kv_prefetched == nullptr && !fa_preconvert && kv_host_stage_min > 0 &&
+                               (int64_t) neq1 >= kv_host_stage_min && (kv_is_host(k) || kv_is_host(v));
+    const size_t kv_stage_pad = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    const size_t k_stage_sz = kv_host_stage ? ggml_nbytes(k) + kv_stage_pad : 0;
+    const size_t v_stage_sz = kv_host_stage ? ggml_nbytes(v) + kv_stage_pad : 0;
+    if (kv_host_stage) {
+        if (ctx->prealloc_size_fa_k16 < k_stage_sz) {
+            if (ctx->prealloc_fa_k16_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+                ctx->prealloc_fa_k16_need_sync = false;
+            }
+            ctx->prealloc_size_fa_k16 = k_stage_sz;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_size_fa_v16 < v_stage_sz) {
+            if (ctx->prealloc_fa_v16_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+                ctx->prealloc_fa_v16_need_sync = false;
+            }
+            ctx->prealloc_size_fa_v16 = v_stage_sz;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+    }
+
     const uint32_t alignment = tuning_params.block_cols;
     bool aligned = (KV % alignment) == 0 &&
                    // the "aligned" shader variant will forcibly align strides, for performance
@@ -2429,6 +3070,10 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // cm2 dense is fast, so it needs a larger reduction to win. With quantized K/V,
     // sparse only breaks even around 16x (upstream measurement).
     const int64_t sparse_min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : ((kv_f16 || sparse_prefill_raw) ? 2 : 16);
+    // D158: K/V read in place from host memory: a dense pass streams the whole KV over PCIe on every call, so
+    // any reduction pays (L1 decode -24% -> see D158). Staged calls read VRAM and keep the normal gate.
+    const bool kv_host_direct_read = !kv_host_stage && kv_prefetched == nullptr && (kv_is_host(k) || kv_is_host(v));
+    const int64_t sparse_min_kv = kv_host_direct_read ? n_kv_max + 1 : std::max<int64_t>(4096, sparse_min_ratio * n_kv_max);
     const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             // the f8 native kernel and cm2 have no sparse variant in this fork
@@ -2436,7 +3081,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
                             // binding 7 carries the D131 R9 K scales, so the two cannot be combined
                             k_scale == nullptr &&
                             nem0 == KV &&
-                            (int64_t) KV >= std::max<int64_t>(4096, sparse_min_ratio * n_kv_max) &&
+                            (int64_t) KV >= sparse_min_kv &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
@@ -2633,10 +3278,35 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
 
+    // D158: decode over host-resident K/V reads the selected cells through the VRAM block cache. The rewritten
+    // list needs one contiguous mask row shared by all heads (gqa packing, nem2 == nem3 == 1) and whole cell
+    // rows (a multiple of the copy shader's uvec4 word) that hold every KV head.
+    const auto kv_stream0 = [](const ggml_tensor * t) { return t->view_src == nullptr || t->view_offs == 0; };
+    const bool pool_cache_ok = use_sparse && kv_host_direct_read && kv_is_host(k) && kv_is_host(v) &&
+                               ggml_vk_kv_pool_cache_enabled() && ctx->device->kv_pool_cache_wg > 0 &&
+                               neq1 == 1 && gqa_ratio > 1 && nem1 == 1 && nem2 == 1 && nem3 == 1 &&
+                               mask->type == GGML_TYPE_F16 && mask->nb[0] == sizeof(ggml_fp16_t) &&
+                               (uint64_t) n_kv_max <= ctx->device->kv_pool_cache_maxn && nek3 == 1 && nev3 == 1 &&
+                               nbk1 % KV_POOL_CACHE_WORD_BYTES == 0 && nbv1 % KV_POOL_CACHE_WORD_BYTES == 0 &&
+                               (size_t) (nek2 - 1) * nbk2 + ggml_row_size(k->type, HSK) <= nbk1 &&
+                               (size_t) (nev2 - 1) * nbv2 + ggml_row_size(v->type, HSV) <= nbv1;
+    // SET_ROWS writes the whole cache tensor, so only the first KV stream's view maps onto the cache's block
+    // range (see ggml_vk_kv_pool_cache_invalidate).
+    const bool use_pool_cache = pool_cache_ok && kv_stream0(k) && kv_stream0(v);
+    if (pool_cache_ok && !use_pool_cache && !ctx->kv_pool_cache_stream_logged) {
+        ctx->kv_pool_cache_stream_logged = true;
+        GGML_LOG_INFO("ggml_vulkan: %s: decode block cache: KV streams after 0 read host KV in place\n", ctx->name.c_str());
+    }
+
     // D147: sparse index scratch reuses prealloc_y (mutually exclusive with mask opt).
-    const uint64_t sparse_idx_size = use_sparse
+    // D158: with the block cache the rewritten row-0 list follows it.
+    const uint64_t sparse_list_size = use_sparse
         ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3
         : 0;
+    const uint64_t pool_list_out_off = use_pool_cache ? ggml_vk_align_size(sparse_list_size, 256) : 0;
+    const uint64_t sparse_idx_size = use_pool_cache
+        ? pool_list_out_off + sizeof(int32_t) * (uint64_t) n_kv_max
+        : sparse_list_size;
     vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
         ? ctx->device->pipeline_fa_sparse_compact_subgroup
         : ctx->device->pipeline_fa_sparse_compact;
@@ -2674,6 +3344,16 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // the K view this call reads. Nullptr keeps binding 7 unused (flag 0).
     vk_subbuffer k_scale_buf = k_scale ? ggml_vk_tensor_subbuffer(ctx, k_scale) : q_buf;
 
+    if (kv_prefetched) {
+        // D158: the stage holds a byte copy of the host span, so offsets and strides stay the same
+        GGML_ASSERT(k_buf.buffer == kv_prefetched->k_host && k_buf.offset == kv_prefetched->k_off &&
+                    k_buf.size == kv_prefetched->k_size && k_buf.size <= ctx->kvpf_stage_k->size);
+        GGML_ASSERT(v_buf.buffer == kv_prefetched->v_host && v_buf.offset == kv_prefetched->v_off &&
+                    v_buf.size == kv_prefetched->v_size && v_buf.size <= ctx->kvpf_stage_v->size);
+        k_buf = vk_subbuffer{ ctx->kvpf_stage_k, 0, k_buf.size };
+        v_buf = vk_subbuffer{ ctx->kvpf_stage_v, 0, v_buf.size };
+    }
+
     if (fa_preconvert) {
         // q8_0 / f8_e4m3 -> f16 conversion passes (dequant shaders, f16 output)
         const ggml_type kv_type = k->type;
@@ -2700,6 +3380,49 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         ggml_vk_sync_buffers(ctx, subctx);
         k_buf = k16_buf;
         v_buf = v16_buf;
+        ctx->kv_stage_valid = false;  // D159: the scratch no longer holds a staged host span
+    }
+
+    if (kv_host_stage) {
+        // D158: one DMA-style copy of each host-resident span; offsets and strides stay the same
+        // D159: chunked QSA attends the same span several times; reuse the copy while it is valid
+        const bool k_host = kv_is_host(k);
+        const bool v_host = kv_is_host(v);
+        const bool reuse = ctx->kv_stage_valid &&
+            (!k_host || (ctx->kv_stage_k_src == k_buf.buffer && ctx->kv_stage_k_off == k_buf.offset && ctx->kv_stage_k_size == k_buf.size)) &&
+            (!v_host || (ctx->kv_stage_v_src == v_buf.buffer && ctx->kv_stage_v_off == v_buf.offset && ctx->kv_stage_v_size == v_buf.size));
+        if (!ctx->kv_stage_logged) {
+            ctx->kv_stage_logged = true;
+            GGML_LOG_INFO("ggml_vulkan: %s: staging host-resident KV for FA (%lld query rows, K %zu + V %zu bytes)\n",
+                    ctx->device->name.c_str(), (long long) neq1, k_buf.size, v_buf.size);
+        }
+        if (!reuse) {
+            if (ctx->prealloc_fa_k16_need_sync || ctx->prealloc_fa_v16_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            if (k_host) {
+                GGML_ASSERT(k_buf.size <= ctx->prealloc_size_fa_k16 && k_buf.size <= ctx->prealloc_fa_k16->size);
+                ggml_vk_buffer_copy_async(subctx, ctx->prealloc_fa_k16, 0, k_buf.buffer, k_buf.offset, k_buf.size);
+            }
+            if (v_host) {
+                GGML_ASSERT(v_buf.size <= ctx->prealloc_size_fa_v16 && v_buf.size <= ctx->prealloc_fa_v16->size);
+                ggml_vk_buffer_copy_async(subctx, ctx->prealloc_fa_v16, 0, v_buf.buffer, v_buf.offset, v_buf.size);
+            }
+            ggml_vk_sync_buffers(ctx, subctx);
+            ctx->kv_stage_valid = true;
+            ctx->kv_stage_k_src = k_host ? k_buf.buffer : nullptr;
+            ctx->kv_stage_k_off = k_buf.offset;
+            ctx->kv_stage_k_size = k_buf.size;
+            ctx->kv_stage_v_src = v_host ? v_buf.buffer : nullptr;
+            ctx->kv_stage_v_off = v_buf.offset;
+            ctx->kv_stage_v_size = v_buf.size;
+        }
+        if (k_host) {
+            k_buf = vk_subbuffer{ ctx->prealloc_fa_k16, 0, k_buf.size };
+        }
+        if (v_host) {
+            v_buf = vk_subbuffer{ ctx->prealloc_fa_v16, 0, v_buf.size };
+        }
     }
 
     // D096-C: the native fp8 FA kernel reads the mask as f16, but llama's
@@ -2875,6 +3598,14 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
                                   { mask_buf, sparse_buf }, sc_pc,
                                   { nem1, nem2, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
+        // D158: decode block cache (falls back to the in-place host reads when it cannot be allocated)
+        if (use_pool_cache) {
+            vk_kv_pool_cache * pc = ggml_vk_kv_pool_cache_get(ctx, k, v, k_buf, v_buf, (uint32_t) n_kv_max);
+            if (pc) {
+                ggml_vk_kv_pool_cache_apply(ctx, subctx, *pc, (uint32_t) n_kv_max, KV, pool_list_out_off,
+                                            k_buf, v_buf, mask_buf, sparse_buf);
+            }
+        }
     }
 
     // D131 R9: the scale multiplies the finished score inside the main kernel
@@ -2993,7 +3724,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         }
     }
 
-    if (fa_preconvert) {
+    if (fa_preconvert || kv_host_stage) {
         ctx->prealloc_fa_k16_need_sync = true;
         ctx->prealloc_fa_v16_need_sync = true;
     }

@@ -237,6 +237,15 @@ llama_kv_cache::llama_kv_cache(
     if (vk_host_kv_layers < 0) {
         vk_host_kv_layers = 0;
     }
+    // D158: caches with their own hparams (the QSA indexer cache) and the MTP draft cache stay in VRAM: the
+    // indexer scores every pool on every token, so reading it over PCIe would cost far more than it saves.
+    // LLAMA_VK_KV_HOST_INDEXER=1 / LLAMA_VK_KV_HOST_MTP=1 move them too.
+    if (vk_host_kv_layers > 0 && hparams_override != nullptr && getenv("LLAMA_VK_KV_HOST_INDEXER") == nullptr) {
+        vk_host_kv_layers = 0;
+    }
+    if (vk_host_kv_layers > 0 && is_mtp_context && getenv("LLAMA_VK_KV_HOST_MTP") == nullptr) {
+        vk_host_kv_layers = 0;
+    }
     if (vk_host_kv_layers > 0 && (uint32_t) vk_host_kv_layers > n_layer_kv_filtered) {
         vk_host_kv_layers = (int) n_layer_kv_filtered;
     }
@@ -398,7 +407,9 @@ llama_kv_cache::llama_kv_cache(
                 auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
 #ifdef GGML_USE_VULKAN
                 if (vk_host_kv_direct) {
-                    host_buft = ggml_backend_vk_host_direct_buffer_type();
+                    // D158: one host-direct buffer type per GPU (imported into that GPU only), so a layer
+                    // split keeps every layer's KV reads and writes on its own device.
+                    host_buft = ggml_backend_vk_host_direct_buffer_type_for_device(dev);
                 }
 #endif
                 if (host_buft) {

@@ -997,6 +997,50 @@ static void ggml_vk_cpy(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_CPY, std::move(p));
 }
 
+// D158: rows written into a host-resident KV span drop the decode block cache entries they overwrite
+// (kv_pool_cache_inval.comp). Layouts the kernel does not cover reset the whole cache instead.
+static void ggml_vk_kv_pool_cache_invalidate(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * idx, const ggml_tensor * dst) {
+    if (ctx->kv_pool_caches.empty() || dst->buffer == nullptr || !ggml_backend_buffer_is_host(dst->buffer)) {
+        return;
+    }
+    vk_buffer dbuf;
+    size_t doff = 0;
+    ggml_vk_host_get(ctx->device, dst->data, dbuf, doff);
+    if (!dbuf) {
+        return;
+    }
+    const size_t dbytes = ggml_nbytes(dst);
+    for (auto & c : ctx->kv_pool_caches) {
+        for (int s = 0; s < 2; s++) {
+            const vk_buffer & hbuf = s ? c.v_host : c.k_host;
+            const size_t off0 = s ? c.v_off : c.k_off;
+            const size_t row = s ? c.v_row : c.k_row;
+            const size_t end = off0 + (size_t) c.n_blocks * 4 * row;
+            if (dbuf != hbuf || doff >= end || doff + dbytes <= off0) {
+                continue;
+            }
+            const bool simple = doff >= off0 && (doff - off0) % row == 0 && (size_t) dst->nb[1] == row &&
+                                dst->ne[2] == 1 && dst->ne[3] == 1 && ggml_is_contiguous(idx) &&
+                                ggml_nelements(idx) == idx->ne[0] && idx->buffer != nullptr &&
+                                !ggml_backend_buffer_is_host(idx->buffer) &&
+                                (idx->type == GGML_TYPE_I64 || idx->type == GGML_TYPE_I32) &&
+                                get_misalign_bytes(ctx, idx) % 4 == 0;
+            if (!simple) {
+                c.reset = true;
+                continue;
+            }
+            const vk_subbuffer ib = ggml_vk_tensor_subbuffer(ctx, idx, true);
+            const vk_op_kv_pool_cache_inval_push_constants pc = {
+                (uint32_t) ggml_nelements(idx), idx->type == GGML_TYPE_I64 ? 1u : 0u, get_misalign_bytes(ctx, idx) / 4,
+                (uint32_t) ((doff - off0) / row), c.n_blocks, c.ref_off(), c.slot_off(), c.map_off(),
+            };
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_kv_pool_cache_inval, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_kv_pool_cache_inval,
+                                      { ib, vk_subbuffer{ c.meta, 0, c.meta->size } }, pc, { (uint32_t) ggml_nelements(idx), 1, 1 });
+        }
+    }
+}
+
 static void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const uint32_t src0_type_size = ggml_type_size(src0->type);
     const uint32_t src1_type_size = ggml_type_size(src1->type);
@@ -1009,14 +1053,28 @@ static void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, 
         return;
     }
 
-    ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SET_ROWS, {
+    const vk_op_binary_push_constants pc = {
         (uint32_t)ggml_nelements(src0),
         (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src0->ne[2],(uint32_t)src0->ne[3], (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
         (uint32_t)src1->ne[0], (uint32_t)src1->ne[1], (uint32_t)src1->ne[2],(uint32_t)src1->ne[3], (uint32_t)src1->nb[0] / src1_type_size, (uint32_t)src1->nb[1] / src1_type_size, (uint32_t)src1->nb[2] / src1_type_size, (uint32_t)src1->nb[3] / src1_type_size,
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],(uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
         0,
         0.0f, 0.0f, 0,
-    });
+    };
+
+    ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SET_ROWS, vk_op_binary_push_constants(pc));
+
+    // D158: the transfer queue may have copied the host span into the stage before these rows were
+    // written, so write them into the stage as well (same byte layout, see ggml_vk_kv_prefetch_plan)
+    if (const vk_kv_prefetch_writer * mirror = ggml_vk_kv_prefetch_writer_for(ctx, dst)) {
+        const vk_buffer & stage = mirror->is_v ? ctx->kvpf_stage_v : ctx->kvpf_stage_k;
+        GGML_ASSERT(stage && mirror->stage_offset < stage->size);
+        ctx->op_dst_override = vk_subbuffer{ stage, mirror->stage_offset, stage->size - mirror->stage_offset };
+        ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SET_ROWS, vk_op_binary_push_constants(pc));
+        ctx->op_dst_override = {};
+    }
+
+    ggml_vk_kv_pool_cache_invalidate(ctx, subctx, src1, dst);
 }
 
 static void ggml_vk_silu_back(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

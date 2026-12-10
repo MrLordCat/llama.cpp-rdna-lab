@@ -502,6 +502,15 @@ static void * ggml_vk_host_malloc(vk_device& device, size_t size, bool share_wit
         return nullptr;
     }
 
+    if (share_with_devices && (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+        // D160: the import failed (Windows caps GPU-visible system memory at about half of the RAM) and the only
+        // host-visible type left is the BAR window: the "host" buffer silently takes VRAM
+        GGML_LOG_WARN("ggml_vulkan: %s: %.1f MiB of host-direct memory fell back to device-local (VRAM) memory: the GPU-visible "
+                      "system memory budget is exhausted; reduce the host-resident share (fewer host tensors, a smaller KV "
+                      "host share or the disk tier)\n",
+                      device->name.c_str(), size / 1024.0 / 1024.0);
+    }
+
     {
         std::lock_guard<std::recursive_mutex> guard(device->mutex);
         device->pinned_memory.push_back(std::make_tuple(buf->ptr, size, buf));

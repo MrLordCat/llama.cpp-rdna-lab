@@ -171,7 +171,7 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
 
     vk_buffer dev_buffer = nullptr;
     try {
-        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
+        dev_buffer = ggml_vk_create_buffer_device_tagged("ggml", ctx->device, size);
     } catch (const vk::SystemError& e) {
         return nullptr;
     }
@@ -221,8 +221,30 @@ static const char * ggml_backend_vk_host_direct_buffer_type_name(ggml_backend_bu
     UNUSED(buft);
 }
 
+// D158: the decode block caches of every backend on this device hold the imported vk_buffer of a host
+// allocation (k_host/v_host). Drop those entries before the pinned pages go away: unlike a plain VRAM
+// buffer, the import is destroyed by ggml_vk_host_free and a cache left behind would point at freed host
+// memory.
+static void ggml_vk_host_drop_pool_caches(vk_device & device, const void * ptr) {
+    vk_buffer host_buf;
+    size_t host_off = 0;
+    ggml_vk_host_get(device, ptr, host_buf, host_off);
+    if (!host_buf) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> guard(device->mutex);
+    for (ggml_backend_vk_context * ctx : device->backend_ctxs) {
+        auto & caches = ctx->kv_pool_caches;
+        caches.erase(std::remove_if(caches.begin(), caches.end(),
+            [&host_buf](const vk_kv_pool_cache & c) { return c.k_host == host_buf || c.v_host == host_buf; }),
+            caches.end());
+    }
+}
+
 static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     VK_LOG_MEMORY("ggml_backend_vk_host_buffer_free_buffer()");
+    // the shared host type is imported into device 0 only (see ggml_vk_tensor_subbuffer)
+    ggml_vk_host_drop_pool_caches(vk_instance.devices[0], buffer->context);
     ggml_vk_host_free(vk_instance.devices[0], buffer->context);
 }
 
@@ -303,6 +325,419 @@ ggml_backend_buffer_type_t ggml_backend_vk_host_direct_buffer_type() {
     return &ggml_backend_vk_buffer_type_host_direct;
 }
 
+// D158: per-device host-direct buffer type. The OS allocation is imported into the owning device and registered
+// in its pinned map, so ggml_vk_tensor_subbuffer binds it without the shared-import path. A distinct name per
+// device keeps llama's buft->context map from merging the devices.
+static const char * ggml_backend_vk_host_direct_dev_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    return ((ggml_backend_vk_buffer_type_context *) buft->context)->name.c_str();
+}
+
+static void ggml_backend_vk_host_direct_dev_free_buffer(ggml_backend_buffer_t buffer) {
+    auto * ctx = (ggml_backend_vk_buffer_type_context *) buffer->buft->context;
+    ggml_vk_host_drop_pool_caches(ctx->device, buffer->context);
+    ggml_vk_host_free(ctx->device, buffer->context);
+}
+
+// Writes outside a graph (state restore, clear, ...) make the decode block caches stale; the CPU buffer
+// functions do the work, these only bump ggml_vk_host_direct_generation.
+static ggml_backend_buffer_i ggml_backend_vk_host_direct_cpu_iface;
+
+// D160: Q3_K/Q6_K tensors (MoE experts, LLAMA_VK_EXPERTS_HOST) are stored in the padded device block layout
+// (ggml_vk_device_type_size, D153), so the prefill ring copy, the decode expert cache and in-place kernel reads
+// see the same bytes as in VRAM. get/set_tensor convert from/to the ggml layout; offsets and sizes are ggml ones.
+static bool ggml_vk_host_direct_padded(const ggml_tensor * t) {
+    return ggml_vk_device_type_size(t->type) != ggml_type_size(t->type);
+}
+
+static size_t ggml_backend_vk_host_direct_dev_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    GGML_UNUSED(buft);
+    return ggml_vk_host_direct_padded(tensor) ? ggml_vk_device_size(tensor) : ggml_nbytes(tensor);
+}
+
+// blocks [offset / hbs, (offset + size) / hbs) between the ggml layout (`flat`) and the padded layout at `padded`
+static void ggml_vk_host_direct_repad(const ggml_tensor * tensor, uint8_t * padded, uint8_t * flat, size_t offset, size_t size, bool to_padded) {
+    const size_t hbs = ggml_type_size(tensor->type);
+    const size_t dbs = ggml_vk_device_type_size(tensor->type);
+    if (tensor->view_src != nullptr || offset % hbs != 0 || size % hbs != 0) {
+        GGML_ABORT("%s: host-direct padded tensors support whole-block ranges only (tensor %s, type %s, view %d, offset %zu, size %zu, block %zu)",
+                __func__, tensor->name, ggml_type_name(tensor->type), tensor->view_src != nullptr, offset, size, hbs);
+    }
+    const size_t b0 = offset / hbs;
+    const size_t nb = size / hbs;
+    auto work = [=](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            uint8_t * d = padded + (b0 + i) * dbs;
+            if (to_padded) {
+                memcpy(d, flat + i * hbs, hbs);
+                memset(d + hbs, 0, dbs - hbs);
+            } else {
+                memcpy(flat + i * hbs, d, hbs);
+            }
+        }
+    };
+    const size_t n_threads = size >= (64u << 20) ? std::max(1u, std::min(8u, std::thread::hardware_concurrency())) : 1;
+    if (n_threads == 1) {
+        work(0, nb);
+        return;
+    }
+    std::vector<std::thread> threads;
+    const size_t per = (nb + n_threads - 1) / n_threads;
+    for (size_t t = 0; t < n_threads; ++t) {
+        const size_t i0 = t * per, i1 = std::min(nb, i0 + per);
+        if (i0 < i1) {
+            threads.emplace_back(work, i0, i1);
+        }
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+}
+
+static void ggml_backend_vk_host_direct_dev_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (ggml_vk_host_direct_padded(tensor)) {
+        ggml_vk_host_direct_repad(tensor, (uint8_t *) tensor->data, (uint8_t *) const_cast<void *>(data), offset, size, true);
+    } else {
+        ggml_backend_vk_host_direct_cpu_iface.set_tensor(buffer, tensor, data, offset, size);
+    }
+    ggml_vk_host_direct_generation.fetch_add(1);
+}
+
+static void ggml_backend_vk_host_direct_dev_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (ggml_vk_host_direct_padded(tensor)) {
+        ggml_vk_host_direct_repad(tensor, (uint8_t *) tensor->data, (uint8_t *) data, offset, size, false);
+        return;
+    }
+    ggml_backend_vk_host_direct_cpu_iface.get_tensor(buffer, tensor, data, offset, size);
+}
+
+static void ggml_backend_vk_host_direct_dev_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    if (ggml_vk_host_direct_padded(tensor)) {
+        // whole blocks, pad bytes included
+        const size_t hbs = ggml_type_size(tensor->type);
+        const size_t dbs = ggml_vk_device_type_size(tensor->type);
+        GGML_ASSERT(offset % hbs == 0 && size % hbs == 0);
+        memset((uint8_t *) tensor->data + offset / hbs * dbs, value, size / hbs * dbs);
+    } else {
+        ggml_backend_vk_host_direct_cpu_iface.memset_tensor(buffer, tensor, value, offset, size);
+    }
+    ggml_vk_host_direct_generation.fetch_add(1);
+}
+
+static bool ggml_backend_vk_host_direct_dev_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (ggml_vk_host_direct_padded(src) || ggml_vk_host_direct_padded(dst)) {
+        return false; // the caller falls back to get/set_tensor
+    }
+    const bool ok = ggml_backend_vk_host_direct_cpu_iface.cpy_tensor(buffer, src, dst);
+    ggml_vk_host_direct_generation.fetch_add(1);
+    return ok;
+}
+
+static void ggml_backend_vk_host_direct_dev_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    ggml_backend_vk_host_direct_cpu_iface.clear(buffer, value);
+    ggml_vk_host_direct_generation.fetch_add(1);
+}
+
+static ggml_backend_buffer_t ggml_backend_vk_host_direct_dev_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    size += 32;  // Behave like the CPU buffer type
+    void * ptr = nullptr;
+    try {
+        ptr = ggml_vk_host_malloc(ctx->device, size, /*share_with_devices =*/ true);
+    } catch (vk::SystemError & e) {
+        GGML_LOG_WARN("ggml_vulkan: %s: failed to allocate pinned memory (%s)\n", ctx->name.c_str(), e.what());
+        return nullptr;
+    }
+    if (ptr == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    buffer->buft = buft;
+    buffer->iface.free_buffer = ggml_backend_vk_host_direct_dev_free_buffer;
+    {
+        static std::once_flag once;
+        std::call_once(once, [&] { ggml_backend_vk_host_direct_cpu_iface = buffer->iface; });
+        GGML_ASSERT(ggml_backend_vk_host_direct_cpu_iface.set_tensor && ggml_backend_vk_host_direct_cpu_iface.memset_tensor &&
+                    ggml_backend_vk_host_direct_cpu_iface.cpy_tensor && ggml_backend_vk_host_direct_cpu_iface.clear &&
+                    ggml_backend_vk_host_direct_cpu_iface.get_tensor);
+        buffer->iface.set_tensor    = ggml_backend_vk_host_direct_dev_set_tensor;
+        buffer->iface.get_tensor    = ggml_backend_vk_host_direct_dev_get_tensor;
+        buffer->iface.memset_tensor = ggml_backend_vk_host_direct_dev_memset_tensor;
+        buffer->iface.cpy_tensor    = ggml_backend_vk_host_direct_dev_cpy_tensor;
+        buffer->iface.clear         = ggml_backend_vk_host_direct_dev_clear;
+    }
+    // The decode block cache pipelines would otherwise compile on the first long-context decode token.
+    // (The expert cache pipelines are precompiled when the expert cache is created.)
+    {
+        vk_device & dev = ctx->device;
+        bool load = false;
+        for (vk_pipeline * p : { &dev->pipeline_kv_pool_cache_update, &dev->pipeline_kv_pool_cache_copy, &dev->pipeline_kv_pool_cache_inval }) {
+            if (*p && !(*p)->compiled) {
+                (*p)->needed = true;
+                load = true;
+            }
+        }
+        if (load) {
+            ggml_vk_load_shaders(dev);
+        }
+    }
+    return buffer;
+}
+
+static size_t ggml_backend_vk_host_direct_dev_get_alignment(ggml_backend_buffer_type_t buft) {
+    auto * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    const auto & limits = ctx->device->properties.limits;
+    return std::max<size_t>(limits.minMemoryMapAlignment, limits.minStorageBufferOffsetAlignment);
+}
+
+static size_t ggml_backend_vk_host_direct_dev_get_max_size(ggml_backend_buffer_type_t buft) {
+    auto * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    return ctx->device->suballocation_block_size;
+}
+
+static ggml_backend_buffer_type_t ggml_backend_vk_host_direct_dev_buft(size_t vk_idx, ggml_backend_dev_t dev) {
+    static std::mutex mutex;
+    static ggml_backend_vk_buffer_type_context ctxs[GGML_VK_MAX_DEVICES];
+    static ggml_backend_buffer_type bufts[GGML_VK_MAX_DEVICES];
+    static bool init[GGML_VK_MAX_DEVICES] = {};
+
+    GGML_ASSERT(vk_idx < GGML_VK_MAX_DEVICES);
+    std::lock_guard<std::mutex> guard(mutex);
+    if (!init[vk_idx]) {
+        ctxs[vk_idx].name   = GGML_VK_NAME + std::to_string(vk_idx) + "_Host_Direct";
+        ctxs[vk_idx].device = ggml_vk_get_device(vk_idx);
+        bufts[vk_idx] = {
+            /* .iface    = */ {
+                /* .get_name         = */ ggml_backend_vk_host_direct_dev_buffer_type_name,
+                /* .alloc_buffer     = */ ggml_backend_vk_host_direct_dev_alloc_buffer,
+                /* .get_alignment    = */ ggml_backend_vk_host_direct_dev_get_alignment,
+                /* .get_max_size     = */ ggml_backend_vk_host_direct_dev_get_max_size,
+                /* .get_alloc_size   = */ ggml_backend_vk_host_direct_dev_get_alloc_size,
+                /* .is_host          = */ ggml_backend_cpu_buffer_type()->iface.is_host,
+            },
+            /* .device   = */ dev,
+            /* .context  = */ &ctxs[vk_idx],
+        };
+        init[vk_idx] = true;
+    }
+    return &bufts[vk_idx];
+}
+
+// D159: disk buffer type (vk_disk.inc). No memory: tensors get addresses in a non-canonical range unique per
+// buffer (a CPU dereference faults at once), their data stays in the model file.
+struct ggml_backend_vk_disk_buffer_context : ggml_backend_vk_buffer_context {
+    uintptr_t base;
+    ggml_backend_vk_disk_buffer_context(vk_device_ref device, vk_buffer && b, std::string & name, uintptr_t base) :
+        ggml_backend_vk_buffer_context(device, std::move(b), name), base(base) {}
+};
+
+static const char * ggml_backend_vk_disk_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    return ((ggml_backend_vk_buffer_type_context *) buft->context)->name.c_str();
+}
+
+static void ggml_backend_vk_disk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    auto * ctx = (ggml_backend_vk_disk_buffer_context *) buffer->context;
+    std::vector<std::unique_ptr<vk_disk_file>> closed;
+    {
+        std::lock_guard<std::mutex> lock(vk_disk_mutex);
+        auto first = vk_disk_sources.lower_bound(ctx->base);
+        auto last  = vk_disk_sources.lower_bound(ctx->base + buffer->size);
+        for (auto it = first; it != last; ) {
+            const std::string path = it->second.path;
+            it = vk_disk_sources.erase(it);
+            // the file is closed when the last tensor using it goes (the handle is shared per path)
+            if (auto f = ggml_vk_disk_release_locked(path)) {
+                closed.push_back(std::move(f));
+            }
+        }
+    }
+    // expert caches keep raw file pointers: drop those whose file is going away
+    if (!closed.empty()) {
+        if (vk_device dev = ctx->device.lock()) {
+            std::lock_guard<std::recursive_mutex> guard(dev->mutex);
+            for (ggml_backend_vk_context * dev_ctx : dev->backend_ctxs) {
+                auto & caches = dev_ctx->expert_caches;
+                caches.erase(std::remove_if(caches.begin(), caches.end(), [&](const vk_expert_cache & c) {
+                    for (int t = 0; t < c.nt; t++) {
+                        for (const auto & f : closed) {
+                            if (c.file[t] == f.get()) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }), caches.end());
+            }
+        }
+        // `closed` closes the handles when it goes out of scope
+    }
+    delete ctx;
+}
+
+static void * ggml_backend_vk_disk_buffer_get_base(ggml_backend_buffer_t buffer) {
+    return (void *) ((ggml_backend_vk_disk_buffer_context *) buffer->context)->base;
+}
+
+static enum ggml_status ggml_backend_vk_disk_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+    GGML_UNUSED(buffer);
+    GGML_UNUSED(tensor);
+    return GGML_STATUS_SUCCESS;
+}
+
+static void ggml_backend_vk_disk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    GGML_UNUSED(buffer); GGML_UNUSED(value); GGML_UNUSED(offset); GGML_UNUSED(size);
+    GGML_ABORT("ggml_vulkan: disk-tier buffers are read-only: %s", tensor->name);
+}
+
+static void ggml_backend_vk_disk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_UNUSED(buffer); GGML_UNUSED(data); GGML_UNUSED(offset); GGML_UNUSED(size);
+    GGML_ABORT("ggml_vulkan: disk-tier buffers are read-only: %s", tensor->name);
+}
+
+static void ggml_backend_vk_disk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    GGML_UNUSED(buffer);
+    vk_disk_file * f = nullptr;
+    uint64_t off = 0;
+    if (!ggml_vk_disk_lookup(tensor, f, off)) {
+        GGML_ABORT("ggml_vulkan: disk tier: cannot read %s (no file registered)", tensor->name);
+    }
+    const size_t hbs = ggml_type_size(tensor->type); // ggml block size
+    const size_t dbs = ggml_vk_device_type_size(tensor->type); // padded block size, see the loader
+    if (hbs == dbs) {
+        if (!ggml_vk_disk_read({ { f, off + offset, size, data } }, 8u << 20, 4)) {
+            GGML_ABORT("ggml_vulkan: disk tier: cannot read %s", tensor->name);
+        }
+        return;
+    }
+    // padded Q3_K/Q6_K copy: convert whole blocks back to the ggml layout
+    if (offset % hbs != 0 || size % hbs != 0) {
+        GGML_ABORT("ggml_vulkan: disk tier: %s holds a padded copy, whole-block reads only (offset %zu, size %zu, block %zu)",
+                   tensor->name, offset, size, hbs);
+    }
+    const size_t nb = size / hbs;
+    // convert in chunks: a whole padded tensor copy could be gigabytes
+    const size_t chunk = std::max<size_t>(1, (8u << 20) / dbs);
+    std::vector<uint8_t> tmp(std::min(nb, chunk) * dbs);
+    for (size_t b0 = 0; b0 < nb; b0 += chunk) {
+        const size_t n = std::min(chunk, nb - b0);
+        if (!ggml_vk_disk_read({ { f, off + (offset / hbs + b0) * dbs, n * dbs, tmp.data() } }, 8u << 20, 4)) {
+            GGML_ABORT("ggml_vulkan: disk tier: cannot read %s", tensor->name);
+        }
+        for (size_t b = 0; b < n; ++b) {
+            memcpy((uint8_t *) data + (b0 + b) * hbs, tmp.data() + b * dbs, hbs);
+        }
+    }
+}
+
+static bool ggml_backend_vk_disk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    GGML_UNUSED(buffer); GGML_UNUSED(src); GGML_UNUSED(dst);
+    return false;
+}
+
+static void ggml_backend_vk_disk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    // nothing to clear: the tensors stay in their files and no caller writes a model buffer
+    GGML_UNUSED(buffer); GGML_UNUSED(value);
+}
+
+static ggml_backend_buffer_i ggml_backend_vk_disk_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_vk_disk_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_vk_disk_buffer_get_base,
+    /* .init_tensor     = */ ggml_backend_vk_disk_buffer_init_tensor,
+    /* .memset_tensor   = */ ggml_backend_vk_disk_buffer_memset_tensor,
+    /* .set_tensor      = */ ggml_backend_vk_disk_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_vk_disk_buffer_get_tensor,
+    /* .set_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ NULL,
+    /* .cpy_tensor      = */ ggml_backend_vk_disk_buffer_cpy_tensor,
+    /* .clear           = */ ggml_backend_vk_disk_buffer_clear,
+    /* .reset           = */ NULL,
+};
+
+static ggml_backend_buffer_t ggml_backend_vk_disk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * tctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    static std::atomic<uint64_t> counter{0};
+    const uintptr_t base = (uintptr_t) 0x4000000000000000ull + (uintptr_t) ((counter.fetch_add(1) + 1) << 40);
+    GGML_ASSERT(size < (1ull << 40));
+    vk_buffer none;
+    auto * bctx = new ggml_backend_vk_disk_buffer_context(tctx->device, std::move(none), tctx->name, base);
+    // the per-token pipelines are compiled when the first expert cache is created (ggml_vk_expert_cache_get)
+    return ggml_backend_buffer_init(buft, ggml_backend_vk_disk_buffer_interface, bctx, size);
+}
+
+static size_t ggml_backend_vk_disk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return 256;
+}
+
+static size_t ggml_backend_vk_disk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return (size_t) 1 << 39;
+}
+
+static ggml_backend_buffer_type_t ggml_backend_vk_disk_dev_buft(size_t vk_idx, ggml_backend_dev_t dev) {
+    static std::mutex mutex;
+    static ggml_backend_vk_buffer_type_context ctxs[GGML_VK_MAX_DEVICES];
+    static ggml_backend_buffer_type bufts[GGML_VK_MAX_DEVICES];
+    static bool init[GGML_VK_MAX_DEVICES] = {};
+
+    GGML_ASSERT(vk_idx < GGML_VK_MAX_DEVICES);
+    std::lock_guard<std::mutex> guard(mutex);
+    if (!init[vk_idx]) {
+        ctxs[vk_idx].name   = GGML_VK_NAME + std::to_string(vk_idx) + "_Disk";
+        ctxs[vk_idx].device = ggml_vk_get_device(vk_idx);
+        bufts[vk_idx] = {
+            /* .iface    = */ {
+                /* .get_name         = */ ggml_backend_vk_disk_buffer_type_name,
+                /* .alloc_buffer     = */ ggml_backend_vk_disk_buffer_type_alloc_buffer,
+                /* .get_alignment    = */ ggml_backend_vk_disk_buffer_type_get_alignment,
+                /* .get_max_size     = */ ggml_backend_vk_disk_buffer_type_get_max_size,
+                /* .get_alloc_size   = */ NULL,
+                /* .is_host          = */ NULL,
+            },
+            /* .device   = */ dev,
+            /* .context  = */ &ctxs[vk_idx],
+        };
+        init[vk_idx] = true;
+    }
+    return &bufts[vk_idx];
+}
+
+bool ggml_backend_vk_buffer_is_disk(ggml_backend_buffer_t buffer) {
+    return ggml_vk_buffer_is_disk(buffer);
+}
+
+bool ggml_backend_vk_disk_tensor_set_source(const struct ggml_tensor * tensor, const char * path, uint64_t offset) {
+    if (tensor == nullptr || path == nullptr || path[0] == '\0' || !ggml_vk_buffer_is_disk(tensor->buffer)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(vk_disk_mutex);
+    vk_disk_file * f = ggml_vk_disk_open_locked(path);
+    if (f == nullptr) {
+        return false;
+    }
+    f->refs++;
+    vk_disk_sources[(uintptr_t) tensor->data] = { path, offset };
+    return true;
+}
+
+size_t ggml_backend_vk_tensor_device_size(const struct ggml_tensor * tensor) {
+    return ggml_vk_device_size(tensor);
+}
+
+void ggml_backend_vk_tensor_to_device_layout(const struct ggml_tensor * tensor, const void * src, void * dst, size_t n_src) {
+    const size_t hbs = ggml_type_size(tensor->type);
+    const size_t dbs = ggml_vk_device_type_size(tensor->type);
+    GGML_ASSERT(n_src % hbs == 0);
+    if (hbs == dbs) {
+        memcpy(dst, src, n_src);
+        return;
+    }
+    for (size_t b = 0; b < n_src / hbs; ++b) {
+        uint8_t * d = (uint8_t *) dst + b * dbs;
+        memcpy(d, (const uint8_t *) src + b * hbs, hbs);
+        memset(d + hbs, 0, dbs - hbs);
+    }
+}
+
 
 // backend
 
@@ -319,6 +754,12 @@ static void ggml_backend_vk_free(ggml_backend_t backend) {
     if (ctx->keepalive_registered) {
         ggml_vk_keepalive::get().remove_user();
         ctx->keepalive_registered = false;
+    }
+
+    {
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        auto & contexts = ctx->device->backend_ctxs;
+        contexts.erase(std::remove(contexts.begin(), contexts.end(), ctx), contexts.end());
     }
 
     ggml_vk_cleanup(ctx);
@@ -673,12 +1114,17 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         // D153: a pinned source is read by DMA when the command runs, not now. The scheduler queues user inputs
         // through this path without a barrier and the user overwrites them for the next ubatch, so they must
         // take the synchronous copy (this was hidden while the host buffer was pinned only on devices[0]).
-        if (src->flags & GGML_TENSOR_FLAG_INPUT) {
+        // D159: the same holds for every host source that is not a weight. A view of a user input does not carry
+        // the INPUT flag (chunked qwen4exp QSA passes row slices of pool_mask/tail_idxs), and the CPU backend
+        // reuses compute-buffer memory for later nodes while the GPU queue is still behind. Both overwrote the
+        // source before the DMA ran (corrupted selection masks, PPL 3.65 -> 218). Only weights, which never
+        // change, may be read when the command runs; everything else takes the scheduler's synchronous copy.
+        const bool src_static = ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+        if (!src_static) {
             return false;
         }
 
-        // weights never change, so they may come from a shared pinned allocation (DMA at run time)
-        const bool src_static = ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+        // weights may come from a shared pinned allocation (DMA at run time)
         vk_buffer pinned_buf = nullptr;
         size_t pinned_offset = 0;
         ggml_vk_host_get(ctx->device, src->data, pinned_buf, pinned_offset, src_static);

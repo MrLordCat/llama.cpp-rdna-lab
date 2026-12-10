@@ -5,19 +5,236 @@
 #include "gguf.h"
 #include "llama-hparams.h"
 
+#ifdef GGML_USE_VULKAN
+#include "ggml-vulkan.h"
+#endif
+
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <regex>
 #include <unordered_set>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
+
+static uint64_t llama_loader_pid() {
+#ifdef _WIN32
+    return (uint64_t) _getpid();
+#else
+    return (uint64_t) getpid();
+#endif
+}
+
+#ifdef GGML_USE_VULKAN
+// D160: a padded (Q3_K/Q6_K) disk-tier tensor is served from a sidecar next to the model,
+// <model>.vkpad/<tensor>.bin: a 4096-byte header, so the data stays 4 KiB aligned for unbuffered reads,
+// followed by the padded blocks. The header names the source tensor and file, so a replaced shard is
+// noticed and the copy regenerated.
+static constexpr uint64_t VKPAD_HEADER_SIZE = 4096;
+static constexpr uint32_t VKPAD_VERSION     = 1;
+static constexpr char     VKPAD_MAGIC[8]    = {'V', 'K', 'P', 'A', 'D', '1'};
+
+struct vkpad_header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t type;
+    int64_t  ne[GGML_MAX_DIMS];
+    uint64_t data_size;
+    uint64_t src_size;
+    uint64_t src_offset;
+    int64_t  src_mtime_ns;
+};
+static_assert(sizeof(vkpad_header) <= VKPAD_HEADER_SIZE, "the padded disk-tier header must fit its page");
+
+static int64_t vkpad_mtime_ns(const std::filesystem::path & p, std::error_code & ec) {
+    const auto t = std::filesystem::last_write_time(p, ec);
+    if (ec) {
+        return 0;
+    }
+    return (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+
+static std::filesystem::path vkpad_sidecar(const std::string & model_path, const char * tensor_name) {
+    std::filesystem::path dir = std::filesystem::path(model_path);
+    dir += ".vkpad";
+    return dir / (std::string(tensor_name) + ".bin");
+}
+
+// stable name of a model file, for sidecars that cannot live next to it
+static uint64_t vkpad_hash(const std::string & s) {
+    uint64_t h = 0xcbf29ce484222325ull; // FNV-1a
+    for (const unsigned char c : s) {
+        h ^= c;
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+// whether the sidecar still describes this tensor of this model file
+static bool vkpad_valid(const std::filesystem::path & side, const ggml_tensor * tensor, const std::string & model_path,
+        uint64_t src_offset, size_t data_size) {
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(side, ec);
+    if (ec || size != VKPAD_HEADER_SIZE + data_size) {
+        return false;
+    }
+
+    std::ifstream in(side, std::ios::binary);
+    vkpad_header h = {};
+    if (!in.read(reinterpret_cast<char *>(&h), sizeof(h)) ||
+            memcmp(h.magic, VKPAD_MAGIC, sizeof(VKPAD_MAGIC)) != 0 || h.version != VKPAD_VERSION) {
+        return false;
+    }
+
+    if (h.type != (uint32_t) tensor->type || h.data_size != data_size || h.src_offset != src_offset) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (h.ne[i] != tensor->ne[i]) {
+            return false;
+        }
+    }
+
+    std::error_code ec_size, ec_time;
+    const uint64_t src_size = std::filesystem::file_size(model_path, ec_size);
+    const int64_t  src_time = vkpad_mtime_ns(model_path, ec_time);
+    return !ec_size && !ec_time && h.src_size == src_size && h.src_mtime_ns == src_time;
+}
+
+// whether a padded copy can be written there (read-only directory, full disk, no model path)
+static bool vkpad_dir_usable(const std::filesystem::path & dir, uint64_t need) {
+    static std::mutex mutex;
+    static std::map<std::string, bool> writable;
+
+    const std::string key = dir.string();
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = writable.find(key);
+        if (it != writable.end() && !it->second) {
+            return false;
+        }
+    }
+
+    bool ok = false;
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        ok = !ec && std::filesystem::is_directory(dir, ec);
+        if (ok) {
+            const auto probe = dir / (".probe-" + std::to_string(llama_loader_pid()));
+            {
+                std::ofstream out(probe, std::ios::binary | std::ios::trunc);
+                ok = (bool) out;
+            }
+            std::filesystem::remove(probe, ec);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        writable[key] = ok;
+    }
+    if (!ok) {
+        return false;
+    }
+
+    std::error_code ec;
+    const auto space = std::filesystem::space(dir, ec);
+    return ec || space.available >= need;
+}
+
+// convert and write the padded copy; the header goes first so the payload stays 4 KiB aligned
+static bool vkpad_write(const std::filesystem::path & side, const ggml_tensor * tensor, const std::string & model_path,
+        uint64_t src_offset, const void * src, size_t n_src, size_t data_size) {
+    std::error_code ec;
+
+    vkpad_header h = {};
+    memcpy(h.magic, VKPAD_MAGIC, sizeof(h.magic));
+    h.version   = VKPAD_VERSION;
+    h.type      = (uint32_t) tensor->type;
+    h.data_size = data_size;
+    h.src_size  = std::filesystem::file_size(model_path, ec);
+    if (ec) {
+        return false;
+    }
+    h.src_mtime_ns = vkpad_mtime_ns(model_path, ec);
+    if (ec) {
+        return false;
+    }
+    h.src_offset = src_offset;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        h.ne[i] = tensor->ne[i];
+    }
+
+    std::vector<uint8_t> data(data_size);
+    ggml_backend_vk_tensor_to_device_layout(tensor, src, data.data(), n_src);
+
+    std::filesystem::path tmp = side;
+    tmp += ".tmp-" + std::to_string(llama_loader_pid());
+
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        std::vector<char> header(VKPAD_HEADER_SIZE, 0);
+        memcpy(header.data(), &h, sizeof(h));
+        out.write(header.data(), (std::streamsize) header.size());
+        out.write(reinterpret_cast<const char *>(data.data()), (std::streamsize) data.size());
+        out.flush();
+        if (!out) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+
+    std::filesystem::remove(side, ec);
+    ec.clear();
+    std::filesystem::rename(tmp, side, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+
+    return true;
+}
+
+static std::regex vk_compile_experts_regex(const char * env_name) {
+    const char * value = getenv(env_name);
+    try {
+        return std::regex(value ? value : "$^");
+    } catch (const std::regex_error & e) {
+        throw std::runtime_error(format("%s: invalid regex '%s': %s", env_name, value ? value : "", e.what()));
+    }
+}
+
+static const std::regex & vk_experts_host_regex() {
+    static const std::regex re = vk_compile_experts_regex("LLAMA_VK_EXPERTS_HOST");
+    return re;
+}
+
+static const std::regex & vk_experts_disk_regex() {
+    static const std::regex re = vk_compile_experts_regex("LLAMA_VK_EXPERTS_DISK");
+    return re;
+}
+#endif // GGML_USE_VULKAN
 
 static bool llama_env_flag_enabled(const char * name) {
     const char * value = getenv(name);
@@ -689,6 +906,13 @@ llama_model_loader::llama_model_loader(
         trace = atoi(getenv("LLAMA_TRACE"));
     }
 
+#ifdef GGML_USE_VULKAN
+    // an invalid expert placement regex must fail here, naming the variable, instead of surfacing later
+    // from the first tensor
+    vk_experts_host_regex();
+    vk_experts_disk_regex();
+#endif
+
     if (param_overrides_p != nullptr) {
         for (const struct llama_model_kv_override * p = param_overrides_p; p->key[0] != 0; p++) {
             kv_overrides.insert({std::string(p->key), *p});
@@ -715,6 +939,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        file_paths.push_back(fname);
         contexts.emplace_back(ctx);
 
         if (use_mmap && use_direct_io) {
@@ -859,6 +1084,7 @@ llama_model_loader::llama_model_loader(
             }
 
             files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
+            file_paths.push_back(fname_split);
             contexts.emplace_back(std::move(ctx_ptr));
             if (idx < n_backbone) {
                 n_backbone_files = files.size();
@@ -923,6 +1149,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(file));
+        file_paths.push_back(std::string());
         contexts.emplace_back(ctx);
 
         // Save tensors data offset info of the main file.
@@ -1468,6 +1695,77 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+#ifdef GGML_USE_VULKAN
+        // D159: MoE expert tensors matching LLAMA_VK_EXPERTS_HOST (regex on the tensor name, e.g.
+        // "blk[.](5|15)[.]ffn_.*_exps") live in pinned host memory imported into their GPU. The Vulkan backend
+        // stages them in VRAM for large ubatches and caches the used experts for decode.
+        {
+            auto * dev = ggml_backend_buft_get_device(buft);
+            // Q3_K/Q6_K blocks are repadded for the Vulkan device (D153). D160: the host-direct buffer keeps them
+            // in the padded layout, converting in set_tensor; only the mmap load path goes through set_tensor
+            // (without mmap the loader reads the file into the buffer directly), so they stay in VRAM there.
+            const bool padded = t_meta->type == GGML_TYPE_Q3_K || t_meta->type == GGML_TYPE_Q6_K;
+
+            const bool experts = dev && strstr(t_meta->name, "_exps") != nullptr &&
+                strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0;
+
+            if (experts && std::regex_search(t_meta->name, vk_experts_host_regex())) {
+                if (!padded || use_mmap) {
+                    if (auto * hd = ggml_backend_vk_host_direct_buffer_type_for_device(dev)) {
+                        buft = hd;
+                    }
+                } else {
+                    static std::once_flag once;
+                    std::call_once(once, [] {
+                        LLAMA_LOG_WARN("llama_model_loader: LLAMA_VK_EXPERTS_HOST matches padded Q3_K/Q6_K experts, "
+                                "but mmap is off; keeping them in the default buffers\n");
+                    });
+                }
+            }
+
+            // D159: expert tensors matching LLAMA_VK_EXPERTS_DISK stay in the model file; the GPU reads the
+            // experts it needs on demand (decode cache misses, whole tensors for large ubatches).
+            // D160: Q3_K/Q6_K are read from a padded sidecar copy of the tensor (load_all_data). When there is
+            // no writable place for that copy, the tensor stays in the buffer selected above (the host tier
+            // when LLAMA_VK_EXPERTS_HOST matched, the default buffer otherwise).
+            if (experts && std::regex_search(t_meta->name, vk_experts_disk_regex())) {
+                if (auto * db = ggml_backend_vk_disk_buffer_type_for_device(dev)) {
+                    bool usable = true;
+                    std::string why;
+
+                    // the disk tier serves a tensor from its source file, so the file path is required for
+                    // every type; padded types additionally need the (writeable) sidecar
+                    const auto * weight = get_weight(t_meta->name);
+                    const std::string src_path = weight && weight->idx < file_paths.size()
+                        ? file_paths[weight->idx] : std::string();
+                    if (src_path.empty()) {
+                        usable = false;
+                        why = "the model has no file path";
+                    } else if (padded) {
+                        const auto   side     = vkpad_sidecar(src_path, t_meta->name);
+                        const size_t dev_size = ggml_backend_vk_tensor_device_size(t_meta);
+                        if (!vkpad_valid(side, t_meta, src_path, weight->offs, dev_size)) {
+                            usable = vkpad_dir_usable(side.parent_path(), dev_size + 64*MiB);
+                            if (!usable) {
+                                why = "its padded copy cannot be written next to the model";
+                            }
+                        }
+                    }
+
+                    if (usable) {
+                        buft = db;
+                    } else {
+                        static std::once_flag once;
+                        std::call_once(once, [&] {
+                            LLAMA_LOG_WARN("llama_model_loader: %s matches LLAMA_VK_EXPERTS_DISK, but %s; "
+                                    "keeping it in %s\n", t_meta->name, why.c_str(), ggml_backend_buft_name(buft));
+                        });
+                    }
+                }
+            }
+        }
+#endif
+
         // avoid using a host buffer when using mmap
         auto * buft_dev = ggml_backend_buft_get_device(buft);
         // D156: MoE experts kept on the host are uploaded to a GPU for every large ubatch; leave them in the
@@ -1841,6 +2139,91 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+#ifdef GGML_USE_VULKAN
+        if (cur->buffer != nullptr && ggml_backend_vk_buffer_is_disk(cur->buffer)) {
+            // D159: disk tier, the Vulkan backend reads the tensor from the file on demand
+            std::string path = weight->idx < file_paths.size() ? file_paths[weight->idx] : std::string();
+            uint64_t    offs = weight->offs;
+            const size_t dev_size = ggml_backend_vk_tensor_device_size(cur);
+
+            // disk-tier tensors are read on demand, so their blocks cannot be validated at load
+            if (check_tensors) {
+                static std::once_flag once;
+                std::call_once(once, [] {
+                    LLAMA_LOG_INFO("llama_model_loader: --check-tensors does not validate disk-tier tensors\n");
+                });
+            }
+
+            if (dev_size != n_size) {
+                // D160: the device reads Q3_K/Q6_K in a padded block layout; such tensors are served from a
+                // padded sidecar next to the model (<model>.vkpad/<tensor>.bin), reused while its header still
+                // matches the shard. buft_for_tensor selects this tier only when the sidecar can be written,
+                // so a failure here is a race with the filesystem.
+                if (path.empty()) {
+                    throw std::runtime_error(format("tensor '%s': a padded disk-tier tensor needs a model file path",
+                            ggml_get_name(cur)));
+                }
+
+                auto side = vkpad_sidecar(path, ggml_get_name(cur));
+                bool side_ok = vkpad_valid(side, cur, path, offs, dev_size);
+
+                if (!side_ok) {
+                    std::vector<uint8_t> src;
+                    const uint8_t * src_ptr = nullptr;
+                    if (use_mmap) {
+                        src_ptr = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+                    } else {
+                        const auto & file = files.at(weight->idx);
+                        src.resize(n_size);
+                        file->seek(weight->offs, SEEK_SET);
+                        file->read_raw(src.data(), n_size);
+                        src_ptr = src.data();
+                    }
+
+                    side_ok = vkpad_write(side, cur, path, offs, src_ptr, n_size, dev_size);
+
+                    if (!side_ok) {
+                        // the model directory stopped being writable (or filled up) after the pre-flight:
+                        // keep the tensor in the disk tier through a copy in the temp directory
+                        std::error_code ec_tmp;
+                        auto tmp_dir = std::filesystem::temp_directory_path(ec_tmp);
+                        if (!ec_tmp) {
+                            tmp_dir /= "llama-vkpad";
+                            std::filesystem::create_directories(tmp_dir, ec_tmp);
+                        }
+                        if (!ec_tmp) {
+                            char tag[32];
+                            snprintf(tag, sizeof(tag), "%016llx-", (unsigned long long) vkpad_hash(path));
+                            auto alt = tmp_dir / (std::string(tag) + ggml_get_name(cur) + ".bin");
+                            if (vkpad_write(alt, cur, path, offs, src_ptr, n_size, dev_size)) {
+                                static std::once_flag once;
+                                std::call_once(once, [&] {
+                                    LLAMA_LOG_WARN("llama_model_loader: cannot keep the padded disk-tier copy of %s "
+                                            "next to the model, using %s\n", ggml_get_name(cur), alt.string().c_str());
+                                });
+                                side    = alt;
+                                side_ok = true;
+                            }
+                        }
+                    }
+
+                    if (!side_ok) {
+                        throw std::runtime_error(format("tensor '%s': cannot write the padded disk-tier copy '%s'",
+                                ggml_get_name(cur), side.string().c_str()));
+                    }
+                    LLAMA_LOG_INFO("%s: wrote the padded disk-tier copy of %s (%.1f MiB)\n", __func__, ggml_get_name(cur), dev_size / 1024.0 / 1024.0);
+                }
+                path = side.string();
+                offs = VKPAD_HEADER_SIZE;
+            }
+            if (!ggml_backend_vk_disk_tensor_set_source(cur, path.c_str(), offs)) {
+                throw std::runtime_error(format("tensor '%s': cannot use the disk tier (file '%s')", ggml_get_name(cur), path.c_str()));
+            }
+            size_done += src_n_size;
+            continue;
+        }
+#endif
 
         if (use_mmap) {
             const auto & mapping = mappings.at(weight->idx);
