@@ -85,6 +85,14 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // state write/read API
+
+    // D160: the indexer cache (raw | pooled keys) is part of a sequence's state. Without it a restored
+    // sequence (server prompt cache, slot restore) scored its pools with the keys of whatever sequence held
+    // the cells before. Checkpoints (PARTIAL_ONLY) skip it like the attention cache.
+    void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+    void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+
     //
     // llama_memory_hybrid_idx specific API
     //

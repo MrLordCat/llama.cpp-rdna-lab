@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 //
 // llama_memory_hybrid_idx
@@ -258,6 +259,48 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
 
     if (mem_idx) {
         mem_idx->seq_div(seq_id, p0, p1, d);
+        mem_idx_stale_set(seq_id, 0);
+    }
+}
+
+void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    llama_memory_hybrid::state_write(io, seq_id, flags);
+
+    if (mem_idx && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        mem_idx->state_write(io, seq_id, flags);
+    }
+}
+
+void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    llama_memory_hybrid::state_read(io, seq_id, flags);
+
+    if (mem_idx && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        // the idx cache mirrors the attention cache's cell placement (heads_idx = heads_attn), and both are
+        // restored from the same cell list into caches with the same occupancy, so the cells line up again
+        mem_idx->state_read(io, seq_id, flags);
+
+        // QSA addresses the indexer rows by attention cell: a restore that placed them elsewhere would
+        // score pools with foreign keys, so refuse it (the caller then reprocesses the prompt)
+        if (seq_id >= 0) {
+            const llama_kv_cells & ca = get_mem_attn()->get_cells(seq_id);
+            const llama_kv_cells & ci = mem_idx->get_cells(seq_id);
+            bool same = ca.size() == ci.size();
+            for (uint32_t i = 0; same && i < ca.size(); ++i) {
+                const bool ha = ca.seq_has(i, seq_id);
+                same = ha == ci.seq_has(i, seq_id) && (!ha || ca.pos_get(i) == ci.pos_get(i));
+            }
+            if (!same) {
+                LLAMA_LOG_ERROR("%s: indexer cells do not match the attention cells for seq %d\n", __func__, seq_id);
+                mem_idx->seq_rm(seq_id, -1, -1);
+                mem_idx_stale_set(seq_id, 0);
+                // after a failed restore the sequence contents are undefined: the caller must clear the
+                // sequence and reprocess its prompt (the server does that on a failed prompt load)
+                throw std::runtime_error("failed to restore the indexer cache");
+            }
+        }
+
+        // the layout is host bookkeeping that the restore does not carry: rebuild it and re-pool the restored
+        // sequence from its raw keys on the next ubatch
         mem_idx_stale_set(seq_id, 0);
     }
 }
@@ -859,7 +902,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
-    // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
+    // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_prep
     GGML_ASSERT(new_pool_rep != nullptr && ggml_backend_buffer_is_host(new_pool_rep->buffer));
     GGML_ASSERT(new_pool_rep->ne[0] == (int64_t) n_new_g);
     if (new_pool_pos != nullptr) {
