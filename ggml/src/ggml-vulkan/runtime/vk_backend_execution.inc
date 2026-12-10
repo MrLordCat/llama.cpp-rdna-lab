@@ -884,10 +884,16 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
 
 static bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                            int node_idx) {
-    GGML_UNUSED(ctx);
     const ggml_tensor *rope = cgraph->nodes[node_idx + 0];
     const ggml_tensor *view = cgraph->nodes[node_idx + 1];
     const ggml_tensor *set_rows = cgraph->nodes[node_idx + 2];
+
+    // D161: a SET_ROWS with a KV prefetch stage mirror (ggml_vk_set_rows) has to run unfused
+    for (const auto & w : ctx->kvpf_writers) {
+        if (w.node == set_rows) {
+            return false;
+        }
+    }
 
     // ne3 not tested
     if (rope->src[0]->ne[3] != 1) {
@@ -1240,8 +1246,8 @@ static void ggml_vk_kv_prefetch_plan(ggml_backend_vk_context * ctx, ggml_cgraph 
                     continue;
                 }
                 // The mirror write has to run in this layer's batch (after the previous FA) and land inside the
-                // stage. f32/f16 caches can take the fused ROPE+SET_ROWS path, which has no mirror.
-                if (j <= prev_fa || ds.offset < span.offset || n->type == GGML_TYPE_F32 || n->type == GGML_TYPE_F16) {
+                // stage. f32/f16 writers stay unfused (ggml_vk_can_fuse_rope_set_rows), the fused shader has no mirror.
+                if (j <= prev_fa || ds.offset < span.offset) {
                     ok = false;
                     break;
                 }
