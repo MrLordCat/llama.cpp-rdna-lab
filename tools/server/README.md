@@ -166,9 +166,11 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-cpent, --checkpoint-every-n-tokens N` | create a checkpoint every n tokens during prefill (processing), -1 to disable (default: 8192)<br/>(env: LLAMA_ARG_CHECKPOINT_EVERY_NT) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between ordinary context checkpoints in tokens (default: 0, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `--conversation-cache` | enable the high-hit append-only chat cache profile: force prompt caching, keep at least 32 hybrid/SWA rollback checkpoints, and checkpoint long prefills at intervals no larger than 8192 tokens<br/>(env: LLAMA_ARG_CONVERSATION_CACHE) |
-| `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
+| `-cram, --cache-ram N` | set the maximum RAM cache size in MiB (default: 8192, -1 - no limit, 0 - no RAM tier; with --cache-disk the disk tier still works)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
+| `--cache-disk PATH` | directory for a disk tier of the prompt cache: prompts evicted from the RAM cache (--cache-ram) are written there, found by prefix like RAM entries, and kept across restarts (default: disabled)<br/>(env: LLAMA_ARG_CACHE_DISK) |
+| `--cache-disk-mib N` | size limit of the disk prompt cache in MiB (default: 32768, 0 - no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MIB) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
-| `--cache-idle-slots, --no-cache-idle-slots` | save and clear idle slots on new task (default: enabled, requires unified KV and cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
+| `--cache-idle-slots, --no-cache-idle-slots` | save and clear idle slots on new task (default: enabled, requires unified KV and cache-ram or cache-disk)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |

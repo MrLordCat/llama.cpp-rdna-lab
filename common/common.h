@@ -628,7 +628,9 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t checkpoint_every_nt = 8192;  // make a checkpoint every n tokens during prefill
     int32_t checkpoint_min_step = 0;     // minimum spacing between ordinary context checkpoints
-    int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 = no RAM tier (with --cache-disk: disk only), 1 = 1 MiB, etc.
+    std::string cache_disk_path;         // D160: directory of the prompt cache's disk tier (empty = off)
+    int32_t cache_disk_mib      = 32768; // D160: size limit of the disk tier in MiB (0 = no limit)
 
     std::string hostname      = "127.0.0.1";
     std::string public_path   = "";                                                                         // NOLINT

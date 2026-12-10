@@ -976,6 +976,29 @@ private:
         llama_batch_free(batch);
     }
 
+    // D160: on exit, the slots' prompts and the RAM tier move to the disk tier of the prompt cache
+    void prompt_cache_on_exit() {
+        if (!prompt_cache || !prompt_cache->disk_enabled()) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        if (!sleeping && ctx != nullptr) {
+            for (server_slot & slot : slots) {
+                // a slot stopped mid-task holds a state that does not match its tokens
+                if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
+                    continue;
+                }
+                slot.prompt_save(*prompt_cache);
+            }
+        }
+
+        prompt_cache->disk_flush();
+
+        SRV_WRN("prompt cache: saved to disk on exit in %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+    }
+
     void slot_save_and_clear(server_slot & slot) {
         if (slot.prompt.n_tokens() == 0) {
             return;
@@ -991,6 +1014,8 @@ private:
         GGML_ASSERT(sleeping != new_state);
         if (new_state) {
             SRV_INF("%s", "server is entering sleeping state\n");
+            // D160: the prompt cache is rebuilt on wake, its disk tier keeps the prompts meanwhile
+            prompt_cache_on_exit();
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1219,15 +1244,69 @@ private:
             batch = llama_batch_init(std::max(n_batch, params_base.n_parallel), 0, 1);
         }
 
-        if (params_base.cache_ram_mib != 0) {
-            if (params_base.cache_ram_mib < 0) {
+        const bool cache_disk = !params_base.cache_disk_path.empty();
+
+        if (params_base.cache_ram_mib != 0 || cache_disk) {
+            // D160: `--cache-ram 0` means no RAM tier. With the disk tier every saved prompt then goes
+            // straight to disk, and the 1 MiB only keeps the writer fed.
+            const int32_t cache_ram_mib = params_base.cache_ram_mib == 0 ? 1 : params_base.cache_ram_mib;
+
+            if (params_base.cache_ram_mib == 0) {
+                SRV_WRN("%s", "prompt cache: RAM tier disabled (`--cache-ram 0`), prompts are kept on disk\n");
+            } else if (cache_ram_mib < 0) {
                 SRV_WRN("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
-                SRV_WRN("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
+                SRV_WRN("prompt cache is enabled, size limit: %d MiB\n", cache_ram_mib);
             }
-            SRV_WRN("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+            if (cache_disk) {
+                SRV_WRN("%s", "use `--cache-ram 0` for a disk-only prompt cache\n");
+            } else {
+                SRV_WRN("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+            }
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(cache_ram_mib, n_ctx);
+
+            if (cache_disk) {
+                // files of another model, context layout or build are not read back: the state layout depends on them
+                char desc[256] = {};
+                llama_model_desc(model, desc, sizeof(desc));
+
+                std::string draft_id = "none";
+                if (ctx_dft != nullptr) {
+                    const std::string & dft_path = params_base.speculative.draft.mparams.path;
+                    const std::string   dft_name = dft_path.empty()
+                        ? std::string("mtp") : std::filesystem::path(dft_path).filename().string();
+                    draft_id = string_format("%s:%llu:%llu", dft_name.c_str(),
+                            (unsigned long long) llama_model_n_params(model_dft),
+                            (unsigned long long) llama_model_size(model_dft));
+                }
+
+                // the backend family decides how AUTO flash attention resolves; the device index does not
+                // (it changes with the monitor setup), so only the family goes into the tag
+                std::string backends;
+                for (int i = 0; i < llama_model_n_devices(model); i++) {
+                    if (i > 0) {
+                        backends += ",";
+                    }
+                    const char * dev_name = ggml_backend_dev_name(llama_model_get_device(model, i));
+                    backends.append(dev_name, strcspn(dev_name, "0123456789"));
+                }
+
+                // NOTE: flash_attn_type is what the user asked for; AUTO is resolved from the model and the
+                // build named here, so two runs that share this tag also share the effective layout
+                const std::string tag = string_format("%s|%s|%s|%llu|%llu|k=%s|v=%s|fa=%s|swa_full=%d|kvu=%d|n_ctx_seq=%u|n_seq_max=%u|backends=%s|draft=%s",
+                        llama_build_info(), std::filesystem::path(params_base.model.path).filename().string().c_str(), desc,
+                        (unsigned long long) llama_model_n_params(model), (unsigned long long) llama_model_size(model),
+                        ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
+                        llama_flash_attn_type_name(params_base.flash_attn_type),
+                        params_base.swa_full ? 1 : 0,
+                        params_base.kv_unified ? 1 : 0,
+                        llama_n_ctx_seq(ctx), llama_n_seq_max(ctx),
+                        backends.c_str(),
+                        draft_id.c_str());
+
+                prompt_cache->disk_init(params_base.cache_disk_path, std::max(0, params_base.cache_disk_mib), tag);
+            }
         } else {
             SRV_WRN("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1280,8 +1359,8 @@ private:
             if (!params_base.kv_unified) {
                 SRV_WRN("%s: --cache-idle-slots requires --kv-unified, disabling\n", __func__);
                 params_base.cache_idle_slots = false;
-            } else if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s: --cache-idle-slots requires --cache-ram, disabling\n", __func__);
+            } else if (params_base.cache_ram_mib == 0 && params_base.cache_disk_path.empty()) {
+                SRV_WRN("%s: --cache-idle-slots requires --cache-ram or --cache-disk, disabling\n", __func__);
                 params_base.cache_idle_slots = false;
             } else {
                 SRV_INF("%s: idle slots will be saved to prompt cache and cleared upon starting a new task\n", __func__);
@@ -3548,6 +3627,9 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+
+    // D160: keep the prompts of this run for the next one
+    impl->prompt_cache_on_exit();
 }
 
 void server_context::terminate() {

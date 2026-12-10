@@ -7,6 +7,11 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -645,6 +650,12 @@ struct server_prompt_cache {
         this->limit_tokens = limit_tokens;
     }
 
+    // finishes the pending disk writes
+    ~server_prompt_cache();
+
+    server_prompt_cache(const server_prompt_cache &) = delete;
+    server_prompt_cache & operator=(const server_prompt_cache &) = delete;
+
     std::list<server_prompt> states;
 
     // in bytes, 0 = no limit
@@ -662,4 +673,50 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
 
     void update();
+
+    //
+    // D160: disk tier. Prompts that leave the RAM cache are written to one file each and indexed by their
+    // tokens; load() considers them with the same prefix rule as RAM entries. The index is rebuilt from the
+    // directory at start, so the tier survives a restart (disk_flush() spills the RAM entries on exit).
+    //
+    struct disk_entry {
+        std::string  path;
+        llama_tokens tokens;
+        size_t       size = 0; // file size in bytes
+    };
+
+    std::string disk_dir;
+    std::string disk_tag;   // model and state-format fingerprint, files with another tag are ignored
+    size_t      disk_limit = 0; // in bytes, 0 = no limit
+
+    // a writer thread takes the evicted prompts off the request path. A prompt waiting for (or in)
+    // its write is still a cache entry: load() restores it from memory.
+    // disk_mtx guards disk_states, disk_queue, disk_busy, disk_stop and the files themselves.
+    std::mutex              disk_mtx;
+    std::condition_variable disk_cv;
+    std::thread             disk_thread;
+    bool                    disk_stop = false;
+
+    std::list<disk_entry> disk_states; // least recently used first
+    std::deque<std::shared_ptr<const server_prompt>> disk_queue; // waiting for the writer
+    std::shared_ptr<const server_prompt>             disk_busy;  // being written
+
+    bool disk_enabled() const { return !disk_dir.empty(); }
+
+    // scan the directory, index the entries that carry this tag and start the writer
+    void disk_init(const std::string & dir, size_t limit_mib, const std::string & tag);
+
+    // hand a prompt (tokens, state and checkpoints) to the writer
+    void disk_push(server_prompt && prompt);
+
+    // move every RAM entry to the disk tier and wait for the writes
+    void disk_flush();
+
+private:
+    size_t disk_size_locked() const;
+
+    // write one prompt to its file and index it (writer thread, takes disk_mtx itself)
+    bool disk_write(const server_prompt & prompt);
+
+    void disk_worker();
 };
