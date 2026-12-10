@@ -277,10 +277,10 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         }
     }
 
-    device->all_pipelines.push_back(pipeline);
-
     {
+        // compiles of one device run in parallel; an unguarded push_back races on reallocation (double free)
         std::lock_guard<std::mutex> guard(compile_count_mutex);
+        device->all_pipelines.push_back(pipeline);
         assert(compile_count > 0);
         compile_count--;
     }
