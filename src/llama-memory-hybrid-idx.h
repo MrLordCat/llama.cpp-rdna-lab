@@ -57,7 +57,8 @@ public:
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
-                     bool   rs_replay = false); // D148: see llama_memory_recurrent
+                     bool   rs_replay = false,       // D148: see llama_memory_recurrent
+                     bool   is_mtp_context = false); // D161: see llama_kv_cache
 
     // defined out of line because kpool_layout is incomplete here
     ~llama_memory_hybrid_idx();

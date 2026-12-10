@@ -40,7 +40,8 @@ public:
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
-                     bool   rs_replay   = false); // D148: see llama_memory_recurrent
+                     bool   rs_replay   = false,  // D148: see llama_memory_recurrent
+                     bool   is_mtp_context = false); // D161: see llama_kv_cache
 
     ~llama_memory_hybrid() = default;
 

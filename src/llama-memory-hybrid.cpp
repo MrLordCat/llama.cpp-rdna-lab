@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                     bool   rs_replay) :
+                     bool   rs_replay,
+                     bool   is_mtp_context) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -47,7 +48,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         filter_attn == nullptr ?
             [&](int32_t il) { return !hparams.is_recurrent(il); }
             : filter_attn,
-        nullptr
+        nullptr,
+        is_mtp_context
     )),
     mem_recr(new llama_memory_recurrent(
         model,

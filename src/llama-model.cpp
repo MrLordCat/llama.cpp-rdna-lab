@@ -2009,7 +2009,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx),
-                            /* rs_replay         */ cparams.rs_replay);
+                            /* rs_replay         */ cparams.rs_replay,
+                            /* is_mtp_context    */ cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
@@ -2028,7 +2029,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* rs_replay         */ false,
+                            /* is_mtp_context    */ cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
                     }
                 } else {
                     llama_memory_i::layer_filter_cb filter = nullptr;
