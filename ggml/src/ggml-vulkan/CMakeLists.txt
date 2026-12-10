@@ -94,6 +94,39 @@ if (Vulkan_FOUND)
                              ${GGML_VULKAN_RUNTIME_MODULES}
                             )
 
+    # Local fork: ggml-vulkan.cpp includes every runtime module, so it is one translation unit and GCC
+    # optimizes it on a single core (~50 s, ~90% of it in "opt and generate"). With LTO the compile step
+    # only parses (~12 s) and the code generation runs at link time in parallel partitions on all cores.
+    # Only this target is built with LTO; GGML_VULKAN_LTO=OFF restores the plain build.
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        option(GGML_VULKAN_LTO "ggml-vulkan: parallel code generation through LTO (GCC)" ON)
+    else()
+        option(GGML_VULKAN_LTO "ggml-vulkan: parallel code generation through LTO (GCC)" OFF)
+    endif()
+    if (GGML_VULKAN_LTO AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        cmake_host_system_information(RESULT _ggml_vk_lto_jobs QUERY NUMBER_OF_LOGICAL_CORES)
+        target_compile_options(ggml-vulkan PRIVATE -flto=${_ggml_vk_lto_jobs} -fno-fat-lto-objects)
+        target_link_options(ggml-vulkan PUBLIC -flto=${_ggml_vk_lto_jobs})
+        # lto-wrapper runs the parallel LTRANS jobs through make (MAKE or "make" on PATH); without one it
+        # falls back to serial code generation. MinGW toolchains ship mingw32-make.
+        if (NOT DEFINED ENV{MAKE})
+            get_filename_component(_ggml_vk_cxx_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+            find_program(GGML_VULKAN_LTO_MAKE NAMES make mingw32-make gmake HINTS "${_ggml_vk_cxx_dir}")
+            if (GGML_VULKAN_LTO_MAKE)
+                set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK "\"${CMAKE_COMMAND}\" -E env MAKE=${GGML_VULKAN_LTO_MAKE}")
+            else()
+                message(WARNING "ggml-vulkan: no make found, LTO code generation will run serially")
+            endif()
+        endif()
+        # the archive index must list the LTO symbols: use the gcc-ar/gcc-ranlib wrappers (plugin) here
+        if (CMAKE_CXX_COMPILER_AR AND CMAKE_CXX_COMPILER_RANLIB)
+            set(CMAKE_CXX_ARCHIVE_CREATE "\"${CMAKE_CXX_COMPILER_AR}\" qc <TARGET> <LINK_FLAGS> <OBJECTS>")
+            set(CMAKE_CXX_ARCHIVE_APPEND "\"${CMAKE_CXX_COMPILER_AR}\" q <TARGET> <LINK_FLAGS> <OBJECTS>")
+            set(CMAKE_CXX_ARCHIVE_FINISH "\"${CMAKE_CXX_COMPILER_RANLIB}\" <TARGET>")
+        endif()
+        message(STATUS "ggml-vulkan: LTO with ${_ggml_vk_lto_jobs} parallel code generation jobs")
+    endif()
+
     set(VULKAN_SHADER_GEN_CMAKE_ARGS "")
 
     # Test all shader extensions
