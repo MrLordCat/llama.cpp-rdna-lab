@@ -14,8 +14,8 @@ read once at backend init (some cached per pipeline family).
 | Var | Purpose |
 | --- | --- |
 | `GGML_ROCM_FATTN_F8_REFERENCE` | force the f16-converted reference FA route for f8 KV |
-| `GGML_ROCM_FATTN_F8_NATIVE_KQ` | opt-in native fp8 WMMA KQ route (shape-gated) |
-| `GGML_ROCM_FATTN_F8_NATIVE_V` | opt-in native fp8 WMMA PV route (default enabled when KQ native) |
+| `GGML_ROCM_FATTN_F8_NATIVE_KQ` | native fp8 WMMA KQ route on gfx12 (shape-gated), **on by default**; it also quantizes Q to E4M3. `=0` takes the f16 WMMA route on the same f8 cache (D163: 0.0002 mean KLD less) |
+| `GGML_ROCM_FATTN_F8_NATIVE_V` | native fp8 WMMA PV route, on by default with native KQ; it quantizes the softmax P to E4M3. `=0` keeps P*V in f16 |
 | `GGML_ROCM_FATTN_Q8_V_DIRECT_WMMA` | q8 V direct WMMA route (D=256/cols16/32, nwarps=4) |
 | `GGML_ROCM_FATTN_Q8_CHUNKED_WMMA` | q8 chunked WMMA route |
 | `GGML_FATTN_WMMA_FORCE_COLS_PER_BLOCK` | force cols-per-block for WMMA FA (debug/experiments) |
@@ -53,15 +53,17 @@ read once at backend init (some cached per pipeline family).
 | Var | Purpose |
 | --- | --- |
 | `GGML_VK_FA_FORCE_SCALAR` | force the scalar FA route |
-| `GGML_VK_FA_F8_DIRECT` | f8 KV direct scalar decode route (inline dequant) |
-| `GGML_VK_FA_F8_NATIVE` | native fp8 coopmat FA route (prefill) |
-| `GGML_VK_FA_NO_PRECONVERT` | disable f8 preconvert for prefill |
+| `GGML_VK_FA_F8_DIRECT` | route probe: dense f8 prefill reads the raw cache in the coopmat1 kernel instead of the f16 preconvert (also changes the FA tuning) |
+| `GGML_VK_FA_F8_SMALL_DIRECT` | `=0` turns off the raw-f8 coopmat1 route for batches of <= 8 query rows (decode, MTP verify; default on, D146) |
+| `GGML_VK_FA_NO_PRECONVERT` | disable the f8/q8_0 -> f16 preconvert for prefill |
+| `GGML_VK_FA_PRECONVERT_MIN_ROWS` | preconvert only from this many query rows (default 2) |
+| `GGML_VK_FA_SPARSE_PREFILL_DIRECT` | `=0` preconverts the cache before a sparse (QSA) prefill instead of reading the picked cells raw (D151) |
 | `GGML_VK_FA_F32ACC` | f32 accumulation toggle |
 | `GGML_VK_FA_BLOCK_COLS` / `GGML_VK_FA_BLOCK_ROWS` | FA block size overrides |
 | `GGML_VK_FA_DISABLE_SPLIT_K` / `GGML_VK_FA_FORCE_SPLIT_K` | split-K controls |
 | `GGML_VK_FA_ROW_SPLIT` | row split for the split-K path |
 | `GGML_VK_FA_SCALAR_BC/BR/RS/DSPLIT/NOMASK/SUBGROUP/STAGING` | scalar-FA tuning knobs |
-| `GGML_VK_FA_ROUTE_TRACE` / `GGML_VK_FA_F8_DUMP` / `GGML_VK_FA_OUTDUMP` / `GGML_VK_FA8_HOSTDUMP` | route tracing and host dumps (debug) |
+| `GGML_VK_FA_ROUTE_TRACE` / `GGML_VK_FA_OUTDUMP` | route tracing and output dumps (debug) |
 
 ## Vulkan - MMVQ / matmul / device
 
@@ -164,7 +166,7 @@ These are diagnostic-only and have no effect on results.
 | --- | --- |
 | `LLAMA_CACHE` | server cache directory |
 | `LLAMA_MTP_DEVICE_HANDOFF` | MTP draft/target device handoff; `0` also avoids the E349 row-contiguity abort at ~+15.8% long-prompt cost |
-| `LLAMA_MTP_CTX_UBATCH` | physical micro-batch for the MTP draft context; HIP defaults to at most `256` so sparse-history activation cannot allocate a second target-sized PP buffer late in a long prompt |
+| `LLAMA_MTP_CTX_UBATCH` | physical micro-batch for the MTP draft context; HIP defaults to at most `256` so sparse-history activation cannot allocate a second target-sized PP buffer late in a long prompt; Vulkan uses the target ubatch (one card, `-ub 4096`: a ~1 GB draft PP buffer, D164) |
 | `LLAMA_MTP_RS_SEQ_MAX` | MTP reject-sample sequence cap |
 | `LLAMA_VK_MTP_KV_LAST_F16` | keep the last N target KV layers in f16 under MTP + f8/q8 KV; Vulkan defaults to `8` (`12` for f8 at ctx >= 98K), except with host KV (`LLAMA_VK_KV_HOST_LAYERS` > 0, D161: no automatic tail), while HIP/ROCm keeps E348's opt-in policy (unset = no tail); explicit `0` disables it everywhere and an explicit N adds it under host KV too |
 | `LLAMA_SPEC_PREFILL_SPARSE_CHUNK/STRIDE/WINDOW` | sparse spec-prefill tuning; the `STRIDE=32768`/`CHUNK=4096` capture policy is a **HIP default only** (W30 rejected the Vulkan equivalents as unstable/no-gain) |
@@ -215,9 +217,15 @@ these envs is set anywhere in gui/scripts/run.py):
 
 Retained (production knobs, not losers): `GGML_RDNA4_Q3K_SMALLN_DP4A` (default
 ON, escape hatch), `GGML_CUDA_Q3K_PADDED_*` (HIP default =1), `GGML_HIP_DISABLE_GRAPHS`,
-`GGML_VK_FA_F8_NATIVE`/`GGML_VK_FA_F8_DUMP`/`GGML_VK_FA_F8_DIRECT` (live prefill
-route probes), `GGML_VK_FA_SCALAR_*` (scalar decode tuning), `GGML_VK_MM_TRACE_SPLIT`
+`GGML_VK_FA_F8_DIRECT` (live prefill route probe; `GGML_VK_FA_F8_NATIVE` and
+`GGML_VK_FA_F8_DUMP` went with D164), `GGML_VK_FA_SCALAR_*` (scalar decode tuning), `GGML_VK_MM_TRACE_SPLIT`
 and the Q3K quad-dequant/split-K Vulkan knobs (live route switches).
+
+## Removed with the native Vulkan FP8 kernel (D164, 2026-12-11)
+
+- `GGML_VK_FA_F8_NATIVE` - hand-written SPIR-V fp8 FA kernel (`fp8_fa_cm1.spvasm`, D096); it had
+  encoder bugs, recorded full-layer mismatches and needed spirv-as/Python at build time
+- `GGML_VK_FA_F8_DUMP` / `GGML_VK_FA8_HOSTDUMP` - its debug dumps
 
 ## Removed with the DFlash removal (2026-09-24)
 

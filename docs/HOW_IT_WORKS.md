@@ -28,10 +28,14 @@ which is what lets Qwen4 Q6 keep a 98K context on two 16 GB cards. Upstream adde
 the type in v1.0.0, but on Vulkan it aborts at load (upstream issue
 [#32315](https://github.com/ggml-org/llama.cpp/issues/32315), open). Answers
 stayed correct in every long-prompt check. With MTP the last 8 KV layers (12 at
-98K+) stay in f16 for the draft head, except when the KV lives in RAM.
+98K+) stay in f16 for the draft head, except when the KV lives in RAM. Writing is as
+fast as with f16; the quality cost is nil on Qwen4 and small on Qwen3.8 (KLD 0.008
+against 0.005, [D163](research/experiments/D163_quality_gate_and_fp8_review.md)).
 
-- Details: [D131](research/major-topology/D131_VULKAN_FP8_KV_STATE_REVIEW.md),
-  [D161](research/experiments/D161_strata_items.md) (f8 tail under host KV).
+- Details: [FP8_ATTENTION.md](FP8_ATTENTION.md) (format, routes, tests),
+  [D131](research/major-topology/D131_VULKAN_FP8_KV_STATE_REVIEW.md),
+  [D161](research/experiments/D161_strata_items.md) (f8 tail under host KV),
+  [D164](research/experiments/D164_fp8_cleanup_mtp_one_card.md).
 
 ## Qwen4's 20 GB lookup table stays out of VRAM and RAM
 
@@ -91,8 +95,11 @@ two cards working when the desktop takes 1.5-2 GB of one of them.
 `--spec-type draft-mtp --spec-draft-n-max 2` uses the model's own MTP head to
 draft tokens (Qwen4: n=2, Qwen3.8: n=3). Upstream runs Qwen4 MTP as well. The
 fork keeps the prompt speed with MTP on (upstream lost 12-18% in the 2026-12-04
-comparison) and runs it on Vulkan next to KV and experts in RAM.
-[MTP.md](../MTP.md), [D161](research/experiments/D161_strata_items.md)
+comparison) and runs it on Vulkan next to KV and experts in RAM. On one card it
+does not pay at long prompts (Qwen4: its MoE layer takes VRAM from the experts;
+Qwen3.8 at 98K: the KV moves to RAM), so the serve scripts leave it off there.
+[MTP.md](../MTP.md), [D161](research/experiments/D161_strata_items.md),
+[D164](research/experiments/D164_fp8_cleanup_mtp_one_card.md)
 
 ## Prompt cache on disk
 

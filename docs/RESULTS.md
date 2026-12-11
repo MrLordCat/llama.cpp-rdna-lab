@@ -20,6 +20,28 @@ also answer 6 fixed long-context questions correctly.
 | L2 | 49,152 | ~30.6-33.9K | 256 | repo-snapshot |
 | L3 | 98,304 | ~64.3K | 256 | synthetic |
 
+### MTP with the serve-script plans (D164, 2026-12-11)
+
+KV `f8_e4m3`, 98K context unless noted, the desktop on Vulkan0, the plans of
+`serve.ps1` (`build_logs/d162-easy/run.ps1`, record checks correct in every run).
+Cells are prompt / decode tok/s, MTP acceptance in brackets.
+
+| Machine, model | Plan | L1 | L2 | L3 |
+| --- | --- | --- | --- | --- |
+| 2 cards, Qwen4 Q6, MTP n2 | KV and 6 expert layers in RAM | 3462 / 76.1 (65%) | | 3978 / 76.2 (69%) |
+| 2 cards, Qwen4 Q4, MTP n2 | all in VRAM | 4569-4653 / 79-81 (60%) | | 4812-4857 / 74-78 (63%) |
+| 2 cards, Qwen4 Q4, no MTP | all in VRAM | 4828-4841 / 76.7-77.5 | | 4712-4908 / 72.8-73.2 |
+| 2 cards, Qwen4 Q4, no MTP, KV f16 | all in VRAM | 4893-4941 / 75.6-77.0 | | 5004-5047 / 71.7-72.3 |
+| 2 cards, Qwen3.8 Q4_K_M, MTP n3 | all in VRAM | 1784 / 44.9 (52%) | | 1536 / 47.1 (67%) |
+| 1 card, Qwen3.8 IQ4_XS 48K, MTP n3 | q4_0 KV, all in VRAM | 1095 / 54.1 (56%) | 894 / 57.8 (67%) | |
+| 1 card, Qwen3.8 IQ4_XS 98K, no MTP | q4_0 KV, all in VRAM | 1125 / 35.5 | | 712 / 31.7 |
+| 1 card, Qwen3.8 IQ4_XS 98K, MTP n3 | f8 KV, 11 of 16 KV layers in RAM | 1054 / 47.5 (64%) | | 585 / 19.5 (70%) |
+| 1 card, Qwen4 Q4, MTP n2 | experts 7 VRAM / 25 RAM / 8 disk | 2370 / 53.6 (64%) | | 2309 / 52.3 (62%) |
+
+Without MTP, one card Qwen4 Q4 runs 2593 / 62.2 and 2435 / 56.4 (D162, 11 / 27 / 2).
+The scripts leave MTP off for Qwen4 on one card and for Qwen3.8 when its KV would not
+fit on the GPU with MTP. Details: [D164](research/experiments/D164_fp8_cleanup_mtp_one_card.md).
+
 ### Qwen4-35B-A3B Q6, full quality (main model, D156, 2026-12-06)
 
 Both original `UD-Q6_K_XL` shards (28.4 GB + 20.3 GB q8_0 PLE table), KV
@@ -38,6 +60,8 @@ prompt / decode tok/s.
 - Vulkan: also `LLAMA_NO_INPUT_OFFLOAD=1`. MTP n2 at a 16K context: L1
   3940 / 104.1 (acceptance 60%). At 49K/98K contexts the MTP head does not
   fit in VRAM and prefill collapses to 300-470 tok/s; run Q6 without MTP there.
+  (All-in-VRAM recipe; the serve plan with KV and 6 expert layers in RAM runs MTP
+  at 98K, see the D164 table above.)
 - ROCm: `-ts 20,22 -ot blk\.0\.ffn_.*_exps=CPU`. With `LLAMA_PLE_STREAM=1`
   the offloaded experts are loaded into pinned memory (`ROCm_Host`) while the
   table stays file-mapped; before that fix ROCm reached 2881/3301/3351.

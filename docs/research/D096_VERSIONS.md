@@ -1,5 +1,8 @@
 # D096 — карта версий fp8_fa_cm1.spvasm (vN)
 
+> Historical record: `fp8_fa_cm1.spvasm` and its route were removed in D164 (2026-12-11).
+> Current state: [docs/FP8_ATTENTION.md](../FP8_ATTENTION.md).
+
 Журнал изменений и результатов по версиям. Обновлять ПОСЛЕ каждого vN
 (правка → валидация → сборка → тест → запись). Дата: 2026-08-09.
 

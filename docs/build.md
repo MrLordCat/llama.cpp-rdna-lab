@@ -10,8 +10,8 @@ Windows x64 builds.
 - Visual Studio Build Tools 2022 with **Desktop development with C++**, the
   MSVC v143 toolset, and a Windows 10 or 11 SDK;
 - the current AMD display driver, including the Vulkan runtime;
-- full LunarG Vulkan SDK with `glslc`, `spirv-as`, `spirv-dis`, and
-  `spirv-val` for Vulkan/FP8 shader builds;
+- for Vulkan builds: the LunarG Vulkan SDK (headers, loader and `glslc`;
+  nothing else from it is needed since D164);
 - for ROCm builds: the AMD ROCm 10.2 Python SDK (`rocm` wheels from
   `stable.repo.amd.com`, installed into a venv; see below). The December
   Windows ROCm Q4_K_M results use this SDK;
@@ -44,9 +44,6 @@ python -m pip install -r gui/requirements-gui.txt
 cmake --version
 ninja --version
 glslc --version
-spirv-as --version
-spirv-dis --version
-spirv-val --version
 ```
 
 The GUI's **Build & Setup** tab checks the configured dependencies and creates

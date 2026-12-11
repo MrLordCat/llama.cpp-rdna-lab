@@ -44,8 +44,39 @@ Every run answers fixed questions about its prompt correctly.
 | 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1833 / 32 | 1518 / 27 | everything in VRAM |
 | 1 card | Qwen3.8-27B IQ4_XS (`qwen38`) | 1175 / 35 | 31K: 1050 / 33 | everything in VRAM, 48K context |
 
-With MTP (`-Mtp`), writing speed: Qwen4 Q6 on two cards 69-75, Qwen3.8 on two cards 47-52.
+With MTP (`-Mtp`: the model drafts 2-3 tokens ahead and checks them in one pass):
+
+| Machine | Model | 8K prompt | 64K prompt |
+| --- | --- | --- | --- |
+| 2 cards | Qwen4-35B-A3B Q6 | 3462 / 76 | 3978 / 76 |
+| 2 cards | Qwen4-35B-A3B Q4 | 4569-4653 / 79-81 | 4812-4857 / 74-78 |
+| 2 cards | Qwen3.8-27B Q4_K_M | 1784 / 45 | 1536 / 47 |
+| 1 card | Qwen3.8-27B IQ4_XS, 48K context | 1095 / 54 | 31K: 894 / 58 |
+
+On one card MTP does not pay at a 64K prompt. Qwen4 Q4 wrote 52 t/s with it and 56
+without (its layer takes VRAM from the experts), and Qwen3.8 at a 98K context 20 against
+32 (the KV moves to RAM). The scripts leave MTP off in these cases
+([D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md)).
 More tables, ROCm and the upstream comparison: [docs/RESULTS.md](docs/RESULTS.md).
+
+## Quality
+
+KL divergence of the next-token probabilities against upstream llama.cpp with an f16
+KV cache (wikitext-2, 3 x 16K tokens; 0 = identical):
+
+| Model | fork, f16 KV | fork, f8 KV | upstream against itself |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B Q6 | 0.019 | 0.019 | 0.016 |
+| Qwen4-35B-A3B Q4 | 0.019 | 0.020 | 0.016 |
+| Qwen3.8-27B Q4_K_M | 0.005 | 0.008 | 0.001-0.004 |
+
+"Upstream against itself" changes nothing but upstream's ubatch size or matmul route:
+that is how far correct kernels drift apart. With an f16 cache the fork stays at that
+level and its perplexity is within 0.3% of upstream; sparse prompt reading and the
+RAM/disk plans do not change it. The f8 cache costs Qwen4 nothing measurable and
+Qwen3.8 a little (97.2% of tokens keep the same top-1, 97.5% with f16); q8_0 KV matches
+f16 there. ROCm gives the same picture
+([details](docs/research/experiments/D163_quality_gate_and_fp8_review.md)).
 
 ## Quick start
 
@@ -86,7 +117,7 @@ Keep Qwen4 on an NVMe drive: parts of it are read from disk while it runs.
 
 ```powershell
 .\serve.ps1 q6                  # or q4, qwen38
-.\serve.ps1 q4 -Mtp             # faster writing (MTP)
+.\serve.ps1 q4 -Mtp             # faster writing (MTP), where it pays
 .\serve.ps1 q6 -Ctx 65536       # smaller context, more room on the cards
 .\serve.ps1 q6 -Devices Vulkan2 # one card (names: build-vulkan\bin\llama-server --list-devices)
 .\serve.ps1 q6 -DryRun          # only print the plan and the command

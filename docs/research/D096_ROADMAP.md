@@ -1,5 +1,9 @@
 # D096 ROADMAP — полная нативность fp8 + платформенные хвосты
 
+> Historical record. D164 (2026-12-11) removed the native Vulkan kernel (`fp8_fa_cm1.spvasm`),
+> its route, `GGML_VK_FA_F8_NATIVE` / `_DUMP` / `GGML_VK_FA8_HOSTDUMP`, the SPIR-V scripts and the
+> D096_FP8_* shader blocks. Current state: [docs/FP8_ATTENTION.md](../FP8_ATTENTION.md).
+
 Статус на 2026-08-13: программа завершена. D002/D028 закрыты и припаркованы,
 D094 завершена, D098/D099 закрыли production native FP8 для ROCm, а финальный
 D6 gate сделал явный MTP/NextN draft FP8 корректным и независимо управляемым.
