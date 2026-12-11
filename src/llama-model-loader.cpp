@@ -1669,6 +1669,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        // D162: PLE tables (per_layer_token_embd: Qwen4 10.7-20.3 GB, gemma3n) are read a few rows per token
+        // and stay on the CPU, where upstream keeps the whole input layer, even when this fork offloads the
+        // input layer to a GPU. This replaces the `-ot per_layer_token_embd=CPU` every Qwen4 recipe needed;
+        // an explicit -ot for the table still decides.
+        if (!buft && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) {
+            buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);
+        }
+
         if (!buft && q4_metacomp_force_cpu_selected && llama_q4_metacomp_is_q4_type(t_meta->type)) {
             const std::string tensor_name = tn.str();
             if (q4_metacomp_selected_q4_names.find(tensor_name) != q4_metacomp_selected_q4_names.end()) {

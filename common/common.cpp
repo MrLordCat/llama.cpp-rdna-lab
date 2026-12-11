@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "sampling.h"
 #include "unicode.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1277,6 +1278,26 @@ common_init_result::common_init_result(common_params & params) :
     }
 
     pimpl->context.reset(lctx);
+
+    // D162: a GPU that ends the load with almost no free memory fails silently on Windows: the driver moves
+    // the overflow to shared system memory and everything runs 5-15x slower. The backends report free memory
+    // across processes where they can (Vulkan on Windows reads the OS counter since D162, so the desktop on
+    // the display card counts), so say it here rather than leave a slow server to be diagnosed later.
+    for (int i = 0; i < llama_model_n_devices(model); i++) {
+        ggml_backend_dev_t dev = llama_model_get_device(model, i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t free  = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (total > 0 && free < (size_t(128) << 20)) {
+            LOG_WRN("%s: only %zu MiB of the %zu MiB of %s are free after loading; if it overflows, Windows moves "
+                    "memory to shared RAM and everything runs 5-15x slower. Lower -c, put the card that drives the "
+                    "display last in -dev, or keep expert layers in RAM (-ncmoe N, LLAMA_VK_EXPERTS_HOST)\n",
+                    __func__, free >> 20, total >> 20, ggml_backend_dev_name(dev));
+        }
+    }
 }
 
 llama_model * common_init_result::model() {

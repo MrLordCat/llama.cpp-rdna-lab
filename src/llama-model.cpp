@@ -994,6 +994,29 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
     }
 
+    // D162: a PLE table (Qwen4 per_layer_token_embd: 10.7 GB in Q4, 20.3 GB in Q6) larger than 40% of the
+    // system RAM is streamed from disk by default (LLAMA_PLE_STREAM, D156). Kept in RAM it reads 5-14% faster,
+    // but 20 GB next to the rest of a 32 GB system pages. An explicit LLAMA_PLE_STREAM decides; without mmap
+    // there is nothing to stream. Set here, before any tensor is created, so every reader of the variable
+    // (map-time prefetch, re-warm, pinned CPU experts, row prefetch in the graph) sees the same choice.
+    if (getenv("LLAMA_PLE_STREAM") == nullptr && ml.use_mmap) {
+        if (const auto * ple = ml.get_weight("per_layer_token_embd.weight")) {
+            size_t ram_free  = 0;
+            size_t ram_total = 0;
+            ggml_backend_dev_memory(cpu_dev, &ram_free, &ram_total);
+            const size_t ple_bytes = ggml_nbytes(ple->tensor);
+            if (ram_total > 0 && ple_bytes > ram_total / 10 * 4) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_PLE_STREAM", "1");
+#else
+                setenv("LLAMA_PLE_STREAM", "1", 0);
+#endif
+                LLAMA_LOG_INFO("%s: streaming the %zu MiB PLE table from disk: it is more than 40%% of the %zu MiB "
+                        "of RAM (LLAMA_PLE_STREAM=0 keeps it in RAM)\n", __func__, ple_bytes >> 20, ram_total >> 20);
+            }
+        }
+    }
+
     // calculate the split points
     bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
     std::vector<float> splits(n_devices());
@@ -1053,29 +1076,40 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // VRAM-resident model (e.g. qwen35 248320-vocab token_embd, ~682 MiB) does
     // not hold host RAM. LLAMA_NO_INPUT_OFFLOAD=1 restores the upstream behavior.
     //
-    // D161: on a single GPU the input layer also stays on the CPU when the
-    // weights would leave less than 3 GiB of the device's reported free memory
-    // for the KV cache, the compute buffers and, on the display card, the
-    // desktop (the reported free memory does not see it). Qwen3.8-27B MXFP4 on
-    // one 16 GB card spilled at 16K with its 644 MiB embedding on the GPU
-    // (299 / 23.9 t/s prefill / decode) and ran at 1287 / 34.5 t/s without it.
-    // The estimate counts every tensor of the GPU layers and ignores -ot and
+    // D161/D162: the input layer also stays on the CPU when the weights of the
+    // first device would leave less than 3 GiB of its free memory for the KV
+    // cache and the compute buffers. Qwen3.8-27B MXFP4 on one 16 GB card
+    // spilled at 16K with its 644 MiB embedding on the GPU (299 / 23.9 t/s
+    // prefill / decode) and ran at 1287 / 34.5 t/s without it; Qwen4 Q6 on two
+    // cards needed LLAMA_NO_INPUT_OFFLOAD=1 by hand. The estimate counts every
+    // tensor of the device's layers (the output tensors when the output lands
+    // there, never the PLE table, which stays on the CPU) and ignores -ot and
     // LLAMA_VK_EXPERTS_HOST, so it errs towards the CPU, whose cost is one
-    // embedding upload per batch. LLAMA_NO_INPUT_OFFLOAD=0 keeps the input
-    // layer on the GPU regardless.
+    // embedding upload per batch (none measurable: 1306 / 34.41 CPU vs
+    // 1278 / 34.28 GPU). LLAMA_NO_INPUT_OFFLOAD=0 keeps the input layer on the
+    // GPU regardless.
     const char * no_input_offload_env = getenv("LLAMA_NO_INPUT_OFFLOAD");
     const bool force_input_offload = no_input_offload_env != nullptr && strcmp(no_input_offload_env, "0") == 0;
     bool no_input_offload = no_input_offload_env != nullptr && !force_input_offload;
-    if (!no_input_offload && !force_input_offload && devices.size() == 1) {
-        ggml_backend_dev_t dev = devices.front().dev;
+    if (!no_input_offload && !force_input_offload && !devices.empty()) {
+        ggml_backend_dev_t dev     = devices.front().dev;
+        ggml_backend_dev_t out_dev = get_layer_buft_list(n_layer).dev;
         size_t free  = 0;
         size_t total = 0;
         ggml_backend_dev_memory(dev, &free, &total);
         size_t weight_bytes = 0;
         for (const auto & it : ml.weights_map) {
+            const std::string & name = it.first;
+            if (name.rfind("per_layer_token_embd", 0) == 0) {
+                continue;
+            }
             int il = -1;
-            if (sscanf(it.first.c_str(), "blk.%d.", &il) == 1 && il >= 0 && il < n_layer &&
-                    pimpl->dev_layer[il].dev != dev) {
+            if (sscanf(name.c_str(), "blk.%d.", &il) == 1) {
+                if (il >= 0 && il < n_layer && pimpl->dev_layer[il].dev != dev) {
+                    continue;
+                }
+            } else if (name.rfind("token_embd", 0) != 0 && name.rfind("position_embd", 0) != 0 &&
+                       name.rfind("token_types", 0) != 0 && out_dev != dev) {
                 continue;
             }
             weight_bytes += ggml_nbytes(it.second.tensor);
