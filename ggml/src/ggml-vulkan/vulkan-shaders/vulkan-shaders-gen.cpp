@@ -37,10 +37,6 @@ std::vector<std::pair<std::string, std::string>> shader_fnames;
 std::locale c_locale("C");
 
 std::string GLSLC = "glslc";
-std::string SPIRV_AS = "spirv-as";
-std::string SPIRV_DIS = "spirv-dis";
-std::string SPIRV_VAL = "spirv-val";
-std::string PYTHON = "python";
 std::string input_filepath = "";
 std::string output_dir = "/tmp";
 std::string target_hpp = "";
@@ -434,47 +430,6 @@ void string_to_spv(std::string name, const std::string& source, const std::map<s
     generate_dep_file = false;
 }
 
-// Assemble a hand-written SPIR-V assembly shader (.spvasm) with spirv-as.
-// Used for the fp8 FA kernel (SPV_EXT_float8 + SPV_KHR_cooperative_matrix),
-// which cannot be expressed in GLSL. No defines, no spirv-opt: the assembly
-// is hand-tuned and must be embedded exactly as written.
-void spirv_as_to_spv(std::string name, const std::string& source) {
-    std::string out_path = join_paths(output_dir, name + ".spv");
-
-    if (input_filepath == "") {
-        // No input source to compile, only generate header for all shaders
-        shader_fnames.push_back(std::pair(name, out_path));
-        return;
-    } else if (basename(input_filepath) != source) {
-        // Only compile shader variants matching the input filename
-        return;
-    }
-
-#ifdef _WIN32
-    std::vector<std::string> cmd = {SPIRV_AS, "--target-env=spv1.5", "\"" + input_filepath + "\"", "-o", "\"" + out_path + "\""};
-#else
-    std::vector<std::string> cmd = {SPIRV_AS, "--target-env=spv1.5", input_filepath, "-o", out_path};
-#endif
-
-    std::string stdout_str, stderr_str;
-    try {
-        execute_command(cmd, stdout_str, stderr_str);
-        if (!stderr_str.empty()) {
-            std::cerr << "cannot assemble " << name << "\n\n";
-            for (const auto& part : cmd) {
-                std::cerr << part << " ";
-            }
-            std::cerr << "\n\n" << stderr_str << std::endl;
-            return;
-        }
-
-        std::lock_guard<std::mutex> guard(lock);
-        shader_fnames.push_back(std::make_pair(name, out_path));
-    } catch (const std::exception& e) {
-        std::cerr << "Error executing command for " << name << ": " << e.what() << std::endl;
-    }
-}
-
 void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool coopmat2, bool f16acc) {
     std::string load_vec = coopmat2 ? "1" : fp16 ? "8" : "4";
     std::string aligned_b_type_f32 = coopmat2 ? "float" : fp16 ? "mat2x4" : "vec4";
@@ -731,38 +686,18 @@ void process_shaders() {
                         merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}), fp16, false, false, f16acc);
                 } else if (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "iq4_nl" || tname == "q8_0" || tname == "f8_e4m3" || tname == "f32") {
                     std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-                    // D096 D4.3: packed-load, branchless f8 dequant module for
-                    // scalar FA. The historical ~2x decode regression was not
-                    // caused by scalar dequant: those runs inherited the
-                    // diagnostic native cooperative-matrix decode route.
-                    // Coopmat (cm1/P5) modules keep their direct path.
-                    if (tname == "f8_e4m3") {
-                        string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn.comp",
-                            merge_maps(fa_base_dict, {{data_a_key, "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"BLOCK_SIZE", "QUANT_K_"+to_uppercase(tname)}, {"D096_FA_F8_INLINE", "1"}}), fp16, false, false, f16acc);
-                    } else {
-                        string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn.comp",
-                            merge_maps(fa_base_dict, {{data_a_key, "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"BLOCK_SIZE", "QUANT_K_"+to_uppercase(tname) }}), fp16, false, false, f16acc);
-                    }
+                    string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn.comp",
+                        merge_maps(fa_base_dict, {{data_a_key, "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"BLOCK_SIZE", "QUANT_K_"+to_uppercase(tname) }}), fp16, false, false, f16acc);
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
                     if (tname != "f32" && tname != "f8_e4m3") {
                         string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn.comp",
                             merge_maps(fa_base_dict, {{data_a_key, "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"BLOCK_SIZE", "QUANT_K_"+to_uppercase(tname) }, {"MMQ", "1"}}), fp16, false, false, f16acc, "_int8");
                     }
 #endif
-                    // D096 D5: V-only hybrid - K stays raw f8, V is read as a
-                    // dense f16 buffer directly (no f8 V dequant in the shader).
-                    if (tname == "f8_e4m3") {
-                        string_to_spv("flash_attn_f32_f16_f8_e4m3_vf16", "flash_attn.comp",
-                            merge_maps(fa_base_dict, {{data_a_key, "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"BLOCK_SIZE", "QUANT_K_F8_E4M3"}, {"D096_FP8_V_F16", "1"}}), fp16, false, false, f16acc);
-                    }
                 }
             }
         }
     }
-
-    // fp8 native FA kernel: hand-written SPIR-V assembly (fp8 coopmat reads K/V
-    // directly from the f8 KV cache, no preconvert). See D096-A2.
-    spirv_as_to_spv("flash_attn_f32_f16_f8_native", "fp8_fa_cm1.spvasm");
 
     std::map<std::string, std::string> base_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}};
 
@@ -1309,18 +1244,6 @@ int main(int argc, char** argv) {
 
     if (args.find("--glslc") != args.end()) {
         GLSLC = args["--glslc"]; // Path to glslc
-    }
-    if (args.find("--spirv-as") != args.end()) {
-        SPIRV_AS = args["--spirv-as"]; // Path to spirv-as
-    }
-    if (args.find("--spirv-dis") != args.end()) {
-        SPIRV_DIS = args["--spirv-dis"];
-    }
-    if (args.find("--spirv-val") != args.end()) {
-        SPIRV_VAL = args["--spirv-val"];
-    }
-    if (args.find("--python") != args.end()) {
-        PYTHON = args["--python"];
     }
     if (args.find("--source") != args.end()) {
         input_filepath = args["--source"]; // The shader source file to compile

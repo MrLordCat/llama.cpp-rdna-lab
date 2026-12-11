@@ -1154,25 +1154,6 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
         return get_fa_tuning_params_coopmat2(device, hsk, hsv, n_rows, n_kv, k_type, v_type, f32acc);
     }
 
-    // D096-A2 (local fork): fp8 native FA kernel - hand-written SPIR-V assembly
-    // (fp8 coopmat reads K/V directly from the f8 KV cache; no f16 preconvert,
-    // no shmem K staging). f32acc only; opt-in via GGML_VK_FA_F8_NATIVE.
-    if (k_type == GGML_TYPE_F8_E4M3 && v_type == k_type && f32acc && n_rows > 1 &&
-        device->coopmat1_fa_support && device->coopmat_support_16x16x16_f32acc &&
-        getenv("GGML_VK_FA_F8_NATIVE") != nullptr) {
-        vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, k_type, f32acc);
-        params.path = FA_F8_NATIVE;
-        params.shmem_staging = 0; // native kernel reads K directly from the f8 KV cache
-        return params;
-    }
-
-    // D096 D5: V-only hybrid (K raw f8, V dense f16) has no coopmat1 module
-    // yet; force the scalar FA for all row counts (prefill of the hybrid
-    // layers is slower than P5 but the tail is only a few layers).
-    if (k_type == GGML_TYPE_F8_E4M3 && v_type == GGML_TYPE_F16) {
-        return get_fa_tuning_params_scalar(device, hsk, hsv, n_rows, n_kv, k_type, f32acc);
-    }
-
     FaCodePath path = device->coopmat2 ? FA_COOPMAT2 :
                       device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
 

@@ -2883,28 +2883,17 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // (smaller KV reads are faster there). Same idea as ggml-cuda's f16_extra_data path.
     // f8_e4m3 added D095-D3: without it the forced shmem_staging=1 pushes coopmat1
     // shmem over the RDNA4 32 KiB limit and prefill falls back to scalar FA (-36% ptps).
-    // D096-A2 (local fork): fp8 native FA kernel - the kernel reads the f8 KV
-    // cache directly via fp8 coopmat (no f16 preconvert staging). Opt-in via
-    // GGML_VK_FA_F8_NATIVE; f32acc only (see get_fa_tuning_params).
-    const bool fa_f8_native = (k->type == GGML_TYPE_F8_E4M3) && v->type == k->type && neq1 > 1 && f32acc &&
-                              getenv("GGML_VK_FA_F8_NATIVE") != nullptr;
-
     // D096 P1: route raw f8 K/V through the generated DATA_A_F8_E4M3 cm1
     // shader during prefill. The env is also consumed by FA tuning, where it
     // can make the direct cm1 layout fit for GQA decode instead of falling back
     // to scalar; it is therefore a broad route probe, not an isolated scalar
     // staging switch.
-    const bool fa_f8_direct = !fa_f8_native &&
-                              (k->type == GGML_TYPE_F8_E4M3) && v->type == k->type && neq1 > 1 &&
+    const bool fa_f8_direct = (k->type == GGML_TYPE_F8_E4M3) && v->type == k->type && neq1 > 1 &&
                               k_scale == nullptr &&
                               getenv("GGML_VK_FA_F8_DIRECT") != nullptr;
 
-    // D096 D4.3 (local fork): preconvert quantized prefill K/V to f16 before
-    // cooperative FA. Decode stays on the compact scalar route. A 2026-08-13
-    // audit found that the earlier 13.4 tps "direct f8" result had inherited
-    // GGML_VK_FA_F8_NATIVE_DECODE and was actually the diagnostic native
-    // cooperative route. Clean scalar f8 measured 25.45 tps at 49K versus
-    // 27.18 for f16; forced native f8 reproduced 13.28 tps.
+    // D096 D4.3: preconvert quantized prefill K/V to f16 before cooperative FA.
+    // Decode stays on the compact scalar route.
     //
     // D146: MTP verify runs 2..4 query rows, and the preconvert then rewrites the whole
     // K/V cache of every quantized layer to f16 on every verify step (on L3 that is
@@ -2930,7 +2919,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         return env == nullptr || std::atoi(env) != 0;
     }();
     const bool sparse_prefill_raw = sparse_prefill_direct && sparse_prefill_candidate && gqa_ratio > 1;
-    const bool fa_preconvert = !fa_f8_native && !fa_f8_direct && !fa_f8_small_direct && !sparse_prefill_raw &&
+    const bool fa_preconvert = !fa_f8_direct && !fa_f8_small_direct && !sparse_prefill_raw &&
                                (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F8_E4M3) &&
                                v->type == k->type && neq1 >= fa_preconvert_min_rows &&
                                getenv("GGML_VK_FA_NO_PRECONVERT") == nullptr;
@@ -2945,7 +2934,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     }
 
     if (tuning_params.path != FA_COOPMAT2) {
-        GGML_ASSERT(k->type == v->type || (k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F16));
+        GGML_ASSERT(k->type == v->type);
     }
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
@@ -3179,12 +3168,6 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     if (getenv("GGML_VK_FA_DISABLE_SPLIT_K")) {
         split_k = 1;
     }
-    // D096-A2: the fp8 native kernel does not yet write split-local O/L/M with
-    // the split index offset; force split_k=1 (single-KV-chunk dispatch).
-    if (fa_pipeline_state.path == FA_F8_NATIVE) {
-        split_k = 1;
-    }
-
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
@@ -3425,142 +3408,11 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         }
     }
 
-    // D096-C: the native fp8 FA kernel reads the mask as f16, but llama's
-    // attn_inp_kq_mask is F32 (0.0/-inf). f16-views of f32 data read -inf as 0
-    // (low 16 bits of 0xFF800000) so the mask silently does nothing. Convert the
-    // mask F32->F16 into prealloc_fa_mask16 for the native path.
-    if (fa_pipeline_state.path == FA_F8_NATIVE && mask && mask->type == GGML_TYPE_F32) {
-        std::cerr << "ggml_vulkan: fa_native mask F32->F16 convert: nelem=" << (nem0 * nem1 * nem2 * nem3) << std::endl;
-        const uint32_t mask_nelem = (uint32_t)(nem0 * nem1 * nem2 * nem3);
-        const size_t mask16_sz = (size_t) mask_nelem * sizeof(ggml_fp16_t);
-        if (ctx->prealloc_size_fa_mask16 < mask16_sz) {
-            if (ctx->prealloc_fa_mask16_need_sync) {
-                ggml_vk_sync_buffers(ctx, subctx);
-                ctx->prealloc_fa_mask16_need_sync = false;
-            }
-            ctx->prealloc_size_fa_mask16 = mask16_sz;
-            ggml_vk_preallocate_buffers(ctx, subctx);
-        }
-        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_dequant[GGML_TYPE_F32], 2);
-        const vk_subbuffer mask16_buf{ ctx->prealloc_fa_mask16, 0, mask16_sz };
-        const std::vector<uint32_t> pc_m = { 1, mask_nelem, 0, 0, mask_nelem };
-        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_dequant[GGML_TYPE_F32],
-                                  { mask_buf, mask16_buf }, pc_m,
-                                  { mask_nelem, 1, 1 });
-        ggml_vk_sync_buffers(ctx, subctx);
-        mask_buf = mask16_buf;
-        ctx->prealloc_fa_mask16_need_sync = true;
-    } else if (fa_pipeline_state.path == FA_F8_NATIVE && mask) {
-        std::cerr << "ggml_vulkan: fa_native mask type=" << ggml_type_name(mask->type) << " (no conversion)" << std::endl;
-    }
-
-    // D096-E: host-side KV/Q/mask dump (no kernel writes). On the first call
-    // with a non-empty V cache (real prefill; warmup/checkpoint-init runs have
-    // an all-zero cache) read K/V/Q/mask to files for offline NaN analysis.
-    // v130: HOSTDUMP AND the kernel arm both fire on the first NQ>4 call with
-    // a non-empty V cache, so hkv_*.bin and fa_kdump.bin describe the SAME
-    // dispatch and can be cross-checked (expected S = Q*K in Python).
-    static bool fa8_host_dumped = false;
-    static bool fa_f8_dbg_armed = false;   // moved up from the dump-armed block
-    static bool fa_f8_dbg_write = false;   // moved up from the dump-armed block
-    static bool fa_f8_dbg_done = false;    // one arm/read cycle per session
-    if (fa_pipeline_state.path == FA_F8_NATIVE && !fa8_host_dumped &&
-        getenv("GGML_VK_FA8_HOSTDUMP") && neq1 > 4 && v && k) {
-        const uint32_t v_bytes = (uint32_t)(nev0 * nev1 * nev2 * nev3);
-        const uint32_t k_bytes = (uint32_t)(nek0 * nek1 * nek2 * nek3);
-        std::vector<uint8_t> khead(std::min<size_t>(k_bytes, 4096));
-        ggml_vk_sync_buffers(ctx, subctx);
-        ggml_vk_buffer_read(k_buf.buffer, k_buf.offset, khead.data(), khead.size());
-        bool any = false;
-        for (uint8_t b : khead) { if (b != 0) { any = true; break; } }
-        if (any) {
-            std::vector<uint8_t> vfull(v_bytes), kfull(k_bytes);
-            ggml_vk_buffer_read(v_buf.buffer, v_buf.offset, vfull.data(), v_bytes);
-            ggml_vk_buffer_read(k_buf.buffer, k_buf.offset, kfull.data(), k_bytes);
-            const uint32_t q_bytes = (uint32_t)(q->ne[0] * q->ne[1] * q->ne[2] * q->ne[3] * 4);
-            std::vector<uint8_t> qfull(q_bytes);
-            ggml_vk_buffer_read(q_buf.buffer, q_buf.offset, qfull.data(), q_bytes);
-            FILE * f = fopen("build_logs/agent-workload/hkv_k.bin", "wb");
-            if (f) { fwrite(kfull.data(), 1, kfull.size(), f); fclose(f); }
-            f = fopen("build_logs/agent-workload/hkv_v.bin", "wb");
-            if (f) { fwrite(vfull.data(), 1, vfull.size(), f); fclose(f); }
-            f = fopen("build_logs/agent-workload/hkv_q.bin", "wb");
-            if (f) { fwrite(qfull.data(), 1, qfull.size(), f); fclose(f); }
-            if (mask) {
-                const uint32_t m_bytes = (uint32_t)(mask->ne[0] * mask->ne[1] * mask->ne[2] * mask->ne[3] * ggml_element_size(mask));
-                std::vector<uint8_t> mfull(m_bytes);
-                ggml_vk_buffer_read(mask_buf.buffer, mask_buf.offset, mfull.data(), m_bytes);
-                f = fopen("build_logs/agent-workload/hkv_mask.bin", "wb");
-                if (f) { fwrite(mfull.data(), 1, mfull.size(), f); fclose(f); }
-            }
-            std::cerr << "ggml_vulkan: fa_native HOSTDUMP saved (NQ=" << neq1 << " K=" << k_bytes
-                      << " V=" << v_bytes << " Q=" << q_bytes << ")" << std::endl;
-            fa8_host_dumped = true;
-            // arm the kernel dump on this same call: the kernel writes the
-            // debug buffer during this dispatch (pc bit 25); READ picks it up
-            // on the next native call.
-            GGML_ASSERT(ggml_vk_fa8_dbg_buf_ref() && "fa_native dump buffer must be initialized in load_shaders");
-            fa_f8_dbg_write = true;
-            fa_f8_dbg_armed = true;
-            std::cerr << "ggml_vulkan: fa_native kernel dump ARMED (NQ=" << neq1 << " N=" << N << " KV=" << KV
-                      << " gqa=" << gqa_ratio << " HSK=" << HSK << " host-dump call)" << std::endl;
-        }
-    }
-
-// D096-C diagnostic v2 (kernel-side): the kernel writes S (after mask add),
-// the applied raw mask, M and L to a debug buffer AT EXECUTION time when
-// pc bit 25 of mask_n_head_log2 is set. Armed together with the HOSTDUMP
-// (same call - first NQ>4 with a non-empty V cache); one-shot write.
-    if (fa_pipeline_state.path == FA_F8_NATIVE && getenv("GGML_VK_FA_F8_DUMP") && !fa_f8_dbg_done) {
-        if (!fa_f8_dbg_armed) {
-            if (neq1 > 4) {
-                GGML_ASSERT(ggml_vk_fa8_dbg_buf_ref() && "fa_native dump buffer must be initialized in load_shaders");
-                fa_f8_dbg_armed = true;
-                fa_f8_dbg_write = true;  // single write: only the arm call sets bit 25
-                std::cerr << "ggml_vulkan: fa_native kernel dump ARMED (NQ=" << neq1 << " N=" << N << " KV=" << KV << " gqa=" << gqa_ratio << " HSK=" << HSK << ")" << std::endl;
-            }
-        } else {
-            ggml_vk_sync_buffers(ctx, subctx);
-            std::vector<float> dbg(512 * 1024 / 4);
-            ggml_vk_buffer_read(ggml_vk_fa8_dbg_buf_ref(), 0, dbg.data(), dbg.size() * sizeof(float));
-            if (dbg[0] == 0.0f) {
-                std::cerr << "ggml_vulkan: fa_native kernel dump SKIP (empty cache, call NQ=" << neq1 << " N=" << N << " KV=" << KV << " gqa=" << gqa_ratio << ")" << std::endl;
-                // keep armed: wait for the first call with real (non-zero) data
-            } else {
-                FILE * f = fopen("build_logs/agent-workload/fa_kdump.bin", "wb");
-                if (f) {
-                    fwrite(dbg.data(), sizeof(float), dbg.size(), f);
-                    fclose(f);
-                    std::cerr << "ggml_vulkan: fa_native kernel dump READ (NQ=" << neq1 << " N=" << N << " KV=" << KV << " gqa=" << gqa_ratio << " dbg0=" << dbg[0] << ")" << std::endl;
-                } else {
-                    std::cerr << "ggml_vulkan: fa_native kernel dump FAILED to open file" << std::endl;
-                }
-                // D096 v101: dump dst on the same call as the kernel dump, so
-                // store markers and the output buffer come from one dispatch.
-                const size_t out_nelem2 = (size_t) ne0 * ne1 * ne2 * ne3;
-                std::vector<float> out2(out_nelem2);
-                ggml_vk_buffer_read(dst_buf.buffer, dst_buf.offset, out2.data(), out2.size() * sizeof(float));
-                FILE * f2 = fopen("build_logs/agent-workload/fa_out_samecall.bin", "wb");
-                if (f2) {
-                    fwrite(out2.data(), sizeof(float), out2.size(), f2);
-                    fclose(f2);
-                    std::cerr << "ggml_vulkan: FA OUTDUMP samecall NQ=" << neq1 << " nelem=" << out_nelem2 << std::endl;
-                }
-                fa_f8_dbg_armed = false;
-                fa_f8_dbg_done = true;
-            }
-        }
-    }
     uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | n_head_log2;
     // D131 R9: bit 26 tells the scalar shader to apply binding 7 (K scales)
     if (k_scale != nullptr && tuning_params.path == FA_SCALAR && !fa_preconvert) {
         mask_n_head_log2 |= (1u << 26);
     }
-    if (fa_pipeline_state.path == FA_F8_NATIVE && fa_f8_dbg_write) {
-        mask_n_head_log2 |= (1u << 25);
-        fa_f8_dbg_write = false;  // one-shot: only the arm call writes the debug buffer
-    }
-
     if (use_mask_opt)
     {
         const vk_op_flash_attn_mask_opt_push_constants opt_pc = {
@@ -3657,52 +3509,15 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
             workgroups_x *= pipeline->wg_denoms[0];
         }
-        // D096-C: the native FA pipeline takes 9 descriptors now (D147 added the
-        // sparse index list on binding 8); binding 7 is the f8 kernel dump buffer.
-        if (fa_pipeline_state.path == FA_F8_NATIVE && fa_f8_dbg_armed) {
-            const vk_subbuffer dbg_sb{ ggml_vk_fa8_dbg_buf_ref(), 0, 512 * 1024 };
-            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, dbg_sb, sparse_buf},
-                                      pc, { workgroups_x, workgroups_y, workgroups_z });
-        } else if (fa_pipeline_state.path == FA_F8_NATIVE) {
-            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, mask_opt_buf, sparse_buf},
-                                      pc, { workgroups_x, workgroups_y, workgroups_z });
-        } else if (tuning_params.path == FA_SCALAR) {
-            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, k_scale_buf, sparse_buf},
-                                      pc, { workgroups_x, workgroups_y, workgroups_z });
-        } else {
-            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                      {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, k_scale_buf, sparse_buf},
-                                      pc, { workgroups_x, workgroups_y, workgroups_z });
-        }
-        fa_f8_dbg_write = false;  // single-write: bit 25 applies to the arm call only
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                  {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, k_scale_buf, sparse_buf},
+                                  pc, { workgroups_x, workgroups_y, workgroups_z });
         if (use_mask_opt || use_sparse) {
             ctx->prealloc_y_need_sync = true;
         }
     }
 
-    // D096 v104: dump dst after the LAST non-armed native dispatch (final
-    // layer output, after all preceding layers overwrote dst).
-    static bool fa_out_final_dumped = false;
-    if (fa_pipeline_state.path == FA_F8_NATIVE && !fa_out_final_dumped &&
-        !fa_f8_dbg_armed && getenv("GGML_VK_FA_F8_DUMP") && neq1 > 4) {
-        ggml_vk_sync_buffers(ctx, subctx);
-        const size_t out_nelem = (size_t) ne0 * ne1 * ne2 * ne3;
-        std::vector<float> out(out_nelem);
-        ggml_vk_buffer_read(dst_buf.buffer, dst_buf.offset, out.data(), out.size() * sizeof(float));
-        FILE * f = fopen("build_logs/agent-workload/fa_out_final.bin", "wb");
-        if (f) {
-            fwrite(out.data(), sizeof(float), out.size(), f);
-            fclose(f);
-            std::cerr << "ggml_vulkan: FA OUTDUMP final NQ=" << neq1 << " nelem=" << out_nelem << std::endl;
-        }
-        fa_out_final_dumped = true;
-    }
-
-    // D096 v106: dump dst on every real prefill call to a numbered file
-    // (fa_out_native_<n>.bin / fa_out_fallback_<n>.bin). Pick the last
+    // Dump dst on every real prefill call to a numbered file. Pick the last
     // prefill layer from the log; avoids MTP/decode overwrites.
     static int fa_out_seq = 0;
     if (neq1 > 4 && getenv("GGML_VK_FA_OUTDUMP")) {
@@ -3710,11 +3525,8 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         const size_t out_nelem = (size_t) ne0 * ne1 * ne2 * ne3;
         std::vector<float> out(out_nelem);
         ggml_vk_buffer_read(dst_buf.buffer, dst_buf.offset, out.data(), out.size() * sizeof(float));
-        const char * out_fmt = fa_pipeline_state.path == FA_F8_NATIVE
-            ? "build_logs/agent-workload/fa_out_native_%d.bin"
-            : "build_logs/agent-workload/fa_out_fallback_%d.bin";
         char out_path[256];
-        snprintf(out_path, sizeof(out_path), out_fmt, fa_out_seq++);
+        snprintf(out_path, sizeof(out_path), "build_logs/agent-workload/fa_out_fallback_%d.bin", fa_out_seq++);
         FILE * f = fopen(out_path, "wb");
         if (f) {
             fwrite(out.data(), sizeof(float), out.size(), f);

@@ -201,44 +201,52 @@ struct block_f8_e4m3
 #define A_TYPE block_f8_e4m3
 #endif
 
-// FP8 E4M3 helpers (1 sign, 4 exp bias 7, 3 mantissa; no inf)
+// FP8 E4M3 as stored by this fork (same contract as ggml.c on the CPU and fp8.cuh on HIP):
+// 1 sign, 4 exponent bits (bias 7), 3 mantissa bits; exponent 15 is reserved and decodes
+// as NaN, NaN encodes as 0x7F, the largest value is 240, rounding is to nearest with ties
+// away from zero. Every byte the encoders write is also an OCP E4M3FN byte of the same value.
+
+// Four bytes packed in one uint (byte i in bits 8i..8i+7) to four floats; exact, no branches.
+// Exponent and mantissa go straight into the f32 fields with the bias moved from 7 to 127.
+// A subnormal byte (exponent 0, value man * 2^-9) is built with exponent 1, i.e.
+// 2^-6 + man * 2^-9, and the 2^-6 is subtracted again: exact, and every intermediate value
+// is a normal f32, so the result does not depend on the device's denormal mode.
+vec4 fp8x4_to_vec4(uint bits) {
+    const uvec4 b   = (uvec4(bits) >> uvec4(0u, 8u, 16u, 24u)) & 0xFFu;
+    const uvec4 em  = (b & 0x7Fu) << 20u;                       // exponent in 26:23, mantissa in 22:20
+    const bvec4 sub = lessThan(em, uvec4(1u << 23u));           // exponent 0
+    const bvec4 res = greaterThanEqual(em, uvec4(15u << 23u));  // exponent 15
+    const vec4 mag = uintBitsToFloat(em + mix(uvec4(120u << 23u), uvec4(121u << 23u), sub)) -
+                     mix(vec4(0.0), vec4(1.0 / 64.0), sub);
+    const uvec4 r = mix(floatBitsToUint(mag) | ((b & 0x80u) << 24u), uvec4(0x7FC00000u), res);
+    return uintBitsToFloat(r);
+}
+
 float fp8_e4m3_to_f32(uint8_t v) {
-    const uint sign = uint(v) >> 7u;
-    const uint exp  = (uint(v) >> 3u) & 0xFu;
-    const uint man  = uint(v) & 0x7u;
-    float f;
-    if (exp == 0u) {
-        f = float(man) / 512.0; // subnormal
-    } else if (exp == 15u) {
-        f = 0.0; // reserved -> NaN
-    } else {
-        f = ldexp(1.0 + float(man) / 8.0, int(exp) - 7);
-    }
-    return sign != 0u ? -f : f;
+    return fp8x4_to_vec4(uint(v)).x;
 }
 
 uint8_t f32_to_fp8_e4m3(float f) {
-    uint sign = f < 0.0 ? 0x80u : 0u;
-    f = abs(f);
-    // Keep exponent 15 reserved, matching the CPU conversion fallback.
-    if (f > 240.0) {
-        f = 240.0;
+    // NaN -> 0x7F; tested on the bits so that no float mode can fold the test away
+    if ((floatBitsToUint(f) & 0x7FFFFFFFu) > 0x7F800000u) {
+        return uint8_t(0x7Fu);
     }
+    const uint sign = f < 0.0 ? 0x80u : 0u;
+    // exponent 15 stays reserved: larger values and infinities clamp to 240
+    f = min(abs(f), 240.0);
     const uint bits = floatBitsToUint(f);
     const uint exp32 = (bits >> 23u) & 0xFFu;
     if (exp32 < 121u) {
-        // Subnormal zone [0, 2^-6): value = man * 2^-9 = man / 512.
-        uint man = uint(round(f * 512.0));
-        man = min(man, 7u);
-        return uint8_t(sign | man);
+        // [0, 2^-6): man * 2^-9. x = f * 512 < 8 is exact, and so are floor(x) and x - floor(x),
+        // so this is llroundf(x) of the CPU (floor(x + 0.5) can round up in the addition).
+        // A value that rounds to 8/512 = 2^-6 gives man = 8: byte 0x08, the smallest normal.
+        const float x = f * 512.0;
+        const float t = floor(x);
+        return uint8_t(sign | (uint(t) + (x - t >= 0.5 ? 1u : 0u)));
     }
-    // D096-L fast encoder: bit-level E4M3 conversion. exp_field = f32 exp
-    // (bias 127) - 127 + 7 = exp32 - 120; mantissa = round-half-up of the
-    // f32 mantissa to 3 bits (half-ulp add + shift), carry folded into the
-    // exponent. Replaces the frexp/ldexp/divide version (FDiv is ~4-8x the
-    // cost of the bit ops; this runs per Q element and per P element per
-    // KV tile). Values >= 240 clamp to max normal (exp 14, man 7 = 240),
-    // matching the previous behaviour.
+    // Normal range: exp_field = exp32 - 127 + 7; the f32 mantissa is rounded half up to three
+    // bits (add half an ulp, shift) and a carry moves into the exponent. Values that round
+    // past 240 clamp to the largest value (exponent 14, mantissa 7).
     uint exp_field = exp32 - 120u;
     if (exp_field > 14u) {
         return uint8_t(sign | (14u << 3u) | 7u);

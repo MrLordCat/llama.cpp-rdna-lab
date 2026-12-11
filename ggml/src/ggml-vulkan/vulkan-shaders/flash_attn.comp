@@ -550,9 +550,7 @@ void main() {
                     FLOAT_TYPEV4 V_Tf = FLOAT_TYPEV4(0);
                     uint32_t vcol;
                     if (fa_kv_index(j * Bc + c, vcol)) {
-#if defined(D096_FP8_V_F16)
-                        V_Tf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d]);
-#elif BLOCK_SIZE > 1 || defined(DATA_A_F8_E4M3)
+#if BLOCK_SIZE > 1 || defined(DATA_A_F8_E4M3)
                         uint coord = vcol * v_stride * BLOCK_SIZE + 4 * d;
                         uint ib = coord / BLOCK_SIZE;
                         uint iqs = (coord % BLOCK_SIZE);
@@ -585,9 +583,7 @@ void main() {
                 if (SHMEM_STAGING != 0) {
                     Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
                 } else {
-#if defined(D096_FP8_V_F16)
-                    Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
-#elif BLOCK_SIZE > 1 || defined(DATA_A_F8_E4M3)
+#if BLOCK_SIZE > 1 || defined(DATA_A_F8_E4M3)
                     uint coord = vcol * v_stride * BLOCK_SIZE + 4 * (d * D_split + d_tid);
                     uint ib = coord / BLOCK_SIZE;
                     uint iqs = (coord % BLOCK_SIZE);
