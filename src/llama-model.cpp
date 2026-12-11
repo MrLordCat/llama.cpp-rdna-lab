@@ -1041,12 +1041,53 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
 
+    // assign the repeating layers to the devices according to the splits
+    pimpl->dev_layer.resize(n_layer);
+    for (int il = 0; il < n_layer; ++il) {
+        pimpl->dev_layer[il] = get_layer_buft_list(il);
+    }
+
     // assign the input layer
     // upstream keeps the input layer on the CPU because the embedding lookup is
     // cheap; this fork puts it on the first GPU device by default so a fully
     // VRAM-resident model (e.g. qwen35 248320-vocab token_embd, ~682 MiB) does
     // not hold host RAM. LLAMA_NO_INPUT_OFFLOAD=1 restores the upstream behavior.
-    const bool no_input_offload = getenv("LLAMA_NO_INPUT_OFFLOAD") != nullptr;
+    //
+    // D161: on a single GPU the input layer also stays on the CPU when the
+    // weights would leave less than 3 GiB of the device's reported free memory
+    // for the KV cache, the compute buffers and, on the display card, the
+    // desktop (the reported free memory does not see it). Qwen3.8-27B MXFP4 on
+    // one 16 GB card spilled at 16K with its 644 MiB embedding on the GPU
+    // (299 / 23.9 t/s prefill / decode) and ran at 1287 / 34.5 t/s without it.
+    // The estimate counts every tensor of the GPU layers and ignores -ot and
+    // LLAMA_VK_EXPERTS_HOST, so it errs towards the CPU, whose cost is one
+    // embedding upload per batch. LLAMA_NO_INPUT_OFFLOAD=0 keeps the input
+    // layer on the GPU regardless.
+    const char * no_input_offload_env = getenv("LLAMA_NO_INPUT_OFFLOAD");
+    const bool force_input_offload = no_input_offload_env != nullptr && strcmp(no_input_offload_env, "0") == 0;
+    bool no_input_offload = no_input_offload_env != nullptr && !force_input_offload;
+    if (!no_input_offload && !force_input_offload && devices.size() == 1) {
+        ggml_backend_dev_t dev = devices.front().dev;
+        size_t free  = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        size_t weight_bytes = 0;
+        for (const auto & it : ml.weights_map) {
+            int il = -1;
+            if (sscanf(it.first.c_str(), "blk.%d.", &il) == 1 && il >= 0 && il < n_layer &&
+                    pimpl->dev_layer[il].dev != dev) {
+                continue;
+            }
+            weight_bytes += ggml_nbytes(it.second.tensor);
+        }
+        const size_t headroom = size_t(3) << 30;
+        if (free > 0 && weight_bytes + headroom > free) {
+            no_input_offload = true;
+            LLAMA_LOG_INFO("%s: keeping the input layer on the CPU: %zu MiB of weights leave less than %zu MiB "
+                    "of the %zu MiB free on %s (LLAMA_NO_INPUT_OFFLOAD=0 to offload it anyway)\n",
+                    __func__, weight_bytes >> 20, headroom >> 20, free >> 20, ggml_backend_dev_name(dev));
+        }
+    }
     if (!no_input_offload && !devices.empty()) {
         ggml_backend_dev_t dev = devices.front().dev;
         pimpl->dev_input = { dev, &pimpl->gpu_buft_list.at(dev) };
@@ -1054,12 +1095,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 __func__, ggml_backend_dev_name(dev));
     } else {
         pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
-    }
-
-    // assign the repeating layers to the devices according to the splits
-    pimpl->dev_layer.resize(n_layer);
-    for (int il = 0; il < n_layer; ++il) {
-        pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
 
     // assign the output layer

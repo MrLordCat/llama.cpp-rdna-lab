@@ -1593,23 +1593,41 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     // cache, so the target pays the memory/prefill cost without reading the
     // tail. Keep E348's opt-in policy on HIP, but do not transfer it to Vulkan.
     // An explicit LLAMA_VK_MTP_KV_LAST_F16 (including 0) always wins.
+    //
+    // D161: no automatic tail while attention KV layers live in host RAM
+    // (LLAMA_VK_KV_HOST_LAYERS > 0). The host layers are the last ones by
+    // default, so an f16 tail doubles what every decode step reads over PCIe
+    // and the pinned RAM it takes; Qwen4-35B Q6 h5 at 98K decoded -2..+15%
+    // faster with the f8 tail (+4..+13% on real text) at the same acceptance,
+    // with correct answers and ~200 MiB more free VRAM per card.
 #if !defined(GGML_USE_HIP)
     const bool kv_q8 = params.cache_type_k == GGML_TYPE_Q8_0 && params.cache_type_v == GGML_TYPE_Q8_0;
     const bool kv_f8 = params.cache_type_k == GGML_TYPE_F8_E4M3 && params.cache_type_v == GGML_TYPE_F8_E4M3;
+    const char * kv_host_layers = std::getenv("LLAMA_VK_KV_HOST_LAYERS");
+    const char * kv_host_mode   = std::getenv("LLAMA_VK_KV_HOST_MODE");
+    const bool kv_host =
+        kv_host_layers != nullptr && std::atoi(kv_host_layers) > 0 &&
+        (kv_host_mode == nullptr || std::strcmp(kv_host_mode, "none") != 0) &&
+        std::getenv("LLAMA_KV_DEVICE") == nullptr;
     if ((kv_q8 || kv_f8) &&
         std::getenv("LLAMA_VK_MTP_KV_LAST_F16") == nullptr &&
         std::find(params.speculative.types.begin(), params.speculative.types.end(),
                   COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
-        const int hybrid_last_f16 = kv_f8 && params.n_ctx >= 98304 ? 12 : 8;
-        const std::string hybrid_last_f16_str = std::to_string(hybrid_last_f16);
-        LOG_INF("%s: Vulkan MTP + quantized KV: enabling hybrid KV cache "
-                "(last %d layers f16, LLAMA_VK_MTP_KV_LAST_F16=%d)\n",
-                __func__, hybrid_last_f16, hybrid_last_f16);
+        if (kv_host) {
+            LOG_INF("%s: Vulkan MTP + quantized KV with host KV (LLAMA_VK_KV_HOST_LAYERS=%s): "
+                    "no f16 tail (LLAMA_VK_MTP_KV_LAST_F16=N adds one)\n", __func__, kv_host_layers);
+        } else {
+            const int hybrid_last_f16 = kv_f8 && params.n_ctx >= 98304 ? 12 : 8;
+            const std::string hybrid_last_f16_str = std::to_string(hybrid_last_f16);
+            LOG_INF("%s: Vulkan MTP + quantized KV: enabling hybrid KV cache "
+                    "(last %d layers f16, LLAMA_VK_MTP_KV_LAST_F16=%d)\n",
+                    __func__, hybrid_last_f16, hybrid_last_f16);
 #ifdef _WIN32
-        _putenv_s("LLAMA_VK_MTP_KV_LAST_F16", hybrid_last_f16_str.c_str());
+            _putenv_s("LLAMA_VK_MTP_KV_LAST_F16", hybrid_last_f16_str.c_str());
 #else
-        setenv("LLAMA_VK_MTP_KV_LAST_F16", hybrid_last_f16_str.c_str(), 0);
+            setenv("LLAMA_VK_MTP_KV_LAST_F16", hybrid_last_f16_str.c_str(), 0);
 #endif
+        }
     }
 #endif
 
