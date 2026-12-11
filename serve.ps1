@@ -109,6 +109,11 @@ $batch = 8192; $ubatch = 1024
 $tier = 'full'
 $ts = @()
 $notes = @()
+if ($Mtp -and $p.moe -and $n -lt 2) {
+    # D164: its layer (0.5-0.8 GB), KV and draft buffers push expert layers to RAM and disk; Qwen4 Q4 wrote 53.6 t/s with MTP, 62.2 without
+    $Mtp = $false
+    $notes += 'MTP is off: on one card its layer takes VRAM from the experts, and Qwen4 wrote slower with it than without'
+}
 
 function Split-Weights([double[]]$budget, [double]$weights) {
     # layer split proportional to what each card can still take after its own buffers
@@ -179,6 +184,11 @@ if ($p.moe) {
     $budget = (($gpus | ForEach-Object { $_.free - 400 - $p.rs - 130 }) | Measure-Object -Sum).Sum - $W
     $needF8 = $ctxK * $p.kv
     $needQ4 = $ctxK * $p.kvq4
+    if ($Mtp -and $budget -lt $needQ4 + 300) {
+        # D164: with the KV in RAM, MTP wrote 19.5 t/s at a 64K prompt on one card, plain decode 31.7
+        $Mtp = $false
+        $notes += 'MTP is off: with it the KV would not fit on the GPU, and MTP with the KV in RAM was slower than without; lower -Ctx to use MTP'
+    }
     if ($Mtp) {
         # Vulkan keeps the last 8 (12 at 98K+) KV layers in f16 under MTP: +2 KiB per layer and token over f8
         $tail = 8; if ($Ctx -ge 98304) { $tail = 12 }

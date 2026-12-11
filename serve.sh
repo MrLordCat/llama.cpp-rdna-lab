@@ -211,6 +211,11 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
         batch = 8192; ubatch = 1024
         env("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM", "1")
         if (moe) {
+            if (mtp && n < 2) {
+                # D164: its layer, KV and draft buffers push expert layers to RAM and disk; slower than without MTP
+                mtp = 0; print "NOMTP\t1"
+                print "NOTE\tMTP is off: on one card its layer takes VRAM from the experts, and Qwen4 wrote slower with it than without"
+            }
             mtpCost = mtp ? 400 : 0
             if (n >= 2) {
                 ctxFull = rs + ctxK * (kv + idx) / n
@@ -268,6 +273,11 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
             budget = -W
             for (i = 1; i <= n; i++) budget += free[i] - 400 - rs - 130
             needF8 = ctxK * kv; needQ4 = ctxK * kvq4
+            if (mtp && budget < needQ4 + 300) {
+                # D164: with the KV in RAM, MTP was slower than plain decode at a 64K prompt
+                mtp = 0; print "NOMTP\t1"
+                print "NOTE\tMTP is off: with it the KV would not fit on the GPU, and MTP with the KV in RAM was slower than without; lower --ctx to use MTP"
+            }
             if (mtp) {
                 tail = (ctx >= 98304) ? 12 : 8
                 needF8 += ctxK * 2 * tail + 300
@@ -302,6 +312,7 @@ while IFS=$'\t' read -r key value; do
         KVTYPE) kv_type=$value ;;
         BATCH) batch=$value ;;
         UBATCH) ubatch=$value ;;
+        NOMTP) mtp=0 ;;
         TOO_SMALL) die "this card has ${gpu_free[0]} MiB free; $name needs at least $value MiB" ;;
         ERROR) die "$value" ;;
     esac
