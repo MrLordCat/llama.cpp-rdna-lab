@@ -513,7 +513,7 @@ static inline uint8_t ggml_fp32_to_fp8_e4m3(float f) {
     }
     const uint8_t sign = f < 0.0f ? 0x80 : 0;
     f = fabsf(f);
-    // Reserve exponent 15 so CPU, GLSL fallback and native Vulkan paths agree.
+    // Reserve exponent 15 (NaN only) so the CPU, HIP and Vulkan bytes agree.
     if (f > 240.0f) {
         f = 240.0f;
     }
@@ -521,9 +521,10 @@ static inline uint8_t ggml_fp32_to_fp8_e4m3(float f) {
     memcpy(&bits, &f, sizeof(bits));
     const uint32_t exp32 = (bits >> 23) & 0xFF;
     if (exp32 < 121) {
-        // Subnormal zone [0, 2^-6): value = man * 2^-9 = man / 512.
-        uint32_t man = (uint32_t) llroundf(f * 512.0f);
-        man = man > 7 ? 7 : man;
+        // Subnormal zone [0, 2^-6): value = man * 2^-9 = man / 512. A value that
+        // rounds up to 8/512 = 2^-6 gives man = 8, which is byte 0x08: the smallest
+        // normal (exponent 1, mantissa 0), so the carry needs no special case.
+        const uint32_t man = (uint32_t) llroundf(f * 512.0f);
         return (uint8_t)(sign | man);
     }
     // Match the Vulkan bit encoder: round the FP32 mantissa to three bits and

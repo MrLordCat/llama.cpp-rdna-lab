@@ -20,8 +20,8 @@ static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(float f) {
     const uint32_t bits = __float_as_uint(f);
     const uint32_t exp32 = (bits >> 23) & 0xFF;
     if (exp32 < 121) {
-        uint32_t man = (uint32_t) llroundf(f * 512.0f);
-        man = man > 7 ? 7 : man;
+        // man * 2^-9; man = 8 (rounded up to 2^-6) is byte 0x08, the smallest normal
+        const uint32_t man = (uint32_t) llroundf(f * 512.0f);
         return (uint8_t) (sign | man);
     }
 

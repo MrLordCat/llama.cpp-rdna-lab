@@ -504,9 +504,14 @@ typedef float    qsa_f8_t __attribute__((ext_vector_type(8)));
 
 // 2 f8 bytes (bits 0-15) -> half2 bits holding value * 2^-8: the E4M3 sign/exponent/
 // mantissa land in the f16 fields with an exponent bias 8 lower, subnormals included.
+// The reserved E4M3 exponent 15 lands as f16 exponent 01111; adding one to those four
+// bits carries into bit 14 (11111) and the carry shifted to the top mantissa bit makes
+// the half a NaN, as ggml_cuda_f8_e4m3_to_fp32 decodes it.
 static __device__ __forceinline__ uint32_t qsa_f8x2_to_h2_scaled(uint32_t x) {
     const uint32_t t = (x & 0x00FFu) | ((x & 0xFF00u) << 8);
-    return ((t & 0x00800080u) << 8) | ((t & 0x007F007Fu) << 7);
+    const uint32_t h = ((t & 0x00800080u) << 8) | ((t & 0x007F007Fu) << 7);
+    const uint32_t c = ((h & 0x3C003C00u) + 0x04000400u) & 0x40004000u;
+    return h | c | (c >> 5);
 }
 
 // Raw K/V rows are fetched into registers first and converted/stored to shared memory
