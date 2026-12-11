@@ -3027,12 +3027,42 @@ struct test_cpy : public test_case {
     }
 };
 
+// f8_e4m3 encoder edge cases; every backend must write the same bytes as the CPU, so the
+// tests below compare exactly. Ties round away from zero; inputs from 7.5/512 up to 2^-6
+// round into the smallest normal (byte 0x08); (0.5 - 2^-25)/512 must round down (an
+// encoder computing floor(x + 0.5) rounds it up); 232 is the tie between 224 and 240.
+// NaN (encoded 0x7F) is left out: the comparison rejects any NaN output.
+static std::vector<float> fp8_e4m3_boundary_values() {
+    const float tie_below = nextafterf(15.0f/1024.0f, 0.0f);
+    const float trap      = (0.5f - ldexpf(1.0f, -25))/512.0f;
+    const float pos[] = {
+        0.0f,         1.0f/1024.0f,  1.0f/512.0f,   2.5f/512.0f,
+        3.0f/512.0f,  6.5f/512.0f,   7.0f/512.0f,   tie_below,
+        15.0f/1024.0f, 7.75f/512.0f, 1.0f/64.0f,    17.0f/1024.0f,
+        trap,         1.0f/2048.0f,  1e-30f,        1e-40f,
+        1.0f,         1.0625f,       nextafterf(1.0625f, 0.0f), nextafterf(1.0625f, 2.0f),
+        1.875f,       1.9375f,       15.5f,         0.0234375f,
+        232.0f,       239.0f,        240.0f,        241.0f,
+        248.0f,       1e30f,         INFINITY,      3.0f,
+    };
+    std::vector<float> v;
+    for (float x : pos) {
+        v.push_back(x);
+        v.push_back(-x);
+    }
+    return v; // 64 values
+}
+
 struct test_cpy_fp8_boundaries : public test_cpy {
     test_cpy_fp8_boundaries()
-        : test_cpy(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, {32, 1, 1, 1}) {}
+        : test_cpy(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, {64, 1, 1, 1}) {}
 
     std::string vars() override {
         return test_cpy::vars() + ",fp8_boundaries=1";
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -3041,18 +3071,103 @@ struct test_cpy_fp8_boundaries : public test_cpy {
         ggml_tensor * src = ggml_get_tensor(ctx, "src");
         GGML_ASSERT(src != nullptr && src->type == GGML_TYPE_F32);
 
-        const float values[] = {
-             0.0f, -0.0f,  1.0f/1024.0f, -1.0f/1024.0f,
-             1.0f/512.0f, -1.0f/512.0f,  3.0f/512.0f, -3.0f/512.0f,
-             7.0f/512.0f, -7.0f/512.0f, 15.0f/1024.0f, -15.0f/1024.0f,
-             1.0f/64.0f,  -1.0f/64.0f,   17.0f/1024.0f, -17.0f/1024.0f,
-             1.0f, -1.0f, 1.0625f, -1.0625f,
-             1.875f, -1.875f, 1.9375f, -1.9375f,
-             239.0f, -239.0f, 240.0f, -240.0f,
-             241.0f, -241.0f, INFINITY, -INFINITY,
-        };
-        static_assert(sizeof(values)/sizeof(values[0]) == 32);
-        ggml_backend_tensor_set(src, values, 0, sizeof(values));
+        const std::vector<float> values = fp8_e4m3_boundary_values();
+        GGML_ASSERT(values.size() == 64);
+        ggml_backend_tensor_set(src, values.data(), 0, values.size()*sizeof(float));
+    }
+};
+
+// f8_e4m3 encoder sweep: f32 inputs from 2^-15 to 512 (the whole subnormal and normal range
+// and the clamp), every 128th bit pattern plus the pattern 127 above it, so that every
+// rounding tie (low 20 mantissa bits 0x80000) and the pattern just below it are included;
+// both signs. Compared exactly.
+struct test_cpy_fp8_sweep : public test_cpy {
+    static constexpr int64_t n = 24ll * (1 << 23) / 128 * 4; // 24 binades, 2 offsets, 2 signs
+
+    test_cpy_fp8_sweep()
+        : test_cpy(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, {n, 1, 1, 1}) {}
+
+    std::string vars() override {
+        return test_cpy::vars() + ",fp8_sweep=1";
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_cpy::initialize_tensors(ctx);
+
+        ggml_tensor * src = ggml_get_tensor(ctx, "src");
+        GGML_ASSERT(src != nullptr && src->type == GGML_TYPE_F32 && ggml_nelements(src) == n);
+
+        std::vector<float> data(n);
+        for (int64_t i = 0; i < n; ++i) {
+            const uint32_t u = 0x38000000u + (uint32_t) (i >> 2) * 128u + (((i >> 1) & 1) ? 127u : 0u);
+            float f;
+            memcpy(&f, &u, sizeof(f));
+            data[i] = (i & 1) ? -f : f;
+        }
+        ggml_backend_tensor_set(src, data.data(), 0, ggml_nbytes(src));
+    }
+};
+
+// every f8_e4m3 byte except the reserved exponent 15 (NaN), decoded exactly
+struct test_cpy_fp8_all_bytes : public test_cpy {
+    test_cpy_fp8_all_bytes()
+        : test_cpy(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, {240, 1, 1, 1}) {}
+
+    std::string vars() override {
+        return test_cpy::vars() + ",fp8_all_bytes=1";
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_cpy::initialize_tensors(ctx);
+
+        ggml_tensor * src = ggml_get_tensor(ctx, "src");
+        GGML_ASSERT(src != nullptr && src->type == GGML_TYPE_F8_E4M3);
+
+        std::vector<uint8_t> bytes;
+        for (int b = 0; b < 256; ++b) {
+            if ((b & 0x78) != 0x78) {
+                bytes.push_back((uint8_t) b);
+            }
+        }
+        GGML_ASSERT(bytes.size() == 240);
+        ggml_backend_tensor_set(src, bytes.data(), 0, bytes.size());
+    }
+};
+
+// SET_ROWS is how the KV cache is written; it has its own encoder on Vulkan
+struct test_set_rows_fp8_boundaries : public test_set_rows {
+    test_set_rows_fp8_boundaries()
+        : test_set_rows(GGML_TYPE_F8_E4M3, GGML_TYPE_I64, {64, 5, 1, 1}, {1, 1}, 3) {}
+
+    std::string vars() override {
+        return test_set_rows::vars() + ",fp8_boundaries=1";
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_set_rows::initialize_tensors(ctx);
+
+        ggml_tensor * src = ggml_get_tensor(ctx, "src");
+        GGML_ASSERT(src != nullptr && src->type == GGML_TYPE_F32 && src->ne[0] == 64);
+
+        const std::vector<float> values = fp8_e4m3_boundary_values();
+        std::vector<float> data(ggml_nelements(src));
+        for (size_t i = 0; i < data.size(); ++i) {
+            // a different order per row, so every value lands in several byte lanes
+            data[i] = values[(i*5 + i/64) % values.size()];
+        }
+        ggml_backend_tensor_set(src, data.data(), 0, ggml_nbytes(src));
     }
 };
 
@@ -7232,6 +7347,24 @@ struct test_flash_attn_ext : public test_case {
         return 5e-4;
     }
 
+    // ROCm on gfx12 takes the native FP8 P*V route by default for an f8 V cache: the softmax P
+    // is re-quantized to E4M3, whose documented allowance is 1e-3 (D098 G3b, measured ~7e-4;
+    // test_flash_attn_ext_f8_native_v). Other backends keep P in f16 and the 5e-4 threshold.
+    double max_nmse_err(ggml_backend_t backend) override {
+        const char * name = ggml_backend_name(backend);
+        if (type_V == GGML_TYPE_F8_E4M3 && name != nullptr && strncmp(name, "ROCm", 4) == 0) {
+            return 1e-3;
+        }
+        return max_nmse_err();
+    }
+
+    // Generic cases test the default ROCm FP8 dispatch; clear what a route-pinned case set before.
+    void select_dispatch_env() override {
+        test_set_env("GGML_ROCM_FATTN_F8_REFERENCE", nullptr);
+        test_set_env("GGML_ROCM_FATTN_F8_NATIVE_KQ", nullptr);
+        test_set_env("GGML_ROCM_FATTN_F8_NATIVE_V", nullptr);
+    }
+
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
         // Just counting matmul costs:
@@ -7951,6 +8084,13 @@ struct test_flash_attn_ext_f8_rocm : public test_flash_attn_ext {
         const char * name = ggml_backend_name(backend);
         return name != nullptr && strncmp(name, "ROCm", 4) == 0;
     }
+
+    // Route-pinned subclasses set their own threshold; skip the default-route ROCm allowance.
+    using test_flash_attn_ext::max_nmse_err;
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return max_nmse_err();
+    }
 };
 
 // D098 G3b: the E4M3 re-quantized P*V route. The softmax-P E4M3 rounding is
@@ -8611,6 +8751,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // f8_e4m3 KV cache writes (not in all_types: most ops do not take f8)
+    for (int b : {1, 7}) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F8_E4M3, GGML_TYPE_I64, { 256, 5,  b, 3 }, { 1, 1, }, 1, v));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F8_E4M3, GGML_TYPE_I64, { 256, 11, 1, b }, { 2, 3, }, 7, v));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F8_E4M3, GGML_TYPE_I64, { 31, 3, b, 1 }, { 2, 3, }, 2, v));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F8_E4M3, GGML_TYPE_I32, { 33, 5, 1, b }, { 2, 3, }, 1, v));
+        }
+    }
 
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION }) {
         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -8997,6 +9146,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, {256, 4, 4, 4}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, {256, 4, 4, 4}));
     test_cases.emplace_back(new test_cpy_fp8_boundaries());
+    test_cases.emplace_back(new test_cpy_fp8_sweep());
+    test_cases.emplace_back(new test_cpy_fp8_all_bytes());
+    test_cases.emplace_back(new test_set_rows_fp8_boundaries());
     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_F32}) {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {1, 0, 2, 3})); // cpy not-contiguous
@@ -9970,6 +10122,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             true, true, 0, 0, GGML_PREC_F32, kv_type, kv_type));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 768, 3,
             true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
+    }
+    // single-token decode (GQA 6 packs into 6 rows) on an f8 cache, short and long
+    for (int kv : {1024, 8192}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1,
+            true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     }
 
     // D099: resource-audited native dimensions and feature coverage.
