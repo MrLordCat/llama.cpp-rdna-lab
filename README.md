@@ -3,244 +3,142 @@
 > **Project status:** Active development will be limited for the near future, and significant updates are unlikely in the short term. The cost of the AI models used for development—particularly DeepSeek—has increased, while my subscription-based model access is currently being prioritized for other projects. Maintaining several AI-heavy projects in parallel is therefore not financially practical at the moment.
 > The repository is not abandoned. I will continue to maintain it when necessary and may still make smaller fixes or improvements, but larger optimization and research work will resume when resources allow.
 
-A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned for **AMD
-Radeon RX 9000 (RDNA4) GPUs**. It runs large local models faster than
-upstream llama.cpp on the same hardware, especially with long prompts (whole
-repositories, long chats, agent tool output). It also has a local web GUI,
-**RDNA LLM Studio**.
+A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) for **AMD Radeon RX 9000
+(RDNA4) 16 GB cards** on Vulkan. It runs Qwen4-35B-A3B and Qwen3.8-27B on one or two
+cards with long prompts (whole repositories, agent tool output), and two scripts build
+it and start it with settings picked for your machine.
 
-The fork is built and measured on two RX 9070 XT 16 GB cards under Windows
-11. It also builds on Linux. Other GPUs may work, but they are not tested.
+## What is different
 
-## What you get
+- **Long prompts do not slow down.** Qwen4's sparse attention is used while reading the
+  prompt, not only while writing: a 64K prompt is read as fast as an 8K one. Upstream
+  Vulkan reads the prompt with full attention
+  ([#34375](https://github.com/ggml-org/llama.cpp/issues/34375)). Same machine, Qwen4 Q4:
+  **+14%** prompt speed at 8K, **+35%** at 64K, **+64%** at 64K with MTP
+  ([details](docs/RESULTS.md)).
+- **8-bit KV cache on Vulkan** (`f8_e4m3`), half the size of f16. Upstream aborts with it
+  on Vulkan ([#32315](https://github.com/ggml-org/llama.cpp/issues/32315)).
+- **Bigger than VRAM, still fast.** KV cache and MoE experts can live in RAM or be read
+  from the NVMe drive. Qwen4 Q6 with a 98K context runs on **one** 16 GB card.
+- **Sized to your machine.** On Windows the fork sees what the desktop and other apps
+  hold on each card and warns before Windows silently moves memory to shared RAM.
+  `serve.ps1` / `serve.sh` pick where the weights, KV and experts go.
+  Upstream's `-fit` moved all experts of one card to the CPU here: 1,330 t/s instead of 3,800.
 
-- **Qwen4-35B-A3B Q6** (the main model, full quality) runs on two 16 GB cards
-  and only 32 GB of system RAM, with a 98K context window. It reads prompts at
-  about **3,700-4,500 tokens per second** and writes about **80-87 tokens per
-  second**, or about **104** with MTP at short contexts.
-- **The 20 GB lookup table stays on disk.** Qwen4's PLE table is read only a
-  few rows at a time, so the fork streams those rows from the NVMe drive
-  (`LLAMA_PLE_STREAM=1`) instead of keeping the whole table in RAM. That costs
-  only 5-14% prompt speed and is what lets full Q6 run with 32 GB RAM.
-- **Long prompts stay fast.** Thanks to sparse attention while reading the
-  prompt, a 64K prompt is read almost as fast as an 8K one.
-- **Experts in system RAM are cheap now.** If the model does not fit, keeping
-  some experts in RAM (`-ncmoe`, `-ot`) costs far less than before: up to 2.5x
-  faster prompt reading than the old copy path.
-- Faster than upstream llama.cpp on the same machine (measured on Qwen4 Q4,
-  [details](docs/RESULTS.md)): up to 35% faster prompt reading without MTP,
-  and with MTP the fork keeps its prompt speed while upstream loses 12-18%.
-- Two backends: **Vulkan** (simplest, recommended) and **ROCm/HIP** (AMD's
-  compute stack; an additional sparse-attention kernel was written for it).
-- An OpenAI-compatible server (`llama-server`) that works with chat UIs and
-  coding agents, plus the web GUI.
+LM Studio, Ollama and upstream llama.cpp run these cards too and are easier to install.
+This fork is for long contexts and the larger quants on 16 GB cards.
 
-## Headline results
+## Results
 
-Reference machine: Windows 11, Ryzen 7 7700, 32 GB RAM, 2x RX 9070 XT 16 GB.
-"Prompt" is how fast the model reads your input (prefill), "decode" is how
-fast it writes the answer. Both are in tokens per second; higher is better.
-Every run also has to answer six fixed questions about its long prompt
-correctly.
+Windows 11, Ryzen 7 7700, 32 GB RAM, RX 9070 XT 16 GB, Vulkan, KV `f8_e4m3`, 98K context
+unless noted, 2026-12-11. Cells: prompt reading / writing speed, tokens per second.
+Every run answers fixed questions about its prompt correctly.
 
-Test sizes: **L1** ~8K-token prompt, **L2** ~31K, **L3** ~64K.
+| Machine | Model (`serve` preset) | 8K prompt | 64K prompt | What the script does |
+| --- | --- | --- | --- | --- |
+| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 3779 / 66 | 4449 / 62 | KV and 4 expert layers in RAM (the desktop holds 1.5 GB of one card) |
+| 2 cards, no desktop on them | Qwen4-35B-A3B Q6 (`q6`) | 3732-3845 / 83-87 | 4490-4499 / 80-82 | everything in VRAM (2026-12-06) |
+| 2 cards | Qwen4-35B-A3B Q4 (`q4`) | 4987 / 75 | 4933 / 71 | everything in VRAM |
+| 1 card | Qwen4-35B-A3B Q6 (`q6`) | 1704 / 41 | 1678 / 41 | KV and experts in RAM, 15 expert layers on NVMe |
+| 1 card | Qwen4-35B-A3B Q4 (`q4`) | 2593 / 62 | 2435 / 56 | KV and experts in RAM |
+| 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1833 / 32 | 1518 / 27 | everything in VRAM |
+| 1 card | Qwen3.8-27B IQ4_XS (`qwen38`) | 1175 / 35 | 31K: 1050 / 33 | everything in VRAM, 48K context |
 
-### Qwen4-35B-A3B Q6, full quality (two GPUs, KV f8, 2026-12-06)
-
-| Test | Vulkan, prompt / decode | ROCm, prompt / decode |
-| --- | --- | --- |
-| L1 | **3732-3845 / 83-87** | 3475 / 73 |
-| L2 | **4375-4402 / 78-81** | 3778 / 72 |
-| L3 | **4490-4499 / 80-82** | 3782 / 70 |
-| L1 with MTP (n=2, 16K context) | **3940 / 104** | - |
-
-Both original `UD-Q6_K_XL` files, the 20 GB lookup table streamed from disk
-(`LLAMA_PLE_STREAM=1`), server context 98K. Vulkan runs everything on the
-GPUs. ROCm leaves about 1 GB less free memory per card, so it keeps the
-experts of one layer in RAM. MTP needs extra VRAM: with Q6 it only fits up to
-about a 16K context; with longer contexts run without it.
-
-The earlier 32 GB RAM workaround, Q6 weights with the smaller Q4 lookup table,
-read prompts 5-14% faster but lost a noticeable part of the Q6 quality (KL
-divergence 0.030 against full Q6, vs 0.049 for Q4;
-[D155](docs/research/experiments/D155_q6_hybrid_ple_kld.md)). Streaming the
-table from disk ([D156](docs/research/experiments/D156_ple_table_from_disk.md))
-makes that trade-off unnecessary.
-
-### Other setups
-
-- **Qwen4 Q4** (smaller, faster, longer contexts up to 189K, MTP at every
-  context length; upstream comparison and long-prompt tables) and **one 16 GB
-  card**: see [docs/RESULTS.md](docs/RESULTS.md).
-- **Qwen3.8-27B** (dense model, kept as a control, 2026-12-06): ROCm L1
-  1996 / 30.9, with MTP 1833 / 61.5; Vulkan L1 1795 / 32.6. It also fits on
-  one 16 GB card as IQ4_XS.
-
-All settings, more tests and the ROCm numbers: [docs/RESULTS.md](docs/RESULTS.md).
+With MTP (`-Mtp`), writing speed: Qwen4 Q6 on two cards 69-75, Qwen3.8 on two cards 47-52.
+More tables, ROCm and the upstream comparison: [docs/RESULTS.md](docs/RESULTS.md).
 
 ## Quick start
 
-### 1. Get the model
+### 1. Install the tools
 
-Qwen4-35B-A3B GGUF files come from
-[unsloth on Hugging Face](https://huggingface.co/unsloth). The model has two
-parts: the main weights (shard 1, 28.4 GB) and a large lookup table (shard 2,
-the "PLE" table, 20.3 GB). The table is streamed from disk, so keep both
-files on an NVMe SSD.
+- **Windows:** AMD driver, [Vulkan SDK](https://vulkan.lunarg.com/), [CMake](https://cmake.org/download/),
+  [Ninja](https://github.com/ninja-build/ninja/releases), MinGW-w64 GCC 13+
+  ([winlibs](https://winlibs.com/), UCRT).
+- **Linux:** Mesa 25+ (RADV) or the AMD Vulkan driver, and
+  `cmake ninja-build g++ glslc libvulkan-dev` (Fedora: `vulkan-loader-devel gcc-c++`).
+- For the download: `pip install -U huggingface_hub`.
 
-Needs: 2x 16 GB GPU, 32 GB RAM, about 49 GB of NVMe space.
-
-```powershell
-pip install -U huggingface_hub
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K_XL/*" --local-dir models/Qwen4-35B-A3B
-```
-
-The smaller Q4 (`UD-Q4_K_M`, 22 + 10.7 GB) and one-card setups are described
-in [docs/RESULTS.md](docs/RESULTS.md).
-
-### 2. Build (Vulkan)
-
-You need the AMD driver, the [LunarG Vulkan SDK](https://vulkan.lunarg.com/),
-CMake, Ninja and a C++ compiler.
-
-**Linux:**
-
-```bash
-cmake -B build-vulkan -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build-vulkan -j --target llama-server
-```
-
-**Windows** (MinGW-w64 GCC, e.g. [winlibs](https://winlibs.com/) UCRT, as in the reference build):
+### 2. Build
 
 ```powershell
-$env:PATH = "$env:VULKAN_SDK\Bin;C:\mingw64\bin;$env:PATH"   # your MinGW bin folder
-cmake -S . -B build-vulkan -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release `
-  -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
-cmake --build build-vulkan -j 4 --target llama-server
+.\build.ps1 -MinGW C:\mingw64\bin     # Windows; the folder with g++.exe
 ```
-
-ROCm builds and every detail: [docs/build.md](docs/build.md).
-
-### 3. Run
-
-Find your GPU names first:
 
 ```bash
-build-vulkan/bin/llama-server --list-devices
+./build.sh                            # Linux
 ```
 
-Then start the server for **two 16 GB GPUs, Qwen4 Q6, 98K context**. Replace
-`Vulkan1,Vulkan2` with your two discrete cards; put the card that does *not*
-drive your monitor first. The two environment variables stream the lookup
-table from disk and keep its rows from being copied to the GPU.
+The result is `build-vulkan/bin/llama-server`. If PowerShell refuses to run scripts:
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
-```bash
-export LLAMA_PLE_STREAM=1 LLAMA_NO_INPUT_OFFLOAD=1
-build-vulkan/bin/llama-server \
-  -m models/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
-  -dev Vulkan1,Vulkan2 -sm layer -ts 1,1 -ngl 999 \
-  -c 98304 -b 8192 -ub 1024 --flash-attn on \
-  --cache-type-k f8_e4m3 --cache-type-v f8_e4m3 \
-  -ot per_layer_token_embd=CPU --jinja -t 8 -fit off \
-  --host 127.0.0.1 --port 8080
-```
+### 3. Download a model
 
-Open <http://127.0.0.1:8080> for the built-in chat, or point any
-OpenAI-compatible client at `http://127.0.0.1:8080/v1`. In PowerShell,
-set the variables with `$env:LLAMA_PLE_STREAM=1; $env:LLAMA_NO_INPUT_OFFLOAD=1`
-and replace the `\` line endings with a backtick (`` ` ``).
+| Preset | Model | Download | Disk |
+| --- | --- | --- | --- |
+| `q6` | Qwen4-35B-A3B UD-Q6_K_XL, best quality | `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K_XL/*" --local-dir models/Qwen4-35B-A3B` | 49 GB |
+| `q4` | Qwen4-35B-A3B UD-Q4_K_M, faster, less RAM | `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B` | 33 GB |
+| `qwen38` | Qwen3.8-27B, one card | `hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-IQ4_XS*" --local-dir models` | 13 GB |
+| `qwen38` | Qwen3.8-27B, two cards | `hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_M*" --local-dir models` | 15 GB |
 
-Do not add `--no-mmap`: the table must stay a memory-mapped file to be
-streamed.
+Keep Qwen4 on an NVMe drive: parts of it are read from disk while it runs.
 
-Variations:
-
-- **ROCm:** same command with `-ts 20,22 -ot "blk\.0\.ffn_.*_exps=CPU"`
-  (keeps the experts of layer 0 in RAM; they are pinned automatically).
-- **Faster writing with MTP:** only with a short context: `-c 16384` and
-  `--spec-type draft-mtp --spec-draft-n-max 2`. With longer contexts the MTP
-  head does not fit in VRAM next to Q6 and prompt reading collapses; run
-  without MTP there.
-- **Model does not fit:** keep the experts of the first N layers in RAM with
-  `-ncmoe N`. Put the card in the faster PCIe slot first in `-dev`: the
-  copied experts go to the first card.
-
-### Or use the GUI
+### 4. Run
 
 ```powershell
-python -m pip install -r gui2/requirements.txt
-python run.py
+.\serve.ps1 q6                  # or q4, qwen38
+.\serve.ps1 q4 -Mtp             # faster writing (MTP)
+.\serve.ps1 q6 -Ctx 65536       # smaller context, more room on the cards
+.\serve.ps1 q6 -Devices Vulkan2 # one card (names: build-vulkan\bin\llama-server --list-devices)
+.\serve.ps1 q6 -DryRun          # only print the plan and the command
 ```
 
-**Build & Setup** builds the server, **Launch Server** starts a model, and
-**Benchmark / Autotune** measures your own machine.
+```bash
+./serve.sh q6        # same options: --mtp --ctx N --devices Vulkan0 --dry-run
+```
 
-## FAQ
+The script finds the discrete cards and their free memory, the RAM and the CPU cores,
+chooses the plan, prints it with the exact command, and starts the server. Open
+<http://127.0.0.1:8080> for the chat, or point any OpenAI-compatible client or coding
+agent at `http://127.0.0.1:8080/v1`. Ctrl+C stops it.
 
-**Vulkan or ROCm?** Start with Vulkan: it is easier to build, writes faster
-without MTP (about 80-87 vs 70-73 tokens/s on Qwen4 Q6) and leaves more free
-VRAM, so Q6 fits fully on the GPUs. With Q6 it also reads prompts 9-19%
-faster.
+Tips:
 
-**What is `f8_e4m3` KV cache?** The model's memory of the conversation is
-stored with 8 bits per value instead of 16. That halves its size, which is
-what lets a 98K context with Q6 fit. Answers stayed correct in all tests.
+- The plan uses the memory that is free at start. Close games and other GPU-heavy apps
+  first. Cards are ordered by free memory, so the one that drives the display goes last.
+- The first request is slow (the GPU warms up); the next ones run at full speed.
+- If the server warns `only N MiB ... are free`, lower `-Ctx` or close apps: a full card
+  spills into shared RAM and runs 5-15x slower.
+- One card with `q6`: the first start writes a padded copy of the disk-resident experts
+  (~10 GB, `.vkpad`) next to the model.
+- To run your own command, start from the one the script prints. Every switch is listed in
+  [docs/research/ENV_VARS.md](docs/research/ENV_VARS.md). Do not add `--no-mmap`.
 
-**What does `-ot per_layer_token_embd=CPU` do?** It keeps Qwen4's 20 GB
-lookup table off the GPU. That table is only read a few rows at a time; with
-`LLAMA_PLE_STREAM=1` the fork reads exactly those rows from disk for each
-batch, so the table does not need to fit in RAM either. On a slow disk
-(HDD, SATA) expect a larger slowdown than the 5-14% measured on NVMe.
+**ROCm/HIP** builds work too (Qwen4 Q6, two cards: 3475-3782 / 70-73): see
+[docs/build.md](docs/build.md). The scripts and the defaults above are for Vulkan.
 
-**Why is the first request slow?** The first run after loading a model warms
-up the GPU; later requests reach full speed.
+**GUI (optional):** `python -m pip install -r gui2/requirements.txt` and `python run.py`
+start a local web UI for building, launching and benchmarking ([GUI2.md](GUI2.md)).
 
-**Out of memory or sudden slowdown?** On Windows a full GPU silently spills
-into system RAM and gets 5-15x slower. Lower `-c`, use f8 KV, or offload a few
-expert layers with `-ncmoe N` (since 2026-12-06 this is much cheaper than
-before). Keep about 1 GB free on each card, and more on
-the card that drives your monitor.
+## How it works
 
-**Can I run longer contexts?** With Q6 on two 16 GB cards, 98K is the
-tested limit. The smaller Q4 reaches 189K (L5) at 4,000-4,100 tokens/s
-prompt and about 70 decode; see [docs/RESULTS.md](docs/RESULTS.md).
+[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) explains in one page what the fork changes,
+what each part buys, how to turn it off and where the measurements are. It covers sparse
+prompt attention, 8-bit KV on Vulkan, the Qwen4 lookup table, KV and experts in RAM or on
+disk, sizing to the machine, MTP and the disk prompt cache.
 
 ## Documents
 
-- [Detailed results](docs/RESULTS.md): all tables, settings, ROCm
-  reproduction
-- [Qwen4 long context](docs/LONG_CONTEXT_QWEN4.md): sparse prefill attention,
-  8-bit indexer cache, L1-L5
-- [Performance](PERFORMANCE.md): Qwen3.8 tables, Linux reference rows, model
-  quality (PPL)
-- [Build guide](docs/build.md): CPU, Vulkan, ROCm
-- [Backends & models](docs/BACKENDS_AND_MODELS.md): supported backends,
-  formats, vision
-- [MTP](MTP.md): speculative decoding rules
-- [Benchmarking](BENCHMARKS.md): methodology and history
-- [Fork details](FORK_DETAILS.md): fork-only features and backend fixes
-- [RPC backend](docs/RPC_BACKEND.md), [Active branches](docs/BRANCHES.md),
-  [Supported backends](docs/SUPPORTED_BACKENDS.md)
+- [docs/RESULTS.md](docs/RESULTS.md): all measurements, upstream comparison, ROCm
+- [docs/LONG_CONTEXT_QWEN4.md](docs/LONG_CONTEXT_QWEN4.md): long prompts up to 189K
+- [docs/build.md](docs/build.md): every build option, ROCm
+- [MTP.md](MTP.md), [BENCHMARKS.md](BENCHMARKS.md), [FORK_DETAILS.md](FORK_DETAILS.md),
+  [docs/research/](docs/research/): experiments, accepted and rejected
 
-## For developers
+Contributors: read [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
+[UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) first.
 
-| Path | Purpose |
-| --- | --- |
-| `gui2/` | GUI 2.0: local web UI (FastHTML + HTMX) |
-| `src/`, `common/`, `include/` | llama runtime and speculative pipeline |
-| `ggml/src/ggml-vulkan/`, `ggml/src/ggml-cuda/`, `ggml/src/ggml-hip/` | GPU backends (the CUDA sources are also the HIP kernels) |
-| `scripts/bench2.py` | Benchmark runner used for every number in this file |
-| `docs/research/` | Accepted and rejected experiments |
+## License
 
-Read [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
-[UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) before changing the fork. When reporting
-performance, include the model, backend, device order, split, context,
-actual prompt/output tokens, batch/ubatch, KV types, speculative mode, cache
-policy and background load.
-
-## License and security
-
-Derived from [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp),
-MIT [LICENSE](LICENSE); bundled third-party components retain their own
-notices. Security issues are handled privately per
-[SECURITY.md](docs/SECURITY.md).
+Derived from [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), MIT
+[LICENSE](LICENSE); bundled third-party components keep their own notices. Security:
+[docs/SECURITY.md](docs/SECURITY.md).

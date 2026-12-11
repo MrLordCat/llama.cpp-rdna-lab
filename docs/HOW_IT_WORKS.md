@@ -1,0 +1,111 @@
+# How the fork works
+
+What this fork changes against upstream llama.cpp, in the order it matters for
+running Qwen4-35B-A3B and Qwen3.8-27B on 16 GB RDNA4 cards. Each item says what
+it does, what it buys, how to switch it, and where the measurements are.
+Upstream moves fast; the comparisons are dated.
+
+## Long prompts: sparse attention while reading the prompt
+
+Qwen4 has an indexer that picks about 2,000 earlier tokens for every new one.
+Upstream uses that selection while writing, but on Vulkan it reads the prompt
+with dense attention and a mask, so prompt speed falls with depth (upstream
+issue [#34375](https://github.com/ggml-org/llama.cpp/issues/34375), 2026-12-11).
+The fork gathers only the selected cells in the prompt FlashAttention on Vulkan
+and ROCm, and keeps the indexer cache K-only in q8_0 (255 MiB at 98K instead of
+960). A 64K prompt is read as fast as an 8K one: on two RX 9070 XT, Qwen4 Q6,
+4449 t/s at 64K vs 3779 t/s at 8K.
+
+- Against upstream on the same machine (Qwen4 Q4, Vulkan, upstream `59b716523`,
+  2026-12-04): prompt +14% at 8K, +35% at 64K, +64% at 64K with MTP.
+- Off switch: `GGML_VK_FA_SPARSE_DISABLE=1` (Vulkan), `GGML_CUDA_FA_SPARSE=0` (ROCm).
+- Details: [LONG_CONTEXT_QWEN4.md](LONG_CONTEXT_QWEN4.md), [RESULTS.md](RESULTS.md).
+
+## 8-bit KV cache on Vulkan
+
+`-ctk f8_e4m3 -ctv f8_e4m3` stores the context in 8-bit floats: half of f16,
+which is what lets Qwen4 Q6 keep a 98K context on two 16 GB cards. Upstream added
+the type in v1.0.0, but on Vulkan it aborts at load (upstream issue
+[#32315](https://github.com/ggml-org/llama.cpp/issues/32315), open). Answers
+stayed correct in every long-prompt check. With MTP the last 8 KV layers (12 at
+98K+) stay in f16 for the draft head, except when the KV lives in RAM.
+
+- Details: [D131](research/major-topology/D131_VULKAN_FP8_KV_STATE_REVIEW.md),
+  [D161](research/experiments/D161_strata_items.md) (f8 tail under host KV).
+
+## Qwen4's 20 GB lookup table stays out of VRAM and RAM
+
+Qwen4 has a per-layer embedding (PLE) table of 10.7 GB (Q4) or 20.3 GB (Q6)
+that is read a few rows per token. The fork keeps it on the CPU by default
+(no `-ot` needed) and streams it from the NVMe drive when it would take more
+than 40% of the RAM (the serve scripts also stream it when experts are in RAM):
+the rows of each batch are prefetched in one request.
+That costs 5-14% prompt speed and is what lets full Q6 run with 32 GB RAM.
+Upstream streams PLE rows from disk too (lazy mmap and row prefetch).
+
+- Switch: `LLAMA_PLE_STREAM=1` / `=0` forces streaming / RAM.
+- Details: [D156](research/experiments/D156_ple_table_from_disk.md).
+
+## More than fits in VRAM: KV and experts in RAM or on disk (Vulkan)
+
+- **Attention KV in RAM** (`LLAMA_VK_KV_HOST_LAYERS=N`, `LLAMA_VK_KV_HOST_DIRECT=1`):
+  the KV of the last N attention layers lives in pinned RAM; the GPU reads it
+  directly, a VRAM block cache and a prefetch on the transfer queue hide most of
+  the PCIe time. Upstream only has `--no-kv-offload` (all KV on the CPU).
+  [D158](research/experiments/D158_kv_cache_in_host_ram.md)
+- **MoE experts in RAM** (`LLAMA_VK_EXPERTS_HOST=<regex>`): the experts of the
+  matching layers live in pinned RAM; prompt batches upload them on the
+  transfer queue, decode uses a VRAM cache of the most used experts
+  (`GGML_VK_EXPERT_CACHE_SLOTS`). Upstream has a similar cache (`--moe-cache-mib`,
+  in-graph on CUDA). [D159](research/experiments/D159_vram_offload_beyond_kv.md)
+- **Experts on disk** (`LLAMA_VK_EXPERTS_DISK=<regex>`): beyond what Windows lets
+  a GPU pin (about half of the RAM), experts are read from the NVMe drive through
+  the file cache. Q3_K/Q6_K tensors get a padded copy next to the model once
+  (`<model>.vkpad`). [D160](research/experiments/D160_prompt_cache_disk_and_single_gpu.md)
+
+Together these run Qwen4 Q6 at 98K on one 16 GB card (~1700 / 41 t/s) and keep
+two cards working when the desktop takes 1.5-2 GB of one of them.
+
+## Sized to the machine
+
+- **Free VRAM as Windows sees it.** The AMD driver reports a fixed budget (15419
+  of 16304 MiB) whatever the desktop, browser or games hold. On Windows the fork
+  caps it with the OS counter Task Manager uses (`GPU Adapter Memory\Dedicated
+  Usage`), so the layer split, `-fit` and the rules below see the display card
+  as it is. Off: `GGML_VK_OS_MEMORY_USAGE=0`.
+- **Warning before a silent spill.** When a GPU has less than 128 MiB free after
+  loading, the server says so: Windows would otherwise move the overflow to shared
+  RAM and run 5-15x slower without an error.
+- **Input embedding placement.** The fork puts the token embedding on the first
+  GPU unless the weights leave less than 3 GiB there; then it stays on the CPU,
+  which costs nothing measurable. `LLAMA_NO_INPUT_OFFLOAD=1` / `=0` forces CPU / GPU.
+- **`serve.ps1` / `serve.sh`** read the GPUs, their free memory and the RAM and
+  pick a tier: everything on the GPUs, KV in RAM, or KV plus expert layers in RAM
+  (and on disk for one card). The constants come from the measured runs in
+  [D162](research/experiments/D162_easy_start.md). Upstream's `-fit` does not
+  know these tiers; on two cards it moved all experts of the second card to the
+  CPU (1330 t/s instead of 3800).
+
+## MTP (multi-token prediction)
+
+`--spec-type draft-mtp --spec-draft-n-max 2` uses the model's own MTP head to
+draft tokens (Qwen4: n=2, Qwen3.8: n=3). Upstream runs Qwen4 MTP as well. The
+fork keeps the prompt speed with MTP on (upstream lost 12-18% in the 2026-12-04
+comparison) and runs it on Vulkan next to KV and experts in RAM.
+[MTP.md](../MTP.md), [D161](research/experiments/D161_strata_items.md)
+
+## Prompt cache on disk
+
+`--cache-disk <dir>` adds a disk tier to the server's prompt cache: a returning
+conversation, or one after a restart, skips its prompt (1.2-1.4 s instead of
+6.2-6.6 s for a long agent prompt).
+[D160](research/experiments/D160_prompt_cache_disk_and_single_gpu.md)
+
+## Backend work
+
+Fused Vulkan ops (`RMS_NORM+MUL`, `SSM_CONV+SILU`, `UNARY+MUL`), the
+`MUL_MAT_ID` prepass, radix `TOP_K`, in-place recurrent states, a device
+keepalive for two-card decode, and on ROCm a warp-per-row MMVQ kernel and a
+sparse FlashAttention WMMA kernel. Older fork-only fixes and profiles:
+[FORK_DETAILS.md](../FORK_DETAILS.md). All switches:
+[research/ENV_VARS.md](research/ENV_VARS.md).

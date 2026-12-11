@@ -81,6 +81,7 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_ALLOW_GRAPHICS_QUEUE` / `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` / `GGML_VK_DISABLE_ASYNC` | queue placement |
 | `GGML_VK_FORCE_MAX_ALLOCATION_SIZE` / `FORCE_MAX_BUFFER_SIZE` / `SUBALLOCATION_BLOCK_SIZE` | memory sizing |
 | `GGML_VK_PREFER_HOST_MEMORY` / `ALLOW_SYSMEM_FALLBACK` / `DISABLE_HOST_VISIBLE_VIDMEM` | host/device memory policy |
+| `GGML_VK_OS_MEMORY_USAGE=0` | Windows, discrete GPUs: report the driver's memory budget as free memory (default: capped at total minus the OS counter `GPU Adapter Memory\Dedicated Usage` of the adapter's LUID, which includes the desktop and other processes; D162) |
 | `GGML_VK_ENABLE_MEMORY_PRIORITY` (+`_SMALL`, `_LARGE_THRESHOLD_MB`) | memory priority |
 | `GGML_VK_TENSOR_ALLREDUCE` / `_BF16` | tensor allreduce |
 | `GGML_VK_DEVICE_GROUP_TRACE` / `GGML_VK_INIT_TRACE[_VERBOSE]` | device group / init traces |
@@ -174,7 +175,10 @@ These are diagnostic-only and have no effect on results.
 | `LLAMA_SPEC_RS_SEQ_MAX` | reject-sample sequence cap |
 | `LLAMA_DELTA_NET_*` | Delta-Net chunk policy |
 | `LLAMA_CHECKPOINT_TIMING` | checkpoint timing trace |
-| `LLAMA_NO_INPUT_OFFLOAD` | where the input layer (`token_embd`, plus `per_layer_token_embd` on qwen4exp) lives: unset = the first GPU, except on a single GPU whose reported free memory would keep less than 3 GiB beyond all the weights (D161: then the CPU); `0` = the first GPU always; any other value = the CPU (upstream behavior) |
+| `LLAMA_NO_INPUT_OFFLOAD` | where the input layer (`token_embd`) lives: unset = the first GPU, except when the weights placed on it would leave less than 3 GiB of its reported free memory (D161: one GPU, D162: any number; then the CPU); `0` = the first GPU always; any other value = the CPU (upstream behavior). The qwen4exp PLE table (`per_layer_token_embd`) is not part of it: it stays on the CPU unless `-ot` places it (D162) |
+| `LLAMA_PLE_STREAM` | qwen4exp PLE table read from the mapped model file per ubatch, its rows prefetched in one request, instead of held in RAM (D156): `1` = stream, `0` = RAM; unset = stream when mmap is on and the table is more than 40% of the RAM (D162: Q6 20.3 GB on 32 GB streams, Q4 10.7 GB stays). With it set, CPU-resident experts stay pinned (`LLAMA_PIN_CPU_EXPERTS`) |
+| `LLAMA_PLE_PREFETCH=1` | only the row prefetch of `LLAMA_PLE_STREAM`, for a table kept in RAM |
+| `LLAMA_PIN_CPU_EXPERTS` | `1` = CPU-resident `_exps` tensors go to the pinned host buffer even with mmap (fast prefill upload, D153/D156), `0` = they stay file-mapped; unset = follows `LLAMA_PLE_STREAM` |
 | `LLAMA_KEEP_MMAPPED_WEIGHTS` | keep whole model file mappings after load (disables the default release of ranges copied to device buffers) |
 | `LLAMA_QSA_CHUNK=N` | qwen4exp QSA prefill selects and attends in slices of N tokens (default 1024; a positive value rounds down to a multiple of 256, `0` = whole ubatch, non-numeric warns and uses 1024); bounds the `[n_kv, n_tokens]` mask and `[n_pool, n_tokens]` indexer scores of a long prefill ubatch (D159: ~18% less 98K prefill at ub 4096 when the unchunked graph fits) |
 
