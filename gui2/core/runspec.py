@@ -13,7 +13,7 @@ from typing import Any, Iterable, Literal
 
 from gui2.core import params
 from gui2.core.gguf import context_text, read_facts
-from gui2.core.memory import CONTEXT_PAD
+from gui2.core.memory import CONTEXT_PAD, host_kv_active
 from gui2.core.params import SCHEMA, Param, aliases_of, flags_in, parse_extra
 
 THINKING_OFF = '{"enable_thinking":false,"preserve_thinking":false}'
@@ -370,13 +370,21 @@ def validate(spec: RunSpec, backend: str = "", supports_rpc: bool | None = None,
     if spec.spec_type == "mtp":
         if spec.parallel != 1:
             problems.append(Problem("error", "MTP requires --parallel 1"))
+        vulkan = backend == "vulkan" or "vulkan" in str(spec.build_dir).lower()
         if kv_types & {"q8_0", "f8_e4m3"} and "LLAMA_VK_MTP_KV_LAST_F16" not in env:
-            problems.append(Problem(
-                "note",
-                "MTP on a quantized KV cache keeps the whole cache quantized: the f16 tail "
-                "is opt-in, set LLAMA_VK_MTP_KV_LAST_F16=N in Environment to try it (8 was "
-                "the old automatic value, 12 at 98K+)",
-            ))
+            if vulkan and host_kv_active(spec.env_vars):
+                note = ("MTP on a quantized KV cache with KV layers in host RAM "
+                        "(LLAMA_VK_KV_HOST_LAYERS) keeps the whole cache quantized: Vulkan adds "
+                        "no f16 tail here, LLAMA_VK_MTP_KV_LAST_F16=N adds one")
+            elif vulkan:
+                note = ("MTP on a quantized KV cache: Vulkan keeps the last 8 KV layers in f16 "
+                        "automatically (12 for f8_e4m3 at 98K+); LLAMA_VK_MTP_KV_LAST_F16=N sets "
+                        "the count, 0 removes the tail")
+            else:
+                note = ("MTP on a quantized KV cache keeps the whole cache quantized: the f16 tail "
+                        "is opt-in, set LLAMA_VK_MTP_KV_LAST_F16=N in Environment to try it (8 was "
+                        "the old automatic value, 12 at 98K+)")
+            problems.append(Problem("note", note))
 
     if spec.mmproj and not Path(spec.mmproj).is_file():
         problems.append(Problem("error", f"mmproj file not found: {spec.mmproj}"))

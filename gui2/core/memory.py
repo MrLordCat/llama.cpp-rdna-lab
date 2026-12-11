@@ -105,33 +105,60 @@ def kv_bytes(facts: ModelFacts, ctx: int, type_k: str = "f16", type_v: str = "f1
     return attention * max(0, ctx) * per_token
 
 
-def mtp_tail_layers(env_text: str) -> int | None:
-    """Explicit ``LLAMA_VK_MTP_KV_LAST_F16``, or ``None`` when unset."""
+def _env_value(env_text: str, key: str) -> str | None:
+    """The value of `key` in an Environment block, or ``None`` when unset."""
     for line in (env_text or "").splitlines():
         name, separator, value = line.partition("=")
-        if separator and name.strip() == "LLAMA_VK_MTP_KV_LAST_F16":
-            try:
-                return max(0, int(value.strip()))
-            except ValueError:
-                return 0
+        if separator and name.strip() == key:
+            return value.strip()
     return None
+
+
+def mtp_tail_layers(env_text: str) -> int | None:
+    """Explicit ``LLAMA_VK_MTP_KV_LAST_F16``, or ``None`` when unset."""
+    value = _env_value(env_text, "LLAMA_VK_MTP_KV_LAST_F16")
+    if value is None:
+        return None
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return 0
+
+
+def host_kv_active(env_text: str) -> bool:
+    """Whether ``LLAMA_VK_KV_HOST_LAYERS`` puts attention KV layers in host RAM.
+
+    The same test the build makes before it picks an MTP tail: a positive layer
+    count, no ``LLAMA_VK_KV_HOST_MODE=none`` and no ``LLAMA_KV_DEVICE``.
+    """
+    try:
+        layers = int(_env_value(env_text, "LLAMA_VK_KV_HOST_LAYERS") or 0)
+    except ValueError:
+        layers = 0
+    return (layers > 0
+            and _env_value(env_text, "LLAMA_VK_KV_HOST_MODE") != "none"
+            and _env_value(env_text, "LLAMA_KV_DEVICE") is None)
+
 
 def mtp_tail_layers_for(spec, facts: ModelFacts) -> tuple[int, bool]:
     """Layers the MTP f16 KV tail covers for this run, and who chose it.
 
     Vulkan picks the tail for you whenever the cache is quantized and the draft
-    is MTP: 8 layers, or 12 once the context reaches 98304. An explicit
+    is MTP: 8 layers, or 12 once the context reaches 98304 - unless attention KV
+    layers live in host RAM (``LLAMA_VK_KV_HOST_LAYERS``), where D161 measured
+    the tail as doubled PCIe reads for no acceptance. An explicit
     ``LLAMA_VK_MTP_KV_LAST_F16`` - including ``0`` - always wins, and HIP never
     gets one because E348 measured the tail as pure cost there. The second
     value says whether the build, rather than the run, is what decided.
     """
-    explicit = mtp_tail_layers(getattr(spec, "env_vars", ""))
+    env_text = getattr(spec, "env_vars", "")
+    explicit = mtp_tail_layers(env_text)
     if explicit is not None:
         return explicit, False
     build = str(getattr(spec, "build_dir", "")).lower()
     quantized = (spec.cache_type_k == spec.cache_type_v
                  and spec.cache_type_k in {"f8_e4m3", "q8_0"})
-    if spec.spec_type == "mtp" and "vulkan" in build and quantized:
+    if spec.spec_type == "mtp" and "vulkan" in build and quantized and not host_kv_active(env_text):
         return (12 if spec.cache_type_k == "f8_e4m3" and spec.ctx_size >= 98304 else 8), True
     return 0, False
 

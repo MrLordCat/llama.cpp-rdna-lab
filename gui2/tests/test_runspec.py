@@ -187,9 +187,14 @@ def test_validation_notes_do_not_block(tmp_path: Path):
                    cache_type_k="q8_0", cache_type_v="q8_0")
     problems = validate(spec, backend="vulkan")
     assert not errors(problems)
-    # MTP on a quantized cache is a note, not a blocker, and since E348 it says
-    # the f16 tail is opt-in rather than automatic
-    assert any("opt-in" in problem.message for problem in problems)
+    # MTP on a quantized cache is a note, not a blocker; E348 made the f16 tail
+    # opt-in on HIP only, Vulkan still adds it by itself
+    assert any("automatically" in problem.message for problem in problems)
+    assert not any("opt-in" in problem.message for problem in problems)
+    # D161: with KV layers in host RAM the Vulkan build adds no tail
+    host = spec.with_values({"env_vars": "LLAMA_VK_KV_HOST_LAYERS=10"})
+    notes = [problem.message for problem in validate(host, backend="vulkan")]
+    assert any("adds no f16 tail" in message for message in notes)
 
 
 def test_bench_argv_reuses_the_server_command():

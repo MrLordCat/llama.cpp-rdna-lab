@@ -165,6 +165,15 @@ def test_the_tail_count_and_who_chose_it(tmp_path: Path):
     rocm = long_ctx.with_values({"build_dir": "build-rocm72"})
     assert mtp_tail_layers_for(rocm, facts) == (0, False), "HIP never gets a tail"
 
+    # D161: no automatic tail while attention KV layers live in host RAM
+    host = long_ctx.with_values({"env_vars": "LLAMA_VK_KV_HOST_LAYERS=10\nLLAMA_VK_KV_HOST_DIRECT=1"})
+    assert mtp_tail_layers_for(host, facts) == (0, False)
+    forced = host.with_values({"env_vars": "LLAMA_VK_KV_HOST_LAYERS=10\nLLAMA_VK_MTP_KV_LAST_F16=12"})
+    assert mtp_tail_layers_for(forced, facts) == (12, False), "an explicit count still wins"
+    for inactive in ("LLAMA_VK_KV_HOST_LAYERS=0", "LLAMA_VK_KV_HOST_LAYERS=10\nLLAMA_VK_KV_HOST_MODE=none",
+                     "LLAMA_VK_KV_HOST_LAYERS=10\nLLAMA_KV_DEVICE=Vulkan0"):
+        assert mtp_tail_layers_for(long_ctx.with_values({"env_vars": inactive}), facts) == (12, True), inactive
+
     # q8_0 is a quantized cache too, but never takes the long-context twelve
     q8 = short.with_values({"ctx_size": 131072, "cache_type_k": "q8_0", "cache_type_v": "q8_0"})
     assert mtp_tail_layers_for(q8, facts) == (8, True)
