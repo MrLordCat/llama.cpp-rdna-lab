@@ -1022,6 +1022,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_range(
     return sel;
 }
 
+// D163: the Hadamard rotation a quantized K/V cache gets (attn_rot_k/v, as ggml_mul_mat_aux in
+// llama-graph.cpp). q and k share one rotation, so the scores do not change; v is rotated into the cache
+// and the attention output is rotated back (the matrix is its own inverse). The indexer scores with its
+// own query and keys, so the selection does not change either.
+static ggml_tensor * qwen4exp_rotate(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * rot) {
+    const int64_t n = rot->ne[0];
+    ggml_tensor * res = ggml_is_contiguous(cur)
+        ? ggml_reshape_2d(ctx, cur, n, ggml_nelements(cur)/n)
+        : ggml_cont_2d   (ctx, cur, n, ggml_nelements(cur)/n);
+    res = ggml_mul_mat(ctx, rot, res);
+    return ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+}
+
 // D159: QSA attention over slices of `chunk` query tokens. Each slice builds its own selection and runs
 // flash attention over the whole cache with it, so the compute buffer holds the mask and the scores of
 // one slice instead of the whole ubatch (at 98K context and ubatch 4096: 768 + 385 MiB -> 192 + 96 MiB).
@@ -1036,7 +1049,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_chunked(
         float                     kq_scale,
         int64_t                   chunk,
         int                       il) {
-    GGML_ASSERT(inp->self_k_rot == nullptr && inp->self_v_rot == nullptr);
+    // D163: q8_0/q4_0 caches turn the rotation on; this used to abort at context creation
+    if (inp->self_k_rot) {
+        q_cur = qwen4exp_rotate(ctx0, q_cur, inp->self_k_rot);
+        k_cur = qwen4exp_rotate(ctx0, k_cur, inp->self_k_rot);
+    }
+    if (inp->self_v_rot) {
+        v_cur = qwen4exp_rotate(ctx0, v_cur, inp->self_v_rot);
+    }
 
     ggml_build_forward_expand(gf, q_cur);
     ggml_build_forward_expand(gf, v_cur);
@@ -1072,6 +1092,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_chunked(
     }
     cb(out, "kqv_out", il);
 
+    if (inp->self_v_rot) {
+        out = qwen4exp_rotate(ctx0, out, inp->self_v_rot);
+    }
+
     return out;
 }
 
@@ -1087,7 +1111,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             sel,
                           float   kq_scale,
                             int   il) {
-    GGML_ASSERT(inp->self_k_rot == nullptr && inp->self_v_rot == nullptr);
+    // D163: see build_attn_qsa_chunked
+    if (inp->self_k_rot) {
+        q_cur = qwen4exp_rotate(ctx0, q_cur, inp->self_k_rot);
+        k_cur = qwen4exp_rotate(ctx0, k_cur, inp->self_k_rot);
+    }
+    if (inp->self_v_rot) {
+        v_cur = qwen4exp_rotate(ctx0, v_cur, inp->self_v_rot);
+    }
 
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
@@ -1119,6 +1150,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "kqv_out", il);
+
+    if (inp->self_v_rot) {
+        cur = qwen4exp_rotate(ctx0, cur, inp->self_v_rot);
+    }
 
     return cur;
 }
