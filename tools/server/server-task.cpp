@@ -1984,13 +1984,18 @@ static uint64_t prompt_disk_pid() {
 #endif
 }
 
-// paths are kept as UTF-8 std::string (the server builds as C++20, where u8string is std::u8string)
+// paths are kept as UTF-8 std::string. The target asks for C++17, but GCC 16 compiles C++20 by
+// default (char8_t, std::u8string) while clang (ROCm) stays at C++17, so both forms are needed.
 static std::filesystem::path prompt_disk_fs(const std::string & s) {
+#if defined(__cpp_char8_t)
     return std::filesystem::path(std::u8string(s.begin(), s.end()));
+#else
+    return std::filesystem::u8path(s);
+#endif
 }
 
 static std::string prompt_disk_str(const std::filesystem::path & p) {
-    const std::u8string s = p.u8string();
+    const auto s = p.u8string(); // std::string before C++20, std::u8string from C++20
     return std::string(s.begin(), s.end());
 }
 
