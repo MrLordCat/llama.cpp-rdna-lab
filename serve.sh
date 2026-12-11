@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: ./serve.sh [q6|q4|qwen38] [--ctx N] [--mtp]
+                  [--devices Vulkan0,Vulkan1] [--bin PATH] [--model-path PATH]
+                  [--host 127.0.0.1] [--port 8080] [--threads N] [--dry-run]
+                  [-- extra llama-server args...]
+
+Selects a Vulkan memory plan and starts llama-server. The default model is q6.
+--dry-run prints the plan without starting the server; it still discovers GPUs.
+EOF
+}
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+# Match PowerShell's signed 32-bit integer parameters and decimal conversion.
+integer() {
+    local value=$1
+    [[ $value =~ ^-?[0-9]+$ ]] || return 1
+    LC_ALL=C awk -v value="$value" 'BEGIN {
+        if (value < -2147483648 || value > 2147483647) exit 1
+        printf "%.0f", value
+    }'
+}
+
+model=q6; model_set=0; ctx=0; mtp=0; devices=''; bin=''; model_path=''
+listen=127.0.0.1; port=8080; threads=0; dry_run=0; extra=()
+while (($#)); do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --ctx|--devices|--bin|--model-path|--host|--port|--threads)
+            option=$1
+            (($# >= 2)) || die "missing value for $option"
+            case $option in
+                --ctx) ctx=$(integer "$2") || die "invalid integer for $option: $2" ;;
+                --devices) devices=$2 ;;
+                --bin) bin=$2 ;;
+                --model-path) model_path=$2 ;;
+                --host) listen=$2 ;;
+                --port) port=$(integer "$2") || die "invalid integer for $option: $2" ;;
+                --threads) threads=$(integer "$2") || die "invalid integer for $option: $2" ;;
+            esac
+            shift 2 ;;
+        --mtp) mtp=1; shift ;;
+        --dry-run) dry_run=1; shift ;;
+        --) shift; extra=("$@"); break ;;
+        q6|q4|qwen38)
+            ((model_set == 0)) || die 'specify only one model'
+            model=$1; model_set=1; shift ;;
+        *) die "unknown argument: $1 (use --help for usage)" ;;
+    esac
+done
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+
+# Weight, expert/cache and recurrent-state sizes are in MiB; KV/index sizes
+# are KiB per token over all layers, matching serve.ps1.
+case $model in
+    q6)
+        name='Qwen4-35B-A3B UD-Q6_K_XL'; moe=1
+        W=27792; E=636; S=159; L=40; kv=10; idx=2.66; rs=37; attn=10; kvq4=0
+        default_file='models/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
+        hf='hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K_XL/*" --local-dir models/Qwen4-35B-A3B'
+        file2=''; hf2='' ;;
+    q4)
+        name='Qwen4-35B-A3B UD-Q4_K_M'; moe=1
+        W=21674; E=459; S=112; L=40; kv=10; idx=2.66; rs=37; attn=10; kvq4=0
+        default_file='models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'
+        hf='hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B'
+        file2=''; hf2='' ;;
+    qwen38)
+        name='Qwen3.8-27B (dense)'; moe=0
+        W=0; E=0; S=0; L=0; kv=32; kvq4=18; idx=0; rs=150; attn=16
+        default_file='models/Qwen3.8-27B-UD-IQ4_XS.gguf'
+        file2='models/Qwen3.8-27B-UD-Q4_K_M.gguf'
+        hf='hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-IQ4_XS*" --local-dir models'
+        hf2='hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_M*" --local-dir models' ;;
+esac
+
+if [[ -z $bin ]]; then
+    for candidate in build-vulkan/bin/llama-server build/bin/llama-server build*/bin/llama-server; do
+        if [[ -f $candidate ]]; then bin=$candidate; break; fi
+    done
+fi
+[[ -n $bin && -f $bin ]] || die 'llama-server not found: run ./build.sh first, or pass --bin <path>'
+[[ -x $bin ]] || die "llama-server is not executable: $bin"
+bin="$(cd -- "$(dirname -- "$bin")" && pwd -P)/$(basename -- "$bin")"
+
+command -v pgrep >/dev/null 2>&1 || die 'pgrep not found: install procps (procps-ng on Fedora)'
+if pgrep -x llama-server >/dev/null; then
+    die 'another llama-server is running; stop it first (its memory would count as taken)'
+else
+    status=$?
+    ((status == 1)) || die "pgrep failed (exit $status); cannot check for a running server"
+fi
+
+if ! device_output=$("$bin" --list-devices 2>&1); then
+    printf '%s\n' "$device_output" >&2
+    die 'llama-server --list-devices failed'
+fi
+all_count=0; all_dev=(); all_name=(); all_total=(); all_free=()
+device_pattern='^[[:space:]]*([[:alnum:]_]+[0-9]+): (.+) \(([0-9]+) MiB, ([0-9]+) MiB free\)'
+while IFS= read -r line; do
+    if [[ $line =~ $device_pattern ]]; then
+        dev=${BASH_REMATCH[1]}; detected_name=${BASH_REMATCH[2]}
+        total=${BASH_REMATCH[3]}; free=${BASH_REMATCH[4]}
+        lower_name=${detected_name,,}
+        if [[ $lower_name =~ graphics[[:space:]]*$ && ! $lower_name =~ (^|[^[:alnum:]_])rx([^[:alnum:]_]|$) ]]; then
+            continue
+        fi
+        all_dev[all_count]=$dev; all_name[all_count]=$detected_name
+        all_total[all_count]=$total; all_free[all_count]=$free
+        all_count=$((all_count + 1))
+    fi
+done <<< "$device_output"
+
+# Explicit lists retain their order; otherwise choose the two devices with the
+# most free memory, preserving discovery order for ties.
+order=(); gpu_count=0
+if [[ -n $devices ]]; then
+    IFS=',' read -r -a wanted <<< "$devices"
+    for dev in "${wanted[@]}"; do
+        for ((i=0; i<all_count; i++)); do
+            if [[ ${all_dev[i],,} == "${dev,,}" ]]; then
+                order[gpu_count]=$i; gpu_count=$((gpu_count + 1))
+            fi
+        done
+    done
+else
+    for ((i=0; i<all_count; i++)); do
+        pos=$gpu_count
+        for ((j=0; j<gpu_count; j++)); do
+            if ((10#${all_free[i]} > 10#${all_free[order[j]]})); then pos=$j; break; fi
+        done
+        if ((pos < 2)); then
+            if ((gpu_count > 0 && pos == 0)); then order[1]=${order[0]}; fi
+            order[pos]=$i
+            if ((gpu_count < 2)); then gpu_count=$((gpu_count + 1)); fi
+        fi
+    done
+fi
+((gpu_count > 0)) || die 'no discrete GPU found (llama-server --list-devices)'
+gpu_dev=(); gpu_name=(); gpu_total=(); gpu_free=()
+for ((i=0; i<gpu_count; i++)); do
+    j=${order[i]}
+    gpu_dev[i]=${all_dev[j]}; gpu_name[i]=${all_name[j]}
+    gpu_total[i]=${all_total[j]}; gpu_free[i]=${all_free[j]}
+done
+
+ram_mib=$(LC_ALL=C awk '/^MemTotal:/ { printf "%.0f", $2 / 1024; found=1; exit } END { if (!found) exit 1 }' /proc/meminfo) || die 'cannot read MemTotal from /proc/meminfo'
+if ((threads <= 0)); then
+    threads=0
+    if command -v lscpu >/dev/null 2>&1; then
+        if core_count=$(lscpu -p=Core,Socket 2>/dev/null | awk '!/^#/ && NF' | sort -u | wc -l); then
+            threads=$(integer "${core_count//[[:space:]]/}") || threads=0
+        fi
+    fi
+    if ((threads <= 0)); then threads=$(nproc) || die 'cannot determine CPU count'; fi
+fi
+
+file=${model_path:-$default_file}
+if [[ $model == qwen38 && -z $model_path && $gpu_count -ge 2 && -f $file2 ]]; then file=$file2; fi
+if [[ ! -f $file ]]; then
+    printf 'model not found: %s\ndownload it with:\n  pip install -U huggingface_hub\n' "$file"
+    if [[ $model == qwen38 && $gpu_count -ge 2 ]]; then printf '  %s\n' "$hf2"; else printf '  %s\n' "$hf"; fi
+    exit 1
+fi
+
+if ((ctx <= 0)); then
+    if ((moe || gpu_count >= 2)); then ctx=98304; else ctx=49152; fi
+fi
+file_bytes=0
+if (( ! moe )); then file_bytes=$(wc -c < "$file"); fi
+
+# Calculate fractional budgets in awk. round_even matches .NET's default
+# midpoint-to-even rounding, including PowerShell's casts to [int].
+plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
+    -v moe="$moe" -v W="$W" -v E="$E" -v S="$S" -v L="$L" \
+    -v kv="$kv" -v kvq4="$kvq4" -v idx="$idx" -v rs="$rs" -v attn="$attn" \
+    -v ctx="$ctx" -v mtp="$mtp" -v ram="$ram_mib" -v bytes="$file_bytes" '
+    function floor_num(x, i) { i = int(x); return i - (x < i) }
+    function ceil_num(x, i) { i = int(x); return i + (x > i) }
+    function round_even(x, i, d) {
+        i = floor_num(x); d = x - i
+        if (d < 0.5) return i
+        if (d > 0.5) return i + 1
+        return (i % 2 == 0) ? i : i + 1
+    }
+    function min(a, b) { return a < b ? a : b }
+    function max(a, b) { return a > b ? a : b }
+    function env(name, value) { printf "ENV\t%s=%s\n", name, value }
+    function weights(b, count, sum, i, part) {
+        sum = 0
+        for (i = 1; i <= count; i++) sum += b[i]
+        if (sum == 0) { print "ERROR\tdevice weight budgets sum to zero"; return }
+        for (i = 1; i <= count; i++) {
+            part = max(1, round_even(10 * b[i] / sum))
+            printf "TS\t%.0f\n", part
+        }
+    }
+    function expert_regex(first, last, i, result) {
+        result = "blk[.]("
+        for (i = first; i <= last; i++) result = result (i == first ? "" : "|") i
+        return result ")[.]ffn_.*_exps"
+    }
+    { free[++n] = $1 }
+    END {
+        ctxK = ctx / 1024.0; tier = "full"; kvtype = "f8_e4m3"
+        batch = 8192; ubatch = 1024
+        env("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM", "1")
+        if (moe) {
+            mtpCost = mtp ? 400 : 0
+            if (n >= 2) {
+                ctxFull = rs + ctxK * (kv + idx) / n
+                ctxHost = rs + ctxK * idx / n
+                sumA = 0; sumB = 0
+                for (i = 1; i <= n; i++) {
+                    a[i] = free[i] - 400 - ctxFull - 221
+                    b[i] = free[i] - 1100 - ctxHost - 330
+                    sumA += a[i]; sumB += b[i]
+                }
+                need = W + mtpCost
+                if (sumA >= need) {
+                    weights(a, n)
+                } else {
+                    env("LLAMA_VK_KV_HOST_LAYERS", attn)
+                    env("LLAMA_VK_KV_HOST_DIRECT", "1")
+                    if (sumB >= need) {
+                        tier = "kv-ram"; weights(b, n)
+                    } else {
+                        ring = round_even(1.55 * E)
+                        k = min(ceil_num((need + ring - sumB) / (E - S)), floor_num(L / 2))
+                        env("LLAMA_VK_EXPERTS_HOST", expert_regex(L - k, L - 1))
+                        env("GGML_VK_EXPERT_CACHE_SLOTS", "64")
+                        tier = sprintf("experts (%d layers in RAM)", k)
+                        b[n] += k * (E - S) - ring
+                        weights(b, n)
+                    }
+                }
+            } else {
+                batch = 4096; ubatch = 4096
+                env("LLAMA_VK_KV_HOST_LAYERS", attn)
+                env("LLAMA_VK_KV_HOST_DIRECT", "1")
+                env("GGML_VK_EXPERT_CACHE_SLOTS", "64")
+                dense = W - L * E
+                fixed = dense + L * S + 37 + ctxK * idx + 2950 + mtpCost
+                vram_layers = floor_num((free[1] - 400 - fixed) / (E - S))
+                if (vram_layers < 0) {
+                    printf "TOO_SMALL\t%.0f\n", round_even(fixed + 400)
+                } else {
+                    vram_layers = min(vram_layers, L)
+                    pinCap = 0.44 * ram - ctxK * kv
+                    ram_layers = max(0, min(L - vram_layers, floor_num(pinCap / E)))
+                    disk_layers = L - vram_layers - ram_layers
+                    if (ram_layers > 0) env("LLAMA_VK_EXPERTS_HOST", expert_regex(0, ram_layers - 1))
+                    if (disk_layers > 0) {
+                        env("LLAMA_VK_EXPERTS_DISK", expert_regex(ram_layers, ram_layers + disk_layers - 1))
+                        printf "NOTE\texperts of %d layers are read from disk; for Q3_K/Q6_K tensors the first start writes a padded copy (up to ~%d GB) into <model>.vkpad next to the model\n", disk_layers, ceil_num(disk_layers * E / 1024)
+                    }
+                    tier = sprintf("experts: %d layers in VRAM, %d in RAM, %d on disk", vram_layers, ram_layers, disk_layers)
+                    print "TS\t1"
+                }
+            }
+        } else {
+            W = round_even(bytes / 1048576 * 0.937)
+            budget = -W
+            for (i = 1; i <= n; i++) budget += free[i] - 400 - rs - 130
+            needF8 = ctxK * kv; needQ4 = ctxK * kvq4
+            if (mtp) {
+                tail = (ctx >= 98304) ? 12 : 8
+                needF8 += ctxK * 2 * tail + 300
+                needQ4 += 300
+            }
+            if (budget >= needF8) {
+                tier = "full"
+            } else if (budget >= needQ4) {
+                tier = "full, q4_0 KV"; kvtype = "q4_0"
+                print "NOTE\tq4_0 KV keeps the whole context on the GPU (decode 3x faster than KV in RAM); lower --ctx for f8 KV"
+            } else {
+                h = min(attn, ceil_num((needF8 - budget) / (needF8 / attn)))
+                env("LLAMA_VK_KV_HOST_LAYERS", h)
+                env("LLAMA_VK_KV_HOST_DIRECT", "1")
+                tier = sprintf("kv-ram (%d of %d KV layers in RAM)", h, attn)
+                print "NOTE\tdecode reads the RAM-resident KV over PCIe on every token; a smaller --ctx keeps it on the GPU"
+            }
+            for (i = 1; i <= n; i++) printf "TS\t%.0f\n", n >= 2 ? max(1, free[i] - 1000) : 1
+        }
+        printf "TIER\t%s\nKVTYPE\t%s\nBATCH\t%d\nUBATCH\t%d\n", tier, kvtype, batch, ubatch
+    }
+') || die 'failed to calculate the memory plan'
+
+env_names=(); env_values=(); env_count=0
+splits=(); split_count=0; notes=()
+while IFS=$'\t' read -r key value; do
+    case $key in
+        ENV) env_names[env_count]=${value%%=*}; env_values[env_count]=${value#*=}; env_count=$((env_count + 1)) ;;
+        TS) splits[split_count]=$value; split_count=$((split_count + 1)) ;;
+        NOTE) notes+=("$value") ;;
+        TIER) tier=$value ;;
+        KVTYPE) kv_type=$value ;;
+        BATCH) batch=$value ;;
+        UBATCH) ubatch=$value ;;
+        TOO_SMALL) die "this card has ${gpu_free[0]} MiB free; $name needs at least $value MiB" ;;
+        ERROR) die "$value" ;;
+    esac
+done <<< "$plan"
+
+dev_list=$(IFS=,; printf '%s' "${gpu_dev[*]}")
+split_list=$(IFS=,; printf '%s' "${splits[*]}")
+args=(-m "$file" -c "$ctx" -fa on -ctk "$kv_type" -ctv "$kv_type" -ngl 999
+      -dev "$dev_list" -sm layer -ts "$split_list" -b "$batch" -ub "$ubatch"
+      -t "$threads" -np 1 -fit off --jinja --host "$listen" --port "$port")
+for ((i=0; i<env_count; i++)); do
+    case ${env_names[i]} in
+        LLAMA_VK_EXPERTS_HOST|LLAMA_VK_EXPERTS_DISK)
+            # the server keeps finished prompts in RAM (8 GiB by default); leave that RAM to pinned experts and file cache
+            args+=(--cache-ram 2048)
+            # pinned experts and the PLE table (10.7 GB for Q4) do not fit in RAM together: stream the table (D160)
+            env_names[env_count]=LLAMA_PLE_STREAM; env_values[env_count]=1; env_count=$((env_count + 1))
+            break ;;
+    esac
+done
+if ((mtp)); then
+    draft_n=2; if (( ! moe )); then draft_n=3; fi
+    args+=(--spec-type draft-mtp --spec-draft-n-max "$draft_n")
+fi
+args+=("${extra[@]+"${extra[@]}"}")
+
+printf 'model : %s  (%s)\n' "$name" "$file"
+for ((i=0; i<gpu_count; i++)); do
+    printf 'GPU   : %s %s: %s MiB, %s MiB free\n' "${gpu_dev[i]}" "${gpu_name[i]}" "${gpu_total[i]}" "${gpu_free[i]}"
+done
+printf 'RAM   : %s MiB, threads %s\n' "$ram_mib" "$threads"
+mtp_label=''; if ((mtp)); then mtp_label=', MTP'; fi
+printf 'plan  : %s, context %s, KV %s%s\n' "$tier" "$ctx" "$kv_type" "$mtp_label"
+for note in "${notes[@]+"${notes[@]}"}"; do printf 'note  : %s\n' "$note"; done
+printf '\n'
+for ((i=0; i<env_count; i++)); do printf "export %s='%s'\n" "${env_names[i]}" "${env_values[i]}"; done
+printf '%q' "$bin"; printf ' %q' "${args[@]}"; printf '\n\n'
+((dry_run)) && exit 0
+
+for ((i=0; i<env_count; i++)); do export "${env_names[i]}=${env_values[i]}"; done
+printf "starting; open http://%s:%s when it says 'server is listening'\n" "$listen" "$port"
+exec "$bin" "${args[@]}"

@@ -45,6 +45,8 @@
 /tags
 /.build/
 /build*
+!/build.ps1
+!/build.sh
 !/build_logs/
 /build_logs/*
 !/build_logs/agent-workload/
