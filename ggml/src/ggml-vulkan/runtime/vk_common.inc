@@ -72,11 +72,16 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher();
 #  define WIN32_LEAN_AND_MEAN 1
 # endif
 # include <windows.h>
+// D162: the OS view of dedicated GPU memory (vk_backend_registry.inc); pdh.dll is loaded at run time
+# include <pdh.h>
+# include <pdhmsg.h>
 #endif
 
 #if defined(_MSC_VER)
 # define NOMINMAX 1
 # include <windows.h>
+# include <pdh.h>
+# include <pdhmsg.h>
 # define YIELD() YieldProcessor()
 #elif defined(__clang__) || defined(__GNUC__)
 # if defined(__x86_64__) ||defined(__i386__)

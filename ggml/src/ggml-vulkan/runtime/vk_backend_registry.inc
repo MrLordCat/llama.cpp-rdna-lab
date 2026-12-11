@@ -330,6 +330,84 @@ void ggml_backend_vk_get_device_description(int device, char * description, size
     ggml_vk_get_device_description(dev_idx, description, description_size);
 }
 
+#ifdef _WIN32
+// D162: on Windows the AMD driver's memory budget is a fixed share of the heap (15419 of 16304 MiB on an
+// RX 9070 XT) and does not see other processes: the desktop, a browser or a game can hold 1.5-2 GB of the
+// display card unseen, and a model sized to the reported free memory spills into shared memory (5-15x
+// slower). The OS counter "GPU Adapter Memory\Dedicated Usage" - what Task Manager shows - is per adapter
+// and covers every process, so free memory is capped at total minus that usage.
+// GGML_VK_OS_MEMORY_USAGE=0 turns this off.
+static bool ggml_vk_os_dedicated_usage(const uint8_t * luid, uint64_t * usage) {
+    static std::mutex mtx;
+    static bool initialized = false;
+    static bool available = false;
+    static PDH_HQUERY query = nullptr;
+    static PDH_HCOUNTER counter = nullptr;
+    static decltype(&PdhCollectQueryData) collect = nullptr;
+    static decltype(&PdhGetFormattedCounterArrayA) get_array = nullptr;
+
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!initialized) {
+        initialized = true;
+        const char * env = getenv("GGML_VK_OS_MEMORY_USAGE");
+        if (env != nullptr && atoi(env) == 0) {
+            return false;
+        }
+        HMODULE pdh = LoadLibraryA("pdh.dll");
+        if (pdh == nullptr) {
+            return false;
+        }
+        auto open_query  = (decltype(&PdhOpenQueryA)) (void *) GetProcAddress(pdh, "PdhOpenQueryA");
+        auto add_counter = (decltype(&PdhAddEnglishCounterA)) (void *) GetProcAddress(pdh, "PdhAddEnglishCounterA");
+        collect   = (decltype(&PdhCollectQueryData)) (void *) GetProcAddress(pdh, "PdhCollectQueryData");
+        get_array = (decltype(&PdhGetFormattedCounterArrayA)) (void *) GetProcAddress(pdh, "PdhGetFormattedCounterArrayA");
+        if (open_query == nullptr || add_counter == nullptr || collect == nullptr || get_array == nullptr) {
+            return false;
+        }
+        if (open_query(nullptr, 0, &query) != ERROR_SUCCESS ||
+            add_counter(query, "\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &counter) != ERROR_SUCCESS) {
+            return false;
+        }
+        available = true;
+    }
+    if (!available || collect(query) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    DWORD size  = 0;
+    DWORD count = 0;
+    if (get_array(counter, PDH_FMT_LARGE, &size, &count, nullptr) != (PDH_STATUS) PDH_MORE_DATA || size == 0) {
+        return false;
+    }
+    std::vector<uint8_t> buf(size);
+    auto * items = (PDH_FMT_COUNTERVALUE_ITEM_A *) buf.data();
+    if (get_array(counter, PDH_FMT_LARGE, &size, &count, items) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    // instance names look like "luid_0x00000000_0x0001A688_phys_0" (HighPart, LowPart)
+    LUID id;
+    memcpy(&id, luid, sizeof(id));
+    char prefix[48];
+    snprintf(prefix, sizeof(prefix), "luid_0x%08lx_0x%08lx_", (unsigned long) (uint32_t) id.HighPart, (unsigned long) id.LowPart);
+    const size_t prefix_len = strlen(prefix);
+
+    uint64_t sum = 0;
+    bool found = false;
+    for (DWORD i = 0; i < count; ++i) {
+        if (items[i].szName != nullptr && _strnicmp(items[i].szName, prefix, prefix_len) == 0 &&
+            items[i].FmtValue.CStatus == ERROR_SUCCESS && items[i].FmtValue.largeValue >= 0) {
+            sum += (uint64_t) items[i].FmtValue.largeValue;
+            found = true;
+        }
+    }
+    if (found) {
+        *usage = sum;
+    }
+    return found;
+}
+#endif
+
 void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total) {
     GGML_ASSERT(device < (int) vk_instance.device_indices.size());
     GGML_ASSERT(device < (int) vk_instance.device_supports_membudget.size());
@@ -361,6 +439,20 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
             }
         }
     }
+
+#ifdef _WIN32
+    if (!is_integrated_gpu) {
+        vk::PhysicalDeviceIDProperties id_props;
+        vk::PhysicalDeviceProperties2 props2;
+        props2.pNext = &id_props;
+        vkdev.getProperties2(&props2);
+        uint64_t used = 0;
+        if (id_props.deviceLUIDValid && ggml_vk_os_dedicated_usage(id_props.deviceLUID.data(), &used)) {
+            const size_t os_free = used < *total ? *total - (size_t) used : 0;
+            *free = std::min(*free, os_free);
+        }
+    }
+#endif
 }
 
 static vk::PhysicalDeviceType ggml_backend_vk_get_device_type(int device_idx) {

@@ -838,13 +838,29 @@ static bool ggml_vk_repad_upload_async(ggml_backend_vk_context * ctx, ggml_tenso
     return true;
 }
 
+// D162: the async copies handle this device's default buffers and the shared host buffers. Its other buffer
+// types (host-direct KV, disk-tier experts) take their synchronous buffer path after the queued work, e.g. when
+// the server's prompt cache (--cache-ram) saves or restores a state whose KV lives in RAM.
+static bool ggml_vk_async_copy_buft(ggml_backend_t backend, const ggml_tensor * tensor) {
+    const ggml_backend_buffer_type_t buft = tensor->buffer->buft;
+    return buft == ggml_backend_vk_get_default_buffer_type(backend) || buft == ggml_backend_vk_host_buffer_type();
+}
+
 static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
-    GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
+    GGML_ASSERT((ggml_vk_async_copy_buft(backend, tensor) || ggml_backend_dev_supports_buft(backend->device, tensor->buffer->buft)) && "unsupported buffer type");
 
     if (size == 0) {
+        return;
+    }
+
+    if (!ggml_vk_async_copy_buft(backend, tensor)) {
+        ggml_vk_synchronize(ctx);
+        for (size_t i = 0; i < n_copies; i++) {
+            ggml_backend_tensor_set(tensor, (const uint8_t *)data + i * stride_data, offset + i * stride_tensor, size);
+        }
         return;
     }
 
@@ -928,9 +944,17 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_get_tensor_2d_async(" << size << ", " << n_copies << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
-    GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
+    GGML_ASSERT((ggml_vk_async_copy_buft(backend, tensor) || ggml_backend_dev_supports_buft(backend->device, tensor->buffer->buft)) && "unsupported buffer type");
 
     if (size == 0) {
+        return;
+    }
+
+    if (!ggml_vk_async_copy_buft(backend, tensor)) {
+        ggml_vk_synchronize(ctx);
+        for (size_t i = 0; i < n_copies; i++) {
+            ggml_backend_tensor_get(tensor, (uint8_t *)data + i * stride_data, offset + i * stride_tensor, size);
+        }
         return;
     }
 
