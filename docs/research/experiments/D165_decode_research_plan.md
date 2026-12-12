@@ -1,7 +1,8 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
 Status: plan from 2026-12-11. H1, H2, M1 and M2 are on by default since 2026-12-12 (section 8);
-M3 was rejected and removed; the other levers are still open.
+M3 was rejected and removed; H3 (spinning) gave nothing and found the logits readback instead
+(8.6); the other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -656,3 +657,32 @@ token.
 
 **Artifacts:** `d147-iq4xs/d162_d165_m2_*`, `d162_d165_m2q38_*`, `d162_d165_m2_default`,
 `build_logs/d165-decode/lang_ab.py`.
+
+### 8.6 H3: spin instead of sleeping on the fence (2026-12-12, rejected)
+
+**Trace** (`GGML_VK_TIMELINE=1`, Q4, MTP n2, L1; `build_logs/d165-decode/tl_sum.py`). The timeline now
+also logs when the synchronize fence wait returned (`fence_end`) and every blocking buffer read
+(`vk_timeline_read`). One MTP step is 17.3-17.9 ms:
+
+| Part | Time |
+| --- | ---: |
+| verify on Vulkan1, then on Vulkan0 | 6.1 + 6.0 ms |
+| the host sees the Vulkan0 verify finish | +465 us after its last GPU timestamp |
+| MTP catch-up graph (174 nodes) | 0.4 ms |
+| target sampling on the CPU (3 rows x 248320, chain top-k -> top-p -> min-p -> temp) | about 0.5-0.7 ms, GPU idle |
+| two draft graphs (170 nodes) | 1.1 ms each, +60 us to see each finish |
+
+Draft graphs are reused (`LLAMA_UBATCH_TIMING`: build 0, inputs 0.012 ms).
+
+**Spin test.** A switch that skipped the almost-ready `waitForFences` and polled the final fence with
+no pause changed nothing: 465 vs 473 us after verify, 59 vs 65 us after drafts, decode 121.1 vs
+120.6. The switch was removed.
+
+**What the 465 us is.** Copying the logits to the host after the graph's last timestamp, over the
+Vulkan0 link (Gen4 x4). Plain decode reads one row (1 MB) and waits 190 us; MTP verify reads three
+rows (3 MB) and waits 465 us. That is about 60 us plus 135 us per MB (7.4 GB/s).
+
+**Next (H5).** Do the first top-k on the GPU and read only K candidates per row instead of the
+whole vocabulary. This is exact when the chain starts with top-k and has no logit bias, penalties,
+DRY, top-n-sigma or grammar before it. Expected: MTP -0.45 ms transfer and -0.4 ms CPU sampling
+per step (about +5%); plain decode about +3%.
