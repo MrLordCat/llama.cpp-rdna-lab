@@ -79,7 +79,8 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_Q3K_QUAD_DEQUANT` / `GGML_VK_Q3K_FFN_DOWN_SPLIT_K` | Q3_K dequant/split-K |
 | `GGML_VK_QK_LOW_TILE_SPLIT_K` / `DISABLE_QK_LOW_TILE_DEFAULT` | QK low-tile route |
 | `GGML_VK_DISABLE_MULTI_ADD` / `GGML_VK_CONCAT_FAST` / `GGML_VK_DISABLE_FUSION` | fusion/multi-add toggles |
-| `GGML_VK_G1_FUSION` | D165 G1 fusions SCALE->SILU, SCALE->SIGMOID, SCALE->DSV4_HC_POST (default on; `0` off) |
+| `GGML_VK_G1_FUSION` | D165 G1 fusions SCALE->SILU, SCALE->SIGMOID, SCALE->DSV4_HC_POST, GATED_DELTA_NET->CPY of the state (default on; `0` off) |
+| `GGML_VK_GDN_STATE_FUSE` | D165 G1: the GDN kernel writes its final state straight into the recurrent cache instead of a scratch row plus a CPY (default on; `0` off) |
 | `GGML_VK_HC_GATE4` | D147 SCALE->SIGMOID->SCALE->DSV4_HC_POST in one shader; default off since D165 G1 because the in-shader sigmoid is not bit-identical to the SIGMOID kernel in every graph; `1` on |
 | `GGML_VK_VISIBLE_DEVICES` | device selection |
 | `GGML_VK_ALLOW_GRAPHICS_QUEUE` / `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` / `GGML_VK_DISABLE_ASYNC` | queue placement |
@@ -102,6 +103,7 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_DEBUG_MARKERS` | debug markers |
 | `GGML_VK_MAX_NODES_PER_SUBMIT` | submission batching |
 | `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | graph optimization toggle |
+| `GGML_VK_NODE_DUMP=N` | D165: print the dispatch sequence (fusions, names, shapes, sources) of the N-th graph of each node count above 1000; read with `build_logs/d165-decode/g1_nodes.py` |
 
 ## Vulkan - host KV cache and MoE experts (D158-D160)
 

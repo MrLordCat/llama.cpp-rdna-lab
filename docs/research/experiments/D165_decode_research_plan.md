@@ -1,8 +1,8 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1, H2, M1, M2 and H5 are on by default since 2026-12-12 (section 8);
-M3 was rejected and removed; H3 (spinning) gave nothing and found the logits readback instead
-(8.6); the other levers are still open.
+Status: plan from 2026-12-11. H1, H2, M1, M2, H5 and G1 steps 1-2 are on by default since
+2026-12-12 (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the logits
+readback instead (8.6); G1 continues (8.8, 8.9); the other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -795,3 +795,62 @@ CONCAT 40, FILL 30 per token).
 
 **Artifacts:** `d147-iq4xs/d162_d165_g1_*`, `build_logs/d165-decode/ppl/q4_g1*`, `runs/d165-perf_g1*`,
 `g1_census.py`, `ppl.ps1`.
+
+### 8.9 G1, step 2: the GDN state goes straight into the cache (2026-12-12, on by default)
+
+**Finding.** `GGML_VK_NODE_DUMP=N` dumps the dispatch sequence of one decode graph, and
+`build_logs/d165-decode/g1_nodes.py` reads it. In each of the 29 GDN layers the fused delta-net kernel
+writes its new state (128 x 128 x 32 f32 = 2 MiB) into the scratch result. A separate `CPY` then copies
+it into the recurrent cache. Per layer that is 8 MiB of traffic (read the state, write the scratch, read
+it, write the cache) and one more dispatch. D147 made the state read in-place; the write was still a copy.
+
+**Change (Vulkan only, no graph change).**
+- `GATED_DELTA_NET` and the `CPY` of its state rows are fused (`GDN_STATE_CPY`). The kernel writes
+  the final state through a new binding 11 straight into the CPY destination. Without the fusion that
+  binding points at the scratch result at `s_off`, as before.
+- The replay with keep (MTP verify, rs_replay) writes the state after the replay to the same rows and
+  is fused too.
+- Each invocation reads its state elements at the start and writes the same elements at the end. So
+  writing over an in-place state source (the same cache rows) is race-free.
+- The fusion is checked once per graph (`ggml_vk_find_gdn_state_cpy`):
+  - the CPY is the next dispatched node and reads exactly the state rows;
+  - nothing else reads those rows;
+  - no other input overlaps the destination;
+  - the state source is either exactly the destination rows or disjoint from them;
+  - the destination is not host memory.
+- `GGML_VK_GDN_STATE_FUSE=0` turns off just this fusion; `GGML_VK_G1_FUSION=0` turns off all G1
+  fusions.
+- Plain decode fuses 28 of the 29 layers (dispatches per token 2031 -> 2003). In the remaining layer the
+  graph reorder places `SIGMOID(z)` between the GDN and its CPY.
+
+**A rejected reorder rule.** A rule that kept the GDN, its views and the CPY in one block also fused the
+29th layer. But it moved `SIGMOID(z)` next to its `MUL`, so the `SIGMOID_MUL` fusion fired there. That
+fusion is not bit-identical to the two kernels, and the MTP text changed. With the rule off (and with only
+the part that stops pulling the GDN forward), all MTP texts were identical. The rule is removed; the graph
+order is unchanged.
+
+**Quality: bit-exact.**
+- `lang_ab.py`, 16 cases (Russian essay, Russian tech, code, English; greedy and sampled; with and
+  without MTP): identical text, with the fusion off (`nog1`) and on, and identical to the step 1 build.
+- KLD against the G1 reference: the same as step 1 (max 4e-6, same top p 100%, PPL 5.8392). Prefill
+  ubatches fuse too, and they add no difference.
+- Answers L1/L3 correct. `test-backend-ops -o GATED_DELTA_NET` 35/35 on Vulkan0 and Vulkan1.
+
+**Speed.**
+
+| Run | Fusion off | GDN_STATE_CPY | Change |
+| --- | ---: | ---: | --- |
+| plain, 16K chat, 4 prompts, ABBA | 109.0 | 110.9 | +1.7%, every prompt |
+| MTP n2, 16K chat, ABBA | 114.4 / 133.0 / 140.4 / 134.0 | 115.5 / 134.5 / 141.8 / 135.3 | about +1.0% |
+| plain, 98K, `run.ps1` ABBA r2, L1 / L3 | 101.5 / 92.3 | 101.4 / 96.5 | in the noise (L3 runs 90.1-97.1) |
+| MTP n2, 98K, L1 / L3 | 124.5 / 127.2 | 124.4 / 127.9 | in the noise |
+
+The perf logger shows GDN 7.45 -> 6.7 us and the copies 0.262 -> 0.123 ms per token. Its serialized timing
+overstates the gain: in a normal run the CPY overlapped the next independent nodes.
+
+**Next in G1:** the rest of the small ops per token (ADD 99, GLU 79, RMS_NORM(128) 58 + SCALE 58 of the
+GDN l2 norm, SET_ROWS 40, CONCAT 40, FILL 30, the conv-state CPY 29). Only exact fusions; MTP text is checked
+too.
+
+**Artifacts:** `d147-iq4xs/d162_d165_g1gdn_*`, `build_logs/d165-decode/ppl/q4_g1gdn.log`,
+`runs/d165-perf_g1{d,e,f,g}_*`, `g1_nodes.py`, `g1_nodes_none*.txt`.
