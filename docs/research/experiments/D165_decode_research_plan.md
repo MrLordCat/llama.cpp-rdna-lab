@@ -1,6 +1,6 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1, H2, M1 and M2 are on by default since 2026-12-12 (section 8);
+Status: plan from 2026-12-11. H1, H2, M1, M2 and H5 are on by default since 2026-12-12 (section 8);
 M3 was rejected and removed; H3 (spinning) gave nothing and found the logits readback instead
 (8.6); the other levers are still open.
 
@@ -686,3 +686,43 @@ rows (3 MB) and waits 465 us. That is about 60 us plus 135 us per MB (7.4 GB/s).
 whole vocabulary. This is exact when the chain starts with top-k and has no logit bias, penalties,
 DRY, top-n-sigma or grammar before it. Expected: MTP -0.45 ms transfer and -0.4 ms CPU sampling
 per step (about +5%); plain decode about +3%.
+
+### 8.7 H5: top-k on the GPU before the logits readback (2026-12-12, on by default)
+
+**Change.** The graph gets `ggml_top_k` + `get_rows` after the logits (k per output row), and
+`decode` reads only k ids and k logits per row. `common_sampler_logits_topk` decides k per slot: the chain must
+start with top-k, with nothing active before it except a logit bias <= 0 (k grows by the number of
+lowered tokens). No grammar, reasoning budget or `n_probs`; otherwise k = 0 and the full logits are
+read as before. The server sets the smallest safe k before each decode (0 if any active slot needs the
+full logits). The candidates are passed to the chain in token-id order, as the full array would be.
+While k > 0, `llama_get_logits*` return NULL with an error instead of stale data. Only `llama-server`
+uses it. `LLAMA_LOGITS_TOPK=0` turns it off.
+
+**Why it is exact.** The CPU chain began with top-k anyway, so it saw the same k candidates. Everything
+after top-k (top-p, min-p, temperature, the random draw) runs on the CPU unchanged. The only possible
+difference is an exact tie in float logits at position k.
+
+**Text** (all byte-identical, full vs top-k):
+
+| Test | Result |
+| --- | --- |
+| `lang_ab.py`: Russian essay, Russian technical, code, English; greedy and sampled (0.7/0.8/20, seed 42); MTP and plain | 16/16 same |
+| `h5_paths.py`: plain, repeat penalty, presence penalty, `n_probs`, negative and positive logit bias, JSON schema, top_k 0, greedy | 9/9 same; the full-logits fallbacks keep their speed |
+| answers harness, Q4, L1 and L3, MTP and plain; Qwen3.8 MTP n3 L1 | all same, record answers pass |
+
+**Speed** (`run.ps1`, Q4, two cards, 98K, ABBA, 2 runs each):
+
+| Run | L1 decode | L3 decode |
+| --- | ---: | ---: |
+| MTP n2, full logits | 126.3 | 120.6 |
+| MTP n2, top-k | 130.2 (+3.1%) | 123.3 (+2.3%) |
+| plain, full logits | 99.1 | 93.3 |
+| plain, top-k | 99.6 (+0.5%) | 94.1 (+0.8%) |
+| Qwen3.8 MTP n3 (1 pair) | 49.4 -> 53.2 | - |
+
+Acceptance is unchanged (74/105, 144/221). Prefill is unchanged. One plain top-k run (81.9 at L1, with prefill down too)
+was an environment outlier and was repeated. Trace: the wait after the Vulkan0 verify graph fell from 465
+to 59 us. `lang_ab.py` chat (400 tokens): MTP +3-4%, plain +1.7-2%.
+
+**Artifacts:** `d147-iq4xs/d162_d165_h5_*`, `d162_d165_h5q38_*`, `d162_d165_h5_default`,
+`build_logs/d165-decode/h5_paths.py`, `lang_ab.py`, `runs/d165-tl_h5_mtp*`.

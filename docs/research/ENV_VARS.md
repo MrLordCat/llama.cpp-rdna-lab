@@ -165,6 +165,7 @@ These are diagnostic-only and have no effect on results.
 | Var | Purpose |
 | --- | --- |
 | `LLAMA_CACHE` | server cache directory |
+| `LLAMA_LOGITS_TOPK` | D165 H5, default on: when every active slot's sampler chain starts with top-k (nothing active before it except a logit bias <= 0) and has no grammar, reasoning budget or `n_probs`, the server reads back only the top-k logits per row instead of the whole vocabulary; same text, MTP decode +2-3% (Qwen4) and +7.6% (Qwen3.8 n3); `0` reads the full logits |
 | `LLAMA_MTP_DEVICE_HANDOFF` | MTP draft/target device handoff; `0` also avoids the E349 row-contiguity abort at ~+15.8% long-prompt cost |
 | `LLAMA_MTP_CTX_UBATCH` | physical micro-batch for the MTP draft context; HIP defaults to at most `256` so sparse-history activation cannot allocate a second target-sized PP buffer late in a long prompt; Vulkan uses the target ubatch (one card, `-ub 4096`: a ~1 GB draft PP buffer, D164) |
 | `LLAMA_MTP_RS_SEQ_MAX` | MTP reject-sample sequence cap |
