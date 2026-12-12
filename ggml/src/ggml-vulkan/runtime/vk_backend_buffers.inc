@@ -1099,6 +1099,90 @@ static bool ggml_backend_vk_get_tensor_batch(
     return true;
 }
 
+// D165 H1: asynchronous upload of small host inputs through a per-context ring (on by default,
+// GGML_VK_ASYNC_HOST_INPUT=0 turns it off). Without it every CPU input of a split is a blocking submit + fence
+// wait of 0.08-0.38 ms (27 per decode token on Qwen4 with two cards, ~2.9 ms). Measured on 2x RX 9070 XT,
+// token for token identical: Qwen4 Q4 decode +20-22%, MTP n2 +29-30%, Qwen4 Q6 +17%, Qwen3.8 +2.5%.
+// GGML_VK_ASYNC_HOST_INPUT_MIB sizes the ring (default 16), GGML_VK_ASYNC_HOST_INPUT_MAX_KIB caps one input
+// (default 1024, at most a quarter of the ring).
+static bool ggml_vk_h1_enabled() {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_VK_ASYNC_HOST_INPUT");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+static size_t ggml_vk_h1_ring_size() {
+    static const size_t size = [] {
+        const char * v = getenv("GGML_VK_ASYNC_HOST_INPUT_MIB");
+        const long long mib = v ? atoll(v) : 16;
+        return (size_t) std::max(1LL, mib) * 1024 * 1024;
+    }();
+    return size;
+}
+
+static size_t ggml_vk_h1_max_input() {
+    static const size_t size = [] {
+        const char * v = getenv("GGML_VK_ASYNC_HOST_INPUT_MAX_KIB");
+        const long long kib = v ? atoll(v) : 1024;
+        return std::min((size_t) std::max(1LL, kib) * 1024, ggml_vk_h1_ring_size() / 4);
+    }();
+    return size;
+}
+
+// Returns false (nothing recorded) when the input does not qualify or the ring is full; the scheduler then takes
+// its synchronous copy, which synchronizes this backend and so empties the ring.
+static bool ggml_vk_h1_stage_host_input(ggml_backend_vk_context * ctx, ggml_backend_t backend_src, const ggml_tensor * src,
+                                        vk_buffer & dst_buf, size_t dst_offset) {
+    if (!ggml_vk_h1_enabled()) {
+        return false;
+    }
+    // only data the CPU has finished: user inputs and outputs of CPU splits (the CPU backend computes synchronously).
+    // A host buffer owned by a GPU backend (host-direct KV) may still be written by queued GPU work.
+    if (backend_src == nullptr || ggml_backend_dev_type(ggml_backend_get_device(backend_src)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src) || src->data == nullptr) {
+        return false;
+    }
+    const size_t n = ggml_nbytes(src);
+    if (n == 0 || n > ggml_vk_h1_max_input()) {
+        return false;
+    }
+
+    if (ctx->h1_ring == nullptr) {
+        ctx->h1_ring = ggml_vk_create_buffer_check(ctx->device, ggml_vk_h1_ring_size(),
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        ctx->h1_ring_head = 0;
+    }
+    if (!ctx->h1_logged) {
+        ctx->h1_logged = true;
+        GGML_LOG_INFO("ggml_vulkan: %s: async host inputs on (D165 H1): ring %zu MiB, inputs up to %zu KiB\n",
+                      ctx->name.c_str(), ctx->h1_ring->size / (1024 * 1024), ggml_vk_h1_max_input() / 1024);
+    }
+
+    const size_t off = ggml_vk_align_size(ctx->h1_ring_head, 64);
+    if (off + n > ctx->h1_ring->size) {
+        return false;
+    }
+
+    // snapshot now: the caller may overwrite src->data as soon as this returns
+    memcpy((uint8_t *) ctx->h1_ring->ptr + off, src->data, n);
+    ctx->h1_ring_head = off + n;
+
+    vk_context cctx = ggml_vk_get_compute_ctx(ctx);
+    if (!ctx->h1_copies_open) {
+        // the destination is compute-buffer memory that earlier queued work may still read
+        ggml_vk_sync_buffers(nullptr, cctx);
+        ctx->h1_copies_open = true;
+    }
+    vk::BufferCopy slice(off, dst_offset, n);
+    cctx->s->buffer->buf.copyBuffer(ctx->h1_ring->buffer, dst_buf->buffer, { slice });
+    return true;
+}
+
 static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_backend_vk_cpy_tensor_async(" << src << " -> " << dst << ", size=" << ggml_vk_device_size(src) << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend_dst->context;
@@ -1145,7 +1229,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         // change, may be read when the command runs; everything else takes the scheduler's synchronous copy.
         const bool src_static = ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
         if (!src_static) {
-            return false;
+            // D165 H1: a snapshot taken now keeps that rule without the synchronous copy
+            return ggml_vk_h1_stage_host_input(ctx, backend_src, src, dst_buf, vk_tensor_view_offset(dst));
         }
 
         // weights may come from a shared pinned allocation (DMA at run time)

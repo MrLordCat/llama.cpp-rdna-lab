@@ -2508,6 +2508,15 @@ struct ggml_backend_vk_context {
     vk_semaphore transfer_semaphore;
     uint64_t transfer_semaphore_last_submitted {};
 
+    // D165 H1 (default on, GGML_VK_ASYNC_HOST_INPUT=0 off): small scheduler inputs from CPU memory are copied into this
+    // host-visible ring when the copy is requested, so the caller may overwrite its data right away (the D159
+    // rule), and uploaded by a copy recorded in the compute context ahead of the split's graph, without a
+    // blocking submit per input. The ring is reused only after ggml_vk_synchronize waited for all submitted work.
+    vk_buffer h1_ring;
+    size_t h1_ring_head {};
+    bool h1_copies_open {};   // copies recorded since the last barrier; the next graph must barrier before reading
+    bool h1_logged {};
+
     // D158: KV prefetch (ggml_vk_kv_prefetch_plan). One stage (K + V) per backend.
     bool kvpf_active {};
     std::vector<vk_kv_prefetch_layer> kvpf_layers;

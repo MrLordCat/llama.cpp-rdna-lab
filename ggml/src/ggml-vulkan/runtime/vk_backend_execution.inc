@@ -76,6 +76,10 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "expert_prefetch synchronize");
         ctx->expf_copy_waited = ctx->expf_sync_value;
     }
+    // D165 H1: every input copy recorded so far has been submitted and waited for, the ring is free
+    ctx->h1_ring_head = 0;
+    ctx->h1_copies_open = false;
+
     // D159: stages replaced on growth are idle now (the disk tier frees its staging at its own idle points)
     ctx->expert_stage_retired.clear();
     if (ctx->disk_io) {
@@ -1844,6 +1848,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // initialize partial sums to zero.
         ggml_vk_buffer_memset_async(compute_ctx, ctx->prealloc_add_rms_partials, 0, 0, ctx->prealloc_size_add_rms_partials);
         ggml_vk_sync_buffers(ctx, compute_ctx);
+    }
+
+    // D165 H1: inputs uploaded from the host input ring must land before the graph reads them
+    if (ctx->h1_copies_open) {
+        compute_ctx = ggml_vk_get_compute_ctx(ctx);
+        ggml_vk_sync_buffers(nullptr, compute_ctx);
+        ctx->h1_copies_open = false;
     }
 
     // Submit after enough work has accumulated to overlap command-buffer generation
