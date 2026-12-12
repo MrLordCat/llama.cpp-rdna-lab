@@ -588,7 +588,7 @@ qwen4exp and overestimates MTP memory by about 1.2 GiB.
 **Next:** M2 (draft KV in f8/q8_0), M3 (reduced-vocabulary draft head), or H3 (the remaining
 0.2 ms gap between the cards).
 
-### 8.4 M3: first-K draft vocabulary (2026-12-12, opt-in only)
+### 8.4 M3: first-K draft vocabulary (2026-12-12, rejected and removed)
 
 **Change.** `LLAMA_MTP_DRAFT_VOCAB=K` (qwen4exp, `graph_mtp`): the draft logits are the first K rows of
 the LM head (a view, no copy) concatenated with -inf for the rest. The verify pass keeps the full head.
@@ -617,11 +617,12 @@ Accepted share and decode tok/s:
 **Verdict: rejected as a default.** Cyrillic tokens lie past id 65536, so Russian loses half its
 acceptance and 9-18% of decode. English and code gain 5%.
 
-- The variable stays as an opt-in for English and code.
+- The code was reverted (d985f47e1): the variable no longer exists. Any draft-vocabulary cut
+  risks quality on Russian text, and the owner chose not to take that risk.
 - The real fix is a frequency-ordered draft vocabulary built from a corpus with the languages in
   use (upstream `d2t` mapping). The head view would then become a `get_rows` of the selected rows,
   or a reordered copy of the head (about 140 MB of VRAM at K=65536 in Q6_K).
 - MTP output is not bitwise stable across draft patterns: the Russian technical answer differed
   between K values (different verify batch shapes), the others matched.
 
-**Next:** M2, H3, or the frequency-ordered draft vocabulary.
+**Next:** M2 and H3.
