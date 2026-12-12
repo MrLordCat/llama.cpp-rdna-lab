@@ -79,6 +79,8 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_Q3K_QUAD_DEQUANT` / `GGML_VK_Q3K_FFN_DOWN_SPLIT_K` | Q3_K dequant/split-K |
 | `GGML_VK_QK_LOW_TILE_SPLIT_K` / `DISABLE_QK_LOW_TILE_DEFAULT` | QK low-tile route |
 | `GGML_VK_DISABLE_MULTI_ADD` / `GGML_VK_CONCAT_FAST` / `GGML_VK_DISABLE_FUSION` | fusion/multi-add toggles |
+| `GGML_VK_G1_FUSION` | D165 G1 fusions SCALE->SILU, SCALE->SIGMOID, SCALE->DSV4_HC_POST (default on; `0` off) |
+| `GGML_VK_HC_GATE4` | D147 SCALE->SIGMOID->SCALE->DSV4_HC_POST in one shader; default off since D165 G1 because the in-shader sigmoid is not bit-identical to the SIGMOID kernel in every graph; `1` on |
 | `GGML_VK_VISIBLE_DEVICES` | device selection |
 | `GGML_VK_ALLOW_GRAPHICS_QUEUE` / `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` / `GGML_VK_DISABLE_ASYNC` | queue placement |
 | `GGML_VK_FORCE_MAX_ALLOCATION_SIZE` / `FORCE_MAX_BUFFER_SIZE` / `SUBALLOCATION_BLOCK_SIZE` | memory sizing |
@@ -165,6 +167,7 @@ These are diagnostic-only and have no effect on results.
 | Var | Purpose |
 | --- | --- |
 | `LLAMA_CACHE` | server cache directory |
+| `LLAMA_QWEN4_HC_SPLIT_SCALE` | qwen4exp: apply the hc 1/hc scale per branch (to lo, and to inject right before its sigmoid) so backends can fuse it (D165 G1, default on; elementwise the same values); `0` = one scale on the combined down/inject rows (D147 form) |
 | `LLAMA_LOGITS_TOPK` | D165 H5, default on: when every active slot's sampler chain starts with top-k (nothing active before it except a logit bias <= 0) and has no grammar, reasoning budget or `n_probs`, the server reads back only the top-k logits per row instead of the whole vocabulary; same text, MTP decode +2-3% (Qwen4) and +7.6% (Qwen3.8 n3); `0` reads the full logits |
 | `LLAMA_MTP_DEVICE_HANDOFF` | MTP draft/target device handoff; `0` also avoids the E349 row-contiguity abort at ~+15.8% long-prompt cost |
 | `LLAMA_MTP_CTX_UBATCH` | physical micro-batch for the MTP draft context; HIP defaults to at most `256` so sparse-history activation cannot allocate a second target-sized PP buffer late in a long prompt; Vulkan uses the target ubatch (one card, `-ub 4096`: a ~1 GB draft PP buffer, D164) |

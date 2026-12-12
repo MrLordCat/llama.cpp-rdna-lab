@@ -726,3 +726,72 @@ to 59 us. `lang_ab.py` chat (400 tokens): MTP +3-4%, plain +1.7-2%.
 
 **Artifacts:** `d147-iq4xs/d162_d165_h5_*`, `d162_d165_h5q38_*`, `d162_d165_h5_default`,
 `build_logs/d165-decode/h5_paths.py`, `lang_ab.py`, `runs/d165-tl_h5_mtp*`.
+
+### 8.8 G1, step 1: the hc scale/sigmoid chains (2026-12-12, on by default)
+
+**Census** (`GGML_VK_PERF_LOGGER`, Q4, plain decode, `build_logs/d165-decode/g1_census.py`). Per token there are
+2189 dispatches and about 11 ms of GPU time. The big mat-vecs take about 8 ms. Roughly 1500 small ops at 1.2-2 us
+take 2.5-3 ms. The largest group comes from the hyper-connections (80 calls per token, 40 layers x 2):
+
+- mix: `matvec -> SCALE(1/4) -> SILU`;
+- combine: `SIGMOID -> SCALE(2) -> DSV4_HC_POST`.
+
+**Why the D147 fusion never fired.** One mat-vec produces the hc_down and hc_inject rows, and a single
+`SCALE(1/hc)` was applied to it. Both views (lo and inject) read that scale, so neither chain could
+fuse.
+
+**Change.**
+- qwen4exp applies the 1/hc per branch: to lo in `build_hc_mix`, and to inject in `build_hc_combine`
+  right before its sigmoid. Each element gets the same product. `LLAMA_QWEN4_HC_SPLIT_SCALE=0`
+  restores the old form.
+- Vulkan fuses `SCALE -> SILU` and `SCALE -> SIGMOID`: `silu.comp` and `sigmoid.comp` first compute
+  the same `x*s + b` as `scale.comp`.
+- Vulkan fuses `SCALE -> DSV4_HC_POST`: the post weights are multiplied by the exact factor 2 inside
+  the shader.
+- `GGML_VK_G1_FUSION=0` turns the three fusions off.
+- Dispatches per token: 2189 -> 2031.
+
+**A trap found on the way.** The D147 fusion `SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST` (one shader)
+started to fire with the new graph form. A sigmoid computed inside the hc_post shader is not bit-identical
+to the SIGMOID kernel in every graph:
+- plain decode text was identical;
+- the MTP draft/verify graphs changed their text and acceptance.
+
+With every Vulkan fusion off, the old and the new graph forms give identical MTP text. So the graph
+change is exact, and the difference came from the in-shader sigmoid. That fusion is now off by default
+(`GGML_VK_HC_GATE4=1` turns it on). It never fired in decode before G1.
+
+**MTP text is chaotic in the last bit.** Even an untaken branch added to `sigmoid.comp` changed the MTP
+text of the old graph form, with no fusion active. Qwen4 is chaotic (D163: QSA indexer top-k plus MoE
+top-k; upstream ub512 vs ub1024 has KLD 0.016). A one-bit difference in a draft graph changes a draft
+token. That changes the verify batch shape, and with it the greedy path. Byte-identical MTP text is
+therefore not a usable gate for kernel changes. The gate is plain-decode text plus the D163 KLD.
+
+**Quality.**
+- Plain decode text: 8/8 `lang_ab.py` cases (Russian, code, English; greedy and sampled) identical to
+  the H5 build.
+- Answers harness L1/L3: identical in every pair, record answers pass.
+- KLD (`build_logs/d165-decode/ppl.ps1`, Q4, f8 KV, wikitext 3x16K). The reference is the same build in
+  the old form with the G1 fusions off:
+
+| Run | Max KLD | Same top p | RMS Δp | PPL |
+| --- | ---: | ---: | ---: | ---: |
+| G1 (default) | 0.000004 | 100.000% | 0.000% | 5.8392 (reference 5.8392) |
+| noise floor: reference config at ub 512 | 1.66 | 94.51% | 3.58% | 5.8428 |
+
+**Speed** (`run.ps1`, Q4, two cards, 98K, ABBA, 2 runs each, old form + G1 off vs default):
+
+| Run | L1 decode | L3 decode | Accepted L1, L3 |
+| --- | ---: | ---: | --- |
+| MTP n2, old | 123.3 | 122.8 | 73/107, 144/221 |
+| MTP n2, G1 | 126.8 (+2.9%) | 128.2 (+4.4%) | 72/109, 147/214 |
+| plain, old | 98.5 | 94.4 | - |
+| plain, G1 | 101.5 (+3.1%) | 93.5 (noise: runs 91.3-95.6) | - |
+
+`test-backend-ops` on Vulkan0: DSV4_HC_POST 19/19, SCALE 4/4, SIGMOID 4/4, SILU 4/4.
+
+**Next in G1:** the remaining small ops (CPY 69, ADD 99, GLU 79, RMS_NORM(128) 58, SET_ROWS 40,
+CONCAT 40, FILL 30 per token).
+
+**Artifacts:** `d147-iq4xs/d162_d165_g1_*`, `build_logs/d165-decode/ppl/q4_g1*`, `runs/d165-perf_g1*`,
+`g1_census.py`, `ppl.ps1`.
