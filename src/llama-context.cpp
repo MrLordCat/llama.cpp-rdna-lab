@@ -1332,9 +1332,34 @@ enum llama_pooling_type llama_context::pooling_type() const {
 
 float * llama_context::get_logits() {
         if (d143_poisoned) return nullptr;
+    if (logits_topk_last > 0) {
+        LLAMA_LOG_ERROR("%s: the last decode read back only the top-%d logits (llama_set_logits_topk)\n", __func__, logits_topk_last);
+        return nullptr;
+    }
     output_reorder();
 
     return logits.data;
+}
+
+void llama_context::set_logits_topk(int32_t k) {
+    logits_topk = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : std::max(0, k);
+}
+
+int32_t llama_context::get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals) {
+    if (d143_poisoned || logits_topk_last <= 0) {
+        return 0;
+    }
+    output_reorder();
+
+    try {
+        const int64_t j = output_resolve_row(i);
+        *ids  = logits_topk_ids.data()  + j*logits_topk_last;
+        *vals = logits_topk_vals.data() + j*logits_topk_last;
+        return logits_topk_last;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+        return 0;
+    }
 }
 
 int64_t llama_context::output_resolve_row(int32_t i) const {
@@ -1405,6 +1430,10 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 
 float * llama_context::get_logits_ith(int32_t i) {
         if (d143_poisoned) return nullptr;
+    if (logits_topk_last > 0) {
+        LLAMA_LOG_ERROR("%s: the last decode read back only the top-%d logits (llama_set_logits_topk)\n", __func__, logits_topk_last);
+        return nullptr;
+    }
     output_reorder();
 
     try {
@@ -2777,6 +2806,17 @@ int llama_context::decode(const llama_batch & batch_inp) {
         return -2;
     };
 
+    // D165 H5: host buffers for the top-k readback (grown only between decodes, after the copies landed)
+    logits_topk_last = 0;
+    const int32_t topk_req = (!has_samplers && !output_all) ? logits_topk : 0;
+    if (topk_req > 0 && logits_topk_ids.size() < (size_t) n_outputs_all * topk_req) {
+        synchronize();
+        logits_topk_ids.resize((size_t) n_outputs_all * topk_req);
+        logits_topk_vals.resize((size_t) n_outputs_all * topk_req);
+    }
+    int n_ubatch_topk = 0;
+    int n_ubatch_full = 0;
+
     const uint32_t nextn_device_capacity = 1 + (cparams.embeddings_nextn_masked ?
             std::max<uint32_t>(1, n_outputs_all) : n_tokens_all);
     // D148: a batch up to llama_mtp_capture_all rows is captured in full (0 = every row, no sparse packing)
@@ -2931,8 +2971,24 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         extract_layer_inputs(res, (size_t) n_tokens_prev, ubatch.n_tokens);
 
+        // D165 H5: extract the top-k logits instead of the full rows
+        if (topk_req > 0 && res->t_topk_ids && res->t_topk_vals && n_outputs > 0) {
+            GGML_ASSERT(res->t_topk_ids->ne[0] == topk_req && res->t_topk_ids->ne[1] == n_outputs);
+            GGML_ASSERT((n_outputs_prev + n_outputs) * topk_req <= (int64_t) logits_topk_ids.size());
+            ggml_backend_t backend_ids  = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_topk_ids);
+            ggml_backend_t backend_vals = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_topk_vals);
+            GGML_ASSERT(backend_ids != nullptr && backend_vals != nullptr);
+            ggml_backend_tensor_get_async(backend_ids, res->t_topk_ids, logits_topk_ids.data() + n_outputs_prev*topk_req,
+                    0, n_outputs*topk_req*sizeof(llama_token));
+            ggml_backend_tensor_get_async(backend_vals, res->t_topk_vals, logits_topk_vals.data() + n_outputs_prev*topk_req,
+                    0, n_outputs*topk_req*sizeof(float));
+            n_ubatch_topk++;
+        } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            n_ubatch_full++;
+        }
+
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (n_ubatch_topk == 0 && logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3022,6 +3078,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    // D165 H5: every output row of this decode must come from the same readback
+    GGML_ASSERT(n_ubatch_topk == 0 || n_ubatch_full == 0);
+    logits_topk_last = n_ubatch_topk > 0 ? topk_req : 0;
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     if (llama_d143_batch_guard_enabled() && (!llama_d143_output_guard_enabled() || n_outputs_all > 0)) {
@@ -3279,6 +3339,14 @@ void llama_context::output_reorder() {
             }
         }
 
+        if (logits_topk_last > 0) {
+            const uint64_t tk = (uint64_t) logits_topk_last;
+            for (uint64_t k = 0; k < tk; ++k) {
+                std::swap(logits_topk_ids[i0*tk + k],  logits_topk_ids[i1*tk + k]);
+                std::swap(logits_topk_vals[i0*tk + k], logits_topk_vals[i1*tk + k]);
+            }
+        }
+
         if (!sampling.samplers.empty()) {
             assert(sampling.logits.size > 0);
             assert(sampling.probs.size > 0);
@@ -3403,7 +3471,7 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
-    return {
+    llm_graph_params p = {
         /*.arch        =*/ model.arch,
         /*.hparams     =*/ model.hparams,
         /*.cparams     =*/ cparams,
@@ -3420,6 +3488,10 @@ llm_graph_params llama_context::graph_params(
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
+    // D165 H5: only the target context, without backend samplers and outside embedding mode
+    p.logits_topk = (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && sampling.samplers.empty() && !cparams.embeddings)
+        ? logits_topk : 0;
+    return p;
 }
 
 ggml_status llama_context::graph_compute(
@@ -4621,6 +4693,16 @@ float * llama_get_logits(llama_context * ctx) {
     ctx->synchronize();
 
     return ctx->get_logits();
+}
+
+void llama_set_logits_topk(llama_context * ctx, int32_t k) {
+    ctx->set_logits_topk(k);
+}
+
+int32_t llama_get_logits_topk_ith(llama_context * ctx, int32_t i, const llama_token ** ids, const float ** logits) {
+    ctx->synchronize();
+
+    return ctx->get_logits_topk_ith(i, ids, logits);
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {

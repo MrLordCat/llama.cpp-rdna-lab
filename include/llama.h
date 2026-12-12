@@ -1010,6 +1010,16 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // Fork (D165 H5): read back only the k largest logits of every output row instead of the whole
+    // vocabulary (0 = off). While it is on, llama_get_logits/llama_get_logits_ith return NULL and the
+    // candidates come from llama_get_logits_topk_ith. Exact for a sampler chain that starts with top-k <= k.
+    LLAMA_API void llama_set_logits_topk(struct llama_context * ctx, int32_t k);
+
+    // Candidates of output i from the last decode when it used the top-k readback: returns their count and
+    // sets ids/logits (unsorted), or returns 0 when the full logits are available instead.
+    LLAMA_API int32_t llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i,
+            const llama_token ** ids, const float ** logits);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

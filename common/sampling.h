@@ -100,6 +100,10 @@ llama_token common_sampler_last(const struct common_sampler * gsmpl);
 // print the sampler chain into a string
 std::string common_sampler_print(const struct common_sampler * gsmpl);
 
+// D165 H5: k for llama_set_logits_topk that leaves this chain's result unchanged, or 0 when it needs
+// the full logits (grammar, reasoning budget, n_probs, an active sampler before top-k, positive bias)
+int32_t common_sampler_logits_topk(const struct common_sampler * gsmpl);
+
 // get a string representation of the last accepted tokens
 std::string common_sampler_prev_str(common_sampler * gsmpl, llama_context * ctx, int n);
 

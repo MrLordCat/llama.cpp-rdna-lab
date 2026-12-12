@@ -3269,6 +3269,19 @@ private:
                 common_speculative_set_process_enabled(spec.get(), process_enabled);
             }
 
+            // D165 H5: read back only the top-k logits when every active slot's sampler chain allows it
+            {
+                int32_t topk = -1;
+                for (auto & slot : slots) {
+                    if (!slot.is_processing()) {
+                        continue;
+                    }
+                    const int32_t k = slot.smpl ? common_sampler_logits_topk(slot.smpl.get()) : 0;
+                    topk = topk < 0 ? k : ((k == 0 || topk == 0) ? 0 : std::max(topk, k));
+                }
+                llama_set_logits_topk(ctx, std::max(0, topk));
+            }
+
             const bool trace_spec_phase = server_env_enabled("LLAMA_SPEC_SERVER_PHASE_TIMING") &&
                 spec && n_tokens <= server_spec_phase_timing_max_rows();
             const int64_t t_decode_start = trace_spec_phase ? ggml_time_us() : 0;

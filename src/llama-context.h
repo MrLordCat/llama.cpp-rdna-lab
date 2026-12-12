@@ -68,6 +68,10 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // D165 H5: top-k logits readback
+    void    set_logits_topk(int32_t k);
+    int32_t get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -334,6 +338,12 @@ private:
     };
 
     sampling_info sampling;
+
+    // D165 H5: k largest logits per output row (instead of the full logits) when logits_topk > 0
+    int32_t logits_topk      = 0; // requested for the next decodes (target contexts only)
+    int32_t logits_topk_last = 0; // what the last decode produced (0 = full logits)
+    std::vector<llama_token> logits_topk_ids;
+    std::vector<float>       logits_topk_vals;
 
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE

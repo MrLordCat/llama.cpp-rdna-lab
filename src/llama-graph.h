@@ -615,6 +615,9 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // D165 H5: append a top-k of the logits (k per output row) and read only that back; 0 = off
+    int32_t logits_topk = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -649,6 +652,10 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (logits_topk != other.logits_topk) {
             return false;
         }
 
@@ -730,6 +737,9 @@ public:
     std::map<llama_seq_id, ggml_tensor*> t_candidates;
     std::map<llama_seq_id, ggml_tensor*> t_sampled;
     std::map<llama_seq_id, ggml_tensor*> t_sampled_probs;
+
+    ggml_tensor * t_topk_ids  = nullptr; // D165 H5: [k, n_outputs] I32
+    ggml_tensor * t_topk_vals = nullptr; // D165 H5: [k, n_outputs] F32
 
     std::vector<llm_graph_input_ptr> inputs;
 
@@ -813,6 +823,8 @@ struct llm_graph_context {
     const llama_cross            * cross;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    const int32_t logits_topk; // D165 H5
 
     const llm_graph_cb & cb_func;
 
@@ -1117,6 +1129,9 @@ struct llm_graph_context {
     //
 
     void build_sampling() const;
+
+    // D165 H5: top-k of the logits for the reduced readback
+    void build_logits_topk() const;
 
     //
     // dense (out)

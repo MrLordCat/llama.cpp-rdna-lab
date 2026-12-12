@@ -1035,6 +1035,9 @@ void llm_graph_result::reset() {
     t_sampled_logits.clear();
     t_candidates.clear();
 
+    t_topk_ids  = nullptr;
+    t_topk_vals = nullptr;
+
     params = {};
 
     inputs.clear();
@@ -1111,6 +1114,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         if (t != nullptr) {
             ggml_set_output(t);
         }
+    }
+    if (t_topk_ids != nullptr) {
+        ggml_set_output(t_topk_ids);
+    }
+    if (t_topk_vals != nullptr) {
+        ggml_set_output(t_topk_vals);
     }
 }
 
@@ -1196,6 +1205,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     samplers         (params.samplers),
+    logits_topk      (params.logits_topk),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -3155,6 +3165,32 @@ void llm_graph_context::build_pooling(
     res->t_embd_pooled = cur;
 
     ggml_build_forward_expand(gf, cur);
+}
+
+// D165 H5: the k largest logits of every output row and their token ids. The host reads these
+// (k * n_outputs values) instead of n_vocab * n_outputs; a sampler chain that starts with top-k <= k
+// sees the same candidates, so the result is the same.
+void llm_graph_context::build_logits_topk() const {
+    ggml_tensor * logits = res->t_logits;
+    if (logits_topk <= 0 || logits == nullptr || !samplers.empty() || logits->ne[0] <= logits_topk ||
+            !ggml_is_contiguous(logits) || logits->type != GGML_TYPE_F32) {
+        return;
+    }
+    const int64_t n_out = logits->ne[1];
+
+    ggml_tensor * ids = ggml_top_k(ctx0, logits, logits_topk); // [k, n_out] I32
+    ggml_set_name(ids, "logits_topk_ids");
+
+    ggml_tensor * rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_out);
+    ggml_tensor * vals = ggml_get_rows(ctx0, rows, ids);       // [1, k, n_out]
+    vals = ggml_reshape_2d(ctx0, vals, logits_topk, n_out);
+    ggml_set_name(vals, "logits_topk_vals");
+
+    res->t_topk_ids  = ids;
+    res->t_topk_vals = vals;
+
+    ggml_build_forward_expand(gf, ids);
+    ggml_build_forward_expand(gf, vals);
 }
 
 void llm_graph_context::build_sampling() const {

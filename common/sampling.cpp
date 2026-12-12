@@ -151,11 +151,26 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
-            const auto * logits = llama_get_logits_ith(ctx, idx);
-            GGML_ASSERT(logits != nullptr);
-            cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+            const llama_token * topk_ids  = nullptr;
+            const float       * topk_vals = nullptr;
+            const int32_t n_topk = llama_get_logits_topk_ith(ctx, idx, &topk_ids, &topk_vals);
+            if (n_topk > 0) {
+                // D165 H5: only the k largest logits were read back (common_sampler_logits_topk said the chain
+                // allows it). Keep them in token-id order, like the full array the chain would have seen.
+                cur.resize(n_topk);
+                for (int32_t i = 0; i < n_topk; i++) {
+                    cur[i] = llama_token_data{topk_ids[i], topk_vals[i], 0.0f};
+                }
+                std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+                    return a.id < b.id;
+                });
+            } else {
+                const auto * logits = llama_get_logits_ith(ctx, idx);
+                GGML_ASSERT(logits != nullptr);
+                cur.resize(n_vocab);
+                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                }
             }
         }
 
@@ -738,6 +753,50 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
 
 llama_token common_sampler_last(const struct common_sampler * gsmpl) {
     return gsmpl->prev.rat(0);
+}
+
+int32_t common_sampler_logits_topk(const struct common_sampler * gsmpl) {
+    // D165 H5: how many of the largest logits per row this chain needs to give the same result as the full
+    // vocabulary, or 0 when it needs the full logits. Exact when every active sampler before top-k only
+    // lowers logits (logit bias <= 0): the top k after it are among the top k + (number of lowered tokens).
+    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget) {
+        return 0;
+    }
+    static const int32_t env_mode = [] {
+        const char * v = std::getenv("LLAMA_LOGITS_TOPK"); // on by default; LLAMA_LOGITS_TOPK=0 reads the full logits
+        return v ? std::atoi(v) : 1;
+    }();
+    if (env_mode == 0) {
+        return 0;
+    }
+    const auto & p = gsmpl->params;
+    if (p.top_k <= 0 || p.n_probs > 0) {
+        return 0;
+    }
+    int32_t extra = 0;
+    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); i++) {
+        std::string name = llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, i));
+        while (!name.empty() && (name[0] == '+' || name[0] == '-')) {
+            name.erase(0, 1);
+        }
+        if (!name.empty() && name[0] == '?') {
+            continue; // inactive
+        }
+        if (name == "logit-bias") {
+            for (const auto & lb : p.logit_bias) {
+                if (lb.bias > 0.0f) {
+                    return 0;
+                }
+                extra += lb.bias < 0.0f ? 1 : 0;
+            }
+            continue;
+        }
+        if (name == "top-k") {
+            return p.top_k + extra;
+        }
+        return 0; // an active sampler before top-k needs the whole vocabulary
+    }
+    return 0;
 }
 
 std::string common_sampler_print(const struct common_sampler * gsmpl) {
