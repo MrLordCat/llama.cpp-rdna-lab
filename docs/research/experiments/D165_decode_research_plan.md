@@ -537,4 +537,53 @@ Qwen3.8), and across the three H2 builds (opt-in, default on, final). All record
 **Artifacts:** `d147-iq4xs/d162_d165_h2_*` (pairs, `default`, `def_off`, `final`, `final_mtp`);
 `d165-decode/runs/d165-tl_*` (timeline traces).
 
-**Next:** M1 (turn off the automatic f16 tail), or H3 if the remaining 0.2 ms gap is worth it.
+### 8.3 M1: no automatic f16 KV tail for qwen4exp (2026-12-12, default)
+
+**Change.** `common.cpp` still sets the automatic tail (12 layers at 98K with f8 KV, 8 otherwise)
+and now also sets `LLAMA_VK_MTP_KV_TAIL_AUTO=1`. The KV cache ignores that automatic tail when the
+model is qwen4exp. An explicit `LLAMA_VK_MTP_KV_LAST_F16=N` (without the marker) is always used.
+Log line: `qwen4exp: no automatic f16 KV tail under MTP (D165 M1 ...)`.
+
+**Qwen4 Q4, MTP n2** (two cards, 98K, H1+H2 on; 3 pairs L1+L3 and 2 more pairs L3 only, alternating).
+Prefill / decode tok/s, accepted / drafted:
+
+| Level | Tail 12 | No tail | Decode |
+| --- | --- | --- | ---: |
+| L1 | 4910 / 121.9 (122.8, 122.5, 120.5), 69/115 = 60% | 4792 / 128.8 (128.4, 129.1, 128.8), 73/107 = 68% | +5.6% |
+| L3 (5 runs) | 4827 / median 116.9 (119.4, 117.4, 116.9, 104.9, 113.1) | 4723 / median 118.9 (121.8, 105.8, 117.2, 118.9, 118.9) | +2% |
+
+- L3 acceptance: 142/225 -> 143/223 in the L1+L3 runs, 137/235 -> 140/229 in the L3-only runs.
+- Prefill without the tail is 2.3-2.9% lower at both levels (not investigated; the MTP prompt pass
+  reads the f8 KV of all attention layers).
+- KV per card 960 + 240 -> 480 + 127.5 MiB: 1185 MiB less over both cards; peak dedicated on Vulkan1
+  13062 -> 12484 MB.
+- The default build gives the same text as the explicit `=0` runs (`d165_m1_default` vs `m1_t0_a`).
+
+**Qwen3.8 Q4_K_M, MTP n3** (2 pairs): the tail stays.
+
+| Level | Tail 12 | No tail |
+| --- | --- | --- |
+| L1 | 1872 / 56.6, 80/140 | 1825 / 54.9, 79/139 |
+| L3 | 1574 / 56.4, 172/247 | 1524 / 56.2, 175/237 |
+
+Without the tail Qwen3.8 saves about 2 GB but decodes 3% slower at L1 and reads prompts 3% slower.
+
+- H1+H2 raised Qwen3.8 MTP on this machine from 1862 / 47.9 and 1575 / 49.9 (morning) to
+  56.6 / 56.4 decode: +18% and +13%.
+- After the M1 rebuild Qwen3.8 MTP greedy text changed (L1 77/148, decode 52.8). The explicit
+  `LLAMA_VK_MTP_KV_LAST_F16=12` run of the same build gives the identical text, so the M1 code does
+  not touch this path; it is the cross-build effect noted in 8.1. A text change moves MTP decode by
+  several percent through acceptance, so MTP A/B must stay within one build.
+
+**Labels (1.7).** The D164 and README Q4 two-card MTP rows ran with the whole attention KV in f16.
+From this build on, Qwen4 MTP runs with the default really use f8 KV. The README tables are from
+ChrisMain (12-11) and are not re-measured here.
+
+**Not done:** GUI 2.0 memory estimate (`gui2/core/memory.py`, `runspec.py`) still adds the tail for
+qwen4exp and overestimates MTP memory by about 1.2 GiB.
+
+**Artifacts:** `d147-iq4xs/d162_d165_m1_*`, `d162_d165_m1l3_*`, `d162_d165_m1q38_*`,
+`d162_d165_m1_default`, `d162_d165_m1_q38_default`, `d162_d165_m1_q38_explicit12`.
+
+**Next:** M2 (draft KV in f8/q8_0), M3 (reduced-vocabulary draft head), or H3 (the remaining
+0.2 ms gap between the cards).
