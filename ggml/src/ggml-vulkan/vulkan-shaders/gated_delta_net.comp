@@ -37,6 +37,8 @@ layout(push_constant) uniform Parameters {
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
+    // D165 G1: element offset of the final state in binding 11
+    uint so_off;
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -51,6 +53,9 @@ layout(binding = 7)  readonly buffer PKBuf   { FLOAT_TYPE data_pk[];  };
 layout(binding = 8)  readonly buffer PVBuf   { FLOAT_TYPE data_pv[];  };
 layout(binding = 9)  readonly buffer PGBBuf  { FLOAT_TYPE data_pgb[]; };
 layout(binding = 10) readonly buffer NRepBuf { int data_n_rep[];      };
+// D165 G1: the final state: the scratch dst (so_off = s_off), or a fused CPY destination in the recurrent cache,
+// which may be the state source itself (each invocation reads its elements before it writes them)
+layout(binding = 11) writeonly buffer StateOutBuf { FLOAT_TYPE data_so[]; };
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
@@ -162,8 +167,9 @@ void main() {
         }
 
         if (keep != 0) {
+            // D165 G1: the committed state goes to binding 11 like the final state
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+                data_so[so_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
             }
         }
     }
@@ -233,7 +239,7 @@ void main() {
     // D148: replay with keep committed the state after the replay, the final state is dropped
     if (keep_intermediates == 0 && !(n_pend > 0 && keep != 0)) {
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            data_dst[s_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+            data_so[so_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
         }
     }
 }

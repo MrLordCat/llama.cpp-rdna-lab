@@ -1787,6 +1787,8 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3;
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    // D165 G1: element offset of the final state in binding 11 (the scratch dst at s_off, or a fused CPY destination)
+    uint32_t so_off;
 };
 
 struct vk_op_gated_delta_net_chunked_push_constants {
@@ -2652,6 +2654,10 @@ struct ggml_backend_vk_context {
     // D165 G1: SCALE -> SILU / SIGMOID, and SCALE -> DSV4_HC_POST (scaled post weights)
     bool fused_scale_unary {};
     bool fused_scale_hc_post {};
+    // D165 G1: GATED_DELTA_NET + CPY of its final state into the recurrent cache; gdn_state_cpy[i] = index of the
+    // CPY for each fusable GDN node i of the current graph (empty when there is none)
+    bool fused_gdn_state_cpy {};
+    std::vector<int> gdn_state_cpy;
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

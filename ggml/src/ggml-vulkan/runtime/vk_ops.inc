@@ -339,7 +339,29 @@ static void ggml_vk_rwkv_wkv7(ggml_backend_vk_context * ctx, vk_context& subctx,
     );
 }
 
-static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+// D165 G1: whether ggml_vk_gated_delta_net takes the chunked kernel for this node
+static bool ggml_vk_gdn_chunked(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+    const ggml_tensor * src_q = dst->src[0];
+    const ggml_tensor * src_v = dst->src[2];
+    const uint32_t S_v    = (uint32_t)src_v->ne[0];
+    const uint32_t H      = (uint32_t)src_v->ne[1];
+    const uint32_t n_tok  = (uint32_t)src_v->ne[2];
+    const uint32_t n_seqs = (uint32_t)src_v->ne[3];
+    const bool keep_intermediates = ggml_get_op_params_i32(dst, 0) != 0;
+    const bool replay = dst->src[6] != nullptr;
+    const bool keep   = replay && ggml_get_op_params_i32(dst, 2) != 0;
+    constexpr uint32_t tile_v = 32;
+    constexpr uint32_t mirror_stride = 128 + 8;
+    const size_t scratch_size = size_t(S_v / tile_v) * H * n_seqs * mirror_stride * tile_v * 2 * sizeof(ggml_bf16_t);
+    const vk_pipeline & pipeline_chunked = replay ? ctx->device->pipeline_gated_delta_net_chunked_replay :
+        ctx->device->pipeline_gated_delta_net_chunked;
+    return pipeline_chunked && !keep &&
+        !keep_intermediates && dst->src[3]->ne[0] == 1 && S_v == 128 && src_q->ne[0] == 128 && n_tok >= 64 &&
+        scratch_size <= ctx->device->properties.limits.maxStorageBufferRange;
+}
+
+// state_cpy (D165 G1): a fused CPY of the final state; the kernel writes the state straight into its destination
+static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * state_cpy = nullptr) {
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_v     = dst->src[2];
     const ggml_tensor * src_beta  = dst->src[4];
@@ -379,9 +401,8 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
     // D148: the chunked kernel replays without keep only (keep is a short verify ubatch)
     vk_pipeline pipeline_chunked = replay ? ctx->device->pipeline_gated_delta_net_chunked_replay :
         ctx->device->pipeline_gated_delta_net_chunked;
-    const bool chunked = pipeline_chunked && !keep &&
-        !keep_intermediates && dst->src[3]->ne[0] == 1 && S_v == 128 && src_q->ne[0] == 128 && n_tokens >= 64 &&
-        scratch_size <= ctx->device->properties.limits.maxStorageBufferRange;
+    const bool chunked = ggml_vk_gdn_chunked(ctx, dst);
+    GGML_ASSERT(!(chunked && state_cpy));
 
     vk_pipeline pipeline = chunked ? pipeline_chunked :
         ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
@@ -454,6 +475,14 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
         return;
     }
 
+    // D165 G1: the final state goes to binding 11: the scratch dst at s_off, or with a fused CPY its destination
+    vk_subbuffer so_buf = dst_buf;
+    uint32_t     so_off = s_off;
+    if (state_cpy) {
+        so_buf = ggml_vk_tensor_subbuffer(ctx, state_cpy, true);
+        so_off = (uint32_t)(get_misalign_bytes(ctx, state_cpy) / sizeof(float));
+    }
+
     const vk_op_gated_delta_net_push_constants pc = {
         H, n_tokens, n_seqs, s_off,
         sq1, sq2, sq3,
@@ -466,11 +495,12 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
         spk1, spk2, spk3,
         spv1, spv2, spv3,
         spg1, spg2, spg3,
+        so_off,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
-         src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
+         src_buf[6], src_buf[7], src_buf[8], src_buf[9], so_buf},
         pc, { H, n_seqs, S_v });
 }
 

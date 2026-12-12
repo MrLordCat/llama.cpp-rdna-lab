@@ -653,7 +653,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
 
     case GGML_OP_GATED_DELTA_NET:
-        ggml_vk_gated_delta_net(ctx, compute_ctx, node);
+        // D165 G1: with a fused CPY the final state goes straight to the CPY destination
+        ggml_vk_gated_delta_net(ctx, compute_ctx, node,
+            ctx->fused_gdn_state_cpy ? cgraph->nodes[node_idx + ctx->num_additional_fused_ops] : nullptr);
 
         break;
 
