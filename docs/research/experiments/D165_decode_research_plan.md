@@ -1,7 +1,7 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1 is implemented and on by default since 2026-12-12 (section 8);
-the other levers are still open.
+Status: plan from 2026-12-11. H1 and H2 are implemented and on by default since 2026-12-12
+(section 8); the other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -476,4 +476,65 @@ the right choice.
 - `d165-decode/runs/d165-h1_split_{off,on}*`: split timing;
 - tools: `d165-decode/h1_compare.py` (text match), `h1_table.py`, `json_diff.py`, `split_sum.py`.
 
-**Next:** H2 (prepare Vulkan0's split before waiting for Vulkan1), then M1.
+### 8.2 H2: cross-device inputs without a host wait (2026-12-12, on by default)
+
+**Problem.** With a layer split, the hidden state (32 KB) goes Vulkan1 -> Vulkan0 every token. The
+scheduler waited for Vulkan1 on the host, read the tensor back, wrote it to Vulkan0 with a blocking
+submit, and only then recorded Vulkan0's graph. The timeline trace below shows 0.71-0.86 ms of idle
+GPU time per token between the end of Vulkan1's graph and the start of Vulkan0's.
+
+**What it does.**
+- `ggml_backend_vk_cpy_tensor_async` accepts a small (at most 1 MiB), contiguous, non-weight source
+  on another Vulkan device.
+- Source: a copy into a per-context host-visible out ring is recorded behind the queued work, with
+  a barrier to host visibility, and submitted at once with a timeline semaphore signal. No wait.
+- Destination: a copy from a slot of the H1 ring is recorded behind a wait on its own timeline
+  semaphore. The destination's graph is then recorded and submitted while the source still runs.
+- A relay thread (one for all devices) waits for the source semaphore, copies the bytes from the out
+  ring into the H1 slot and signals the destination semaphore from the host. Jobs run in creation
+  order, so waits cannot form a cycle.
+- `ggml_vk_synchronize` resets the out ring only after the relay has read every copy, and waits until
+  the relay has left `vkSignalSemaphore` before the semaphores can be destroyed.
+- Falls back to the scheduler's synchronous copy when a ring is full, the source context carries
+  device-to-host copies, or the perf logger is on.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GGML_VK_ASYNC_XDEV` | on | `0` turns H2 off |
+| `GGML_VK_ASYNC_XDEV_SPIN` | off | relay polls the semaphore instead of blocking; no gain measured |
+| `GGML_VK_TIMELINE` | off | diagnostics: GPU begin/end of every graph in host time (`vk_timeline:` lines) |
+
+Code: `vk_backend_buffers.inc` (`ggml_vk_h2_*`), `vk_backend_execution.inc` (synchronize, timeline
+trace), `vk_common.inc`, `vk_device.inc` (`VK_KHR_calibrated_timestamps` only with
+`GGML_VK_TIMELINE`), `vk_graph.inc` (cleanup, end stamp).
+
+**Timeline** (Q4 L1 decode, `GGML_VK_TIMELINE=1`, gap = Vulkan1 graph end -> Vulkan0 graph begin on
+the GPU clocks converted to QPC): H2 off 0.71-0.86 ms, H2 on 0.16-0.25 ms, with the spinning relay
+0.16 ms. The remaining gap is the wake-up of Vulkan0's queue after the host signal. The trace itself
+costs under 1% (95.6 against 96 tok/s).
+
+**Speed.** Same lane as 8.1, H1 on in all runs, off/on/on/off (ABBA) for Q4. Prefill / decode tok/s.
+
+| Model, lane | Level | H2 off | H2 on | Decode |
+| --- | --- | --- | --- | ---: |
+| Qwen4 Q4, everything in VRAM | L1 | 4923 / 93.5, 4856 / 94.0 | 4914 / 100.0, 4922 / 101.2 | +7.3% |
+| | L3 | 4839 / 89.6, 4743 / 87.7 | 4804 / 94.5, 4773 / 95.0 | +6.8% |
+| Qwen4 Q4, MTP n2 | L1 | 4833 / 110.6, 4800 / 102.5 | 4860 / 122.1, 4866 / 122.0 | +14.6% |
+| | L3 | 4809 / 108.7, 4688 / 101.7 | 4837 / 119.3, 4830 / 119.3 | +13.4% |
+| Qwen4 Q6, serve plan | L1 | 2270 / 66.1 | 2305 / 71.4 | +8.0% |
+| | L3 | 2386 / 66.6 | 2384 / 70.8 | +6.2% |
+| Qwen3.8 Q4_K_M | L1 | 1866 / 33.8 | 1867 / 34.4 | +1.9% |
+| | L3 | 1512 / 29.6 | 1508 / 30.2 | +2.0% |
+
+- MTP acceptance is identical: 69/115 at L1, 142/225 at L3.
+- The final binary (default on, after review fixes): Q4 101.3 / 94.7, MTP 122.1 / 119.5.
+- H1 + H2 against the 12-12 morning baseline on this machine: Q4 L1 79 -> 101 (+28%), L3 74.6 -> 94.7
+  (+27%); MTP L1 89.5 -> 122 (+36%), L3 84 -> 119.5 (+42%).
+
+**Correctness.** Greedy text is the same token for token for every off/on pair (Q4, MTP, Q6,
+Qwen3.8), and across the three H2 builds (opt-in, default on, final). All record answers passed.
+
+**Artifacts:** `d147-iq4xs/d162_d165_h2_*` (pairs, `default`, `def_off`, `final`, `final_mtp`);
+`d165-decode/runs/d165-tl_*` (timeline traces).
+
+**Next:** M1 (turn off the automatic f16 tail), or H3 if the remaining 0.2 ms gap is worth it.
