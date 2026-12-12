@@ -736,29 +736,7 @@ void llama_model_qwen4exp::graph::build_graph_mtp() {
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    // D165 M3 (LLAMA_MTP_DRAFT_VOCAB=K, opt-in, off by default): the draft head reads only the first K rows
-    // of the LM head and the other logits are -inf, so a draft never proposes a token past K. The verify pass
-    // still uses the full head. The full head reads ~540 MB per draft token (D148).
-    // Measured (Q4, two RX 9070 XT, MTP n2): K=65536 gives +5.7% decode on English and code at the same
-    // acceptance, but Cyrillic tokens lie past 65536: on Russian text acceptance fell 39.6 -> 18.8% and
-    // decode by 18%. Do not turn it on by default; a real fix needs a frequency-ordered draft vocabulary
-    // (upstream d2t, #29143) built from a corpus that covers the languages in use.
-    static const int64_t draft_vocab = [] {
-        const char * v = getenv("LLAMA_MTP_DRAFT_VOCAB");
-        return v ? std::max<int64_t>(0, atoll(v)) : 0;
-    }();
-    const int64_t n_vocab_head = model.output->ne[1];
-    if (draft_vocab > 0 && draft_vocab < n_vocab_head && model.output_s == nullptr) {
-        ggml_tensor * head = ggml_view_2d(ctx0, model.output, model.output->ne[0], draft_vocab,
-                model.output->nb[1], 0);
-        ggml_tensor * part = ggml_mul_mat(ctx0, head, cur);
-        cb(part, "result_output_draft_vocab", -1);
-        ggml_tensor * rest = ggml_fill(ctx0,
-                ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab_head - draft_vocab, part->ne[1]), -INFINITY);
-        cur = ggml_concat(ctx0, part, rest, 0);
-    } else {
-        cur = build_lora_mm(model.output, cur, model.output_s);
-    }
+    cur = build_lora_mm(model.output, cur, model.output_s);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 
