@@ -1,6 +1,7 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan, awaiting approval (2026-12-11). Nothing below is implemented yet.
+Status: plan from 2026-12-11. H1 is implemented and on by default since 2026-12-12 (section 8);
+the other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -383,3 +384,96 @@ All under `build_logs/`, not in git.
 | `d165-decode/runs/d165-q4_mtp_phase--20261211T140255033550Z-*` | MTP phase timing |
 | `d165-decode/runs/d165-q4_mtp_tail0--20261211T140427132947Z-*` | MTP without the f16 tail |
 | `d147-iq4xs/d164_q4dual_mtp/` | the D164 MTP runs with the 12-layer tail |
+
+## 8. Results
+
+### 8.1 H1: asynchronous small input uploads (2026-12-12, on by default)
+
+**Machine.** These runs are on the new machine (Chris): Ryzen 7 5800X3D, MSI MEG X570 ACE, 64 GB
+DDR4-3933, two RX 9070 XT. Vulkan1 is in PCI_E1 (Gen4 x8), Vulkan0 in PCI_E3 (Gen4 x4: the
+board or socket loses CPU lanes 8-15). No monitor is attached. RDP and a virtual display driver hold
+about 1.0-1.4 GB on Vulkan0. Do not compare these numbers with the 12-11 numbers from ChrisMain.
+
+**What it does.**
+- `ggml_backend_vk_cpy_tensor_async` used to refuse every non-weight host source. The scheduler
+  then made a blocking submit and fence wait per input.
+- Now a source that belongs to the CPU backend (user inputs and outputs of CPU splits), is
+  contiguous and is at most 1 MiB is copied at once into a per-context host-visible ring of 16 MiB.
+  A buffer copy from the ring is recorded into the compute context, ahead of the split's graph:
+  - the first copy after a graph gets a barrier (earlier queued work may still read the
+    destination);
+  - the graph gets a barrier before it reads the inputs.
+- The ring is reused only after `ggml_vk_synchronize`, which has submitted and waited for all
+  recorded work.
+- When the ring is full, the call returns false and the scheduler takes its synchronous copy.
+  That copy synchronizes the backend and frees the ring.
+- The snapshot at call time keeps the D153/D159 rule: the caller may overwrite its data right away.
+- Host buffers owned by a GPU backend (host-direct KV, pinned experts) are excluded, because queued
+  GPU work may still write them.
+
+**Switches.**
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GGML_VK_ASYNC_HOST_INPUT` | on | `0` turns H1 off |
+| `GGML_VK_ASYNC_HOST_INPUT_MIB` | 16 | ring size |
+| `GGML_VK_ASYNC_HOST_INPUT_MAX_KIB` | 1024 | largest input, at most a quarter of the ring |
+
+Code:
+- `ggml/src/ggml-vulkan/runtime/vk_backend_buffers.inc`: `ggml_vk_h1_*`, `cpy_tensor_async`;
+- `vk_backend_execution.inc`: synchronize, graph barrier;
+- `vk_common.inc`: context fields;
+- `vk_graph.inc`: cleanup.
+
+**Speed.** Two cards, 98K, b8192/ub1024, f8 KV, `answers_generic.py`, all record questions
+passed. Off and on alternate (ABBA for Q4). Cells are prefill / decode tok/s.
+
+| Model, lane | Level | H1 off | H1 on | Decode |
+| --- | --- | --- | --- | ---: |
+| Qwen4 Q4, everything in VRAM | L1 | 4971 / 79.1, 4904 / 78.7 | 4943 / 95.9, 4957 / 96.0 | +21.6% |
+| | L3 | 4834 / 74.8, 4752 / 74.4 | 4843 / 88.5, 4818 / 89.7 | +19.7% |
+| Qwen4 Q4, MTP n2 | L1 | 4843 / 89.5 (one run at 69.7) | 4925 / 116.2, 4913 / 115.9 | +30% |
+| | L3 | 4888 / 84.6, 4824 / 83.5 | 4880 / 108.7, 4873 / 108.4 | +29% |
+| Qwen4 Q6, serve plan: KV and 4 expert layers in RAM | L1 | 2314 / 63.5 | 2315 / 74.8 | +17.8% |
+| | L3 | 2386 / 61.1 | 2388 / 71.3 | +16.6% |
+| Qwen3.8 Q4_K_M, everything in VRAM | L1 | 1899 / 33.3 | 1885 / 34.2 | +2.6% |
+| | L3 | 1535 / 29.4 | 1526 / 30.1 | +2.3% |
+
+- MTP acceptance is identical with and without H1: 71/110 at L1, 140/229 at L3.
+- With H1, MTP is now +21-22% over plain decode (116 against 96 at L1). Before it was +4-14%.
+- Prefill does not change. Its inputs are larger than 1 MiB or few per ubatch.
+- Qwen3.8 gains little: a dense 27B token spends about 30 ms on the GPUs.
+
+**Split timing** (Q4 L1, last 100 decode graphs, `split_sum.py`):
+
+| | H1 off | H1 on |
+| --- | ---: | ---: |
+| each CPU input copy | 0.08-0.23 ms | 0.000-0.004 ms |
+| input copies per graph | 3.89 ms | 1.70 ms |
+| sum of split totals per graph | 10.0 ms | 7.5 ms |
+
+Gate met: input copies are under 0.1 ms per split. What is left is the hidden state Vulkan1 ->
+Vulkan0 (`node_2902`, 32 KB): 1.1-1.4 ms, including the wait for Vulkan1. That is H2.
+
+**Correctness.**
+- On one binary, H1 off, on and default give the same greedy text token for token:
+  - the first binary: 6 pairs (Q4 plain, Q4 MTP, Q6, Qwen3.8);
+  - the rebuilt binary with the default switched on: off, on and default, at 16K and 98K.
+- The text differs between the two builds (L1 SHA 320b… before, aa14… after), with H1 off as well.
+  The only source change was the default and the comments. The likely cause is LTO and GCC
+  `-ffp-contract=fast` changing inlining and FMA contraction in host-side float math; this is not
+  verified. Compare generated text only within one build.
+
+**Caveat on Q6 everything in VRAM.** At 98K this leaves 122/317 MiB free. With the desktop at
+1.1-1.4 GB on Vulkan0, it spills: prefill about 290 tok/s, and the L3 answer timed out (runs
+`d165_h1_q6_off2/on2`, invalid for A/B). `serve.ps1` picks the experts tier in that state, which is
+the right choice.
+
+**Artifacts** (`build_logs/`):
+- `d147-iq4xs/d162_d165_h1_*`: off/on pairs (`off_a/on_a/on_b/off_b`, `mtp_*`, `q6p_*`,
+  `q38_*`, `default`);
+- `d147-iq4xs/d162_d165_nd*`: determinism check;
+- `d165-decode/runs/d165-h1_split_{off,on}*`: split timing;
+- tools: `d165-decode/h1_compare.py` (text match), `h1_table.py`, `json_diff.py`, `split_sum.py`.
+
+**Next:** H2 (prepare Vulkan0's split before waiting for Vulkan1), then M1.
