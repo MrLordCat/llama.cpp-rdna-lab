@@ -645,6 +645,11 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// D165 G1: SCALE -> SILU / SIGMOID (qwen4exp hc: silu(lo/hc), sigmoid(inject/hc)) and SCALE -> DSV4_HC_POST
+// (the 2*sigmoid post weights)
+static constexpr std::initializer_list<ggml_op> scale_unary_pattern   { GGML_OP_SCALE, GGML_OP_UNARY };
+static constexpr std::initializer_list<ggml_op> scale_hc_post_pattern { GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
 // D147: K types of the lightning indexer shader variants
 static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
     GGML_TYPE_F32,
@@ -2644,6 +2649,9 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     // D147: SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST folded into the hc_post shader
     bool fused_hc_post_gate {};
+    // D165 G1: SCALE -> SILU / SIGMOID, and SCALE -> DSV4_HC_POST (scaled post weights)
+    bool fused_scale_unary {};
+    bool fused_scale_hc_post {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

@@ -542,7 +542,9 @@ static void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subct
 
 // gate_scale_in != nullptr: the SCALE -> SIGMOID -> SCALE chain that produced post is fused,
 // post is then the last SCALE and the shader applies the chain to gate_scale_in->src[0]
-static void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in = nullptr) {
+// gate_scale_in: the first SCALE of a fused SCALE->SIGMOID->SCALE gate (its source is the gate input).
+// post_scale (D165 G1): a SCALE producing the post weights, folded in as post = src*scale (exact product).
+static void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * post_scale = nullptr) {
     VK_LOG_DEBUG("ggml_vk_dsv4_hc_post(" << x << ", " << residual << ", " << post << ", " << comb << ", " << dst << ")");
 
     vk_pipeline pipeline = comb ? ctx->device->pipeline_dsv4_hc_post_f32 : ctx->device->pipeline_dsv4_hc_post_nocomb_f32;
@@ -555,7 +557,7 @@ static void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subc
 
     const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,        true);
     const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, residual, true);
-    const ggml_tensor * p_src = gate_scale_in ? gate_scale_in->src[0] : post;
+    const ggml_tensor * p_src = gate_scale_in ? gate_scale_in->src[0] : post_scale ? post_scale->src[0] : post;
     const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, p_src,    true);
     const vk_subbuffer c_buf = comb ? ggml_vk_tensor_subbuffer(ctx, comb, true) : x_buf;
     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,      true);
@@ -568,9 +570,9 @@ static void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subc
         comb ? ggml_vk_nb_elem(comb, 0) : 0, comb ? ggml_vk_nb_elem(comb, 1) : 0, comb ? ggml_vk_nb_elem(comb, 2) : 0,
         ggml_vk_nb_elem(dst,  0), ggml_vk_nb_elem(dst,  1), ggml_vk_nb_elem(dst,  2),
         0, 0, 0, 0, 0,
-        gate_scale_in ? 1u : 0u,
+        gate_scale_in ? 1u : post_scale ? 2u : 0u,
         gate_scale_in ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
-        gate_scale_in ? ggml_get_op_params_f32(post, 0) : 1.0f,
+        gate_scale_in ? ggml_get_op_params_f32(post, 0) : post_scale ? ggml_get_op_params_f32(post_scale, 0) : 1.0f,
     };
     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
 
@@ -1286,6 +1288,13 @@ static void ggml_vk_l2_norm(ggml_backend_vk_context * ctx, vk_context& subctx, c
 
 static void ggml_vk_unary(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, { (uint32_t)ggml_nelements(src0), 0, 0.0f, 0.0f, 0.0f, 0.0f });
+}
+
+// D165 G1: SCALE -> SILU / SIGMOID in one dispatch; dst is the unary node, scale the SCALE node feeding it
+static void ggml_vk_scale_unary(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * scale, ggml_tensor * dst) {
+    const float * sp = (const float *) scale->op_params;
+    ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, scale->src[0], nullptr, nullptr, nullptr, dst, GGML_OP_UNARY,
+        { (uint32_t)ggml_nelements(dst), 0, sp[0], sp[1], 1.0f, 0.0f });
 }
 
 static void ggml_vk_xielu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {

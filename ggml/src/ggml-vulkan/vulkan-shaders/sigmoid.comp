@@ -16,5 +16,10 @@ void main() {
     if (i >= p.KX) {
         return;
     }
-    data_d[i] = D_TYPE(1. / (1 + exp(-1. * float(data_a[i]))));
+    float xi = float(data_a[i]);
+    // D165 G1: SCALE -> SIGMOID fused (param3 != 0): the same x*param1 + param2 as scale.comp
+    if (p.param3 != 0.0f) {
+        xi = xi * p.param1 + p.param2;
+    }
+    data_d[i] = D_TYPE(1. / (1 + exp(-1. * xi)));
 }

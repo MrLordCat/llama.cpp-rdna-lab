@@ -17,6 +17,10 @@ void main() {
         return;
     }
 
-    const float xi = float(data_a[i]);
+    float xi = float(data_a[i]);
+    // D165 G1: SCALE -> SILU fused (param3 != 0): the same x*param1 + param2 as scale.comp
+    if (p.param3 != 0.0f) {
+        xi = xi * p.param1 + p.param2;
+    }
     data_d[i] = D_TYPE(xi / (1.0f + exp(-xi)));
 }

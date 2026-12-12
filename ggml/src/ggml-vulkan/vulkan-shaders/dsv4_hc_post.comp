@@ -36,7 +36,7 @@ layout(push_constant) uniform parameter
     uint c_offset;
     uint d_offset;
 
-    uint gate;               // post = gate_scale_out*sigmoid(gate_scale_in*p)
+    uint gate;               // 1: post = gate_scale_out*sigmoid(gate_scale_in*p); 2 (D165 G1): post = p*gate_scale_out
     float gate_scale_in;
     float gate_scale_out;
 };
@@ -58,7 +58,8 @@ void main() {
 
     if (tid < hc) {
         const float p = data_p[p_offset + tid * nbp0 + it * nbp1];
-        post_s[tid] = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
+        post_s[tid] = gate == 1 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out
+                    : gate == 2 ? p * gate_scale_out : p;
     }
     if (HAS_COMB == 1 && tid < hc * hc) {
         const uint idst = tid & 3;

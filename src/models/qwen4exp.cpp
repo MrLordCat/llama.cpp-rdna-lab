@@ -353,7 +353,18 @@ static bool qwen4exp_keep_rs_snapshots(const llama_cparams & cparams, int64_t n_
 // Not shared with deepseek4.cpp: DSV4 mixes full-rank + Sinkhorn, this is a
 // low-rank down/silu/up gate with a plain mean collapse.
 
-// The mix output is [n_embd, T]; `inject` receives the [hc, T] scatter weights, scaled by 1/hc.
+// D165 G1: apply the 1/hc scale per branch (lo in build_hc_mix, inject in build_hc_combine) so the backends
+// can fuse it; LLAMA_QWEN4_HC_SPLIT_SCALE=0 restores the D147 form (one scale on the combined rows).
+static bool qwen4exp_hc_split_scale() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_QWEN4_HC_SPLIT_SCALE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return on;
+}
+
+// The mix output is [n_embd, T]; `inject` receives the [hc, T] scatter weights (scaled by 1/hc only with
+// LLAMA_QWEN4_HC_SPLIT_SCALE=0; otherwise build_hc_combine scales them).
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor *  x,
         ggml_tensor *  w_norm,
@@ -378,9 +389,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     if (w_down_inject) {
         // D147 (upstream #31028): one matmul for both: the hc_down rows, then the hc_inject rows;
         // both use 1/hc, so scale the combined rows before the split
+        // D165 G1: the 1/hc scale is applied per branch (elementwise the same values): to lo here, and to
+        // inject in build_hc_combine right before its sigmoid, so the backends can fuse SCALE -> SILU and
+        // SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST (a scale shared by both views fuses with neither)
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        if (!qwen4exp_hc_split_scale()) {
+            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        }
         // D147: contiguous copies (tiny) rather than strided views, so backends whose unary
         // kernels predate non-contiguous rows still take them
         // D147: single-token views are contiguous already; copy only the strided (multi-token) case
@@ -389,6 +405,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         // rows, and a topology change there costs a graph re-allocation per ubatch
         if (ubatch.n_tokens > 1 || !ggml_is_contiguous(lo)) {
             lo = ggml_cont(ctx0, lo);
+        }
+        if (qwen4exp_hc_split_scale()) {
+            lo = ggml_scale(ctx0, lo, 1.0f / (float) hc);
         }
         if (inject) {
             *inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
@@ -430,7 +449,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     cb(mixed, "hc_mixed", il);
 
     if (!w_down_inject && inject) {
-        *inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+        // D165 G1: unscaled; build_hc_combine applies the 1/hc
+        *inject = build_lora_mm(w_inject, xn);
+        if (!qwen4exp_hc_split_scale()) {
+            *inject = ggml_scale(ctx0, *inject, 1.0f / (float) hc);
+        }
         cb(*inject, "hc_inject", il);
     }
 
@@ -446,8 +469,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t nt = residual->ne[2];
 
     // 2*sigmoid centres the scatter weights on 1, so an untrained injection matrix
-    // reproduces the plain residual add (inject is pre-scaled by 1/hc in build_hc_mix)
-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+    // reproduces the plain residual add. D165 G1: inject comes unscaled from build_hc_mix, the 1/hc is
+    // applied here so the scale -> sigmoid -> scale -> hc_post chain stays adjacent (fusable)
+    ggml_tensor * w = ggml_sigmoid(ctx0, qwen4exp_hc_split_scale() ? ggml_scale(ctx0, inject, 1.0f / (float) hc) : inject);
     w = ggml_scale(ctx0, w, 2.0f);
 
     ggml_tensor * cur = nullptr;

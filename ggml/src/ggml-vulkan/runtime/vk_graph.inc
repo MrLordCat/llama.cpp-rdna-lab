@@ -384,6 +384,17 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
 
         break;
     case GGML_OP_SCALE:
+        if (ctx->fused_scale_unary) {
+            // D165 G1: SCALE -> SILU / SIGMOID, node is the scale
+            ggml_vk_scale_unary(ctx, compute_ctx, node, cgraph->nodes[node_idx + 1]);
+            break;
+        }
+        if (ctx->fused_scale_hc_post) {
+            // D165 G1: SCALE -> DSV4_HC_POST, node is the scale (the post weights)
+            ggml_tensor * hc_post = cgraph->nodes[node_idx + 1];
+            ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, nullptr, node);
+            break;
+        }
         if (ctx->fused_hc_post_gate) {
             // D147: SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST, node is the first scale
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];

@@ -1011,12 +1011,63 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
     const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
     const ggml_tensor * scale_out = cgraph->nodes[node_idx + 2];
 
+    // D165 G1: off by default. A sigmoid computed inside the hc_post shader is not bit-identical to the
+    // SIGMOID kernel in every graph (the MTP draft/verify graphs changed their text with it), so the gate
+    // is fused as SCALE->SIGMOID (sigmoid.comp) + SCALE->HC_POST instead. GGML_VK_HC_GATE4=1 turns it on.
+    static const bool gate4_on = [] {
+        const char * v = getenv("GGML_VK_HC_GATE4");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    if (!gate4_on) {
+        return false;
+    }
+
     // the shader folds scale -> sigmoid -> scale; a bias on either scale is not handled
     return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
            ggml_get_op_params_f32(scale_in, 1) == 0.0f &&
            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
            scale_in->src[0]->type == GGML_TYPE_F32 &&
            ggml_are_same_shape(scale_in->src[0], scale_out);
+}
+
+// D165 G1: GGML_VK_G1_FUSION=0 turns off the G1 fusions (SCALE_SILU, SCALE_SIGMOID, SCALE_HC_POST)
+static bool ggml_vk_g1_fusion_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_VK_G1_FUSION");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return on;
+}
+
+// D165 G1: scale -> silu / sigmoid; silu.comp and sigmoid.comp compute the same x*s + b as scale.comp first,
+// then their own unchanged expression
+static bool ggml_vk_can_fuse_scale_unary(const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_vk_g1_fusion_enabled()) {
+        return false;
+    }
+    const ggml_tensor * scale = cgraph->nodes[node_idx];
+    const ggml_tensor * un    = cgraph->nodes[node_idx + 1];
+    const ggml_unary_op uop   = ggml_get_unary_op(un);
+
+    return un->src[0] == scale &&
+           (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID) &&
+           scale->src[0]->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && un->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(scale->src[0]) && ggml_is_contiguous(un) &&
+           ggml_are_same_shape(scale->src[0], un);
+}
+
+// D165 G1: scale -> hc_post (the post weights): the shader multiplies by the same factor, no bias
+static bool ggml_vk_can_fuse_scale_hc_post(const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_vk_g1_fusion_enabled()) {
+        return false;
+    }
+    const ggml_tensor * scale   = cgraph->nodes[node_idx];
+    const ggml_tensor * hc_post = cgraph->nodes[node_idx + 1];
+
+    return hc_post->src[2] == scale && hc_post->src[0] != scale && hc_post->src[1] != scale &&
+           ggml_get_op_params_f32(scale, 1) == 0.0f &&
+           scale->src[0]->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 &&
+           ggml_are_same_shape(scale->src[0], scale);
 }
 
 static bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
@@ -2035,6 +2086,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_scale_unary = false;
+        ctx->fused_scale_hc_post = false;
         ctx->fused_topk_qsa = false;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -2135,6 +2188,22 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_GATE";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, scale_unary_pattern, { i + 1 }) &&
+                       ggml_vk_can_fuse_scale_unary(cgraph, i)) {
+                // D165 G1
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_scale_unary = true;
+                fusion_string = ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU ? "SCALE_SILU" : "SCALE_SIGMOID";
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_can_fuse_subgraph(cgraph, i, scale_hc_post_pattern, { i + 1 }) &&
+                       ggml_vk_can_fuse_scale_hc_post(cgraph, i)) {
+                // D165 G1
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_scale_hc_post = true;
+                fusion_string = "SCALE_HC_POST";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
             } else if (ggml_vk_can_fuse_topk_qsa(ctx, cgraph, i)) {
                 // D147: qwen4 QSA indexer top-k fusion (upstream #28032)
                 ctx->num_additional_fused_ops = topk_qsa_pattern.size() - 1;
@@ -2249,6 +2318,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_scale_unary = false;
+                ctx->fused_scale_hc_post = false;
                 ctx->fused_topk_qsa = false;
             }
         }
@@ -2496,6 +2567,12 @@ static void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * 
         if (keep_pattern(hc_post_gate_pattern)) {
             continue;
         }
+        if (keep_pattern(scale_unary_pattern)) {
+            continue;
+        }
+        if (keep_pattern(scale_hc_post_pattern)) {
+            continue;
+        }
         // D147: keep the QSA indexer chain adjacent so it can fuse (upstream #28032)
         if (keep_pattern(topk_qsa_pattern)) {
             continue;
@@ -2534,6 +2611,8 @@ static void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * 
                 match_pattern(topk_moe_early_softmax, j) ||
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
+                match_pattern(scale_unary_pattern, j) ||
+                match_pattern(scale_hc_post_pattern, j) ||
                 in_qsa_pattern(j)) {
                 continue;
             }
