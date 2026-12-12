@@ -175,8 +175,8 @@ llama_kv_cache::llama_kv_cache(
     int kv_last_layer_f16_n = 0;
     // Do not apply this target-context precision tail to the separately
     // configured MTP/NextN context. Its --spec-draft-type-k/v types must remain
-    // authoritative; f16 stays the safe default unless the user explicitly
-    // requests a quantized draft cache.
+    // authoritative (D165 M2: common sets them to f8_e4m3 for MTP when the
+    // target KV is f8_e4m3 and -ctkd/-ctvd are not given).
     // D165 M1: the automatic tail (set by common, marked with LLAMA_VK_MTP_KV_TAIL_AUTO) is dropped for qwen4exp.
     // On 2x RX 9070 XT, Q4, 98K, MTP n2, 5 alternating pairs: acceptance 60 -> 68% (L1) and 63 -> 64% (L3),
     // decode +5.6% (L1) and +2% (L3), prefill -2.3%, ~1.2 GiB less KV. Qwen3.8 keeps it: without the tail

@@ -2303,6 +2303,22 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.cache_type_v  = params_spec.cache_type_v;
     result.n_outputs_max = params.n_parallel;
 
+    // D165 M2: MTP drafts from the target model, so with an f8_e4m3 target KV its draft KV is f8_e4m3 too
+    // unless -ctkd/-ctvd are given. 2x RX 9070 XT, 98K: same greedy text (synthetic L1/L3 and Russian,
+    // code, English chat) and acceptance within one token on Qwen4 Q4 and Qwen3.8; decode neutral to +1.6%;
+    // 118 MiB (Qwen4) or 192 MiB (Qwen3.8) less on the draft device.
+    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    if (!has_draft && spec_mtp &&
+            params.cache_type_k == GGML_TYPE_F8_E4M3 && params.cache_type_v == GGML_TYPE_F8_E4M3) {
+        if (!params_spec.cache_type_k_set) {
+            result.cache_type_k = GGML_TYPE_F8_E4M3;
+        }
+        if (!params_spec.cache_type_v_set) {
+            result.cache_type_v = GGML_TYPE_F8_E4M3;
+        }
+    }
+
     return result;
 }
 
