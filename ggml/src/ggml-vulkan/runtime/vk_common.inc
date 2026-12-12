@@ -786,6 +786,9 @@ struct vk_device_struct {
     bool pipeline_robustness;
     bool memory_priority;
     bool coherent_memory {};  // D159: VK_AMD_device_coherent_memory enabled
+    // D165: GGML_VK_TIMELINE=1 enables VK_KHR_calibrated_timestamps for the per-graph GPU timeline trace
+    bool timeline_ts {};
+    PFN_vkGetCalibratedTimestampsKHR get_calibrated_ts {};
     vk::Device device;
     uint32_t vendor_id;
     vk::DriverId driver_id;
@@ -2112,6 +2115,9 @@ struct vk_context_struct {
 typedef std::shared_ptr<vk_context_struct> vk_context;
 typedef std::weak_ptr<vk_context_struct> vk_context_ref;
 
+// D165 GPU timeline trace (vk_backend_execution.inc), the end stamp is written from ggml_vk_build_graph
+static void ggml_vk_tl_end(ggml_backend_vk_context * ctx, vk_context & cctx);
+
 struct ggml_vk_garbage_collector {
     std::vector<vk_semaphore> tl_semaphores;
     std::vector<vk_semaphore> semaphores;
@@ -2516,6 +2522,28 @@ struct ggml_backend_vk_context {
     size_t h1_ring_head {};
     bool h1_copies_open {};   // copies recorded since the last barrier; the next graph must barrier before reading
     bool h1_logged {};
+
+    // D165 H2 (GGML_VK_ASYNC_XDEV): small non-weight tensors from another Vulkan device without a host wait.
+    // As a source: copies go to h2_out_ring in a submission that signals h2_out_sem. As a destination: the copy
+    // from the h1_ring slot waits for h2_in_sem, which the relay thread signals once it has moved the data.
+    vk_buffer h2_out_ring;
+    size_t h2_out_head {};
+    vk::Semaphore h2_out_sem;
+    uint64_t h2_out_val {};
+    vk::Semaphore h2_in_sem;
+    uint64_t h2_in_val {};
+    std::atomic<uint64_t> h2_out_done {0};   // out-ring copies up to this value have been read by the relay
+    std::atomic<uint64_t> h2_in_done {0};    // the relay has returned from signalling h2_in_sem up to this value
+    bool h2_logged {};
+
+    // D165 timeline trace (GGML_VK_TIMELINE=1): a GPU timestamp at the start and the end of every graph,
+    // converted to host time and logged with the host time of the graph_compute call at the next synchronize.
+    struct vk_tl_entry { uint32_t slot; int n_nodes; int64_t host_begin_us, host_end_us; };
+    vk::QueryPool tl_pool;
+    uint32_t tl_next {};
+    uint32_t tl_cur_slot {};
+    bool tl_end_pending {};
+    std::vector<vk_tl_entry> tl_pending;
 
     // D158: KV prefetch (ggml_vk_kv_prefetch_plan). One stage (K + V) per backend.
     bool kvpf_active {};

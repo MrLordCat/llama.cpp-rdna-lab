@@ -1,7 +1,111 @@
 // Backend synchronization, graph execution, fusion, optimization, and events.
 
+// D165: GPU timeline trace (GGML_VK_TIMELINE=1, diagnostics only). Every graph gets a GPU timestamp before its
+// first command and after its last one; at the next synchronize both are converted to host time with
+// VK_KHR_calibrated_timestamps and logged together with the host times of the graph_compute call and of the
+// synchronize wait. Host time is QPC on Windows and CLOCK_MONOTONIC_RAW elsewhere, so both devices share it.
+static constexpr uint32_t VK_TL_SLOTS = 256;
+
+static int64_t ggml_vk_tl_raw_to_us(uint64_t raw) {
+#if defined(_WIN32)
+    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (uint64_t)f.QuadPart; }();
+    return (int64_t)((raw / freq) * 1000000 + (raw % freq) * 1000000 / freq);
+#else
+    return (int64_t)(raw / 1000);
+#endif
+}
+
+static int64_t ggml_vk_tl_host_us() {
+#if defined(_WIN32)
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return ggml_vk_tl_raw_to_us((uint64_t)c.QuadPart);
+#else
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return ggml_vk_tl_raw_to_us((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec);
+#endif
+}
+
+static bool ggml_vk_tl_enabled(const ggml_backend_vk_context * ctx) {
+    return ctx->device->timeline_ts && !vk_perf_logger_enabled;
+}
+
+static void ggml_vk_tl_begin(ggml_backend_vk_context * ctx, int n_nodes) {
+    if (ctx->tl_pending.size() >= VK_TL_SLOTS) {
+        return;
+    }
+    if (!ctx->tl_pool) {
+        vk::QueryPoolCreateInfo qci;
+        qci.queryType = vk::QueryType::eTimestamp;
+        qci.queryCount = 2 * VK_TL_SLOTS;
+        ctx->tl_pool = ctx->device->device.createQueryPool(qci);
+    }
+    const uint32_t slot = ctx->tl_next++ % VK_TL_SLOTS;
+    vk_context cctx = ggml_vk_get_compute_ctx(ctx);
+    cctx->s->buffer->buf.resetQueryPool(ctx->tl_pool, 2 * slot, 2);
+    cctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, ctx->tl_pool, 2 * slot);
+    ctx->tl_cur_slot = slot;
+    ctx->tl_end_pending = true;
+    ctx->tl_pending.push_back({ slot, n_nodes, ggml_vk_tl_host_us(), 0 });
+}
+
+// the end timestamp goes into the command buffer that carries the last node, right before it is closed
+static void ggml_vk_tl_end(ggml_backend_vk_context * ctx, vk_context & cctx) {
+    if (!ctx->tl_end_pending || !cctx || !cctx->s) {
+        return;
+    }
+    cctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, ctx->tl_pool, 2 * ctx->tl_cur_slot + 1);
+    ctx->tl_end_pending = false;
+}
+
+static void ggml_vk_tl_flush(ggml_backend_vk_context * ctx, int64_t sync_begin_us) {
+    if (ctx->tl_pending.empty()) {
+        return;
+    }
+    const int64_t sync_end_us = ggml_vk_tl_host_us();
+
+    VkCalibratedTimestampInfoKHR info[2] = {};
+    info[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
+    info[0].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+    info[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
+#if defined(_WIN32)
+    info[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+#else
+    info[1].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR;
+#endif
+    uint64_t cal[2] = {};
+    uint64_t deviation = 0;
+    const VkResult r = ctx->device->get_calibrated_ts((VkDevice)ctx->device->device, 2, info, cal, &deviation);
+
+    std::vector<uint64_t> ts(2 * VK_TL_SLOTS);
+    bool ok = r == VK_SUCCESS;
+    for (const auto & e : ctx->tl_pending) {
+        if (!ok) {
+            break;
+        }
+        ok = ctx->device->device.getQueryPoolResults(ctx->tl_pool, 2 * e.slot, 2, 2 * sizeof(uint64_t), &ts[2 * e.slot],
+                                                     sizeof(uint64_t), vk::QueryResultFlagBits::e64) == vk::Result::eSuccess;
+    }
+    if (ok) {
+        const double period_us = ctx->device->properties.limits.timestampPeriod / 1000.0;
+        const int64_t cal_host_us = ggml_vk_tl_raw_to_us(cal[1]);
+        auto to_host = [&](uint64_t t) { return cal_host_us + (int64_t)llround(((double)(int64_t)(t - cal[0])) * period_us); };
+        for (const auto & e : ctx->tl_pending) {
+            GGML_LOG_INFO("vk_timeline: dev=%s nodes=%d host_begin=%lld host_end=%lld gpu_begin=%lld gpu_end=%lld sync_begin=%lld sync_end=%lld dev_ns=%llu\n",
+                          ctx->name.c_str(), e.n_nodes, (long long)e.host_begin_us, (long long)e.host_end_us,
+                          (long long)to_host(ts[2 * e.slot]), (long long)to_host(ts[2 * e.slot + 1]),
+                          (long long)sync_begin_us, (long long)sync_end_us, (unsigned long long)deviation);
+        }
+    } else {
+        GGML_LOG_WARN("vk_timeline: %s: no results (%d)\n", ctx->name.c_str(), (int)r);
+    }
+    ctx->tl_pending.clear();
+}
+
 static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
+    const int64_t tl_sync_begin_us = ctx->tl_pending.empty() ? 0 : ggml_vk_tl_host_us();
 
     bool do_transfer = !ctx->compute_ctx.expired();
 
@@ -79,6 +183,23 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     // D165 H1: every input copy recorded so far has been submitted and waited for, the ring is free
     ctx->h1_ring_head = 0;
     ctx->h1_copies_open = false;
+    // D165 H2: the out ring is free once the relay has read every copy (the fence above covers the copies;
+    // the relay follows within microseconds). Relay writes into h1_ring are covered by the fence, because the
+    // submission holding the copies waited for the relay's signal; the second wait only makes sure the relay has
+    // left vkSignalSemaphore before the semaphore can be destroyed.
+    if (ctx->h2_out_val != 0) {
+        while (ctx->h2_out_done.load(std::memory_order_acquire) < ctx->h2_out_val) {
+            YIELD();
+        }
+        ctx->h2_out_head = 0;
+    }
+    while (ctx->h2_in_done.load(std::memory_order_acquire) < ctx->h2_in_val) {
+        YIELD();
+    }
+
+    if (!ctx->tl_pending.empty() && !ctx->tl_end_pending) {
+        ggml_vk_tl_flush(ctx, tl_sync_begin_us);
+    }
 
     // D159: stages replaced on growth are idle now (the disk tier frees its staging at its own idle points)
     ctx->expert_stage_retired.clear();
@@ -1857,6 +1978,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->h1_copies_open = false;
     }
 
+    if (ggml_vk_tl_enabled(ctx) && cgraph->n_nodes > 0) {
+        ggml_vk_tl_begin(ctx, cgraph->n_nodes);
+    }
+
     // Submit after enough work has accumulated to overlap command-buffer generation
     // with GPU execution. FLOPs track prompt, decode, and attention work more closely
     // than the static size of a weight tensor.
@@ -2236,6 +2361,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
         }
         ctx->perf_logger->print_timings();
+    }
+
+    if (ggml_vk_tl_enabled(ctx) && !ctx->tl_pending.empty() && ctx->tl_pending.back().host_end_us == 0) {
+        if (ctx->tl_end_pending) {
+            // the last node did not close a command buffer; stamp the open one, it is submitted at synchronize
+            vk_context cctx = ggml_vk_get_compute_ctx(ctx);
+            ggml_vk_tl_end(ctx, cctx);
+        }
+        ctx->tl_pending.back().host_end_us = ggml_vk_tl_host_us();
     }
 
     if (!ctx->device->support_async) {

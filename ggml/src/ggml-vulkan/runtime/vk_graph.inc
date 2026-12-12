@@ -699,6 +699,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
 #endif
 
     if (submit || last_node) {
+        if (last_node) {
+            ggml_vk_tl_end(ctx, compute_ctx);
+        }
         ggml_vk_ctx_end(compute_ctx);
 
         // TODO probably it'd be better to pass a exit_node flag to ggml_vk_compute_forward
@@ -823,6 +826,20 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
     ggml_vk_destroy_buffer(ctx->sync_staging);
     ggml_vk_destroy_buffer(ctx->h1_ring);
+    ggml_vk_destroy_buffer(ctx->h2_out_ring);
+    if (ctx->h2_out_sem) {
+        ctx->device->device.destroySemaphore(ctx->h2_out_sem);
+        ctx->h2_out_sem = nullptr;
+    }
+    if (ctx->h2_in_sem) {
+        ctx->device->device.destroySemaphore(ctx->h2_in_sem);
+        ctx->h2_in_sem = nullptr;
+    }
+    if (ctx->tl_pool) {
+        ctx->device->device.destroyQueryPool(ctx->tl_pool);
+        ctx->tl_pool = nullptr;
+    }
+    ctx->tl_pending.clear();
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
 

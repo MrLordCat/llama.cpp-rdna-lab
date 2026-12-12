@@ -125,6 +125,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
             } else if (strcmp("VK_AMD_device_coherent_memory", properties.extensionName) == 0 && getenv("LLAMA_VK_EXPERTS_DISK")) {
                 // D159: GPU <-> host channel in device-uncached host memory (disk tier of MoE experts)
                 device->coherent_memory = true;
+            } else if (strcmp("VK_KHR_calibrated_timestamps", properties.extensionName) == 0 && getenv("GGML_VK_TIMELINE")) {
+                // D165: GPU timeline trace, diagnostics only
+                device->timeline_ts = true;
 #if defined(VK_EXT_shader_64bit_indexing)
             } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                 device->shader_64b_indexing = true;
@@ -450,6 +453,10 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_EXT_external_memory_host");
         }
 
+        if (device->timeline_ts) {
+            device_extensions.push_back("VK_KHR_calibrated_timestamps");
+        }
+
 #if defined(VK_EXT_shader_64bit_indexing)
         VkPhysicalDeviceShader64BitIndexingFeaturesEXT shader_64bit_indexing_features {};
         shader_64bit_indexing_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_64_BIT_INDEXING_FEATURES_EXT;
@@ -725,6 +732,16 @@ static vk_device ggml_vk_get_device(size_t idx) {
         ggml_vk_init_trace(idx, "create_logical_device_begin");
         device->device = device->physical_device.createDevice(device_create_info);
         ggml_vk_init_trace(idx, "create_logical_device_done");
+
+        if (device->timeline_ts) {
+            device->get_calibrated_ts = (PFN_vkGetCalibratedTimestampsKHR)
+                device->device.getProcAddr("vkGetCalibratedTimestampsKHR");
+            if (device->get_calibrated_ts == nullptr || device->properties.limits.timestampPeriod <= 0.0f) {
+                device->timeline_ts = false;
+            }
+            GGML_LOG_INFO("ggml_vulkan: %s GPU timeline trace %s (timestampPeriod %.3f ns)\n", device->name.c_str(),
+                          device->timeline_ts ? "on" : "unavailable", device->properties.limits.timestampPeriod);
+        }
 
         // Queues
         ggml_vk_init_trace(idx, "create_compute_queue_begin");

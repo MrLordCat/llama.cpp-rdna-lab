@@ -1131,6 +1131,19 @@ static size_t ggml_vk_h1_max_input() {
     return size;
 }
 
+static vk_buffer ggml_vk_h1_create_host_ring(vk_device & device) {
+    return ggml_vk_create_buffer_check(device, ggml_vk_h1_ring_size(),
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+}
+
+static void ggml_vk_h1_ensure_ring(ggml_backend_vk_context * ctx) {
+    if (ctx->h1_ring == nullptr) {
+        ctx->h1_ring = ggml_vk_h1_create_host_ring(ctx->device);
+        ctx->h1_ring_head = 0;
+    }
+}
+
 // Returns false (nothing recorded) when the input does not qualify or the ring is full; the scheduler then takes
 // its synchronous copy, which synchronizes this backend and so empties the ring.
 static bool ggml_vk_h1_stage_host_input(ggml_backend_vk_context * ctx, ggml_backend_t backend_src, const ggml_tensor * src,
@@ -1151,12 +1164,7 @@ static bool ggml_vk_h1_stage_host_input(ggml_backend_vk_context * ctx, ggml_back
         return false;
     }
 
-    if (ctx->h1_ring == nullptr) {
-        ctx->h1_ring = ggml_vk_create_buffer_check(ctx->device, ggml_vk_h1_ring_size(),
-            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
-            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
-        ctx->h1_ring_head = 0;
-    }
+    ggml_vk_h1_ensure_ring(ctx);
     if (!ctx->h1_logged) {
         ctx->h1_logged = true;
         GGML_LOG_INFO("ggml_vulkan: %s: async host inputs on (D165 H1): ring %zu MiB, inputs up to %zu KiB\n",
@@ -1183,6 +1191,208 @@ static bool ggml_vk_h1_stage_host_input(ggml_backend_vk_context * ctx, ggml_back
     return true;
 }
 
+// D165 H2: small non-weight tensors from another Vulkan device without a host wait (on by default,
+// GGML_VK_ASYNC_XDEV=0 turns it off). Without it the scheduler waits for the source device, then reads the tensor
+// back and writes it to the destination with a blocking submit each, and records the destination's graph only
+// after that. With a layer split over two cards that is ~0.86 ms per decode token from the end of the first card's
+// graph to the start of the second's (Qwen4 Q4, two RX 9070 XT, timeline trace); with H2 it is 0.16-0.25 ms.
+// Here the source device copies the tensor into its out ring right after the work already queued (one submit that
+// signals a timeline semaphore, no wait), the destination records the copy from an H1 ring slot behind a wait on
+// its own timeline semaphore, and a relay thread waits for the source, moves the bytes and signals the
+// destination. The destination's graph is recorded and submitted while the source still computes.
+// Measured token for token identical: Qwen4 Q4 decode +7%, MTP n2 +13-15%, Q6 (experts in RAM) +6-8%, Qwen3.8 +2%.
+// GGML_VK_ASYNC_XDEV_SPIN=1 makes the relay poll the source semaphore instead of blocking on it (no gain measured:
+// the rest is the wake-up of the destination queue after the host signal).
+static bool ggml_vk_h2_enabled() {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_VK_ASYNC_XDEV");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+struct ggml_vk_h2_job {
+    vk_device src_dev;
+    vk::Semaphore src_sem;
+    uint64_t src_val;
+    const void * src;
+    void * dst;
+    size_t n;
+    vk_device dst_dev;
+    vk::Semaphore dst_sem;
+    uint64_t dst_val;
+    std::atomic<uint64_t> * src_done;
+    std::atomic<uint64_t> * dst_done;
+};
+
+// One thread for all devices. Jobs run in the order they were created; a job's source submission is queued before
+// the job is, and every wait recorded on a device belongs to an earlier job, so the order cannot deadlock.
+// Intentionally never destroyed (same as the keepalive thread).
+struct ggml_vk_h2_relay {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<ggml_vk_h2_job> jobs;
+    bool started = false;
+
+    static ggml_vk_h2_relay & get() {
+        static ggml_vk_h2_relay * instance = new ggml_vk_h2_relay();
+        return *instance;
+    }
+
+    void push(const ggml_vk_h2_job & job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!started) {
+                std::thread([this] { run(); }).detach();
+                started = true;
+            }
+            jobs.push_back(job);
+        }
+        cv.notify_one();
+    }
+
+    void run() {
+        static const bool spin = [] {
+            const char * v = getenv("GGML_VK_ASYNC_XDEV_SPIN");
+            return v != nullptr && atoi(v) != 0;
+        }();
+        for (;;) {
+            ggml_vk_h2_job job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [this] { return !jobs.empty(); });
+                job = jobs.front();
+                jobs.pop_front();
+            }
+            // a long graph only delays the copy; a lost device ends the process (Vulkan errors throw)
+            if (spin) {
+                int64_t t0 = ggml_time_us();
+                while (job.src_dev->device.getSemaphoreCounterValue(job.src_sem) < job.src_val) {
+                    if (ggml_time_us() - t0 > 10'000'000) {
+                        GGML_LOG_WARN("ggml_vulkan: H2 relay: still waiting for %s after 10 s\n", job.src_dev->name.c_str());
+                        t0 = ggml_time_us();
+                    }
+                    YIELD();
+                }
+            } else {
+                vk::SemaphoreWaitInfo wi{ vk::SemaphoreWaitFlags{}, 1, &job.src_sem, &job.src_val };
+                while (job.src_dev->device.waitSemaphores(wi, 10'000'000'000ull) == vk::Result::eTimeout) {
+                    GGML_LOG_WARN("ggml_vulkan: H2 relay: still waiting for %s after 10 s\n", job.src_dev->name.c_str());
+                }
+            }
+            memcpy(job.dst, job.src, job.n);
+            std::atomic_thread_fence(std::memory_order_release);
+            job.dst_dev->device.signalSemaphore(vk::SemaphoreSignalInfo{ job.dst_sem, job.dst_val });
+            // both contexts wait for these in ggml_vk_synchronize before they reuse a ring or destroy a semaphore
+            job.dst_done->store(job.dst_val, std::memory_order_release);
+            job.src_done->store(job.src_val, std::memory_order_release);
+        }
+    }
+};
+
+static vk::Semaphore ggml_vk_h2_create_semaphore(vk_device & device) {
+    vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+    vk::SemaphoreCreateInfo ci{};
+    ci.setPNext(&tci);
+    return device->device.createSemaphore(ci);
+}
+
+// Returns false (nothing recorded on either device) when the tensor does not qualify or a ring is full; the
+// scheduler then takes its synchronous copy.
+static bool ggml_vk_h2_copy_from_device(ggml_backend_vk_context * dctx, ggml_backend_t backend_src, const ggml_tensor * src,
+                                        vk_buffer & dst_buf, size_t dst_offset) {
+    if (!ggml_vk_h2_enabled() || vk_perf_logger_enabled || !ggml_backend_is_vk(backend_src)) {
+        return false;
+    }
+    ggml_backend_vk_context * sctx = (ggml_backend_vk_context *) backend_src->context;
+    if (sctx == dctx || sctx->device == dctx->device) {
+        return false;
+    }
+    if (ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || !ggml_is_contiguous(src)) {
+        return false;
+    }
+    const size_t n = ggml_nbytes(src);
+    if (n == 0 || n > ggml_vk_h1_max_input() || ggml_vk_device_size(src) != n) {
+        return false;
+    }
+    // the source's open context is submitted here, so it must not carry copies back to host memory
+    if (!sctx->compute_ctx.expired() && !sctx->compute_ctx.lock()->out_memcpys.empty()) {
+        return false;
+    }
+
+    ggml_vk_h1_ensure_ring(dctx);
+    if (sctx->h2_out_ring == nullptr) {
+        sctx->h2_out_ring = ggml_vk_h1_create_host_ring(sctx->device);
+        sctx->h2_out_head = 0;
+    }
+    const size_t doff = ggml_vk_align_size(dctx->h1_ring_head, 64);
+    const size_t soff = ggml_vk_align_size(sctx->h2_out_head, 64);
+    if (doff + n > dctx->h1_ring->size || soff + n > sctx->h2_out_ring->size) {
+        return false;
+    }
+    if (!sctx->h2_out_sem) {
+        sctx->h2_out_sem = ggml_vk_h2_create_semaphore(sctx->device);
+    }
+    if (!dctx->h2_in_sem) {
+        dctx->h2_in_sem = ggml_vk_h2_create_semaphore(dctx->device);
+    }
+    if (!dctx->h2_logged) {
+        dctx->h2_logged = true;
+        GGML_LOG_INFO("ggml_vulkan: %s: cross-device inputs without host wait (D165 H2)\n", dctx->name.c_str());
+    }
+
+    ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *) src->buffer->context;
+
+    // source: copy behind the work already queued, then make it visible to the host and signal
+    vk_context scctx = ggml_vk_get_compute_ctx(sctx);
+    ggml_vk_sync_buffers(nullptr, scctx);
+    scctx->s->buffer->buf.copyBuffer(src_buf_ctx->dev_buffer->buffer, sctx->h2_out_ring->buffer,
+                                     { vk::BufferCopy(vk_tensor_view_offset(src), soff, n) });
+    const vk::AccessFlags all_dev = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
+                                    vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+    scctx->s->buffer->buf.pipelineBarrier(
+        scctx->p->q->stage_flags, scctx->p->q->stage_flags | vk::PipelineStageFlagBits::eHost, {},
+        { { vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eTransferRead,
+            all_dev | vk::AccessFlagBits::eHostRead } },
+        {}, {});
+    const uint64_t sval = ++sctx->h2_out_val;
+    scctx->s->signal_semaphores.push_back({ sctx->h2_out_sem, sval });
+    ggml_vk_ctx_end(scctx);
+    for (auto & cpy : scctx->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    for (auto & mset : scctx->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+    scctx->in_memcpys.clear();
+    scctx->memsets.clear();
+    ggml_vk_submit(scctx, {});
+    sctx->submit_pending = true;
+    sctx->compute_ctx.reset();
+    sctx->h2_out_head = soff + n;
+
+    // destination: copy from the ring slot once the relay has filled it
+    vk_context dcctx = ggml_vk_get_compute_ctx(dctx);
+    if (!dctx->h1_copies_open) {
+        ggml_vk_sync_buffers(nullptr, dcctx);
+        dctx->h1_copies_open = true;
+    }
+    const uint64_t dval = ++dctx->h2_in_val;
+    auto & waits = dcctx->s->wait_semaphores;
+    if (!waits.empty() && waits.back().s == dctx->h2_in_sem) {
+        waits.back().value = dval;
+    } else {
+        waits.push_back({ dctx->h2_in_sem, dval });
+    }
+    dcctx->s->buffer->buf.copyBuffer(dctx->h1_ring->buffer, dst_buf->buffer, { vk::BufferCopy(doff, dst_offset, n) });
+    dctx->h1_ring_head = doff + n;
+
+    ggml_vk_h2_relay::get().push({ sctx->device, sctx->h2_out_sem, sval, (const uint8_t *) sctx->h2_out_ring->ptr + soff,
+                                   (uint8_t *) dctx->h1_ring->ptr + doff, n, dctx->device, dctx->h2_in_sem, dval,
+                                   &sctx->h2_out_done, &dctx->h2_in_done });
+    return true;
+}
+
 static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_backend_vk_cpy_tensor_async(" << src << " -> " << dst << ", size=" << ggml_vk_device_size(src) << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend_dst->context;
@@ -1204,7 +1414,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
         // Async copy only works within the same device
         if (src_buf_ctx->dev_buffer->device != dst_buf->device) {
-            return false;
+            // D165 H2: small tensors from another Vulkan device through the relay
+            return ggml_vk_h2_copy_from_device(ctx, backend_src, src, dst_buf, vk_tensor_view_offset(dst));
         }
 
         vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
