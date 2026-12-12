@@ -177,7 +177,19 @@ llama_kv_cache::llama_kv_cache(
     // configured MTP/NextN context. Its --spec-draft-type-k/v types must remain
     // authoritative; f16 stays the safe default unless the user explicitly
     // requests a quantized draft cache.
-    if (!is_mtp_context && getenv("LLAMA_VK_MTP_KV_LAST_F16") != nullptr) {
+    // D165 M1: the automatic tail (set by common, marked with LLAMA_VK_MTP_KV_TAIL_AUTO) is dropped for qwen4exp.
+    // On 2x RX 9070 XT, Q4, 98K, MTP n2, 5 alternating pairs: acceptance 60 -> 68% (L1) and 63 -> 64% (L3),
+    // decode +5.6% (L1) and +2% (L3), prefill -2.3%, ~1.2 GiB less KV. Qwen3.8 keeps it: without the tail
+    // its decode was 3% slower at L1. An explicit LLAMA_VK_MTP_KV_LAST_F16 is always honoured.
+    const bool kv_tail_auto = getenv("LLAMA_VK_MTP_KV_TAIL_AUTO") != nullptr;
+    if (!is_mtp_context && kv_tail_auto && model.arch == LLM_ARCH_QWEN4EXP &&
+            getenv("LLAMA_VK_MTP_KV_LAST_F16") != nullptr) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_INFO("%s: qwen4exp: no automatic f16 KV tail under MTP (D165 M1; LLAMA_VK_MTP_KV_LAST_F16=N adds one)\n", __func__);
+        }
+    } else if (!is_mtp_context && getenv("LLAMA_VK_MTP_KV_LAST_F16") != nullptr) {
         if (kv_q8 || kv_f8) {
             kv_last_layer_f16_n = std::max(0, atoi(getenv("LLAMA_VK_MTP_KV_LAST_F16")));
         } else {

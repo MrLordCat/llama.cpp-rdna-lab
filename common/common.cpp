@@ -1643,10 +1643,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
             LOG_INF("%s: Vulkan MTP + quantized KV: enabling hybrid KV cache "
                     "(last %d layers f16, LLAMA_VK_MTP_KV_LAST_F16=%d)\n",
                     __func__, hybrid_last_f16, hybrid_last_f16);
+            // D165 M1: the KV cache drops this automatic tail for architectures that do not need it (qwen4exp)
 #ifdef _WIN32
             _putenv_s("LLAMA_VK_MTP_KV_LAST_F16", hybrid_last_f16_str.c_str());
+            _putenv_s("LLAMA_VK_MTP_KV_TAIL_AUTO", "1");
 #else
             setenv("LLAMA_VK_MTP_KV_LAST_F16", hybrid_last_f16_str.c_str(), 0);
+            setenv("LLAMA_VK_MTP_KV_TAIL_AUTO", "1", 0);
 #endif
         }
     }
