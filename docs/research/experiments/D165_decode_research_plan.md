@@ -587,3 +587,41 @@ qwen4exp and overestimates MTP memory by about 1.2 GiB.
 
 **Next:** M2 (draft KV in f8/q8_0), M3 (reduced-vocabulary draft head), or H3 (the remaining
 0.2 ms gap between the cards).
+
+### 8.4 M3: first-K draft vocabulary (2026-12-12, opt-in only)
+
+**Change.** `LLAMA_MTP_DRAFT_VOCAB=K` (qwen4exp, `graph_mtp`): the draft logits are the first K rows of
+the LM head (a view, no copy) concatenated with -inf for the rest. The verify pass keeps the full head.
+Off by default. Upstream #29143 (`d2t`, merged upstream, not in the fork) needs a GGUF with a
+trimmed head and a mapping tensor; the first-K form (#31037) needs nothing.
+
+**Synthetic English prompt** (`answers_generic.py`, Q4, MTP n2, 98K; vocabulary 248320):
+
+| K | L1 decode | L3 decode | Accepted |
+| --- | ---: | ---: | --- |
+| full (3 runs) | 128.5 | 121.2 | 73/107, 143/223 |
+| 65536 (3 runs) | 135.8 (+5.7%) | 128.3 (+5.9%) | the same |
+| 32768 | 134.7 | 127.9 | 72/109, 141/227 |
+| 16384 | 130.7 | 126.5 | 70/113, 139/231 |
+
+**By language** (`build_logs/d165-decode/m3_lang.py`: chat, greedy, no thinking, 400 tokens, 16K ctx).
+Accepted share and decode tok/s:
+
+| Prompt | Full | K=65536 | K=32768 |
+| --- | --- | --- | --- |
+| Russian essay | 39.6%, 107.4 | 18.8%, 88.6 | 12.0%, 81.2 |
+| Russian technical | 57.4%, 127.0 | 41.0%, 115.3 | 32.8%, 107.1 |
+| Python code | 67.6%, 137.5 | 65.5%, 144.6 | 62.3%, 142.5 |
+| English | 62.9%, 132.8 | 61.0%, 140.2 | 56.3%, 135.6 |
+
+**Verdict: rejected as a default.** Cyrillic tokens lie past id 65536, so Russian loses half its
+acceptance and 9-18% of decode. English and code gain 5%.
+
+- The variable stays as an opt-in for English and code.
+- The real fix is a frequency-ordered draft vocabulary built from a corpus with the languages in
+  use (upstream `d2t` mapping). The head view would then become a `get_rows` of the selected rows,
+  or a reordered copy of the head (about 140 MB of VRAM at K=65536 in Q6_K).
+- MTP output is not bitwise stable across draft patterns: the Russian technical answer differed
+  between K values (different verify batch shapes), the others matched.
+
+**Next:** M2, H3, or the frequency-ordered draft vocabulary.
