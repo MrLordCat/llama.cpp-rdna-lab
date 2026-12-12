@@ -1,7 +1,7 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1 and H2 are implemented and on by default since 2026-12-12
-(section 8); the other levers are still open.
+Status: plan from 2026-12-11. H1, H2, M1 and M2 are on by default since 2026-12-12 (section 8);
+M3 was rejected and removed; the other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -626,3 +626,33 @@ acceptance and 9-18% of decode. English and code gain 5%.
   between K values (different verify batch shapes), the others matched.
 
 **Next:** M2 and H3.
+
+### 8.5 M2: draft KV in f8 (2026-12-12, on by default)
+
+**Change.** For MTP (the draft runs on the target model), the draft KV takes f8_e4m3 when the target
+KV is f8_e4m3 and `-ctkd`/`-ctvd` are not given (`common_base_params_to_speculative`). Before, the
+draft KV was always f16. An explicit `-ctkd f16 -ctvd f16` restores the old behaviour. On Qwen4 the
+second draft cache (the QSA indexer K) follows the same type.
+
+**Memory** (98K, on the draft card): Qwen4 192 + 48 -> 96 + 25.5 MiB (-118 MiB); Qwen3.8
+384 -> 192 MiB (-192 MiB).
+
+**Speed and acceptance** (`run.ps1`, two cards, 98K, ABBA):
+
+| Run | L1 decode | L3 decode | Accepted L1, L3 |
+| --- | ---: | ---: | --- |
+| Q4 MTP n2, draft f16 (3 runs) | 126.3 | 120.6 | 73/107, 143/223 |
+| Q4 MTP n2, draft f8 (3 runs) | 128.4 (+1.6%) | 121.2 (+0.5%) | 74/105, 144/221 |
+| Qwen3.8 MTP n3, draft f16 (2 runs) | 52.2 | - | 76/150 |
+| Qwen3.8 MTP n3, draft f8 (2 runs) | 51.7 (noise) | - | 75/153 |
+
+Prefill is unchanged (within 1%). Record answers pass.
+
+**Text.** Greedy output is identical in every pair: the synthetic L1/L3 answers (Qwen4, Qwen3.8)
+and the four chat prompts of `lang_ab.py` (Russian essay, Russian technical, code, English).
+Russian acceptance did not drop: essay 39.6 -> 40.4%, technical 57.4 -> 58.0%; code and English
+lost one draft token each. The default build matched the explicit `-ctkd f8_e4m3` run token for
+token.
+
+**Artifacts:** `d147-iq4xs/d162_d165_m2_*`, `d162_d165_m2q38_*`, `d162_d165_m2_default`,
+`build_logs/d165-decode/lang_ab.py`.
