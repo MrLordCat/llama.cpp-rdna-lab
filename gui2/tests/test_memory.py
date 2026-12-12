@@ -184,6 +184,12 @@ def test_the_tail_count_and_who_chose_it(tmp_path: Path):
     no_mtp = long_ctx.with_values({"spec_type": "none"})
     assert mtp_tail_layers_for(no_mtp, facts) == (0, False)
 
+    # D165 M1: the build drops the automatic tail for Qwen4 (qwen4exp); an explicit count still wins
+    qwen4 = read_facts(write_gguf(tmp_path / "qwen4.gguf", architecture="qwen4exp", layers=41,
+                                  context=262144, embedding=2048, hparams=QWEN35_27B))
+    assert mtp_tail_layers_for(long_ctx, qwen4) == (0, False)
+    assert mtp_tail_layers_for(explicit, qwen4) == (4, False)
+
 def test_the_vulkan_tail_is_automatic_but_rocm_stays_opt_in(tmp_path: Path):
     facts = read_facts(qwen35(tmp_path))
     spec = DEFAULTS.with_values({"ctx_size": REFERENCE_CTX, "spec_type": "mtp",

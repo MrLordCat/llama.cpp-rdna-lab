@@ -158,7 +158,9 @@ def mtp_tail_layers_for(spec, facts: ModelFacts) -> tuple[int, bool]:
     build = str(getattr(spec, "build_dir", "")).lower()
     quantized = (spec.cache_type_k == spec.cache_type_v
                  and spec.cache_type_k in {"f8_e4m3", "q8_0"})
-    if spec.spec_type == "mtp" and "vulkan" in build and quantized and not host_kv_active(env_text):
+    # D165 M1: the KV cache drops the automatic tail for qwen4exp (faster and 1.2 GiB smaller without it)
+    if (spec.spec_type == "mtp" and "vulkan" in build and quantized and not host_kv_active(env_text)
+            and getattr(facts, "architecture", "") != "qwen4exp"):
         return (12 if spec.cache_type_k == "f8_e4m3" and spec.ctx_size >= 98304 else 8), True
     return 0, False
 

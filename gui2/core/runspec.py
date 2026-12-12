@@ -378,8 +378,9 @@ def validate(spec: RunSpec, backend: str = "", supports_rpc: bool | None = None,
                         "no f16 tail here, LLAMA_VK_MTP_KV_LAST_F16=N adds one")
             elif vulkan:
                 note = ("MTP on a quantized KV cache: Vulkan keeps the last 8 KV layers in f16 "
-                        "automatically (12 for f8_e4m3 at 98K+); LLAMA_VK_MTP_KV_LAST_F16=N sets "
-                        "the count, 0 removes the tail")
+                        "automatically (12 for f8_e4m3 at 98K+), except for Qwen4 (qwen4exp), which "
+                        "runs faster without it; LLAMA_VK_MTP_KV_LAST_F16=N sets the count, 0 removes "
+                        "the tail")
             else:
                 note = ("MTP on a quantized KV cache keeps the whole cache quantized: the f16 tail "
                         "is opt-in, set LLAMA_VK_MTP_KV_LAST_F16=N in Environment to try it (8 was "
