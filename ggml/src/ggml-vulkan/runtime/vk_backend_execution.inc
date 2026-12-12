@@ -92,10 +92,11 @@ static void ggml_vk_tl_flush(ggml_backend_vk_context * ctx, int64_t sync_begin_u
         const int64_t cal_host_us = ggml_vk_tl_raw_to_us(cal[1]);
         auto to_host = [&](uint64_t t) { return cal_host_us + (int64_t)llround(((double)(int64_t)(t - cal[0])) * period_us); };
         for (const auto & e : ctx->tl_pending) {
-            GGML_LOG_INFO("vk_timeline: dev=%s nodes=%d host_begin=%lld host_end=%lld gpu_begin=%lld gpu_end=%lld sync_begin=%lld sync_end=%lld dev_ns=%llu\n",
+            GGML_LOG_INFO("vk_timeline: dev=%s nodes=%d host_begin=%lld host_end=%lld gpu_begin=%lld gpu_end=%lld sync_begin=%lld sync_end=%lld dev_ns=%llu fence_end=%lld out_bytes=%zu\n",
                           ctx->name.c_str(), e.n_nodes, (long long)e.host_begin_us, (long long)e.host_end_us,
                           (long long)to_host(ts[2 * e.slot]), (long long)to_host(ts[2 * e.slot + 1]),
-                          (long long)sync_begin_us, (long long)sync_end_us, (unsigned long long)deviation);
+                          (long long)sync_begin_us, (long long)sync_end_us, (unsigned long long)deviation,
+                          (long long)ctx->tl_fence_us, ctx->tl_out_bytes);
         }
     } else {
         GGML_LOG_WARN("vk_timeline: %s: no results (%d)\n", ctx->name.c_str(), (int)r);
@@ -106,6 +107,8 @@ static void ggml_vk_tl_flush(ggml_backend_vk_context * ctx, int64_t sync_begin_u
 static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
     const int64_t tl_sync_begin_us = ctx->tl_pending.empty() ? 0 : ggml_vk_tl_host_us();
+    ctx->tl_fence_us = 0;
+    ctx->tl_out_bytes = 0;
 
     bool do_transfer = !ctx->compute_ctx.expired();
 
@@ -152,6 +155,9 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             ctx->device->compute_queue.queue.submit({}, ctx->fence);
         }
         ggml_vk_wait_for_fence(ctx);
+        if (tl_sync_begin_us) {
+            ctx->tl_fence_us = ggml_vk_tl_host_us();
+        }
         ctx->submit_pending = false;
         if (cmd_buf) {
             cmd_buf->in_use = false;
@@ -160,6 +166,12 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     }
 
     if (do_transfer) {
+        if (tl_sync_begin_us) {
+            ctx->tl_out_bytes = 0;
+            for (auto& cpy : compute_ctx->out_memcpys) {
+                ctx->tl_out_bytes += cpy.n;
+            }
+        }
         for (auto& cpy : compute_ctx->out_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }

@@ -2117,6 +2117,7 @@ typedef std::weak_ptr<vk_context_struct> vk_context_ref;
 
 // D165 GPU timeline trace (vk_backend_execution.inc), the end stamp is written from ggml_vk_build_graph
 static void ggml_vk_tl_end(ggml_backend_vk_context * ctx, vk_context & cctx);
+static int64_t ggml_vk_tl_host_us();
 
 struct ggml_vk_garbage_collector {
     std::vector<vk_semaphore> tl_semaphores;
@@ -2544,6 +2545,8 @@ struct ggml_backend_vk_context {
     uint32_t tl_cur_slot {};
     bool tl_end_pending {};
     std::vector<vk_tl_entry> tl_pending;
+    int64_t tl_fence_us {};   // host time when the synchronize fence wait returned
+    size_t tl_out_bytes {};   // bytes memcpy'd out of staging after it
 
     // D158: KV prefetch (ggml_vk_kv_prefetch_plan). One stage (K + V) per backend.
     bool kvpf_active {};

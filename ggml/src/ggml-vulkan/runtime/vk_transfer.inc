@@ -1105,6 +1105,7 @@ static void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, si
         }
     } else {
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
+        const int64_t tl_t0 = src->device->timeline_ts ? ggml_vk_tl_host_us() : 0;
 
         vk_context subctx = ggml_vk_create_temporary_context(src->device->transfer_queue.cmd_pool);
         ggml_vk_ctx_begin(src->device, subctx);
@@ -1114,11 +1115,16 @@ static void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, si
 
         ggml_vk_submit(subctx, src->device->fence);
         VK_CHECK(src->device->device.waitForFences({ src->device->fence }, true, UINT64_MAX), "vk_buffer_read_2d waitForFences");
+        const int64_t tl_t1 = tl_t0 ? ggml_vk_tl_host_us() : 0;
         src->device->device.resetFences({ src->device->fence });
         ggml_vk_queue_command_pools_cleanup(src->device);
 
         for (auto& cpy : subctx->out_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
+        }
+        if (tl_t0) {
+            GGML_LOG_INFO("vk_timeline_read: dev=%s bytes=%zu begin=%lld fence_end=%lld end=%lld\n", src->device->name.c_str(),
+                          width * height, (long long)tl_t0, (long long)tl_t1, (long long)ggml_vk_tl_host_us());
         }
     }
 }
