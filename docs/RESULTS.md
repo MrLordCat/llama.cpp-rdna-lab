@@ -20,6 +20,40 @@ also answer 6 fixed long-context questions correctly.
 | L2 | 49,152 | ~30.6-33.9K | 256 | repo-snapshot |
 | L3 | 98,304 | ~64.3K | 256 | synthetic |
 
+### The serve-script plans after D165 (2026-12-13)
+
+Ryzen 7 5800X3D, 64 GB DDR4, two RX 9070 XT: Vulkan1 in a PCIe 4.0 x8 slot without a
+display, Vulkan0 at x4 with the remote desktop (1.4 GB). "1 card" is Vulkan1 alone.
+KV `f8_e4m3`, 98K context unless noted, the plans of `serve.ps1`
+(`build_logs/d165-decode/readme_run.ps1` feeds its `-DryRun` plan to
+`build_logs/d162-easy/run.ps1`; record checks correct in every run). Model files: Qwen4
+with the 2026-12-07 MTP update, the November Qwen3.8 Q4_K_M. Cells are prompt / decode
+tok/s, MTP acceptance in brackets. ngram-mod (the serve default since D165 S1) proposed
+no draft in these prompts, except one short draft per Qwen3.8 run on one card.
+
+| Machine, model | Plan | L1 | L2 | L3 |
+| --- | --- | --- | --- | --- |
+| 2 cards, Qwen4 Q6 | KV and 4 expert layers in RAM | 2284 / 79.4 | | 2395 / 78.1 |
+| 2 cards, Qwen4 Q6, MTP n2 | KV and 5 expert layers in RAM | 1613 / 84.3 (66%) | | 1692 / 82.0 (65%) |
+| 2 cards, Qwen4 Q4 | all in VRAM | 4991 / 109.7 | | 4881 / 105.4 |
+| 2 cards, Qwen4 Q4, MTP n2 | all in VRAM | 4899 / 141.5 (66%) | | 4842 / 151.7 (75%) |
+| 2 cards, Qwen3.8 Q4_K_M | all in VRAM | 1895 / 34.9 | | 1545 / 30.6 |
+| 2 cards, Qwen3.8 Q4_K_M, MTP n3 | all in VRAM | 1912 / 56.6 (53%) | | 1603 / 61.6 (75%) |
+| 1 card, Qwen4 Q6 | KV and 34 of 40 expert layers in RAM, b/ub 4096 | 1804 / 57.5 | | 1957 / 59.7 |
+| 1 card, Qwen4 Q6, MTP n2 (not a serve plan) | KV and 35 expert layers in RAM | 1816 / 57.7 (73%) | | 1904 / 63.5 (81%) |
+| 1 card, Qwen4 Q4 | KV and 29 of 40 expert layers in RAM, b/ub 4096 | 2345 / 71.8 | | 2545 / 72.0 |
+| 1 card, Qwen4 Q4, MTP n2 (not a serve plan) | KV and 30 expert layers in RAM | 2439 / 71.7 (58%) | | 2486 / 79.0 (76%) |
+| 1 card, Qwen3.8 IQ4_XS 48K | all in VRAM | 1237 / 37.3 | 1103 / 34.8 | |
+| 1 card, Qwen3.8 IQ4_XS 48K, MTP n3 | q4_0 KV, all in VRAM | 1136 / 58.7 (52%) | 930 / 64.9 (66%) | |
+
+- The Qwen3.8 MTP rows on 2 cards include the H4 small-graph limit
+  (`GGML_VK_GRAPH_REPLAY_MIN_NODES`, D165 §8.20); without it they ran 48.1 / 53.1.
+- `serve.ps1` still turns MTP off for Qwen4 on one card (D164, measured on a 32 GB
+  machine before D165); the two "not a serve plan" rows use a copy of the script
+  without that rule.
+- One Qwen3.8 one-card session right after the one-card Q6 run (3.9 GB of RAM left at its
+  minimum) decoded at half speed from its warm-up on; the rows above are a clean repeat.
+
 ### MTP with the serve-script plans (D164, 2026-12-11)
 
 KV `f8_e4m3`, 98K context unless noted, the desktop on Vulkan0, the plans of

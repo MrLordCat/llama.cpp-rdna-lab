@@ -33,38 +33,43 @@ This fork is for long contexts and the larger quants on 16 GB cards.
 Vulkan, KV `f8_e4m3`, 98K context unless noted. Cells: prompt reading / writing speed,
 tokens per second. Every run answers fixed questions about its prompt correctly.
 
-- **2 cards**, 2026-12-12: Windows 11, Ryzen 7 5800X3D, 64 GB DDR4, two RX 9070 XT 16 GB
+- **2 cards**, 2026-12-13: Windows 11, Ryzen 7 5800X3D, 64 GB DDR4, two RX 9070 XT 16 GB
   (one in a PCIe 4.0 x8 slot, one at x4). The remote desktop holds 1.4 GB of one card.
-  Includes the decode work of [D165](docs/research/experiments/D165_decode_research_plan.md)
-  (H1, H2, M1): writing is 20-40% faster than on 2026-12-11.
-- **1 card**, 2026-12-11: Windows 11, Ryzen 7 7700, 32 GB RAM, one RX 9070 XT 16 GB,
-  before D165.
+  Includes all decode work of [D165](docs/research/experiments/D165_decode_research_plan.md)
+  and the current model files (Qwen4 with the 2026-12-07 MTP update, the November Qwen3.8).
+- **1 card**, 2026-12-13: the same machine with only the x8 card in use (it drives no display).
+  The earlier one-card rows came from a Ryzen 7 7700 with 32 GB RAM, where Q6 read 15 expert
+  layers from NVMe; with 64 GB everything fits in RAM.
+- ngram-mod drafts (on by default) find almost nothing to copy in these synthetic prompts, so
+  they do not change these numbers; on file edits they do (see Run).
 
 | Machine | Model (`serve` preset) | 8K prompt | 64K prompt | What the script does |
 | --- | --- | --- | --- | --- |
-| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 2292 / 76 | 2396 / 73 | KV and 4 expert layers in RAM (the desktop takes the room); experts cross the x4 link, so prompt reading is lower than with x8/x16 |
+| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 2284 / 79 | 2395 / 78 | KV and 4 expert layers in RAM (the desktop takes the room); experts cross the x4 link, so prompt reading is lower than with x8/x16 |
 | 2 cards, no desktop on them | Qwen4-35B-A3B Q6 (`q6`) | | 4722 / 73 | everything in VRAM (12-12, before D165) |
-| 2 cards | Qwen4-35B-A3B Q4 (`q4`) | 4951 / 101 | 4827 / 95 | everything in VRAM |
-| 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1888 / 35 | 1531 / 31 | everything in VRAM |
-| 1 card | Qwen4-35B-A3B Q6 (`q6`) | 1704 / 41 | 1678 / 41 | KV and experts in RAM, 15 expert layers on NVMe |
-| 1 card | Qwen4-35B-A3B Q4 (`q4`) | 2593 / 62 | 2435 / 56 | KV and experts in RAM |
-| 1 card | Qwen3.8-27B IQ4_XS (`qwen38`) | 1175 / 35 | 31K: 1050 / 33 | everything in VRAM, 48K context |
+| 2 cards | Qwen4-35B-A3B Q4 (`q4`) | 4991 / 110 | 4881 / 105 | everything in VRAM |
+| 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1895 / 35 | 1545 / 31 | everything in VRAM |
+| 1 card | Qwen4-35B-A3B Q6 (`q6`) | 1804 / 57 | 1957 / 60 | KV and 34 of 40 expert layers in RAM |
+| 1 card | Qwen4-35B-A3B Q4 (`q4`) | 2345 / 72 | 2545 / 72 | KV and 29 of 40 expert layers in RAM |
+| 1 card | Qwen3.8-27B IQ4_XS (`qwen38`) | 1237 / 37 | 31K: 1103 / 35 | everything in VRAM, 48K context |
 
 With MTP (`-Mtp`: the model drafts 2-3 tokens ahead and checks them in one pass):
 
 | Machine | Model | 8K prompt | 64K prompt |
 | --- | --- | --- | --- |
-| 2 cards | Qwen4-35B-A3B Q4 | 4776 / 128 | 4774 / 121 |
-| 2 cards | Qwen3.8-27B Q4_K_M | 1869 / 56 | 1571 / 56 |
-| 2 cards | Qwen4-35B-A3B Q6, 5 expert layers in RAM | 1612 / 75 | 1693 / 79 |
-| 1 card | Qwen3.8-27B IQ4_XS, 48K context | 1095 / 54 | 31K: 894 / 58 |
+| 2 cards | Qwen4-35B-A3B Q4 | 4899 / 142 | 4842 / 152 |
+| 2 cards | Qwen3.8-27B Q4_K_M | 1912 / 57 | 1603 / 62 |
+| 2 cards | Qwen4-35B-A3B Q6, 5 expert layers in RAM | 1613 / 84 | 1692 / 82 |
+| 1 card | Qwen3.8-27B IQ4_XS, 48K context, q4_0 KV | 1136 / 59 | 31K: 930 / 65 |
 
 MTP does not pay where it pushes weights or KV out of VRAM. With 2 cards, Q6 with MTP moves one
-more expert layer to RAM: prompt reading drops by 30% for little faster writing.
-On one card, Qwen4 Q4 at a 64K prompt wrote 52 t/s with MTP and 56 without (its layer takes VRAM
-from the experts), and Qwen3.8 at a 98K context 20 against 32 (the KV moves to RAM); the
-scripts leave MTP off in these cases
-([D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md)).
+more expert layer to RAM: prompt reading drops by 30% for 5% faster writing.
+On one card the scripts leave MTP off for Qwen4: on the 32 GB machine before D165, Q4 at a 64K
+prompt wrote 52 t/s with MTP and 56 without (its layer takes VRAM from the experts), and
+Qwen3.8 at a 98K context 20 against 32 (the KV moves to RAM)
+([D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md)). On this 64 GB machine
+after D165, one card with MTP writes as fast at 8K and faster at 64K (Q4 79 against 72, Q6 64
+against 60), with 2-3% slower prompt reading at 64K.
 Since D165 M1, Qwen4 MTP keeps the whole KV in f8; the earlier MTP rows held the attention KV
 in f16.
 More tables, ROCm and the upstream comparison: [docs/RESULTS.md](docs/RESULTS.md).
@@ -87,6 +92,12 @@ RAM/disk plans do not change it. The f8 cache costs Qwen4 nothing measurable and
 Qwen3.8 a little (97.2% of tokens keep the same top-1, 97.5% with f16); q8_0 KV matches
 f16 there. ROCm gives the same picture
 ([details](docs/research/experiments/D163_quality_gate_and_fp8_review.md)).
+
+This table is from 2026-12-11 (D163, upstream 59b716523, the August Qwen3.8 file). Since then
+the Qwen4 files changed only their MTP layer, so the main model's next-token output is
+byte-identical, and Qwen3.8 is the November re-quant (perplexity 0.7% lower). The D165 decode
+work and the ngram-mod drafts were checked against a Q6 reference: MTP and ngram-mod + MTP
+write the same text as without them, and their next-token distance equals plain decode.
 
 ## Quick start
 
@@ -142,7 +153,10 @@ ngram-mod drafts are on by default: the server proposes text the conversation al
 checks it in one pass, which pays when an agent rewrites a file. On file edits Qwen4 Q4 writes 29%
 faster with ngram-mod alone and 10% faster with ngram-mod next to MTP; Qwen3.8 79% and 37%. Prose
 is unchanged, and in our checks the answers matched the runs without it
-([D165 S1](docs/research/experiments/D165_decode_research_plan.md)).
+([D165 S1](docs/research/experiments/D165_decode_research_plan.md)). Without MTP the scripts
+turn it off when expert layers sit in RAM (one card, or Q6 on 2 cards with the desktop): its
+long drafts are checked in one pass that reads every RAM expert over PCIe, and one rejected
+draft cost Q6 on one card 2 seconds.
 
 The script finds the discrete cards and their free memory, the RAM and the CPU cores,
 chooses the plan, prints it with the exact command, and starts the server. Open

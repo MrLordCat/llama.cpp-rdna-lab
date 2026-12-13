@@ -3,8 +3,10 @@
 Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2, G5 steps 1-2, H4 steps 1-2 and M6 steps 1-2
 are on by default (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the logits
 readback instead (8.6). Closed: G1 (8.9), G5 (8.10, 8.11), H4 (8.12, 8.13), G3 (8.14), M6 (8.15, 8.16), G4, M4,
-M7 (8.17), M5 and S1 (8.19). G2 is deferred (8.17), S2 stays watch-only. Open: R0/R1 baselines on the updated
-model files (8.18) and on the second machine, R2 (RPC), which needs both machines.
+M7 (8.17), M5 and S1 (8.19). G2 is deferred (8.17), S2 stays watch-only. The README tables were measured again
+on this machine on 2026-12-13 (8.20); that run fixed H4 for small graphs (Qwen3.8 MTP on two cards +16-18%) and
+turned ngram-mod off in the serve plans with experts in RAM and no MTP. Open: the same tables on the second
+machine (one card, 32 GB, where the one-card MTP rule was measured), R2 (RPC), which needs both machines.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -1464,3 +1466,84 @@ ngram-mod and no drafts: Qwen4 L1 112.20 vs 112.51-112.61, L3 103.07 vs 101.5-10
 `m6_agree_q38_ngram*.json`, `ppl/m6_ub64.kld`, `d165_s1n*_*.txt`, `d147-iq4xs/d162_d165_s1n*`,
 `d165_s1alloc_none0_L1_D1.txt` (plain L1 after the allocator fix: 112.61
 tok/s against 112.51 before, answers identical).
+
+### 8.20 README re-run, ngram-mod with experts in RAM, H4 small graphs (2026-12-13)
+
+The README tables were measured again on this machine with the serve plans (`readme_run.ps1` turns the
+`serve.ps1 -DryRun` plan into a run of `d162-easy/run.ps1`), on two cards and then on Vulkan1 alone (x8, no
+display). Every run answered its record questions. Full table: `docs/RESULTS.md`, section "The serve-script
+plans after D165". The re-run found two defects.
+
+**ngram-mod with experts in RAM.** On one card Qwen4 Q6 decoded the 64K prompt at 39.47 tok/s with ngram-mod
+and 59.61 with `-NoNgram`; the whole difference was one 64-token draft, accepted 7/64. Alone, ngram-mod
+verifies its draft in one batch of up to 65 rows, and with expert layers in RAM (`LLAMA_VK_EXPERTS_HOST`,
+`..._DISK`) such a batch is routed like a prompt batch: every RAM-resident expert layer crosses PCIe. One rejected
+draft cost about 2.2 s. Next to MTP the drafts are capped at `n_rs_seq` = 2 tokens and take the decode path
+with the expert cache, so the pair stays. `serve.ps1` / `serve.sh` now leave ngram-mod off when the plan puts
+expert layers in RAM or on disk and MTP is off (one card, and Q6 on two cards with the desktop), with a note
+in the plan; GUI 2.0 warns about the same combination. The one-card Q6 row with the rule: 1804 / 57.5 and
+1957 / 59.7.
+
+A Qwen3.8 one-card session that started right after that Q6 run (3.9 GB of RAM free at its minimum) decoded at
+17.3 / 29.5 tok/s, from its warm-up on (19 tok/s against 39.5), before any draft. Repeated alone it gave
+37.3 / 34.8 with the same single 5-token draft; a server trace of that draft (`LLAMA_SPEC_SERVER_PHASE_TIMING`,
+`LLAMA_CHECKPOINT_TIMING`, `s1_firstdraft.py`) shows a state checkpoint of 150 MB at 25 ms, a restore at
+31-34 ms and the first 65-row verify at 227 ms against 119 ms later. So the slow session was the environment,
+not ngram-mod.
+
+**H4 thrash on small graphs.** Qwen3.8 MTP n3 on two cards wrote 48.1 / 53.1 tok/s (L1 / L3) against
+56.3 / 55.9 in the README run of 12-12, with the same acceptance (78/146 against 80/140 at L1), while plain
+decode was unchanged (34.9 / 30.6 against 35 / 31). Env A/B in one binary at L1 (`envab.ps1`, 98K, serve plan):
+
+| Variant | tok/s |
+| --- | ---: |
+| all D165 defaults | 48.60, 48.13 |
+| `GGML_VK_MMVQ_BATCH_AS_VEC=0` (M6 step 1 off) | 46.13 |
+| `LLAMA_MTP_KV_ONLY_PROCESS=0` (M6 step 2 off) | 44.00 |
+| `GGML_VK_GRAPH_REPLAY=0` (H4 replay off) | **56.64** |
+| `GGML_VK_G1_FUSION=0`, `GGML_VK_GDN_STATE_FUSE=0` | 48.15 |
+| all five off | 53.07 |
+
+`GGML_VK_GRAPH_REPLAY_STATS` showed the target context on Vulkan1 at 174 captures, 174 replays and 174 retires
+in 711 graphs: every capture was replayed once and dropped. A temporary node-diff log found the graphs: the
+MTP draft is split over the two cards into graphs of 1-3 nodes (`mtp_tok_embd` GET_ROWS, `mtp_enorm`,
+`mtp_hnorm` on Vulkan1, `norm-64` on Vulkan0) whose width alternates between 1 row and the 2-4 rows of the
+catch-up under one cache key (first node address, node count). A capture creates its own command and
+descriptor pools and needs a separate submit; recording three nodes costs almost nothing. Qwen4 does not split
+its MTP layer this way and kept its H4 gain.
+
+Fix: graphs below `GGML_VK_GRAPH_REPLAY_MIN_NODES` (default 32) are recorded and never captured. The commands
+are the recorded ones, as before H4, so the results are unchanged.
+
+| Qwen3.8 MTP n3, 2 cards, L1 (one binary) | tok/s |
+| --- | ---: |
+| limit 0 (the first H4 form) | 49.62, 47.95 |
+| limit 8 | 56.58 |
+| limit 32 (default) | 56.86, 56.49 |
+| limit 128 | 56.90 |
+| replay off | 57.02 |
+
+| Qwen4 Q4, 2 cards, L1, ABBA | limit 0 | limit 32 |
+| --- | ---: | ---: |
+| MTP n2 | 132.42, 132.60 | 132.71, 132.63 |
+| plain | 112.29, 112.21 | 112.48, 112.35 |
+
+The README rows with the limit: Qwen3.8 MTP on two cards 1912 / 56.6 and 1603 / 61.6 (+18% and +16%), on one
+card 1136 / 58.7 and 930 / 64.9 (unchanged: one card does not split the draft). The bench texts at L1, L2 and
+L3 are identical before and after the change. Of ten L1 runs with limit 0, one wrote a different text from
+character 158 on (the first run after a rebuild); all runs with a limit, and with replay off, wrote the same
+text. That run is not explained; the small captures it may come from are gone with the limit.
+
+**MTP on one card.** `serve.ps1` turns MTP off for Qwen4 on one card (D164: on the 32 GB machine before D165,
+Q4 wrote 53.6 tok/s with MTP and 62.2 without). With a copy of the script without that rule
+(`serve_force_mtp.ps1`), this machine after D165 gives Q4 2439 / 71.7 (8K) and 2486 / 79.0 (64K) against
+2345 / 71.8 and 2545 / 72.0 without MTP, and Q6 1816 / 57.7 and 1904 / 63.5 against 1804 / 57.5 and
+1957 / 59.7: the same at 8K, +10% and +6.5% at 64K, prompt reading -2.3% and -2.7% at 64K, RAM free at
+its minimum 2.4 GB for Q6. The rule stays until it is measured on the 32 GB machine, where MTP pushes expert
+layers to disk.
+
+**Artifacts:** `build_logs/d165-decode/readme_run.ps1`, `serve_force_mtp.ps1`, `readme_*.txt`, `readme2_*.txt`,
+`s1_firstdraft.py`, `s1_firstdraft.server.log`, `q38_mtp_history.py`, `bench_text_cmp.py`,
+`d165_q38hatch_*.txt`, `d165_q38minn_*.txt`, `d165_q4minn_*.txt`, `d165_q38replay_*`, `d165_q38diff_*`;
+runs in `build_logs/d147-iq4xs/d162_readme*`, `d162_forcemtp_*`, `d162_trace_*`, `d162_d165_q38*`,
+`d162_d165_q4minn_*`.
