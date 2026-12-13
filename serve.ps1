@@ -223,8 +223,17 @@ if ($env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS
 # D165 S1: ngram-mod drafts what the conversation already holds (an agent rewriting a file). Next to MTP it
 # takes the steps where it is sure: +10% on file edits, prose unchanged. Alone: edits +29% on average (a few
 # rewrites whose matches break early run 7-17% slower), prose unchanged.
+# Not with experts in RAM or on disk and no MTP: a long draft is verified as one batch, which streams every
+# RAM-resident expert layer over PCIe; one rejected draft cost Q6 on one card 2.2 s (64K: 59.6 -> 39.5 tok/s).
+# Next to MTP the drafts stay at 2 tokens and use the expert cache like decode.
+$ngram = -not $NoNgram
+$expertsOut = $env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS_DISK')
+if ($ngram -and $expertsOut -and -not $Mtp) {
+    $ngram = $false
+    $notes += 'ngram-mod is off: with experts in RAM a rejected draft streams them over PCIe'
+}
 $specTypes = @()
-if (-not $NoNgram) { $specTypes += 'ngram-mod' }
+if ($ngram) { $specTypes += 'ngram-mod' }
 if ($Mtp) { $specTypes += 'draft-mtp' }
 if ($specTypes.Count -gt 0) { $args_ += @('--spec-type', ($specTypes -join ',')) }
 if ($Mtp) {
@@ -237,7 +246,7 @@ $args_ += $Extra
 Write-Host "model : $($p.name)  ($file)"
 foreach ($g in $gpus) { Write-Host ("GPU   : {0} {1}: {2} MiB, {3} MiB free" -f $g.dev, $g.name, $g.total, $g.free) }
 Write-Host ("RAM   : {0} MiB, threads {1}" -f $ramMiB, $Threads)
-Write-Host "plan  : $tier, context $Ctx, KV $kvType$(if ($Mtp) { ', MTP' })$(if (-not $NoNgram) { ', ngram-mod' })"
+Write-Host "plan  : $tier, context $Ctx, KV $kvType$(if ($Mtp) { ', MTP' })$(if ($ngram) { ', ngram-mod' })"
 foreach ($nt in $notes) { Write-Host "note  : $nt" -ForegroundColor Yellow }
 Write-Host ''
 foreach ($k in $env_.Keys) { Write-Host "`$env:$k = '$($env_[$k])'" }

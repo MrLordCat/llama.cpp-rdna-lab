@@ -130,6 +130,18 @@ def test_combined_speculation_uses_measured_ngram_defaults():
     assert flag_value(argv, "--spec-ngram-mod-n-max") == "64"
 
 
+@pytest.mark.parametrize("variable", ["LLAMA_VK_EXPERTS_HOST", "LLAMA_VK_EXPERTS_DISK"])
+def test_ngram_alone_with_experts_in_ram_is_warned(variable):
+    def warnings(spec_type):
+        spec = RunSpec(model="m.gguf", spec_type=spec_type, env_vars=f"{variable}=29")
+        return [p.message for p in validate(spec) if p.level == "warn" and "ngram-mod" in p.message]
+
+    assert warnings("ngram-mod")
+    assert not warnings("ngram-mtp")
+    assert not warnings("none")
+    assert not [p for p in validate(RunSpec(model="m.gguf")) if "streams those experts" in p.message]
+
+
 def test_rpc_is_emitted_before_dev():
     argv = to_argv(RunSpec(model="m.gguf", rpc_endpoints="10.0.0.5:50052, bad, 10.0.0.6:50052",
                            devices="ROCm1,ROCm0,RPC0,RPC1", split_mode="layer"))

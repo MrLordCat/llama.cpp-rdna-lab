@@ -392,6 +392,17 @@ def validate(spec: RunSpec, backend: str = "", supports_rpc: bool | None = None,
                         "the old automatic value, 12 at 98K+)")
             problems.append(Problem("note", note))
 
+    if spec.spec_type == "ngram-mod" and ({"LLAMA_VK_EXPERTS_HOST", "LLAMA_VK_EXPERTS_DISK"} & env.keys()):
+        # D165 S1: a 64-token draft is verified as one batch, which streams every
+        # RAM-resident expert layer over PCIe; one rejected draft cost Qwen4 Q6
+        # on one card 2.2 s (64K decode 59.6 -> 39.5 tok/s).
+        problems.append(Problem(
+            "warn",
+            "ngram-mod with experts in RAM or on disk: every rejected draft streams those "
+            "experts over PCIe and can cost seconds. Choose None, or ngram-mod + MTP, "
+            "which keeps drafts at 2 tokens",
+        ))
+
     if spec.mmproj and not Path(spec.mmproj).is_file():
         problems.append(Problem("error", f"mmproj file not found: {spec.mmproj}"))
 

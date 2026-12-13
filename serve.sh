@@ -338,6 +338,19 @@ done
 # D165 S1: ngram-mod drafts what the conversation already holds (an agent rewriting a file). Next to MTP it
 # takes the steps where it is sure: +10% on file edits, prose unchanged. Alone: edits +29% on average (a few
 # rewrites whose matches break early run 7-17% slower), prose unchanged.
+# Not with experts in RAM or on disk and no MTP: a long draft is verified as one batch, which streams every
+# RAM-resident expert layer over PCIe; one rejected draft cost Q6 on one card 2.2 s (64K: 59.6 -> 39.5 tok/s).
+# Next to MTP the drafts stay at 2 tokens and use the expert cache like decode.
+if ((ngram && !mtp)); then
+    for ((i=0; i<env_count; i++)); do
+        case ${env_names[i]} in
+            LLAMA_VK_EXPERTS_HOST|LLAMA_VK_EXPERTS_DISK)
+                ngram=0
+                notes+=('ngram-mod is off: with experts in RAM a rejected draft streams them over PCIe')
+                break ;;
+        esac
+    done
+fi
 spec_types=''
 if ((ngram)); then spec_types=ngram-mod; fi
 if ((mtp)); then spec_types=${spec_types:+$spec_types,}draft-mtp; fi
