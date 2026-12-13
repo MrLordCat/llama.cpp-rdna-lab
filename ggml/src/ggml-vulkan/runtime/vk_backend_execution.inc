@@ -2303,7 +2303,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     uint32_t submit_count = 0;
     uint64_t batch_flops = 0;
     uint64_t total_flops = 0;
-    uint64_t flops_per_submit = std::min(uint64_t(200'000'000'000), ctx->last_total_flops / 40u);
+    // D165 H4: the budget comes from the last graph with the same node count. Taken from the previous graph,
+    // a big decode graph after a small one (Vulkan1 runs a 142-node graph before every 2801-node decode graph)
+    // got a tiny budget and closed a command buffer after nearly every matmul: 69 submits per graph at ~16 us
+    // each instead of 12. Submit boundaries do not change results.
+    const auto flops_it = ctx->flops_by_nodes.find(cgraph->n_nodes);
+    const uint64_t prev_flops = flops_it != ctx->flops_by_nodes.end() ? flops_it->second : ctx->last_total_flops;
+    uint64_t flops_per_submit = std::min(uint64_t(200'000'000'000), prev_flops / 40u);
     ggml_vk_find_gdn_state_cpy(ctx, cgraph);
     ggml_vk_find_li_gather(ctx, cgraph);
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -2695,6 +2701,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     ctx->last_total_flops = total_flops;
+    ctx->flops_by_nodes[cgraph->n_nodes] = total_flops;
     // D158: the plan points at this graph's tensors
     ctx->kvpf_active = false;
     ctx->expf_active = false;
@@ -2754,6 +2761,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     if (!ctx->device->support_async) {
         ggml_vk_synchronize(ctx);
     }
+
 
     return GGML_STATUS_SUCCESS;
 

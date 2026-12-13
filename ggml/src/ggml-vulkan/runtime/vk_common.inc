@@ -2185,6 +2185,23 @@ static bool vk_perf_logger_enabled = false;
 static bool vk_perf_logger_concurrent = false;
 static bool vk_enable_sync_logger = false;
 
+// D165 H4: getenv costs about 2.7 us per call on Windows (UCRT scans the environment under a lock), and the
+// graph recording read about 20 variables per FLASH_ATTN_EXT plus some per MUL_MAT / CONCAT on every token.
+// This reads each variable once, like the `static const` reads elsewhere, and returns that first value.
+// The name must be a string literal: the cache is keyed by its address.
+static const char * ggml_vk_getenv(const char * name) {
+    struct entry { bool set; std::string value; };
+    static std::mutex m;
+    static std::unordered_map<const char *, entry> cache;
+    std::lock_guard<std::mutex> lock(m);
+    auto it = cache.find(name);
+    if (it == cache.end()) {
+        const char * v = getenv(name);
+        it = cache.emplace(name, entry{ v != nullptr, v ? std::string(v) : std::string() }).first;
+    }
+    return it->second.set ? it->second.value.c_str() : nullptr;
+}
+
 static bool ggml_vk_init_trace_enabled() {
     static const bool enabled = getenv("GGML_VK_INIT_TRACE") != nullptr;
     return enabled;
@@ -2558,6 +2575,9 @@ struct ggml_backend_vk_context {
     std::vector<vk_tl_entry> tl_pending;
     int64_t tl_fence_us {};   // host time when the synchronize fence wait returned
     size_t tl_out_bytes {};   // bytes memcpy'd out of staging after it
+
+    // D165 H4: total FLOPs of the last graph with that node count (submit budget, ggml_backend_vk_graph_compute)
+    std::unordered_map<int, uint64_t> flops_by_nodes;
 
     // D158: KV prefetch (ggml_vk_kv_prefetch_plan). One stage (K + V) per backend.
     bool kvpf_active {};

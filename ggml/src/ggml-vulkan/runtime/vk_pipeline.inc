@@ -49,7 +49,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     VK_LOG_DEBUG("ggml_vk_create_pipeline(" << device->name << ", " << pipeline->name << ", " << entrypoint << ", " << parameter_count <<
                  ", (" << wg_denoms[0] << "," << wg_denoms[1] << "," << wg_denoms[2] << "), specialization_constants, " <<
                  disable_robustness << ", " << require_full_subgroups << ", " << required_subgroup_size << ")");
-    static const bool trace_pipeline_create = std::getenv("GGML_VK_PIPELINE_CREATE_TRACE") != nullptr;
+    static const bool trace_pipeline_create = ggml_vk_getenv("GGML_VK_PIPELINE_CREATE_TRACE") != nullptr;
     GGML_ASSERT(parameter_count > 0);
     GGML_ASSERT(parameter_count <= MAX_PARAMETER_COUNT);
     GGML_ASSERT(wg_denoms[0] > 0 && wg_denoms[1] > 0 && wg_denoms[2] > 0); // NOLINT
@@ -582,7 +582,7 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
 }
 
 static float ggml_vk_memory_priority_for_allocation(size_t size) {
-    const char * threshold_env = getenv("GGML_VK_MEMORY_PRIORITY_LARGE_THRESHOLD_MB");
+    const char * threshold_env = ggml_vk_getenv("GGML_VK_MEMORY_PRIORITY_LARGE_THRESHOLD_MB");
     if (threshold_env == nullptr) {
         return 1.0f;
     }
@@ -597,7 +597,7 @@ static float ggml_vk_memory_priority_for_allocation(size_t size) {
         return 1.0f;
     }
 
-    const char * small_priority_env = getenv("GGML_VK_MEMORY_PRIORITY_SMALL");
+    const char * small_priority_env = ggml_vk_getenv("GGML_VK_MEMORY_PRIORITY_SMALL");
     float small_priority = small_priority_env != nullptr ? (float) atof(small_priority_env) : 0.25f;
     small_priority = std::max(0.0f, std::min(1.0f, small_priority));
     return small_priority;
@@ -976,10 +976,10 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     }
 
     // Local fork (D094 cycle-4): scalar/MMQ FA geometry knobs for RDNA4 tuning.
-    if (const char * env = getenv("GGML_VK_FA_SCALAR_BC")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_SCALAR_BC")) {
         result.block_cols = (uint32_t) std::max(1, std::atoi(env));
     }
-    if (const char * env = getenv("GGML_VK_FA_SCALAR_RS")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_SCALAR_RS")) {
         result.row_split = (uint32_t) std::max(1, std::atoi(env));
     }
 
@@ -987,7 +987,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
 
-    if (const char * env = getenv("GGML_VK_FA_SCALAR_DSPLIT")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_SCALAR_DSPLIT")) {
         result.d_split = (uint32_t) std::max(1, std::atoi(env));
     }
 
@@ -1000,23 +1000,23 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // runs inherited native decode. GGML_VK_FA_F8_DIRECT is a broader probe:
     // it also changes cm1 selection and prefill, so it does not isolate scalar
     // staging. GGML_VK_FA_SCALAR_STAGING forces staging.
-    if (kv_type == GGML_TYPE_F8_E4M3 && (n_rows == 1 || getenv("GGML_VK_FA_F8_DIRECT"))) {
+    if (kv_type == GGML_TYPE_F8_E4M3 && (n_rows == 1 || ggml_vk_getenv("GGML_VK_FA_F8_DIRECT"))) {
         result.shmem_staging = 0;
     }
 
     // Local fork (D094 cycle-4): scalar/MMQ FA: stage K/V tiles through LDS
     // (avoids per-element on-the-fly dequantize4 in the hot loop).
-    if (getenv("GGML_VK_FA_SCALAR_STAGING")) {
+    if (ggml_vk_getenv("GGML_VK_FA_SCALAR_STAGING")) {
         result.shmem_staging = 1;
     }
 
     // Local fork (D094 cycle-4): scalar/MMQ FA overrides (applied last so they
     // win over the auto-tuning above). LDS overflow would fail pipeline
     // creation, which is caught and reverted per run.
-    if (const char * env = getenv("GGML_VK_FA_SCALAR_BR")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_SCALAR_BR")) {
         result.block_rows = (uint32_t) std::max(1, std::atoi(env));
     }
-    if (const char * env = getenv("GGML_VK_FA_SCALAR_SUBGROUP")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_SCALAR_SUBGROUP")) {
         result.subgroup_size = (uint32_t) std::max(1, std::atoi(env));
         result.workgroup_size = result.subgroup_size * 4;
     }
@@ -1047,7 +1047,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 // D146: f8 KV FA for batches of <= 8 query rows reads f8 directly in the cm1 kernel.
 static bool ggml_vk_fa_f8_small_direct() {
     static const bool enabled = [] {
-        const char * env = getenv("GGML_VK_FA_F8_SMALL_DIRECT");
+        const char * env = ggml_vk_getenv("GGML_VK_FA_F8_SMALL_DIRECT");
         return env == nullptr || std::atoi(env) != 0;
     }();
     return enabled;
@@ -1091,20 +1091,20 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     // 2515 -> 1273 us. f8 -> f16 is exact, so results match the preconvert route.
     // GGML_VK_FA_F8_SMALL_DIRECT=0 restores the old routes.
     const bool f8_direct = kv_type == GGML_TYPE_F8_E4M3 &&
-                           (getenv("GGML_VK_FA_F8_DIRECT") != nullptr || (n_rows <= 8 && ggml_vk_fa_f8_small_direct()));
+                           (ggml_vk_getenv("GGML_VK_FA_F8_DIRECT") != nullptr || (n_rows <= 8 && ggml_vk_fa_f8_small_direct()));
     result.shmem_staging = ((device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ||
                             (kv_type == GGML_TYPE_F8_E4M3 && !f8_direct)) ? 1 : 0;
 
     // Diagnostic knobs for coopmat1 FA geometry experiments (local fork).
     // The shmem gate in ggml_vk_flash_attn() still applies, so unsupported
     // combinations fall back to scalar FA instead of producing broken shaders.
-    if (const char * env = getenv("GGML_VK_FA_BLOCK_ROWS")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_BLOCK_ROWS")) {
         result.block_rows = std::max(coopmat_block_rows, (uint32_t) std::atoi(env));
     }
-    if (const char * env = getenv("GGML_VK_FA_BLOCK_COLS")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_BLOCK_COLS")) {
         result.block_cols = std::max(coopmat_block_cols, (uint32_t) std::atoi(env));
     }
-    if (const char * env = getenv("GGML_VK_FA_ROW_SPLIT")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_ROW_SPLIT")) {
         const uint32_t row_split = std::max(1u, (uint32_t) std::atoi(env));
         // rows_per_thread and the shmem layout both derive from row_split, so
         // only accept power-of-two splits that evenly divide block_rows.
@@ -1160,7 +1160,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
     // Local fork (D094 cycle-4): A/B the scalar FA path (flash_attn.comp with
     // MMQ int8 dot products) against coopmat1 on RDNA4. Matmul uses the same
     // MMQ-style pipeline at 55-65 TFLOPS while coopmat FA sits at ~16.
-    if (getenv("GGML_VK_FA_FORCE_SCALAR")) {
+    if (ggml_vk_getenv("GGML_VK_FA_FORCE_SCALAR")) {
         path = FA_SCALAR;
     }
 
@@ -1216,7 +1216,7 @@ static vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const
 
     // Local fork (D094 cycle-4): diagnostic - skip causal-mask work on the
     // scalar FA path (incorrect attention; timing diagnostics only).
-    if (params.path == FA_SCALAR && getenv("GGML_VK_FA_SCALAR_NOMASK")) {
+    if (params.path == FA_SCALAR && ggml_vk_getenv("GGML_VK_FA_SCALAR_NOMASK")) {
         flags &= ~3u;
     }
 

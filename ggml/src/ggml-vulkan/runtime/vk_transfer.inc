@@ -120,13 +120,13 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_pipeline(ggml_backend_vk_conte
 // can be A/B'd; GGML_VK_DMMV_WG_M bounds "large" to m <= that value.
 // Unset => stock behaviour.
 static uint32_t ggml_vk_dmmv_wg_override(uint32_t dmmv_wg, uint32_t m) {
-    static const char * mode = getenv("GGML_VK_DMMV_WG");
+    static const char * mode = ggml_vk_getenv("GGML_VK_DMMV_WG");
     if (mode == nullptr) {
         return dmmv_wg;
     }
-    static const char * m_env     = getenv("GGML_VK_DMMV_WG_M");
+    static const char * m_env     = ggml_vk_getenv("GGML_VK_DMMV_WG_M");
     static const uint32_t m_max   = m_env ? (uint32_t) std::stoul(m_env) : UINT32_MAX;
-    static const char * m_min_env = getenv("GGML_VK_DMMV_WG_M_MIN");
+    static const char * m_min_env = ggml_vk_getenv("GGML_VK_DMMV_WG_M_MIN");
     static const uint32_t m_min   = m_min_env ? (uint32_t) std::stoul(m_min_env) : 0;
 
     if (strcmp(mode, "large") == 0) {
@@ -150,7 +150,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
                 // decode n=1 +5%). GGML_VK_IQ4XS_MMVQ=0 keeps the float path, =2 uses the
                 // integer path only for 2..8 columns.
                 static const int iq4xs_mmvq = [] {
-                    const char * env = getenv("GGML_VK_IQ4XS_MMVQ");
+                    const char * env = ggml_vk_getenv("GGML_VK_IQ4XS_MMVQ");
                     return env ? atoi(env) : 1;
                 }();
                 if (iq4xs_mmvq == 0 || (iq4xs_mmvq == 2 && num_cols < 2)) {
@@ -467,7 +467,7 @@ static vk_buffer ggml_vk_import_host(vk_device & device, void * ptr, size_t size
 
 static void * ggml_vk_host_malloc(vk_device& device, size_t size, bool share_with_devices = false) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
-    static const bool no_import = getenv("GGML_VK_NO_PINNED_IMPORT") != nullptr;
+    static const bool no_import = ggml_vk_getenv("GGML_VK_NO_PINNED_IMPORT") != nullptr;
     if (share_with_devices && !no_import && device->external_memory_host) {
         const size_t padded = (size + GGML_VK_HOST_MALLOC_ALIGN - 1) / GGML_VK_HOST_MALLOC_ALIGN * GGML_VK_HOST_MALLOC_ALIGN;
         void * ptr = ggml_vk_os_pinned_alloc(padded);
@@ -1225,7 +1225,7 @@ static void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& sr
         // Copy to dst buffer
         ggml_vk_buffer_write(dst, dst_offset, src->device->sync_staging->ptr, size);
         const auto tc2 = std::chrono::steady_clock::now();
-        if (getenv("GGML_VK_TRACE") != nullptr) {
+        if (ggml_vk_getenv("GGML_VK_TRACE") != nullptr) {
             const double ms0 = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
             const double ms1 = std::chrono::duration<double, std::milli>(tc2 - tc1).count();
             fprintf(stderr, "[vk-copy] multi size=%zu read=%.2fms write=%.2fms total=%.2fms\n",

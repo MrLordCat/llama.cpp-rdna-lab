@@ -2,15 +2,15 @@
 static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, ggml_type src0_type, const vk_pipeline& pipeline) {
     VK_LOG_DEBUG("ggml_vk_guess_split_k(" << m << ", " << n << ", " << k << ", " << disable_split_k << ", " << ggml_type_name(src0_type) << ")");
 
-    if (disable_split_k || getenv("GGML_VK_MM_DISABLE_SPLIT_K")) {
-        if (getenv("GGML_VK_MM_TRACE_SPLIT")) { fprintf(stderr, "MMSPLIT: m=%u n=%u k=%u split_k=1 (disabled)\n", m, n, k); }
+    if (disable_split_k || ggml_vk_getenv("GGML_VK_MM_DISABLE_SPLIT_K")) {
+        if (ggml_vk_getenv("GGML_VK_MM_TRACE_SPLIT")) { fprintf(stderr, "MMSPLIT: m=%u n=%u k=%u split_k=1 (disabled)\n", m, n, k); }
         return 1;
     }
 
     uint32_t split_k = 1;
     const uint32_t cores = ctx->device->shader_core_count;
     // This classifier groups RDNA3 and RDNA4 under AMD_RDNA3.
-    static const bool disable_small_n_split_k = getenv("GGML_VK_MM_DISABLE_SMALL_N_SPLIT_K") != nullptr;
+    static const bool disable_small_n_split_k = ggml_vk_getenv("GGML_VK_MM_DISABLE_SMALL_N_SPLIT_K") != nullptr;
     const bool rdna = ctx->device->architecture == AMD_RDNA3;
     const bool rdna_small_n = rdna && !disable_small_n_split_k;
     if (cores != 0 && k >= 2048) {
@@ -34,7 +34,7 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     }
 
     static const int ffn_down_split_k_override = []() -> int {
-        const char * env = getenv("GGML_VK_Q3K_FFN_DOWN_SPLIT_K");
+        const char * env = ggml_vk_getenv("GGML_VK_Q3K_FFN_DOWN_SPLIT_K");
         if (env == nullptr) {
             return -1;
         }
@@ -62,7 +62,7 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     }
 
     static const int low_tile_split_k_override = []() -> int {
-        const char * env = getenv("GGML_VK_QK_LOW_TILE_SPLIT_K");
+        const char * env = ggml_vk_getenv("GGML_VK_QK_LOW_TILE_SPLIT_K");
         if (env == nullptr) {
             return -1;
         }
@@ -80,7 +80,7 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     if (low_tile_split_k < 0 && q3_low_tile_candidate &&
         ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
         ctx->device->driver_id == vk::DriverId::eAmdProprietary &&
-        getenv("GGML_VK_DISABLE_QK_LOW_TILE_DEFAULT") == nullptr) {
+        ggml_vk_getenv("GGML_VK_DISABLE_QK_LOW_TILE_DEFAULT") == nullptr) {
         low_tile_split_k = n >= 512 ? 2 : 3;
     }
     if (low_tile_split_k >= 2 && (q3_low_tile_candidate || q4_low_tile_candidate)) {
@@ -162,7 +162,7 @@ static void ggml_vk_matmul(
         uint32_t split_k, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
         uint32_t padded_n) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
-        if (getenv("GGML_VK_MM_TRACE_SPLIT")) { fprintf(stderr, "MMSPLIT: m=%u n=%u k=%u split_k=%u q8=%d\n", (unsigned)m, (unsigned)n, (unsigned)k, split_k, split_k_buffer.buffer != nullptr); }
+        if (ggml_vk_getenv("GGML_VK_MM_TRACE_SPLIT")) { fprintf(stderr, "MMSPLIT: m=%u n=%u k=%u split_k=%u q8=%d\n", (unsigned)m, (unsigned)n, (unsigned)k, split_k, split_k_buffer.buffer != nullptr); }
     if (split_k == 1) {
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, CEIL_DIV(batch, ctx->device->properties.limits.maxComputeWorkGroupCount[2]));
 
@@ -534,7 +534,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // D146: only use q8 staging when neither operand needs a reformat.
     const bool cm1_candidate = ctx->device->mmq_cm1 && ne11 > 32 &&
         !ctx->device->pipeline_dequant_mul_mat_mat_cm1_q8_1[src0->type].f32acc->is_empty() &&
-        !(src0->type == GGML_TYPE_Q6_K && std::getenv("GGML_VK_PREDEQUANT_Q6K"));
+        !(src0->type == GGML_TYPE_Q6_K && ggml_vk_getenv("GGML_VK_PREDEQUANT_Q6K"));
     bool quantize_y = (ctx->device->integer_dot_product || cm1_candidate) && !x_non_contig &&
         src1->type == GGML_TYPE_F32 && y_contiguous && !y_non_contig && (ne11 * ne10) % 4 == 0;
     const bool quantize_y_initial = quantize_y;
@@ -555,7 +555,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // D104 R1 (probe): force the generic predequant route for Q6_K
     // (dequant_q6_k -> f16 staging -> f16 coopmat matmul). Measurement-only.
     const bool q6k_predequant_probe =
-        std::getenv("GGML_VK_PREDEQUANT_Q6K") != nullptr && src0->type == GGML_TYPE_Q6_K;
+        ggml_vk_getenv("GGML_VK_PREDEQUANT_Q6K") != nullptr && src0->type == GGML_TYPE_Q6_K;
     const bool qx_needs_dequant = mmp == nullptr || x_non_contig || q6k_predequant_probe;
     // D094: pre-quantized Q8_1 src1 is consumed directly by MMQ kernels.
     const bool qy_needs_dequant = !quantize_y && src1->type != GGML_TYPE_Q8_1 && ((src1->type != f16_type && !y_f32_kernel) || y_non_contig);
@@ -574,7 +574,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline(ctx, mmp, ne01, ne11, aligned, qx_needs_dequant ? f16_type : src0->type, quantize_y ? GGML_TYPE_Q8_1 : (y_f32_kernel ? GGML_TYPE_F32 : src1->type));
 
     // D146: print each selected pipeline once, including its triggering shape.
-    static const bool cm1_trace = [] { const char * p = getenv("GGML_VK_MMQ_CM1_TRACE"); return p && strcmp(p, "1") == 0; }();
+    static const bool cm1_trace = [] { const char * p = ggml_vk_getenv("GGML_VK_MMQ_CM1_TRACE"); return p && strcmp(p, "1") == 0; }();
     if (cm1_trace && pipeline) {
         static std::mutex trace_mutex;
         static std::set<std::string> seen;
@@ -586,10 +586,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     static const bool q3_k_quad_dequant = []() -> bool {
-        if (std::getenv("GGML_VK_DISABLE_Q3K_QUAD_DEQUANT") != nullptr) {
+        if (ggml_vk_getenv("GGML_VK_DISABLE_Q3K_QUAD_DEQUANT") != nullptr) {
             return false;
         }
-        if (const char * env = std::getenv("GGML_VK_Q3K_QUAD_DEQUANT")) {
+        if (const char * env = ggml_vk_getenv("GGML_VK_Q3K_QUAD_DEQUANT")) {
             return atoi(env) != 0;
         }
         return true;
@@ -628,7 +628,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
 
-    static const bool route_trace = std::getenv("GGML_VK_MATMUL_ROUTE_TRACE") != nullptr;
+    static const bool route_trace = ggml_vk_getenv("GGML_VK_MATMUL_ROUTE_TRACE") != nullptr;
     if (route_trace && pipeline) {
         static std::mutex route_trace_mutex;
         static std::set<std::string> route_trace_seen;
@@ -656,7 +656,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, src0->type, pipeline);
-    if (getenv("GGML_VK_MM_TRACE_SPLIT")) { fprintf(stderr, "MMSPLIT: m=%lld n=%lld k=%lld split_k=%u disable=%d\n", (long long) ne01, (long long) ne11, (long long) ne10, split_k, disable_split_k ? 1 : 0); }
+    if (ggml_vk_getenv("GGML_VK_MM_TRACE_SPLIT")) { fprintf(stderr, "MMSPLIT: m=%lld n=%lld k=%lld split_k=%u disable=%d\n", (long long) ne01, (long long) ne11, (long long) ne10, split_k, disable_split_k ? 1 : 0); }
     if (route_trace && split_k > 1 && pipeline) {
         static std::mutex split_trace_mutex;
         static std::set<std::string> split_trace_seen;
@@ -1396,7 +1396,7 @@ static void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, c
         src0->type == GGML_TYPE_F32 &&
         src1->type == GGML_TYPE_F32 &&
         ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
-        std::getenv("GGML_VK_ALLOW_AMD_F32_BATCHED_MUL_MAT_VEC_5_PLUS") == nullptr;
+        ggml_vk_getenv("GGML_VK_ALLOW_AMD_F32_BATCHED_MUL_MAT_VEC_5_PLUS") == nullptr;
 
     const uint64_t alignment = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
     split_batched_mul_mat_vec =
@@ -2022,7 +2022,7 @@ static bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int no
 // and pulls the misses over PCIe, the mat-vec kernel reads the cache. Larger calls copy the whole tensor into
 // a VRAM stage first.
 static uint32_t ggml_vk_expert_cache_slots_env(const std::string & dev_name) {
-    const char * env = getenv("GGML_VK_EXPERT_CACHE_SLOTS");
+    const char * env = ggml_vk_getenv("GGML_VK_EXPERT_CACHE_SLOTS");
     if (env == nullptr) {
         return 128u;
     }
@@ -2380,7 +2380,7 @@ static void ggml_vk_expert_host_prepare(ggml_backend_vk_context * ctx, vk_contex
 static void ggml_vk_expert_cache_warm(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph,
                                       const ggml_tensor * src0, const ggml_tensor * ids, const vk_subbuffer & src) {
     static const bool on = [] {
-        const char * env = getenv("GGML_VK_EXPERT_CACHE_WARM");
+        const char * env = ggml_vk_getenv("GGML_VK_EXPERT_CACHE_WARM");
         return env == nullptr || atoi(env) != 0;
     }();
     if (!on || ctx->device->pipeline_expert_cache_step == nullptr || ids->nb[0] != sizeof(int32_t) ||
@@ -2412,7 +2412,7 @@ static void ggml_vk_expert_cache_warm(ggml_backend_vk_context * ctx, vk_context 
     // experts routed most often by the ubatch (mode 3, one workgroup), every tensor copies the miss list (mode 1).
     // Without it only the experts of the last 8 tokens enter (mode 2).
     static const bool fill = [] {
-        const char * env = getenv("GGML_VK_EXPERT_CACHE_FILL");
+        const char * env = ggml_vk_getenv("GGML_VK_EXPERT_CACHE_FILL");
         return env == nullptr || atoi(env) != 0;
     }();
     if (fill && c->n_exp <= GGML_VK_EXPERT_MISS_MAX && c->slots <= GGML_VK_EXPERT_MISS_MAX) {
@@ -2653,7 +2653,7 @@ static int64_t ggml_vk_fa_sparse_n_kv_max(const ggml_tensor * dst, int64_t KV) {
 // another stream's block range (see ggml_vk_kv_pool_cache_invalidate).
 static bool ggml_vk_kv_pool_cache_enabled() {
     static const bool on = [] {
-        const char * env = getenv("GGML_VK_KV_POOL_CACHE");
+        const char * env = ggml_vk_getenv("GGML_VK_KV_POOL_CACHE");
         return env == nullptr || atoi(env) != 0;
     }();
     return on;
@@ -2665,7 +2665,7 @@ static constexpr uint32_t KV_POOL_CACHE_WORD_BYTES = 16;
 
 static uint32_t ggml_vk_kv_pool_cache_slots_env() {
     static const uint32_t slots = [] {
-        const char * env = getenv("GGML_VK_KV_POOL_CACHE_SLOTS");
+        const char * env = ggml_vk_getenv("GGML_VK_KV_POOL_CACHE_SLOTS");
         return env ? (uint32_t) std::max(0, atoi(env)) : 2048u;
     }();
     return slots;
@@ -2837,7 +2837,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // Diagnostic knob: force f16 accumulator FA (local fork). On RDNA4 the
     // f16acc coopmat path has roughly double the throughput of f32acc and the
     // P/sfsh shared-memory staging is halved. f32acc=0 enables f16acc.
-    if (const char * env = getenv("GGML_VK_FA_F32ACC")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_F32ACC")) {
         f32acc = std::atoi(env) != 0;
     }
 
@@ -2853,15 +2853,15 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // decides; this only allows the packing when the mask is a sparse candidate.
     // GGML_VK_FA_SPARSE_PREFILL=0 keeps the dense prefill.
     static const bool sparse_prefill_enabled = [] {
-        const char * env = getenv("GGML_VK_FA_SPARSE_PREFILL");
+        const char * env = ggml_vk_getenv("GGML_VK_FA_SPARSE_PREFILL");
         return env == nullptr || std::atoi(env) != 0;
     }();
     // The per-token workgroups only pay off once KV is several times the budget.
     static const int64_t sparse_prefill_ratio = [] {
-        const char * env = getenv("GGML_VK_FA_SPARSE_PREFILL_RATIO");
+        const char * env = ggml_vk_getenv("GGML_VK_FA_SPARSE_PREFILL_RATIO");
         return env ? std::max<int64_t>(2, std::atoll(env)) : (int64_t) 4;
     }();
-    static const bool sparse_globally_disabled = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+    static const bool sparse_globally_disabled = ggml_vk_getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const int64_t prefill_n_kv_max = (sparse_prefill_enabled && !sparse_globally_disabled && N > 8 && mask)
         ? ggml_vk_fa_sparse_n_kv_max(dst, (int64_t) KV) : 0;
     const bool sparse_prefill_candidate = prefill_n_kv_max > 0 &&
@@ -2890,7 +2890,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // staging switch.
     const bool fa_f8_direct = (k->type == GGML_TYPE_F8_E4M3) && v->type == k->type && neq1 > 1 &&
                               k_scale == nullptr &&
-                              getenv("GGML_VK_FA_F8_DIRECT") != nullptr;
+                              ggml_vk_getenv("GGML_VK_FA_F8_DIRECT") != nullptr;
 
     // D096 D4.3: preconvert quantized prefill K/V to f16 before cooperative FA.
     // Decode stays on the compact scalar route.
@@ -2902,7 +2902,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // directly. GGML_VK_FA_PRECONVERT_MIN_ROWS=<n> preconverts only when neq1 >= n
     // (default 2 = previous behaviour; 9 keeps every N <= 8 batch on the decode route).
     static const int64_t fa_preconvert_min_rows = [] {
-        const char * env = getenv("GGML_VK_FA_PRECONVERT_MIN_ROWS");
+        const char * env = ggml_vk_getenv("GGML_VK_FA_PRECONVERT_MIN_ROWS");
         const int64_t v = env ? (int64_t) std::atoll(env) : 2;
         return v < 2 ? (int64_t) 2 : v;
     }();
@@ -2915,14 +2915,14 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // two cards: L3 prefill 4320 -> 4584). GGML_VK_FA_SPARSE_PREFILL_DIRECT=0 keeps
     // the preconvert.
     static const bool sparse_prefill_direct = [] {
-        const char * env = getenv("GGML_VK_FA_SPARSE_PREFILL_DIRECT");
+        const char * env = ggml_vk_getenv("GGML_VK_FA_SPARSE_PREFILL_DIRECT");
         return env == nullptr || std::atoi(env) != 0;
     }();
     const bool sparse_prefill_raw = sparse_prefill_direct && sparse_prefill_candidate && gqa_ratio > 1;
     const bool fa_preconvert = !fa_f8_direct && !fa_f8_small_direct && !sparse_prefill_raw &&
                                (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F8_E4M3) &&
                                v->type == k->type && neq1 >= fa_preconvert_min_rows &&
-                               getenv("GGML_VK_FA_NO_PRECONVERT") == nullptr;
+                               ggml_vk_getenv("GGML_VK_FA_NO_PRECONVERT") == nullptr;
     const ggml_type k_type_eff = fa_preconvert ? GGML_TYPE_F16 : k->type;
     const ggml_type v_type_eff = fa_preconvert ? GGML_TYPE_F16 : v->type;
 
@@ -3054,7 +3054,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // keeps only a small number of KV cells, compact those into an index list and
     // gather only them instead of walking the whole KV range.
     const int64_t n_kv_max = mask ? ggml_vk_fa_sparse_n_kv_max(dst, (int64_t) KV) : 0;
-    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+    static const bool disable_sparse = ggml_vk_getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
     // cm2 dense is fast, so it needs a larger reduction to win. With quantized K/V,
     // sparse only breaks even around 16x (upstream measurement).
@@ -3086,7 +3086,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // GGML_VK_FA_TOKEN_PACK=0 disables it.
     {
         static const bool token_pack_enabled = [] {
-            const char * env = getenv("GGML_VK_FA_TOKEN_PACK");
+            const char * env = ggml_vk_getenv("GGML_VK_FA_TOKEN_PACK");
             return env == nullptr || std::atoi(env) != 0;
         }();
         // D147: a sparse tile carries the index list of a single mask row, so the packed
@@ -3161,11 +3161,11 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // Diagnostic knob: force additional KV splitting for long-prefill FA
     // experiments (local fork). Larger split_k trades a small reduce pass for
     // shorter per-workgroup KV loops and more independent workgroups.
-    if (const char * env = getenv("GGML_VK_FA_FORCE_SPLIT_K")) {
+    if (const char * env = ggml_vk_getenv("GGML_VK_FA_FORCE_SPLIT_K")) {
         split_k = std::max(split_k, (uint32_t) std::max(1, std::atoi(env)));
     }
     // D094 c8 diagnostic: disable split_k entirely (isolate reduce-path issues).
-    if (getenv("GGML_VK_FA_DISABLE_SPLIT_K")) {
+    if (ggml_vk_getenv("GGML_VK_FA_DISABLE_SPLIT_K")) {
         split_k = 1;
     }
     if (!use_sparse && split_k > 1) {
@@ -3174,7 +3174,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
         split_k = CEIL_DIV(KV, split_kv);
     }
-    static const bool route_trace = std::getenv("GGML_VK_FA_ROUTE_TRACE") != nullptr;
+    static const bool route_trace = ggml_vk_getenv("GGML_VK_FA_ROUTE_TRACE") != nullptr;
     if (route_trace && pipeline) {
         static std::mutex route_trace_mutex;
         static std::set<std::string> route_trace_seen;
@@ -3520,7 +3520,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // Dump dst on every real prefill call to a numbered file. Pick the last
     // prefill layer from the log; avoids MTP/decode overwrites.
     static int fa_out_seq = 0;
-    if (neq1 > 4 && getenv("GGML_VK_FA_OUTDUMP")) {
+    if (neq1 > 4 && ggml_vk_getenv("GGML_VK_FA_OUTDUMP")) {
         ggml_vk_sync_buffers(ctx, subctx);
         const size_t out_nelem = (size_t) ne0 * ne1 * ne2 * ne3;
         std::vector<float> out(out_nelem);
