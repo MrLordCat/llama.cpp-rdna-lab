@@ -10133,6 +10133,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1, {0, 1, 2, 3}, false, 512));
     // KV not a multiple of the compaction workgroup size.
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 5003, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false,  512));
+    // D165 G5: Qwen4 decode and MTP verify at 64K (f8 cache, 512 pools of 4 cells + 3 tail cells), and a ragged KV
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 65536, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, false, 2051));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 64519, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, false, 2051));
+    // more than one compaction round (65536 positions per workgroup round with 64-wide subgroups)
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 98307, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, false, 2051));
     // D151: sparse prefill - many query tokens, each with its own index list, the gqa
     // heads of a KV head packed into one workgroup per token. Qwen4 (gqa 8) and
     // Qwen3.x (gqa 12) shapes, ragged and full ubatch.

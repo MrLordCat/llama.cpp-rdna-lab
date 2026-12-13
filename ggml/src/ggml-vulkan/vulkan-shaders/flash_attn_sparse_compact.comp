@@ -55,37 +55,63 @@ void main() {
 #ifdef USE_SUBGROUPS
     const uint sg   = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint seg  = (p.KV + gl_NumSubgroups - 1) / gl_NumSubgroups;
-    const uint seg_begin = min(sg * seg, p.KV);
-    const uint seg_end   = min(seg_begin + seg, p.KV);
 
-    // Lanes read consecutive positions, so each step is one coalesced load.
-    uint count = 0;
-    for (uint k0 = seg_begin; k0 < seg_end; k0 += gl_SubgroupSize) {
-        const uint k = k0 + lane;
-        count += subgroupBallotBitCount(subgroupBallot(k < seg_end && is_selected(m_base + k)));
-    }
-    if (subgroupElect()) {
-        counts_sh[sg] = count;
-    }
-    barrier();
+    // D165 G5: the row is read in rounds. In a round each subgroup owns STEPS * gl_SubgroupSize
+    // consecutive positions; step j of lane l is position seg_begin + j * gl_SubgroupSize + l, so
+    // every load is coalesced and all STEPS loads of a lane are issued at once. The selection is
+    // kept as one bit per step, so the row is read once (the old scan read the row twice, one
+    // dependent step at a time, and cost more than the attention itself at 64K). Positions are taken
+    // in ascending order (round, subgroup, step, lane), so the list and its slots are the same as before.
+    const uint STEPS = 64;
+    const uint seg_len   = STEPS * gl_SubgroupSize;
+    const uint round_len = seg_len * gl_NumSubgroups;
 
-    uint slot = 0;
-    uint total = 0;
-    for (uint s = 0; s < gl_NumSubgroups; ++s) {
-        slot  += s < sg ? counts_sh[s] : 0u;
-        total += counts_sh[s];
-    }
-
-    for (uint k0 = seg_begin; k0 < seg_end && slot < p.n_kv_max; k0 += gl_SubgroupSize) {
-        const uint k = k0 + lane;
-        const bool selected = k < seg_end && is_selected(m_base + k);
-        const uvec4 ballot = subgroupBallot(selected);
-        const uint pos = slot + subgroupBallotExclusiveBitCount(ballot);
-        if (selected && pos < p.n_kv_max) {
-            data_i[out_base + pos] = int32_t(k);
+    uint total = 0;  // selected positions in the finished rounds, the same in every invocation
+    for (uint r0 = 0; r0 < p.KV && total < p.n_kv_max; r0 += round_len) {
+        const uint seg_begin = r0 + sg * seg_len;
+        uint bits[STEPS / 32];
+        [[unroll]] for (uint w = 0; w < STEPS / 32; ++w) {
+            bits[w] = 0;
         }
-        slot += subgroupBallotBitCount(ballot);
+        if (seg_begin < p.KV) {
+            [[unroll]] for (uint j = 0; j < STEPS; ++j) {
+                const uint k = seg_begin + j * gl_SubgroupSize + lane;
+                const bool s = is_selected(m_base + min(k, p.KV - 1));
+                if (k < p.KV && s) {
+                    bits[j / 32] |= 1u << (j % 32);
+                }
+            }
+        }
+        // ballots only (no subgroup arithmetic needed): the subgroup's count, uniform in the subgroup
+        uint count = 0;
+        [[unroll]] for (uint j = 0; j < STEPS; ++j) {
+            count += subgroupBallotBitCount(subgroupBallot(((bits[j / 32] >> (j % 32)) & 1u) != 0));
+        }
+        if (subgroupElect()) {
+            counts_sh[sg] = count;
+        }
+        barrier();
+
+        uint slot = total;
+        uint round_total = 0;
+        for (uint s = 0; s < gl_NumSubgroups; ++s) {
+            slot        += s < sg ? counts_sh[s] : 0u;
+            round_total += counts_sh[s];
+        }
+        barrier();  // counts_sh is written again in the next round
+
+        if (slot < p.n_kv_max) {
+            [[unroll]] for (uint j = 0; j < STEPS; ++j) {
+                const bool sel = ((bits[j / 32] >> (j % 32)) & 1u) != 0;
+                const uvec4 ballot = subgroupBallot(sel);
+                const uint pos = slot + subgroupBallotExclusiveBitCount(ballot);
+                if (sel && pos < p.n_kv_max) {
+                    data_i[out_base + pos] = int32_t(seg_begin + j * gl_SubgroupSize + lane);
+                }
+                slot += subgroupBallotBitCount(ballot);
+            }
+        }
+        total += round_total;
     }
 #else
     const uint run   = (p.KV + BLOCK_SIZE - 1) / BLOCK_SIZE;
