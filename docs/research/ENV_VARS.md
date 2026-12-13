@@ -85,6 +85,7 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_GRAPH_REPLAY` | D165 H4: command buffer replay; a repeated graph submits the command buffers captured on its second computation instead of recording (default on; `0` off) |
 | `GGML_VK_GRAPH_REPLAY_STATS` | D165 H4 diagnostics: log replays, captures and recorded graphs every 200 graphs and at exit (`1` on) |
 | `GGML_VK_GRAPH_REPLAY_MAX_GFLOP` | D165 H4: graphs above this many GFLOP (prefill) are not captured (default `100`; `0` no limit, used to test replay on large graphs) |
+| `GGML_VK_MMVQ_BATCH_AS_VEC` | D165 M6: on AMD a mat-vec with 2..4 columns (MTP verify) picks MMVQ by the one-column rule, so q8_0 weights and k < 2048 keep f32 activations as in decode (default on; `0`: MMVQ for every batch, the old rule) |
 | `GGML_VK_HC_GATE4` | D147 SCALE->SIGMOID->SCALE->DSV4_HC_POST in one shader; default off since D165 G1 because the in-shader sigmoid is not bit-identical to the SIGMOID kernel in every graph; `1` on |
 | `GGML_VK_VISIBLE_DEVICES` | device selection |
 | `GGML_VK_ALLOW_GRAPHICS_QUEUE` / `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` / `GGML_VK_DISABLE_ASYNC` | queue placement |

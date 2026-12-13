@@ -1140,3 +1140,138 @@ graph; nothing else in recording is left on the critical path of the measured la
 **Artifacts:** `d147-iq4xs/d162_d165_h4r*`, `d162_d165_h4v_*`, `d162_d165_h4t_*`, `d162_d165_h4f_*`;
 `build_logs/d165-decode/h4v_L1.txt`, `h4t_L1.txt`, `h4t_L3.txt`, `h4f_L1.txt`, `h4f_L3.txt`, `h4_abba.ps1`,
 `tl_bubble.py`, `tl_seq.py`, `runs/d165-tl_h4r_*`, `ppl/q4_h4r_forced2.log`.
+
+### 8.14 G3: MoE expert kernels (2026-12-13, closed without a code change)
+
+**Census.** `GGML_VK_PERF_LOGGER_CONCURRENT=1` times every group of nodes between two real barriers, so
+kernels that run side by side are timed together (`build_logs/d165-decode/g3_conc.py`). Plain L1, Q4, two
+cards: 9.70 ms GPU per token in 1383 groups.
+
+| Class | ms per token | share |
+| --- | ---: | ---: |
+| dense mat-vec (q8_0 projections, hc) | 3.94 | 40.6% |
+| everything else (norms, hc mixing, GDN, small ops) | 2.88 | 29.7% |
+| MoE gate/up (two MUL_MAT_ID in one group) | 0.87 | 8.9% |
+| LM head | 0.81 | 8.3% |
+| MoE down (+ shared expert in the same group) | 0.62 | 6.4% |
+| attention/QSA | 0.58 | 6.0% |
+
+**What was tried (all exact or checked for exactness):**
+
+- **#33704 / #31022, dequantize once per row:** already in the fork (D146: column-inner loop in
+  `mul_mat_vec.comp` for 8-value quants and in `mul_mat_vecq.comp` for K-quants). Nothing to port.
+- **Rows per workgroup of the MoE mat-vec** (each row is still summed by the same threads, so results do not
+  change): integer-dot rows 2/4/8 made gate/up 0.867 -> 0.882/0.930/1.030 ms; K-quant rows 1 or 4 slower; IQ
+  rows 8 made gate/up 0.776 ms but the rest grew, total 9.78 against 9.70. Rejected
+  (`g3_mmvid_rows_rejected.patch`).
+- **Wider graph reorder** (`ggml_vk_graph_optimize` looks 40 nodes ahead instead of 20, so the shared expert
+  joins the routed experts' groups; the UNARY_MUL pairs were kept identical because that fusion is not exact):
+  groups 1383 -> 1241 and logger GPU sum 9.71 -> 9.30 ms, but the wall clock did not follow: plain L1
+  112.1/112.4 -> 111.8/110.7 tok/s, MTP L1 132.0/132.2 -> 125.4/125.5 (acceptance 69/115 -> 67/119), and the
+  answers changed (the last GDN layer fused its state copy, other nodes moved). Rejected
+  (`g3_graph_window_rejected.patch`). The concurrent logger's sum is not the wall clock for small groups.
+- **#33745 fused gate+up and down+expert sum:** here gate and up already run in one barrier group, the router
+  weight is fused into down (MUL_MAT_ID_MUL) and the expert sum is one MULTI_ADD. What is left is the SWIGLU
+  (39 x ~1.7 us) and MULTI_ADD (41 x ~1.9 us) dispatches, about 0.14 ms per token (1.4% of GPU time), and an
+  exact version needs new kernels that keep the summation order. Parked.
+
+**Artifacts:** `build_logs/d165-decode/g3_conc.py`, `g3_items.py`, `g3_rows.ps1`, `g3_rows_1.txt`,
+`g3_win.ps1`, `g3_win_1.txt` .. `g3_win_3m.txt`, `g3_abba.ps1`, `g3_abba_L1.txt`, `g3_dump.ps1`,
+`d147-iq4xs/d162_d165_g3_*`.
+
+### 8.15 M6, step 1: verify rows use the decode kernels (2026-12-13, on by default)
+
+**Census of the verify graph** (`build_logs/d165-decode/m6_conc.py`, MTP n2 = 3 rows, both devices, per step):
+
+| Class | L1 ms | L3 ms |
+| --- | ---: | ---: |
+| dense mat-vec | 5.56 (40.6%) | 4.58 (33.6%) |
+| everything else | 3.34 | 3.91 |
+| MoE gate/up | 1.66 | 1.66 |
+| MoE down (+ shared expert) | 1.32 | 1.33 |
+| LM head | 0.80 | 0.83 |
+| attention/QSA | 0.77 (5.6%) | 1.04 (7.6%) |
+| total | 13.70 | 13.62 |
+
+(The L1 column is the old rule, the L3 column the new one.)
+
+**Lever.** `ggml_vk_should_use_mmvq` returned true for every batch above one column. A verify row of a q8_0
+weight (all dense projections) or of k < 2048 (MoE down, k = 512) was therefore computed from a q8_1 copy of
+the activations, with a quantize dispatch and a barrier before it, while decode computes the same row from the
+f32 activations. On AMD, 2..4 columns (n_max 1..3) now take the one-column rule. Plain decode (one column) is
+untouched; `GGML_VK_MMVQ_BATCH_AS_VEC=0` restores the old rule. Logger, L1: 13.70 -> 13.19 ms per step (dense
+mat-vec 5.56 -> 4.57 ms; the big q8_0 kernels are 2-5% slower per call, the quantize dispatches go away).
+
+**Speed** (Q4, two cards, 98K, `run.ps1`, alternating in one binary):
+
+| Run | old | new | change |
+| --- | ---: | ---: | ---: |
+| MTP n2 L1 | 132.09 / 132.05 | 134.92 / 134.34 | **+2.0%** |
+| MTP n2 L3 | 139.17 / 138.88 | 139.95 / 142.08 | **+1.4%** |
+| MTP n3 L1 (4 columns) | 125.56 / 126.42 | 125.84 / 125.55 | 0 |
+| plain L1 | 112.47 / 112.67 | 112.51 / 112.15 | 0, answers identical |
+
+Acceptance in the bench unchanged (69/115 -> 69/114, 146/216 -> 146/217). Prefill unchanged.
+
+**Quality.** Greedy MTP should reproduce plain decode, so the reference is plain decode itself: perplexity
+logits with `-ub 1` (wikitext-2, 4 x 4096, f8 KV), compared with `-ub 3` / `-ub 4`, where every ubatch is a
+verify-shaped batch:
+
+| Against ub 1 | mean KLD | 99.9% KLD | max KLD | same top | RMS dp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ub 3, old rule | 0.0221 | 0.744 | 1.746 | 94.59% | 4.16% |
+| ub 3, new rule | **0.0096** | 0.424 | 1.122 | **96.09%** | 2.86% |
+| ub 4, old rule | 0.0222 | 0.841 | 1.673 | 94.26% | 4.14% |
+| ub 4, new rule | **0.0093** | 0.403 | 1.185 | **96.24%** | 2.86% |
+| ub 1024 (prefill) | 0.0175 | 0.616 | 1.336 | 94.64% | 3.85% |
+
+The new verify drifts from plain decode less than the fork's own prefill does (the D163 noise floor of Qwen4
+path changes is about 0.016); the old one drifted more, because the q8_1 copy is a lossy step that decode does
+not have.
+
+**Against a more precise model.** Reference: Q6_K_XL logits with f16 KV (prefill ub 1024, same text, it fits
+both cards at 4K: 13.5 + 14.4 GB). Q4 runs with f8 KV; `cmp_kld3.cpp` compares two runs token by token against
+the reference, so the noise of the text cancels in the paired difference (8188 tokens):
+
+| Q4 run vs Q6 | mean KLD | 99.9% KLD | max KLD | same top as Q6 |
+| --- | ---: | ---: | ---: | ---: |
+| plain decode (ub 1) | 0.03813 | 1.32 | 4.73 | 92.33% |
+| verify, old rule (ub 3) | 0.04162 | 1.66 | 5.95 | 92.28% |
+| verify, new rule (ub 3) | **0.03811** | 1.07 | 3.18 | 92.42% |
+| verify, old rule (ub 4) | 0.04057 | 1.21 | 4.54 | 92.05% |
+| verify, new rule (ub 4) | **0.03793** | 1.11 | 3.36 | 92.61% |
+| prefill (ub 1024) | 0.03958 | 1.44 | 4.79 | 92.29% |
+
+Paired: old verify - plain decode +0.00349 +- 0.00077 (4.5 sigma, plain closer on 55.5% of tokens); new verify
+- plain decode -0.00002 +- 0.00054 (0 sigma); new - old -0.00351 +- 0.00088 (4.0 sigma, new closer on 55.9%).
+Perplexity on the real next token is the same for all three within 0.1 sigma (5.6148 / 5.6155 / 5.6165,
+Q6 5.6178). So the old MTP verify was about 9% further from the precise model than plain decode, and the new
+one is exactly as close as plain decode: MTP output quality now equals the quality without MTP.
+
+**Greedy chat, 52 prompts** (`m6_agree.py --big`: 26 Russian, English, code, arithmetic, translation; 400
+tokens). Acceptance is a speed figure (with greedy decoding the text is always the verify's top-1; drafts only
+decide how many tokens a step yields), and the two variants write different texts, so it is compared per prompt:
+59.6% -> 59.0%, paired difference -0.21 +- 0.50 points (higher on 22, lower on 30 prompts): no change. tok/s
++1.2% on average. Shared prefix with the plain text 7563 -> 10407 characters. Chinese words inside Russian
+answers: plain 1, old 1, new 2 in 26 answers (`m6_lang_ctx.py`: "完整", "好", "开销", "入侵"), the known rare
+Qwen4 language slip, present without MTP too; Latin words 60 / 53 / 61 (technical terms). The earlier 12-prompt
+run (acceptance 58.5% -> 56.7%) was the same noise on a smaller sample.
+`test-backend-ops` MUL_MAT 944/944 and MUL_MAT_ID 771/771 on both cards.
+
+**The rest of M6:**
+
+- **#30190 (verify rows and GQA heads in one FA tile), split-K for GQA:** the sparse QSA attention keeps FA at
+  about 35 us per call in the verify graph, 0.35 ms per step at L3 (2.6%); a fold could save at most half of
+  it. Split-K does not apply (the sparse path reads only the selected cells). Not taken.
+- **#31750 (K/V-only MTP catch-up), open:** the catch-up graph runs the MTP block over the 3 verified rows with
+  no output rows requested and costs 0.41 ms per step. Only its K/V (and indexer key) writes are used; the
+  attention, indexer scoring, MoE and hc mixing after them could go, about 0.25-0.3 ms per step (an estimated
+  1.5-1.8% of MTP decode). It needs a K/V-only path in `build_graph_mtp` (QSA keys, indexer key pool, Hadamard
+  rotation) and a check that the cache contents stay bit-identical.
+- Each draft graph is about 0.95 ms, 0.81 ms of it the full LM head; that is the M3 lever, rejected for quality.
+
+**Artifacts:** `build_logs/d165-decode/m6_conc.py`, `m6_conc.ps1`, `m6c_mtp_L1_*_census.txt`,
+`m6c_mtp_L3_base_census.txt`, `m6_abba.ps1`, `m6_abba_L1.txt`, `m6_abba2.ps1`, `m6_abba2_L3.txt`,
+`m6_abba2_L1n3.txt`, `m6_agree.py`, `m6_agree_*.json`, `m6_agree_big.txt`, `m6_lang_ctx.py`,
+`m6_textdiff.py`, `m6_q6kld.ps1`, `m6_q6kld_f8.txt`, `cmp_kld3.cpp`, `ppl/m6_*.log`, `m6_tbo_*.txt`,
+`d147-iq4xs/d162_d165_m6_*`, `d162_d165_m6b_*`.
