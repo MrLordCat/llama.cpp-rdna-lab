@@ -583,6 +583,43 @@ static void test_reallocation() {
     }
 }
 
+// D165 M6 step 2: a leaf that no node reads (an input a graph keeps allocated for set_input) grows
+// while the node and leaf counts stay the same: the graph has to be reallocated, not placed past the
+// end of the old buffer
+static void test_reallocation_unread_leaf() {
+    dummy_backend    backend = dummy_backend_init(256, /*align*/ 4);
+    ggml_gallocr_ptr galloc;
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * u = make_input_with_size(ctx, 8);
+        ggml_tensor * a = make_input_with_size(ctx, 8);
+        ggml_tensor * b = ggml_add(ctx, a, a);
+        assign_names(ctx);
+        ggml_build_forward_expand(graph, u);
+
+        galloc = allocate_graph(graph, b, &backend.buffer_type);
+        check_all_allocated(graph);
+        GGML_ASSERT(u->buffer != nullptr);
+    }
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * u = make_input_with_size(ctx, 96);
+        ggml_tensor * a = make_input_with_size(ctx, 8);
+        ggml_tensor * b = ggml_add(ctx, a, a);
+        assign_names(ctx);
+        ggml_build_forward_expand(graph, u);
+        ggml_set_output(b);
+        ggml_build_forward_expand(graph, b);
+
+        bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
+        GGML_ASSERT(result);
+        check_all_allocated(graph);
+        GGML_ASSERT(u->buffer != nullptr);
+        const size_t offset = (char *) u->data - (char *) ggml_backend_buffer_get_base(u->buffer);
+        GGML_ASSERT(offset + ggml_nbytes(u) <= ggml_backend_buffer_get_size(u->buffer));
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -604,5 +641,6 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_reallocation_unread_leaf", test_reallocation_unread_leaf);
     return 0;
 }

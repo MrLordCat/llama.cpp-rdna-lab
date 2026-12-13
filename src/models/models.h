@@ -1849,7 +1849,20 @@ struct llama_model_qwen4exp : public llama_model_base {
             int64_t       n_top_pool = 0;
         };
 
+        // store_only: write the indexer key rows and the pooled keys, build nothing that reads them
+        // (D165 M6 step 2); the returned prep is then empty
         qsa_prep build_qsa_prep(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+                 llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int * sections,
+                            int   il,
+                           bool   store_only = false);
+
+        // D165 M6 step 2: only the cache writes of build_layer_attn, for an MTP catch-up batch
+        void build_layer_kv_store(
+              llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
                  llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,

@@ -684,21 +684,19 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
     // not request logits or consume the layer output, so the attention body,
     // output projection, FFN, final norm and LM head are dead work.
     //
-    // E315 (2026-07-15, ROCm) validated this shortcut for HIP. Keep the full
-    // graph on other backends: enabling it by default on Vulkan changed Qwen3.5
-    // MTP output quality even though the omitted tensors appeared dead.
-    // LLAMA_MTP_KV_ONLY_PROCESS remains an explicit diagnostic override.
+    // E315 (2026-07-15) validated this shortcut on ROCm. It was kept HIP-only
+    // after the 2026-09 Vulkan f8 smoke, but that corruption came from the
+    // missing f16 KV tail (E348), not from this graph. D165 M6 step 2
+    // (2026-12-13, Vulkan, Qwen3.8 27B MTP n3, f8 KV): greedy texts and
+    // acceptance identical on 52 prompts and at 64K context, decode +3.7-5.9%.
+    // LLAMA_MTP_KV_ONLY_PROCESS=0 restores the full graph.
     static const bool kv_only_process = [] {
         const char * value = std::getenv("LLAMA_MTP_KV_ONLY_PROCESS");
         if (value != nullptr && value[0] != '\0') {
             return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
                    std::strcmp(value, "off") != 0 && std::strcmp(value, "no") != 0;
         }
-    #if defined(GGML_USE_HIP)
         return true;
-    #else
-        return false;
-    #endif
     }();
     if (kv_only_process && n_outputs == 0) {
         build_attn_kv_store(inp_attn, Kcur, Vcur, il);

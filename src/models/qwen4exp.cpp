@@ -649,6 +649,20 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     ggml_build_forward_expand(gf, cur);
 }
 
+// D165 M6 step 2: LLAMA_MTP_KV_ONLY_PROCESS (default on, 0 = the full graph for catch-up batches too);
+// qwen35 reads the same variable with the same default.
+static bool mtp_kv_only_process() {
+    static const bool on = [] {
+        const char * value = std::getenv("LLAMA_MTP_KV_ONLY_PROCESS");
+        if (value != nullptr && value[0] != '\0') {
+            return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+                   std::strcmp(value, "off") != 0 && std::strcmp(value, "no") != 0;
+        }
+        return true;
+    }();
+    return on;
+}
+
 // D148: MTP draft head (upstream graph_mtp). The fork keeps the MTP block inside n_layer, so it
 // is layer n_layer - 1. Its h input is the trunk's hc-wide residual before the final mixer
 // ([hc*n_embd, T], hparams.n_embd_out()), and its h_nextn output is its own residual, which the
@@ -713,8 +727,7 @@ void llama_model_qwen4exp::graph::build_graph_mtp() {
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
-    ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_pos = build_inp_pos();
 
     // one RMS over the whole hc*n_embd trunk residual, then split into streams (as in the reference MTP)
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
@@ -736,6 +749,16 @@ void llama_model_qwen4exp::graph::build_graph_mtp() {
     ggml_tensor * cur = build_hc_mix(res_hc,
             layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
             layer.hc_attn_inject, layer.hc_attn_down_inject, &inject, il);
+
+    // D165 M6 step 2 (upstream #31750): a catch-up batch of the draft context requests no outputs and a
+    // masked context reads h_nextn of the output rows only, so nothing past the cache writes is read
+    if (mtp_kv_only_process() && n_outputs == 0 && cparams.embeddings_nextn_masked && !cparams.embeddings) {
+        build_layer_kv_store(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+        return;
+    }
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
@@ -935,7 +958,8 @@ llama_model_qwen4exp::graph::qsa_prep llama_model_qwen4exp::graph::build_qsa_pre
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
         int *                                   sections,
-        int                                     il) {
+        int                                     il,
+        bool                                    store_only) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -982,6 +1006,9 @@ llama_model_qwen4exp::graph::qsa_prep llama_model_qwen4exp::graph::build_qsa_pre
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (store_only) {
+        return {};
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1314,6 +1341,72 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_output", il);
 
     return cur;
+}
+
+// D165 M6 step 2: the cache writes of build_layer_attn without the attention. The nodes repeat
+// build_layer_attn, build_attn_qsa(_chunked) and llm_graph_context::build_attn op for op (the
+// Hadamard rotation of qwen4exp_rotate is ggml_mul_mat_aux of llama-graph.cpp), so the indexer
+// rows, the pooled keys and the K/V rows get the same bits as with the full graph.
+void llama_model_qwen4exp::graph::build_layer_kv_store(
+        llm_graph_input_attn_kv * inp,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool *   inp_kpool,
+        ggml_tensor *             cur,
+        ggml_tensor *             inp_pos,
+        int *                     sections,
+        int                       il) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+
+    const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+    if (qsa) {
+        build_qsa_prep(mctx_hyb, inp_kpool, cur, inp_pos, sections, il, /*store_only=*/ true);
+    }
+
+    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
+    cb(Kcur, "Kcur", il);
+
+    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
+    cb(Vcur, "Vcur", il);
+
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+    cb(Kcur, "Kcur_normed", il);
+
+    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+    Kcur = ggml_rope_multi(
+            ctx0, Kcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow
+            );
+
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    if (inp->self_k_rot) {
+        Kcur = qwen4exp_rotate(ctx0, Kcur, inp->self_k_rot);
+    }
+    if (inp->self_v_rot) {
+        Vcur = qwen4exp_rotate(ctx0, Vcur, inp->self_v_rot);
+    }
+
+    // v before k, as the attention builders: k last keeps the rope next to its cache write
+    ggml_build_forward_expand(gf, Vcur);
+    ggml_build_forward_expand(gf, Kcur);
+
+    const auto * mctx_cur = inp->mctx;
+    const auto & k_idxs = inp->get_k_idxs();
+    const auto & v_idxs = inp->get_v_idxs();
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, v_idxs, il));
+    // the dense path also stores the D131 R9 K block scales; the QSA builders do not
+    if (!qsa) {
+        if (ggml_tensor * k_scale_node = mctx_cur->cpy_k_scale(ctx0, Kcur, k_idxs, il)) {
+            ggml_build_forward_expand(gf, k_scale_node);
+        }
+    }
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
