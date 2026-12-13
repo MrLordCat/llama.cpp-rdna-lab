@@ -1,8 +1,9 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2 and G5 steps 1-2 are on by default since
-2026-12-12 (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the logits
-readback instead (8.6); G1 is closed (8.9); G5 is closed (8.10, 8.11); the other levers are still open.
+Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2, G5 steps 1-2 and H4 step 1 are on by
+default since 2026-12-12 (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the
+logits readback instead (8.6); G1 is closed (8.9); G5 is closed (8.10, 8.11); H4 continues (8.12); the other
+levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -1005,3 +1006,63 @@ G5 is closed (2026-12-13): steps 1-2 are in; TOP_K_MASK (8.10) and decode TOP_K 
 
 **Artifacts:** `d147-iq4xs/d162_d165_g5c_*`, `d162_d165_g5tk_*`, `build_logs/d165-decode/ppl/q4_g5c.log`,
 `runs/d165-ts_g5*`, `runs/d165-perf_g5*`.
+
+### 8.12 H4, step 1: cheaper graph recording on the host (2026-12-13, on by default)
+
+**Where the host time went.** A temporary TSC profiler of `ggml_backend_vk_graph_compute` (patch kept in
+`build_logs/d165-decode/h4_hostprof.patch`, `GGML_VK_HOST_PROF=1`) split the recording of one decode graph
+(Q4, two cards, L1, plain):
+
+| Part, us per graph | Vulkan1 (2801 nodes) | Vulkan0 (2646 nodes) |
+| --- | ---: | ---: |
+| total | 3662 | 2398 |
+| op setup (all `ggml_vk_*` op functions) | 1392 | 1250 |
+| of it FLASH_ATTN_EXT route (5 calls) | 307 | 303 |
+| submits | 1144 (69 per graph) | 183 (12 per graph) |
+| fusion matching | 331 | 290 |
+| hazard tracking | 310 | 274 |
+| descriptor updates | 58 | 52 |
+| command recording | 339 | 306 |
+
+The descriptor updates (upstream #29280) cost only 50-60 us per graph here, so that lever is not worth it.
+Two things were real waste:
+
+1. **`getenv` on every call.** One `getenv` costs 2.7 us in this process (UCRT scans the environment under
+   a lock). The FA path read about 20 variables per call (`GGML_VK_FA_*` tuning knobs), the matmul path
+   `GGML_VK_MM_*`, CONCAT `GGML_VK_CONCAT_FAST`. `ggml_vk_getenv` (vk_common.inc) reads each variable once
+   and returns that first value, like the `static const` reads elsewhere; the getenv calls of
+   `vk_dispatch.inc`, `vk_pipeline.inc`, `vk_op_pipeline.inc` and `vk_transfer.inc` go through it. FA route
+   307 -> 7 us per graph; recording -390 us (Vulkan1) and -444 us (Vulkan0) per graph. A variable changed
+   after the first read is no longer seen, as with the existing static reads.
+2. **Submit budget from the wrong graph.** The FLOPs budget per command buffer was `last_total_flops / 40`
+   of the previous graph on that backend. Vulkan1 runs a 142-node graph before every decode graph, so the
+   decode graph got a tiny budget and closed a command buffer after nearly every matmul: 68 of its 69
+   submits came from the FLOPs rule. The budget now comes from the last graph with the same node count
+   (`flops_by_nodes`): 12 submits, recording 3276 -> 2138 us per graph on Vulkan1.
+
+Neither changes any computation, so there is no switch.
+
+**Quality.** `run.ps1` answers identical in every pair (old path, getenv cache, both), plain and MTP, L1
+and L3, also for the final clean build; MTP acceptance unchanged (69/115 at L1, 146/216 at L3). KLD max
+0.000004, same top-1 100%, PPL(Q) 5.839157. `test-backend-ops -o FLASH_ATTN_EXT` 4333/4333 on both cards.
+
+**Speed** (Q4, two cards, 98K, `run.ps1`, in one binary with temporary switches; L1 A,B,C,C,B,A, L3
+A,C,C,A; A = old, B = getenv cache, C = both):
+
+| Run | A | B | C |
+| --- | ---: | ---: | ---: |
+| plain L1 | 106.25 | 106.68 | **109.75** (+3.3%) |
+| MTP n2 L1 | 128.50 | 129.78 | **132.98** (+3.5%) |
+| plain L3 | 101.35 | - | 101.52 (noise, GPU-bound) |
+| MTP n2 L3 | 133.38 | - | **136.72** (+2.5%) |
+
+Prefill L1 also gained about 1% (5062 -> 5110). Final clean build: plain L1 109.45, MTP L1 132.21, plain L3
+102.18, MTP L3 136.66.
+
+**Left in H4.** After step 1 Vulkan1 records a decode graph in about 2.1 ms (op setup ~1.0 ms, fusion
+matching 0.3 ms, hazard tracking 0.3 ms, command recording 0.3 ms) against 4.2 ms of GPU time, so plain
+decode at L1 is close to GPU-bound. Next candidates: replaying recorded command buffers for repeated
+graphs (upstream #34011) for the small MTP draft graphs, and a cheaper fusion matcher.
+
+**Artifacts:** `d147-iq4xs/d162_d165_h4_*`, `build_logs/d165-decode/h4_abba_L1.txt`, `h4_abba_L3.txt`,
+`h4_hostprof.patch`, `runs/d165-hp_h4*`, `ppl/q4_h4.log`.
