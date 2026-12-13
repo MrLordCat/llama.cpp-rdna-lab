@@ -1,8 +1,8 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2 and G5 step 1 are on by default since
+Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2 and G5 steps 1-2 are on by default since
 2026-12-12 (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the logits
-readback instead (8.6); G1 is closed (8.9); G5 continues (8.10); the other levers are still open.
+readback instead (8.6); G1 is closed (8.9); G5 continues (8.10, 8.11); the other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -933,3 +933,60 @@ cells; first check which part grows, the mask compaction or the attention), then
 
 **Artifacts:** `d147-iq4xs/d162_d165_g5_*`, `build_logs/d165-decode/ppl/q4_g5li.log`,
 `runs/d165-perf_g5*`, `series_speed.py`, `g5_topk_mask_rejected.patch`.
+
+### 8.11 G5, step 2: the sparse FA index list in one read (2026-12-13, on by default)
+
+**Where the time went.** At L3 (64512 cells) decode attention is sparse:
+- `TOP_K_MASK` keeps 2051 cells (512 pools of 4 plus the 3-cell tail);
+- `flash_attn_sparse_compact` lists them;
+- the cm1 kernel attends over them in 33 splits of one 64-cell block;
+- a reduce adds the splits.
+
+At L1 (up to 9K cells) the attention stays dense, because f8 KV needs KV >= 16 x n_kv_max for the sparse
+route. The logger cannot split one op, so temporary GPU timestamps were placed inside the FA op (logger
+off). Per call:
+- compaction 20 us on Vulkan0 and 32 us on Vulkan1;
+- attention 3-6 us;
+- reduce 2-6 us.
+
+One workgroup scanned the whole 64K mask row twice (count, then write), one dependent step at a time.
+Timestamps inside one op are not exact either: part of one kernel lands in the next interval. Only the
+sums of intervals were stable, so the decision was made end to end.
+
+**Change.** Subgroup path of `flash_attn_sparse_compact.comp`:
+- The row is read in rounds of 16 subgroups x 64 steps x 64 lanes (65536 cells).
+- Each lane issues its 64 loads at once and keeps the selection as bits, so the row is read once.
+- Counts come from ballots. Slots follow the same ascending order (round, subgroup, step, lane).
+- The list (ascending, -1 padded, cut at n_kv_max) is the same as before, so the attention is
+  bit-identical.
+- There is no switch, because only the kernel changes. The fallback without subgroups is unchanged.
+- Compaction plus attention per call: 20-23 us instead of 26-36 us.
+
+UNROLL=8 in the old two-pass scan was tried first and changed nothing.
+
+**Quality.**
+- In one binary, with the old shader behind a temporary switch: `run.ps1` L3 answers identical in every
+  ABBA pair, plain and MTP, same acceptance 146/216. Also identical to the G5 step 1 build and to the final
+  clean build.
+- KLD: max 0.000004, same top-1 100%, PPL(Q) 5.839157.
+- `test-backend-ops -o FLASH_ATTN_EXT -p "n_kv_max=[1-9]"`: 15/15 on both cards. Three new cases cover a
+  64K decode, a 64K MTP verify (3 rows, KV 64519) and 98307 cells (two rounds).
+
+**Speed** (Q4, two cards, 98K, `run.ps1`, L3, ABBA, 2 runs each, old shader vs new):
+
+| Run | Old | New |
+| --- | ---: | ---: |
+| plain L3 | 98.98 (100.20, 97.75) | **101.53** (101.48, 101.57), +2.6% |
+| MTP n2 L3 | 132.45 (132.41, 132.49) | 133.31 (133.67, 132.94), +0.6% |
+
+The final clean build gave 101.24 and 133.39. MTP L3 is higher here than in 8.10 (129.2) because the
+session differs; compare only within one table. L1 does not change (dense attention).
+
+**Lesson.** When a tool cannot separate a cost, put the old variant behind a temporary switch in the same
+binary and measure end to end.
+
+**Next in G5:** TOP_K over the 16K pools (0.17 ms per token at L3 by the logger), checked end to end first.
+Then H4.
+
+**Artifacts:** `d147-iq4xs/d162_d165_g5c_*`, `build_logs/d165-decode/ppl/q4_g5c.log`, `runs/d165-ts_g5*`,
+`runs/d165-perf_g5*`.
