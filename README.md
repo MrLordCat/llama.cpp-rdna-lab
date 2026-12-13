@@ -31,36 +31,39 @@ This fork is for long contexts and the larger quants on 16 GB cards.
 ## Results
 
 Vulkan, KV `f8_e4m3`, 98K context unless noted. Cells: prompt reading / writing speed,
-tokens per second. Every run answers fixed questions about its prompt correctly.
+tokens per second; in brackets the previous measurement. Every run answers fixed questions
+about its prompt correctly.
 
-- **2 cards**, 2026-12-13: Windows 11, Ryzen 7 5800X3D, 64 GB DDR4, two RX 9070 XT 16 GB
-  (one in a PCIe 4.0 x8 slot, one at x4). The remote desktop holds 1.4 GB of one card.
-  Includes all decode work of [D165](docs/research/experiments/D165_decode_research_plan.md)
-  and the current model files (Qwen4 with the 2026-12-07 MTP update, the November Qwen3.8).
-- **1 card**, 2026-12-13: the same machine with only the x8 card in use (it drives no display).
-  The earlier one-card rows came from a Ryzen 7 7700 with 32 GB RAM, where Q6 read 15 expert
-  layers from NVMe; with 64 GB everything fits in RAM.
+- **Now**, 2026-12-13: the cards moved back to the AM4 machine. Windows 11, Ryzen 7 5800X3D,
+  64 GB DDR4, two RX 9070 XT 16 GB. One card runs at only PCIe 4.0 x4 (the other at x8),
+  and it also holds the remote desktop (1.4 GB). Where expert layers sit in RAM they cross
+  that link, so prompt reading is lower than before (Q6 on 2 cards: 2284 instead of 3779).
+  "1 card" is the x8 card, without a display. Includes all decode work of
+  [D165](docs/research/experiments/D165_decode_research_plan.md) and the current model files
+  (Qwen4 with the 2026-12-07 MTP update, the November Qwen3.8).
+- **(Before)**, 2026-12-11: Ryzen 7 7700, 32 GB RAM, the same cards in PCIe 5.0 x8 and x4
+  slots, before D165. With 32 GB, Q6 on one card read 15 expert layers from NVMe.
 - ngram-mod drafts (on by default) find almost nothing to copy in these synthetic prompts, so
   they do not change these numbers; on file edits they do (see Run).
 
 | Machine | Model (`serve` preset) | 8K prompt | 64K prompt | What the script does |
 | --- | --- | --- | --- | --- |
-| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 2284 / 79 | 2395 / 78 | KV and 4 expert layers in RAM (the desktop takes the room); experts cross the x4 link, so prompt reading is lower than with x8/x16 |
-| 2 cards, no desktop on them | Qwen4-35B-A3B Q6 (`q6`) | | 4722 / 73 | everything in VRAM (12-12, before D165) |
-| 2 cards | Qwen4-35B-A3B Q4 (`q4`) | 4991 / 110 | 4881 / 105 | everything in VRAM |
-| 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1895 / 35 | 1545 / 31 | everything in VRAM |
-| 1 card | Qwen4-35B-A3B Q6 (`q6`) | 1804 / 57 | 1957 / 60 | KV and 34 of 40 expert layers in RAM |
-| 1 card | Qwen4-35B-A3B Q4 (`q4`) | 2345 / 72 | 2545 / 72 | KV and 29 of 40 expert layers in RAM |
-| 1 card | Qwen3.8-27B IQ4_XS (`qwen38`) | 1237 / 37 | 31K: 1103 / 35 | everything in VRAM, 48K context |
+| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 2284 / 79 (3779 / 66) | 2395 / 78 (4449 / 62) | KV and 4 expert layers in RAM (the desktop takes the room); the experts cross the x4 link |
+| 2 cards, no desktop on them | Qwen4-35B-A3B Q6 (`q6`) | (3732-3845 / 83-87) | 4722 / 73 (4490-4499 / 80-82) | everything in VRAM, so the x4 link does not matter; AM4 on 12-12 before D165 (brackets: 12-06) |
+| 2 cards | Qwen4-35B-A3B Q4 (`q4`) | 4991 / 110 (4987 / 75) | 4881 / 105 (4933 / 71) | everything in VRAM |
+| 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1895 / 35 (1833 / 32) | 1545 / 31 (1518 / 27) | everything in VRAM |
+| 1 card | Qwen4-35B-A3B Q6 (`q6`) | 1804 / 57 (1704 / 41) | 1957 / 60 (1678 / 41) | KV and 34 of 40 expert layers in RAM (before: 15 of them on NVMe) |
+| 1 card | Qwen4-35B-A3B Q4 (`q4`) | 2345 / 72 (2593 / 62) | 2545 / 72 (2435 / 56) | KV and 29 of 40 expert layers in RAM |
+| 1 card | Qwen3.8-27B IQ4_XS (`qwen38`) | 1237 / 37 (1175 / 35) | 31K: 1103 / 35 (1050 / 33) | everything in VRAM, 48K context |
 
 With MTP (`-Mtp`: the model drafts 2-3 tokens ahead and checks them in one pass):
 
 | Machine | Model | 8K prompt | 64K prompt |
 | --- | --- | --- | --- |
-| 2 cards | Qwen4-35B-A3B Q4 | 4899 / 142 | 4842 / 152 |
-| 2 cards | Qwen3.8-27B Q4_K_M | 1912 / 57 | 1603 / 62 |
-| 2 cards | Qwen4-35B-A3B Q6, 5 expert layers in RAM | 1613 / 84 | 1692 / 82 |
-| 1 card | Qwen3.8-27B IQ4_XS, 48K context, q4_0 KV | 1136 / 59 | 31K: 930 / 65 |
+| 2 cards | Qwen4-35B-A3B Q4 | 4899 / 142 (4569-4653 / 79-81) | 4842 / 152 (4812-4857 / 74-78) |
+| 2 cards | Qwen3.8-27B Q4_K_M | 1912 / 57 (1784 / 45) | 1603 / 62 (1536 / 47) |
+| 2 cards | Qwen4-35B-A3B Q6, 5 expert layers in RAM (before: 6) | 1613 / 84 (3462 / 76) | 1692 / 82 (3978 / 76) |
+| 1 card | Qwen3.8-27B IQ4_XS, 48K context, q4_0 KV | 1136 / 59 (1095 / 54) | 31K: 930 / 65 (894 / 58) |
 
 MTP does not pay where it pushes weights or KV out of VRAM. With 2 cards, Q6 with MTP moves one
 more expert layer to RAM: prompt reading drops by 30% for 5% faster writing.
