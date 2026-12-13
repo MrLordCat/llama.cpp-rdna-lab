@@ -82,6 +82,9 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_G1_FUSION` | D165 G1 fusions SCALE->SILU, SCALE->SIGMOID, SCALE->DSV4_HC_POST, GATED_DELTA_NET->CPY of the state (default on; `0` off) |
 | `GGML_VK_LI_GATHER_FUSE` | D165 G5: LIGHTNING_INDEXER reads its keys through the indices of the GET_ROWS that gathered them from the cache (the GET_ROWS is skipped; the same values) (default on; `0` off) |
 | `GGML_VK_GDN_STATE_FUSE` | D165 G1: the GDN kernel writes its final state straight into the recurrent cache instead of a scratch row plus a CPY (default on; `0` off) |
+| `GGML_VK_GRAPH_REPLAY` | D165 H4: command buffer replay; a repeated graph submits the command buffers captured on its second computation instead of recording (default on; `0` off) |
+| `GGML_VK_GRAPH_REPLAY_STATS` | D165 H4 diagnostics: log replays, captures and recorded graphs every 200 graphs and at exit (`1` on) |
+| `GGML_VK_GRAPH_REPLAY_MAX_GFLOP` | D165 H4: graphs above this many GFLOP (prefill) are not captured (default `100`; `0` no limit, used to test replay on large graphs) |
 | `GGML_VK_HC_GATE4` | D147 SCALE->SIGMOID->SCALE->DSV4_HC_POST in one shader; default off since D165 G1 because the in-shader sigmoid is not bit-identical to the SIGMOID kernel in every graph; `1` on |
 | `GGML_VK_VISIBLE_DEVICES` | device selection |
 | `GGML_VK_ALLOW_GRAPHICS_QUEUE` / `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` / `GGML_VK_DISABLE_ASYNC` | queue placement |

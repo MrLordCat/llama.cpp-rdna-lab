@@ -1,9 +1,9 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2, G5 steps 1-2 and H4 step 1 are on by
+Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2, G5 steps 1-2 and H4 steps 1-2 are on by
 default since 2026-12-12 (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the
-logits readback instead (8.6); G1 is closed (8.9); G5 is closed (8.10, 8.11); H4 continues (8.12); the other
-levers are still open.
+logits readback instead (8.6); G1 is closed (8.9); G5 is closed (8.10, 8.11); H4 is closed (8.12, 8.13); the
+other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -255,11 +255,14 @@ How each lever lands:
   - Transfers and the small MTP draft graphs would spin instead of sleeping in `waitForFences`.
   - Re-check keepalive (D146, `GGML_VK_KEEPALIVE_US`) on each machine.
   - Cheap to try behind an env switch.
-- **H4. Lower the recording cost** (4.2 ms per plain token, about 6-7 ms per MTP step).
+- **H4. Lower the recording cost** (4.2 ms per plain token, about 6-7 ms per MTP step). Closed: step 1
+  (getenv cache, submit budget, 8.12) and step 2 (command buffer replay, 8.13) are on by default.
   - Reuse descriptor sets: upstream #29280. The fork rewrites every set (`vk_pipeline.inc:299`).
+    Not taken: the updates cost 50-60 us per graph (8.12).
   - The larger step is replaying recorded command buffers for repeated graphs. Upstream #34011
     gives +5-6% on NVIDIA; the earlier prototype #24720 found no gain.
-  - Mostly helps the small MTP draft graphs, where recording is on the critical path.
+  - Mostly helps the small MTP draft graphs, where recording is on the critical path. (Measured: it
+    helps the big plain decode graphs most, 8.13.)
 
 ### Phase 2: fewer and cheaper dispatches (helps every lane)
 
@@ -1066,3 +1069,74 @@ graphs (upstream #34011) for the small MTP draft graphs, and a cheaper fusion ma
 
 **Artifacts:** `d147-iq4xs/d162_d165_h4_*`, `build_logs/d165-decode/h4_abba_L1.txt`, `h4_abba_L3.txt`,
 `h4_hostprof.patch`, `runs/d165-hp_h4*`, `ppl/q4_h4.log`.
+
+### 8.13 H4, step 2: command buffer replay (2026-12-13, on by default)
+
+**Ceiling first.** `build_logs/d165-decode/tl_bubble.py` splits every idle gap of the GPU timeline
+(`GGML_VK_TIMELINE=1`) at the host time of the `graph_compute` call that ends it: the part before the call is
+sampling and llama.cpp work, the part after it is recording plus submit. Q4 L1 after step 1:
+
+| Lane | GPU busy | idle | record+submit part | biggest recording gap |
+| --- | ---: | ---: | ---: | --- |
+| plain | 89.8% | 119 ms of 1166 | 57.7 ms (4.9%) | Vulkan1 142-node graph -> its 2801-node graph, 211 us x 127 |
+| MTP n2 | 84.3% | 155 ms of 987 | 57.7 ms (5.8%) | Vulkan1 199-node graph -> 3680-node verify graph, 244 us x 58 |
+
+The Vulkan1 -> Vulkan0 gaps (184 us plain, 111 us MTP) are the H2 relay latency, not recording, so the
+reachable part was about 2.5% plain and 1.5-2% MTP.
+
+**Port.** Upstream #34011 (`build_logs/d165-decode/upstream_pr34011/pr34011.diff`): the first computation of
+a graph is recorded normally, the second one is recorded into its own command pool and descriptor pools without
+`ONE_TIME_SUBMIT` (the capture), later computations with the same nodes submit the captured command buffers
+without recording. A graph is looked up by its first node and node count; an unchanged scheduler `uid` skips
+the node comparison, a new one compares every node (`ggml_tensor` plus the shapes, buffers and data of its
+sources). Changes for the fork:
+
+- Work queued before the graph (H1 input copies, H2 cross-device waits, transfer-queue wait) is not part of
+  the capture. A capture starts with a full barrier and an empty hazard tracker, so it does not lean on
+  barriers of earlier graphs; after a replay the next recorded graph starts with a full barrier too, since the
+  tracker never saw the replay's writes.
+- Every destroyed `vk::Buffer` bumps `ggml_vk_buffer_destroy_count`; a capture made before a destroy is
+  dropped and recorded again (a new buffer can get the old handle).
+- Not captured: graphs above 100 GFLOP (prefill ubatches; they are GPU-bound, and a rebuilt prefill graph is
+  not even compared node by node), graphs whose submissions signal semaphores or carry host copies, KV/expert
+  prefetch; reuse is off for contexts with decode KV block caches, expert caches or the disk tier, and with the
+  perf logger or the timeline trace.
+- **Submit layout.** Upstream submits every captured command buffer on its own ("a single submit is slower" on
+  RTX 5090). Here that lost MTP decode, because each `vkQueueSubmit` costs 15-60 us on RX 9070 XT / Windows and
+  the pending input copies went in an extra one. Kept: the pending work and the command buffers up to the
+  almost-ready point in one batch, the rest in a second one. L1 A/B in one binary (O,R,S,T,T,S,R,O):
+
+| L1 | off | R: upstream | S: pending + first buffer, then one per buffer | T: two batches |
+| --- | ---: | ---: | ---: | ---: |
+| plain | 108.93 | 110.43 (+1.4%) | 110.36 (+1.3%) | **112.51 (+3.3%)** |
+| MTP n2 | 131.72 | 130.17 (-1.2%) | 130.86 (-0.7%) | 132.21 (+0.4%) |
+
+`GGML_VK_GRAPH_REPLAY=0` turns it off; `GGML_VK_GRAPH_REPLAY_STATS=1` logs replays, captures and recorded
+graphs every 200 graphs and at exit; `GGML_VK_GRAPH_REPLAY_MAX_GFLOP` moves the capture limit (0: none).
+
+**Quality.** A replay submits the captured commands in the captured order, so results are the same bits:
+`run.ps1` answers identical in every pair of every round (L1, L3, plain, MTP; 41 pairs), MTP acceptance
+unchanged (69/115, 146/216). Perplexity with the limit off (`GGML_VK_GRAPH_REPLAY_MAX_GFLOP=0`, so the full
+512-token graphs are captured and replayed: 22 replays on Vulkan1): PPL(Q) 5.839157, KLD max 0.000004, same
+top-1 100%. `test-backend-ops` FLASH_ATTN_EXT 4333/4333 and LIGHTNING_INDEXER 300/300 on both cards. In decode
+about 85-90% of the graphs are replayed (stats: plain L1 165 of 200, MTP L1 176 of 200).
+
+**Speed** (Q4, two cards, 98K, `run.ps1`, final code, O,T,T,O in one binary):
+
+| Run | off | replay | change |
+| --- | ---: | ---: | ---: |
+| plain L1 | 109.44 | 112.41 | **+2.7%** |
+| MTP n2 L1 | 132.25 | 131.68 | -0.4% (three rounds: -0.4, +0.2, +0.4; noise) |
+| plain L3 | 102.34 | 105.66 | **+3.2%** |
+| MTP n2 L3 | 136.62 | 139.28 | **+1.9%** |
+
+Prefill within +-0.3%. The earlier round (before the 100 GFLOP fast path) gave the same decode picture: plain
+L1 +2.7%, L3 +3.0%, MTP L3 +1.9%. MTP L1 does not gain: its 8K steps are short and their idle time is the
+host work before each graph (sampling, draft bookkeeping), which replay does not touch.
+
+**H4 closed.** The fusion matcher (0.3 ms per big graph) now runs only on the first two computations of a
+graph; nothing else in recording is left on the critical path of the measured lanes.
+
+**Artifacts:** `d147-iq4xs/d162_d165_h4r*`, `d162_d165_h4v_*`, `d162_d165_h4t_*`, `d162_d165_h4f_*`;
+`build_logs/d165-decode/h4v_L1.txt`, `h4t_L1.txt`, `h4t_L3.txt`, `h4f_L1.txt`, `h4f_L3.txt`, `h4_abba.ps1`,
+`tl_bubble.py`, `tl_seq.py`, `runs/d165-tl_h4r_*`, `ppl/q4_h4r_forced2.log`.
