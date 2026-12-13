@@ -35,6 +35,8 @@ layout(binding = 1) readonly buffer KBuf { A_TYPE_PACKED16 k_q[]; };
 layout(binding = 2) readonly buffer WBuf { float weights[]; };
 layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
 layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+// D165 G5: the rows of the keys in the cache view when the GET_ROWS that gathered them is fused (use_idx)
+layout(binding = 5) readonly buffer IdxBuf { int row_idx[]; };
 
 layout(push_constant) uniform PushConstants {
     uint n_kv;
@@ -52,6 +54,9 @@ layout(push_constant) uniform PushConstants {
     uint m_nb3;
     uint d_nb1;
     uint d_nb3;
+    uint k_off;   // bytes
+    uint use_idx;
+    uint idx_off;
 };
 
 #if defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
@@ -134,16 +139,25 @@ void main() {
 #endif
 
     // stage the key tile four elements at a time, rows past n_kv are zero
-    [[unroll]] for (uint i = tid; i < BK * HEAD_SIZE / 4; i += WG_SIZE) {
-        const uint r = i / (HEAD_SIZE / 4);
-        const uint c4 = i % (HEAD_SIZE / 4);
-
-        vec4 v = vec4(0.0);
-        if (ik0 + r < n_kv) {
-            v = load_k4((ik0 + r) * k_nb2 + s * k_nb3, c4 * 4);
-        }
-
-        k_tile[r][c4] = f16vec4(v);
+    // D165 G5: the row offsets of all NI steps are computed first and all loads are issued before any is used,
+    // so the dependent loads (row index -> block) of the steps overlap; a row past n_kv reads row n_kv - 1 and
+    // is dropped. With use_idx a fused GET_ROWS gives the cache row of the key; the dequantized values are the same.
+    const uint NI = BK * HEAD_SIZE / 4 / WG_SIZE;
+    const uint c4 = tid % (HEAD_SIZE / 4);
+    uint koff[NI];
+    [[unroll]] for (uint n = 0; n < NI; ++n) {
+        const uint r  = (tid + n * WG_SIZE) / (HEAD_SIZE / 4);
+        const uint rr = min(ik0 + r, n_kv - 1);
+        const uint kr = use_idx != 0 ? uint(row_idx[idx_off + rr]) : rr;
+        koff[n] = k_off + kr * k_nb2 + s * k_nb3;
+    }
+    vec4 kval[NI];
+    [[unroll]] for (uint n = 0; n < NI; ++n) {
+        kval[n] = load_k4(koff[n], c4 * 4);
+    }
+    [[unroll]] for (uint n = 0; n < NI; ++n) {
+        const uint r = (tid + n * WG_SIZE) / (HEAD_SIZE / 4);
+        k_tile[r][c4] = f16vec4(ik0 + r < n_kv ? kval[n] : vec4(0.0));
     }
 
     const uint kl = tid % BK;

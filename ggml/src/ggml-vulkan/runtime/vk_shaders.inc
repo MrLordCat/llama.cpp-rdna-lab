@@ -1949,7 +1949,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     if (device->fp16) {
 #define CREATE_LIGHTNING_INDEXER(TYPE, NAMELC) \
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[TYPE], "lightning_indexer_" #NAMELC "_f32", \
-            lightning_indexer_ ## NAMELC ## _f32_len, lightning_indexer_ ## NAMELC ## _f32_data, "main", 5, \
+            lightning_indexer_ ## NAMELC ## _f32_len, lightning_indexer_ ## NAMELC ## _f32_data, "main", 6, \
             sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true);
         CREATE_LIGHTNING_INDEXER(GGML_TYPE_F32,    f32)
         CREATE_LIGHTNING_INDEXER(GGML_TYPE_F16,    f16)

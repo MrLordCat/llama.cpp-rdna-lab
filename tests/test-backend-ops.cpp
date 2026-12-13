@@ -4229,6 +4229,71 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// D165 G5: the qwen4exp indexer keys gathered from a cache view by GET_ROWS (Vulkan reads them through the indices)
+struct test_lightning_indexer_gather : public test_case {
+    const ggml_type type_K;
+    const int64_t n_cells;
+    const int64_t n_pool;
+    const int64_t nh;
+    const int64_t nb;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_K, n_cells, n_pool, nh, nb);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_lightning_indexer_gather(ggml_type type_K = GGML_TYPE_Q8_0, int64_t n_cells = 300, int64_t n_pool = 70,
+            int64_t nh = 4, int64_t nb = 1)
+        : type_K(type_K), n_cells(n_cells), n_pool(n_pool), nh(nh), nb(nb) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // a cache row is the per-token key, then the pooled key (as in llama-memory-hybrid-idx.cpp)
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 256, n_cells);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * pooled = ggml_view_2d(ctx, cache, 128, n_cells, cache->nb[1], ggml_row_size(type_K, 128));
+
+        ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_set_name(idx, "idx");
+
+        ggml_tensor * k = ggml_reshape_3d(ctx, ggml_get_rows(ctx, pooled, idx), 128, 1, n_pool);
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, nh, nb, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, 1);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_pool, nb, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x4C49);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "idx") == 0) {
+                // any cells, repeats included
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::uniform_int_distribution<int32_t> cell(0, (int32_t) n_cells - 1);
+                for (auto & c : data) {
+                    c = cell(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -10331,6 +10396,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+
+    // D165 G5: keys gathered from a cache view (decode, MTP verify, a prefill slice)
+    for (ggml_type type_K : {GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
+        for (auto [n_cells, n_pool] : { std::pair{300, 70}, std::pair{4096, 1000}, std::pair{64, 64} }) {
+            for (int nb : { 1, 3, 37 }) {
+                test_cases.emplace_back(new test_lightning_indexer_gather(type_K, n_cells, n_pool, 4, nb));
+            }
         }
     }
 

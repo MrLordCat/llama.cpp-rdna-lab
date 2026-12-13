@@ -1901,6 +1901,10 @@ struct vk_op_lightning_indexer_push_constants {
     uint32_t m_nb3;
     uint32_t d_nb1;
     uint32_t d_nb3;
+    // D165 G5: with use_idx the key ik is the row idx[idx_off + ik] of the cache view that starts at byte k_off
+    uint32_t k_off;
+    uint32_t use_idx;
+    uint32_t idx_off;
 };
 
 static_assert(sizeof(vk_op_top_k_mask_push_constants) <= 128);
@@ -2658,6 +2662,10 @@ struct ggml_backend_vk_context {
     // CPY for each fusable GDN node i of the current graph (empty when there is none)
     bool fused_gdn_state_cpy {};
     std::vector<int> gdn_state_cpy;
+    // D165 G5: LIGHTNING_INDEXER reads its keys through the GET_ROWS that gathered them (ggml_vk_find_li_gather):
+    // li_gather[i] = index of that GET_ROWS for an indexer node i, -2 for a GET_ROWS that is skipped, -1 otherwise
+    // (empty when there is none)
+    std::vector<int> li_gather;
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

@@ -649,13 +649,21 @@ static void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
-static void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+// D165 G5: gather != nullptr is the GET_ROWS that gathered the keys (checked in ggml_vk_find_li_gather); the
+// indexer then reads the rows of its source through its indices, dequantizing them itself, and the GET_ROWS
+// is skipped. The keys get the same values: the GET_ROWS result is f32 and the shader rounds both to f16.
+static void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * gather = nullptr) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
+    const ggml_tensor * rows = gather ? gather->src[0] : nullptr;
+    const ggml_tensor * idx  = gather ? gather->src[1] : nullptr;
+    const ggml_tensor * base = rows ? (rows->view_src ? rows->view_src : rows) : nullptr;
+
+    vk_pipeline pipeline = gather ? ctx->device->pipeline_lightning_indexer_f32[rows->type]
+                                  : ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -672,17 +680,34 @@ static void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context&
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
-    const vk_op_lightning_indexer_push_constants pc = {
+    vk_op_lightning_indexer_push_constants pc = {
         n_kv, n_heads, n_tokens, n_masks,
         (uint32_t)(q->nb[1] / sizeof(float)), (uint32_t)(q->nb[2] / sizeof(float)), (uint32_t)(q->nb[3] / sizeof(float)),
         (uint32_t)k->nb[2], (uint32_t)k->nb[3],
         (uint32_t)(w->nb[1] / sizeof(float)), (uint32_t)(w->nb[3] / sizeof(float)),
         (uint32_t)(m->nb[1] / sizeof(ggml_fp16_t)), (uint32_t)(m->nb[3] / sizeof(ggml_fp16_t)),
         (uint32_t)(dst->nb[1] / sizeof(float)), (uint32_t)(dst->nb[3] / sizeof(float)),
+        0, 0, 0,
     };
 
+    const vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, q);
+    vk_subbuffer k_buf;
+    vk_subbuffer idx_buf = q_buf;
+    if (gather) {
+        // the cache tensor is bound from its start; the view offset and the misalignment go to k_off
+        k_buf      = ggml_vk_tensor_subbuffer(ctx, base, true);
+        pc.k_off   = get_misalign_bytes(ctx, base) + (uint32_t)(rows->view_src ? rows->view_offs : 0);
+        pc.k_nb2   = (uint32_t)rows->nb[1];
+        pc.k_nb3   = 0;
+        pc.use_idx = 1;
+        idx_buf    = ggml_vk_tensor_subbuffer(ctx, idx, true);
+        pc.idx_off = get_misalign_bytes(ctx, idx) / sizeof(int32_t);
+    } else {
+        k_buf = ggml_vk_tensor_subbuffer(ctx, k);
+    }
+
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
+        {q_buf, k_buf, ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst), idx_buf},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 

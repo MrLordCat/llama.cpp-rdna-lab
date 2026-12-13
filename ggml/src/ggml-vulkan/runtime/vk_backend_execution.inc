@@ -1180,6 +1180,147 @@ static void ggml_vk_find_gdn_state_cpy(ggml_backend_vk_context * ctx, const stru
     }
 }
 
+// D165 G5: a LIGHTNING_INDEXER whose keys come (through reshapes) from a GET_ROWS of a cache view. Every token the
+// qwen4exp indexer gathers all pooled keys of its cache (q8_0 rows to f32, about 4x the bytes) and reads them once.
+// The indexer reads the cache rows through the GET_ROWS indices instead and the GET_ROWS is skipped; the keys get
+// the same values. Conditions: the GET_ROWS result has no other reader and is no graph output, nothing between the
+// two nodes writes its sources, and a key row is 128 values of a type the indexer reads, starting on a block.
+// Fills ctx->li_gather for the graph.
+static void ggml_vk_find_li_gather(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph) {
+    ctx->li_gather.clear();
+    static const bool on = [] {
+        const char * v = getenv("GGML_VK_LI_GATHER_FUSE"); // 0 turns this fusion off
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (ctx->device->disable_fusion || !on) {
+        return;
+    }
+
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (a->buffer == nullptr || a->buffer != b->buffer) {
+            return false;
+        }
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+
+    struct cand { int li; int gi; const ggml_tensor * g; const ggml_tensor * chain[4]; int n_chain; bool ok; };
+    std::vector<cand> cands;
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * li = cgraph->nodes[i];
+        if (li->op != GGML_OP_LIGHTNING_INDEXER) {
+            continue;
+        }
+        const ggml_tensor * k = li->src[1];
+        if (k->type != GGML_TYPE_F32 || k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1 || li->src[0]->ne[3] != 1) {
+            continue;
+        }
+
+        // whole-tensor reshapes and views from k back to the GET_ROWS
+        const ggml_tensor * chain[4];
+        int n_chain = 0;
+        const ggml_tensor * g = k;
+        while (g != nullptr && (g->op == GGML_OP_RESHAPE || g->op == GGML_OP_VIEW) && g->view_offs == 0 &&
+               ggml_is_contiguous(g) && n_chain < 4) {
+            chain[n_chain++] = g;
+            g = g->src[0];
+        }
+        if (g == nullptr || g->op != GGML_OP_GET_ROWS || g->type != GGML_TYPE_F32 || !ggml_is_contiguous(g) ||
+            ggml_nelements(g) != ggml_nelements(k) || (g->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+        const ggml_tensor * rows = g->src[0];
+        const ggml_tensor * idx  = g->src[1];
+        if (idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(idx) || ggml_nelements(idx) != idx->ne[0] ||
+            idx->ne[0] != k->ne[2] || g->ne[1] != idx->ne[0] ||
+            rows->ne[0] != 128 || rows->ne[2] != 1 || rows->ne[3] != 1 ||
+            !ggml_vk_lightning_indexer_k_type_supported(rows->type) ||
+            ctx->device->pipeline_lightning_indexer_f32[rows->type] == nullptr) {
+            continue;
+        }
+        const ggml_tensor * base = rows->view_src ? rows->view_src : rows;
+        const size_t bb  = ggml_type_size(rows->type); // bytes of one block (or one value)
+        if (base->buffer == nullptr || ggml_backend_buffer_is_host(base->buffer) ||
+            idx->buffer == nullptr || ggml_backend_buffer_is_host(idx->buffer) || rows->nb[0] != bb) {
+            continue;
+        }
+        const size_t off = get_misalign_bytes(ctx, base) + (rows->view_src ? rows->view_offs : 0);
+        if (off % bb != 0 || rows->nb[1] % bb != 0 || off + (size_t) rows->nb[1] * rows->ne[1] > UINT32_MAX) {
+            continue;
+        }
+
+        int gi = -1;
+        for (int j = i - 1; j >= 0; --j) {
+            if (cgraph->nodes[j] == g) {
+                gi = j;
+                break;
+            }
+        }
+        if (gi < 0) {
+            continue;
+        }
+
+        bool ok = true;
+        // nothing between the two nodes writes the rows or the indices
+        for (int j = gi + 1; j < i && ok; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (!ggml_vk_is_empty(const_cast<ggml_tensor *>(n)) && (overlaps(n, rows) || overlaps(n, idx))) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            cand c = { i, gi, g, {}, n_chain, true };
+            std::copy(chain, chain + n_chain, c.chain);
+            cands.push_back(c);
+        }
+    }
+    if (cands.empty()) {
+        return;
+    }
+
+    // the GET_ROWS result is read only along the chain to its indexer: one pass over the graph for all candidates
+    // (decode is host-bound, a pass per indexer cost more than the fusion saves at short context)
+    auto in_chain = [](const cand & c, const ggml_tensor * t) {
+        for (int m = 0; m < c.n_chain; ++m) {
+            if (c.chain[m] == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    int j0 = cgraph->n_nodes;
+    for (const auto & c : cands) {
+        j0 = std::min(j0, c.gi + 1);
+    }
+    for (int j = j0; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * t = n->src[s];
+            if (t == nullptr || (t->op != GGML_OP_GET_ROWS && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_VIEW)) {
+                continue;
+            }
+            for (auto & c : cands) {
+                if ((t == c.g || in_chain(c, t)) && j != c.li && !in_chain(c, n)) {
+                    c.ok = false;
+                }
+            }
+        }
+    }
+
+    for (const auto & c : cands) {
+        if (!c.ok) {
+            continue;
+        }
+        if (ctx->li_gather.empty()) {
+            ctx->li_gather.assign(cgraph->n_nodes, -1);
+        }
+        ctx->li_gather[c.li] = c.gi;
+        ctx->li_gather[c.gi] = -2;
+    }
+}
+
 static bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                            int node_idx) {
     const ggml_tensor *rope = cgraph->nodes[node_idx + 0];
@@ -2164,6 +2305,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     uint64_t total_flops = 0;
     uint64_t flops_per_submit = std::min(uint64_t(200'000'000'000), ctx->last_total_flops / 40u);
     ggml_vk_find_gdn_state_cpy(ctx, cgraph);
+    ggml_vk_find_li_gather(ctx, cgraph);
     for (int i = 0; i < cgraph->n_nodes; i++) {
         // D158: the batch starting at this node waits for the layer's KV copy
         if (ctx->kvpf_active && ctx->kvpf_wait_layer[i] >= 0) {
@@ -2178,6 +2320,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             first_node_in_batch = true;
             submitted_nodes = 0;
             batch_flops = 0;
+        }
+        // D165 G5: the indexer reads the keys through this GET_ROWS' indices (ggml_vk_find_li_gather)
+        if (!ctx->li_gather.empty() && ctx->li_gather[i] == -2) {
+            continue;
         }
 
         if (first_node_in_batch) {

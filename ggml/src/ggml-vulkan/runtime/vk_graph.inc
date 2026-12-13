@@ -247,6 +247,19 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
             return false;
         };
 
+        // D165 G5: an indexer with a fused GET_ROWS also reads the sources of that GET_ROWS
+        const ggml_tensor * extra_srcs[2] = { nullptr, nullptr };
+        if (node->op == GGML_OP_LIGHTNING_INDEXER && !ctx->li_gather.empty() && ctx->li_gather[node_idx] >= 0) {
+            const ggml_tensor * g = cgraph->nodes[ctx->li_gather[node_idx]];
+            extra_srcs[0] = g->src[0];
+            extra_srcs[1] = g->src[1];
+        }
+        for (const ggml_tensor * t : extra_srcs) {
+            if (t && overlaps_unsynced(t, ctx->unsynced_nodes_written)) {
+                need_sync = true;
+            }
+        }
+
         // For all fused ops, check if the destination node or any of the source
         // nodes require synchronization.
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
@@ -299,6 +312,11 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
                     continue;
                 }
                 ctx->unsynced_nodes_read.push_back(cur_node->src[j]);
+            }
+        }
+        for (const ggml_tensor * t : extra_srcs) {
+            if (t) {
+                ctx->unsynced_nodes_read.push_back(t);
             }
         }
     }
@@ -671,7 +689,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
 
     case GGML_OP_LIGHTNING_INDEXER:
-        ggml_vk_lightning_indexer(ctx, compute_ctx, node);
+        // D165 G5: with a fused GET_ROWS the keys are read through its indices
+        ggml_vk_lightning_indexer(ctx, compute_ctx, node,
+            !ctx->li_gather.empty() && ctx->li_gather[node_idx] >= 0 ? cgraph->nodes[ctx->li_gather[node_idx]] : nullptr);
 
         break;
 
