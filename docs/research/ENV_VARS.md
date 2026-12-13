@@ -80,6 +80,7 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_QK_LOW_TILE_SPLIT_K` / `DISABLE_QK_LOW_TILE_DEFAULT` | QK low-tile route |
 | `GGML_VK_DISABLE_MULTI_ADD` / `GGML_VK_CONCAT_FAST` / `GGML_VK_DISABLE_FUSION` | fusion/multi-add toggles |
 | `GGML_VK_G1_FUSION` | D165 G1 fusions SCALE->SILU, SCALE->SIGMOID, SCALE->DSV4_HC_POST, GATED_DELTA_NET->CPY of the state (default on; `0` off) |
+| `GGML_VK_LI_GATHER_FUSE` | D165 G5: LIGHTNING_INDEXER reads its keys through the indices of the GET_ROWS that gathered them from the cache (the GET_ROWS is skipped; the same values) (default on; `0` off) |
 | `GGML_VK_GDN_STATE_FUSE` | D165 G1: the GDN kernel writes its final state straight into the recurrent cache instead of a scratch row plus a CPY (default on; `0` off) |
 | `GGML_VK_HC_GATE4` | D147 SCALE->SIGMOID->SCALE->DSV4_HC_POST in one shader; default off since D165 G1 because the in-shader sigmoid is not bit-identical to the SIGMOID kernel in every graph; `1` on |
 | `GGML_VK_VISIBLE_DEVICES` | device selection |

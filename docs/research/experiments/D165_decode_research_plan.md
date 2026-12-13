@@ -1,8 +1,8 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1, H2, M1, M2, H5 and G1 steps 1-2 are on by default since
+Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2 and G5 step 1 are on by default since
 2026-12-12 (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the logits
-readback instead (8.6); G1 continues (8.8, 8.9); the other levers are still open.
+readback instead (8.6); G1 is closed (8.9); G5 continues (8.10); the other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -848,9 +848,88 @@ order is unchanged.
 The perf logger shows GDN 7.45 -> 6.7 us and the copies 0.262 -> 0.123 ms per token. Its serialized timing
 overstates the gain: in a normal run the CPY overlapped the next independent nodes.
 
-**Next in G1:** the rest of the small ops per token (ADD 99, GLU 79, RMS_NORM(128) 58 + SCALE 58 of the
-GDN l2 norm, SET_ROWS 40, CONCAT 40, FILL 30, the conv-state CPY 29). Only exact fusions; MTP text is checked
-too.
+**G1 is closed (2026-12-13).** The small ops left per token (ADD 99, GLU 79, RMS_NORM(128) 58 + SCALE 58 of
+the GDN l2 norm, SET_ROWS 40, CONCAT 40, FILL 30, the conv-state CPY 29) are worth about 0.5-0.7% each:
+
+- `ADD -> SOFTPLUS_MUL` needs a third input in the shared `unary_mul` shader;
+- `SIGMOID_MUL -> ADD` risks the exact result: the compiler can contract the multiply and the add into an fma;
+- `RMS_NORM -> SCALE` needs an optimizer exception and a scale variant of `rms_norm.comp`.
+
+The gain does not justify the risk to the exact result.
 
 **Artifacts:** `d147-iq4xs/d162_d165_g1gdn_*`, `build_logs/d165-decode/ppl/q4_g1gdn.log`,
 `runs/d165-perf_g1{d,e,f,g}_*`, `g1_nodes.py`, `g1_nodes_none*.txt`.
+
+### 8.10 G5, step 1: the indexer reads its keys straight from the cache (2026-12-13, on by default)
+
+**Where L3 decode goes.** Plain decode is about 0.8 ms per token slower at L3 (64K) than at L1
+(8K). The perf logger (`runs/d165-perf_g5_l3_none*` against `d165-perf_g1g_none*`) puts the growth in
+four places:
+
+| Op (per token) | L1 | L3 |
+| --- | ---: | ---: |
+| FLASH_ATTN_EXT (sparse, 10 layers) | 0.17 ms | 0.38 ms |
+| GET_ROWS (24) | 0.08 ms | 0.28 ms |
+| TOP_K (11) | 0.07 ms | 0.17 ms |
+| LIGHTNING_INDEXER (10) | 0.07 ms | 0.18 ms |
+
+The GET_ROWS growth is one gather per QSA layer. `gather_pooled` copies all pooled indexer keys of the
+cache every token: q8_0 rows become f32, 4x the bytes (16128 x 128 values at 64K). The indexer then reads
+the f32 copy once.
+
+**Change (Vulkan only, the graph stays the same).**
+- A prepass (`ggml_vk_find_li_gather`) finds a `LIGHTNING_INDEXER` whose keys come through reshapes from
+  such a GET_ROWS.
+- It requires that the GET_ROWS result has no other reader and is no graph output, and that nothing between
+  the two nodes writes the cache or the indices.
+- The GET_ROWS is then skipped. The indexer reads the cache rows through the indices (binding 5, `use_idx`)
+  and dequantizes q8_0 itself.
+- The keys get the same values: `d*q` is exact in f32, and both paths round the key to f16 in the shader.
+- The barrier logic also checks the sources of the skipped GET_ROWS.
+- The key tile loads issue all row offsets first and all loads second, so the dependent loads overlap.
+- `GGML_VK_LI_GATHER_FUSE=0` turns it off.
+
+**A host-side trap.** The first version checked the readers of each candidate with a pass over the whole
+graph, about 1000 nodes x 10 sources for each of the 5 indexers of a graph. On short chats that cost
+1.1% of decode (110.1 vs 111.3 tok/s, ABBA), because decode here is bound by the host. One pass for all
+candidates removed it (111.4 vs 111.4). Graph prepasses must stay linear in the node count.
+
+**Quality: bit-exact.**
+- lang_ab, 16 cases (Russian, code, English; greedy and sampled; with and without MTP): the same text with
+  the fusion on and off, and the same hashes as the G1 step 2 build.
+- `run.ps1` answers: the same texts in every pair, also against the G1 step 2 build; the same acceptance.
+- KLD: max 0.000004, same top-1 100%, PPL(Q) 5.839157, as G1 step 2.
+- `test-backend-ops -o LIGHTNING_INDEXER`: 300/300 on both cards with the fusion on and off. 36 new cases
+  (`test_lightning_indexer_gather`) run the GET_ROWS + reshape + indexer chain for q8_0, f16, f32 and q4_0.
+
+**Speed** (Q4, two cards, 98K, `run.ps1`, ABBA, 2 runs each; a PalServer game server was running in the
+background for all runs):
+
+| Run | Off | On |
+| --- | ---: | ---: |
+| plain L1 | 102.97 | 102.84 (noise) |
+| plain L3 | 96.12 (95.8, 96.5) | **98.09** (98.0, 98.2), +2.0% |
+| MTP n2 L1 | 124.32 | 125.54 (noise) |
+| MTP n2 L3 | 129.44 | 129.22 (noise; runs 127.8-130.7) |
+| 16K chat, plain (lang_ab) | 111.4 | 111.4 |
+
+The logger shows GET_ROWS + indexer at L3 going from 0.456 to 0.270 ms per token. The gain grows with the
+context, because the copy is proportional to the number of pools.
+
+**Rejected on the way: TOP_K_MASK.** The logger put `TOP_K_MASK` at 29 us per call (0.3 ms per token,
+3% of GPU time) at every context length. Three variants did not change that number:
+- a fill pass plus a keep pass;
+- chunked workgroups;
+- batched loads.
+
+Probes showed the time depends on the mask content, not on the shader work. A probe that skipped the keep
+pass gave +1.4% end to end, but its all -inf mask also turns the attention output into NaN, so that number
+is not the cost of the op. The real variants gave at most +0.2% (noise). The change was removed
+(`build_logs/d165-decode/g5_topk_mask_rejected.patch`). Lesson: logger times of small kernels are not a
+budget; check them end to end before optimizing.
+
+**Next in G5:** sparse FA at L3 (0.38 ms per token against 0.17 at L1, although it reads only the selected
+cells; first check which part grows, the mask compaction or the attention), then TOP_K over 16K pools.
+
+**Artifacts:** `d147-iq4xs/d162_d165_g5_*`, `build_logs/d165-decode/ppl/q4_g5li.log`,
+`runs/d165-perf_g5*`, `series_speed.py`, `g5_topk_mask_rejected.patch`.
