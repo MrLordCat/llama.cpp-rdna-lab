@@ -90,6 +90,10 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
 #endif
 
     if (subctx) {
+        // D165 H4: the submit below bypasses the capture, so the capture would miss this part of the graph
+        if (ctx->active_capture_graph) {
+            ctx->active_capture_graph->capture_aborted = true;
+        }
         // Submit and wait for any pending work before reallocating the buffers
         ggml_vk_ctx_end(subctx);
         ggml_vk_submit(subctx, {});
@@ -775,6 +779,30 @@ static void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph *
             memset(mset.dst, mset.val, mset.n);
         }
 
+        // D165 H4: remember the captured submissions. A replay can't redo host-side copies or semaphore signals;
+        // waiting on the transfer queue is fine, because the replay adds that wait again.
+        if (ctx->active_capture_graph) {
+            vk_cached_graph * cap = ctx->active_capture_graph;
+            bool replayable = subctx->in_memcpys.empty() && subctx->out_memcpys.empty() && subctx->memsets.empty() &&
+                              subctx->p == &cap->resources.cmd_pool;
+            for (const auto & seq : subctx->seqs) {
+                for (const auto & submission : seq) {
+                    replayable = replayable && submission.signal_semaphores.empty();
+                    for (const auto & sem : submission.wait_semaphores) {
+                        replayable = replayable && ctx->device->async_use_transfer_queue && sem.s == ctx->transfer_semaphore.s;
+                    }
+                    cap->resources.cmd_buffers.push_back(submission.buffer->buf);
+                }
+            }
+            if (!replayable) {
+                cap->disabled = true;
+            }
+            // this batch signals the almost-ready fence, so the replay signals it at the same point
+            if (almost_ready && !ctx->almost_ready_fence_pending) {
+                cap->resources.almost_ready_count = cap->resources.cmd_buffers.size();
+            }
+        }
+
         if (almost_ready && !ctx->almost_ready_fence_pending) {
             ggml_vk_submit(subctx, ctx->almost_ready_fence);
             ctx->almost_ready_fence_pending = true;
@@ -798,6 +826,17 @@ static void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph *
         subctx->out_memcpys.clear();
         subctx->memsets.clear();
     }
+}
+
+// D165 H4: drop a graph's capture. Its last replay may still be running, so the pools are freed after the next
+// synchronize (ggml_vk_graph_cleanup).
+static void ggml_vk_graph_retire(ggml_backend_vk_context * ctx, vk_cached_graph * graph) {
+    if (graph->resources.cmd_pool.pool || !graph->resources.descriptor_pools.empty()) {
+        ctx->vk_graphs_retired.push_back(std::move(graph->resources));
+        ctx->replay_stats[3]++;
+    }
+    graph->resources = {};
+    graph->warmup_complete = false;
 }
 
 // Clean up after graph processing is done
@@ -836,6 +875,17 @@ static void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     }
 
     ctx->tensor_ctxs.clear();
+
+    // D165 H4: all of this context's submissions have completed, so its dropped captures can be freed and none of
+    // its captured graphs is in flight
+    for (auto & r : ctx->vk_graphs_retired) {
+        r.destroy(ctx->device->device);
+    }
+    ctx->vk_graphs_retired.clear();
+    for (auto & kv : ctx->vk_graphs) {
+        kv.second->in_flight = false;
+    }
+
     ctx->gc.contexts.clear();
     ctx->pipeline_descriptor_set_requirements = 0;
     ctx->descriptor_set_idx = 0;
@@ -887,6 +937,23 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->device->device.destroyFence(ctx->fence);
     ctx->device->device.destroyFence(ctx->almost_ready_fence);
+
+    // D165 H4: captured graphs (the device is idle after the synchronize above)
+    if (getenv("GGML_VK_GRAPH_REPLAY_STATS") != nullptr && ctx->replay_stats_graphs > 0) {
+        const uint64_t * s = ctx->replay_stats;
+        GGML_LOG_INFO("vk_replay %s: final: graphs %llu: replay %llu, capture %llu, record %llu, retire %llu, changed %llu, compared %llu\n",
+                      ctx->name.c_str(), (unsigned long long) ctx->replay_stats_graphs, (unsigned long long) s[0],
+                      (unsigned long long) s[1], (unsigned long long) s[2], (unsigned long long) s[3],
+                      (unsigned long long) s[4], (unsigned long long) s[5]);
+    }
+    for (auto & kv : ctx->vk_graphs) {
+        ggml_vk_graph_retire(ctx, kv.second.get());
+    }
+    ctx->vk_graphs.clear();
+    for (auto & r : ctx->vk_graphs_retired) {
+        r.destroy(ctx->device->device);
+    }
+    ctx->vk_graphs_retired.clear();
 
     for (auto& pool : ctx->descriptor_pools) {
         ctx->device->device.destroyDescriptorPool(pool);
