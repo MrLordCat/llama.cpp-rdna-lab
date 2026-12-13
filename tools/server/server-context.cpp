@@ -516,6 +516,13 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         n_draft_max = std::min(n_draft_max, n_ctx - prompt.n_tokens() - 2);
 
+        // D165 S1: a hybrid target rolls back at most n_rs_seq positions (the recurrent snapshot planes,
+        // sized from the MTP draft length). A longer draft from another drafter (ngram-mod drafts up to
+        // 64 tokens) left its rejected positions in the cache, and the next batch failed on M-RoPE order.
+        if (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART_BOUNDED) {
+            n_draft_max = std::min(n_draft_max, (int) llama_n_rs_seq(ctx));
+        }
+
         if (n_remaining > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining - 1);
         }
