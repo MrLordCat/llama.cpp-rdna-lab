@@ -1,9 +1,10 @@
 # D165: decode research plan (speed with and without MTP, MTP memory)
 
-Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2, G5 steps 1-2 and H4 steps 1-2 are on by
-default since 2026-12-12 (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the
-logits readback instead (8.6); G1 is closed (8.9); G5 is closed (8.10, 8.11); H4 is closed (8.12, 8.13); the
-other levers are still open.
+Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2, G5 steps 1-2, H4 steps 1-2 and M6 steps 1-2
+are on by default (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the logits
+readback instead (8.6). Closed: G1 (8.9), G5 (8.10, 8.11), H4 (8.12, 8.13), G3 (8.14), M6 (8.15, 8.16), G4, M4,
+M7 (8.17), M5 and S1 (8.19). G2 is deferred (8.17), S2 stays watch-only. Open: R0/R1 baselines on the updated
+model files (8.18) and on the second machine, R2 (RPC), which needs both machines.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -1263,11 +1264,10 @@ run (acceptance 58.5% -> 56.7%) was the same noise on a smaller sample.
 - **#30190 (verify rows and GQA heads in one FA tile), split-K for GQA:** the sparse QSA attention keeps FA at
   about 35 us per call in the verify graph, 0.35 ms per step at L3 (2.6%); a fold could save at most half of
   it. Split-K does not apply (the sparse path reads only the selected cells). Not taken.
-- **#31750 (K/V-only MTP catch-up), open:** the catch-up graph runs the MTP block over the 3 verified rows with
+- **#31750 (K/V-only MTP catch-up):** the catch-up graph runs the MTP block over the 3 verified rows with
   no output rows requested and costs 0.41 ms per step. Only its K/V (and indexer key) writes are used; the
   attention, indexer scoring, MoE and hc mixing after them could go, about 0.25-0.3 ms per step (an estimated
-  1.5-1.8% of MTP decode). It needs a K/V-only path in `build_graph_mtp` (QSA keys, indexer key pool, Hadamard
-  rotation) and a check that the cache contents stay bit-identical.
+  1.5-1.8% of MTP decode). Done in 8.16.
 - Each draft graph is about 0.95 ms, 0.81 ms of it the full LM head; that is the M3 lever, rejected for quality.
 
 **Artifacts:** `build_logs/d165-decode/m6_conc.py`, `m6_conc.ps1`, `m6c_mtp_L1_*_census.txt`,
@@ -1275,3 +1275,160 @@ run (acceptance 58.5% -> 56.7%) was the same noise on a smaller sample.
 `m6_abba2_L1n3.txt`, `m6_agree.py`, `m6_agree_*.json`, `m6_agree_big.txt`, `m6_lang_ctx.py`,
 `m6_textdiff.py`, `m6_q6kld.ps1`, `m6_q6kld_f8.txt`, `cmp_kld3.cpp`, `ppl/m6_*.log`, `m6_tbo_*.txt`,
 `d147-iq4xs/d162_d165_m6_*`, `d162_d165_m6b_*`.
+
+### 8.16 M6, step 2: the MTP catch-up writes the caches only (2026-12-13, on by default)
+
+**Lever (upstream #31750).** After each verify, `process()` feeds the accepted rows through the draft context
+so that the MTP block's caches cover them. These batches request no outputs, and the draft context reads
+`h_nextn` of output rows only (masked), so everything after the cache writes is dead work. For qwen4exp,
+`build_graph_mtp` now stops after the attention hc mixer when `n_outputs == 0` (masked nextn, no embeddings)
+and builds only `build_layer_kv_store`:
+
+- the indexer key rows and the pooled keys (`build_qsa_prep(..., store_only)`);
+- K/V projections, K norm, RoPE, the Hadamard rotation and the K/V cache writes (on the dense path also the
+  R9 K scales).
+
+These are the same ops in the same order as the full path, so the caches get the same bits. Skipped: the Q
+projection, the indexer query, scores, top-k and mask, FA, the gate, `wo`, both hc combines, the FFN hc mixer,
+the MoE, the head mixer and the LM head. qwen35 (Qwen3.8) already had this graph from E315, but only on HIP:
+commit `63954a457` kept the full graph on Vulkan after the 2026-09 f8 smoke. E348 itself shows that turning
+the KV-only graph off did not change that corruption (the f16 KV tail was the one control that did). Both
+architectures now default to the KV-only graph on every backend; `LLAMA_MTP_KV_ONLY_PROCESS=0` restores the
+full graph.
+
+**Allocator bug found on the way.** The first 52-prompt run crashed on the second prompt with
+`ggml_backend_tensor_alloc: addr + size <= base + buffer size` (ggml-backend.cpp:2299). The cause:
+`ggml_gallocr_needs_realloc` checks every node and its sources against the sizes of the last reservation,
+but not the leafs. `build_inp_kpool` expands four inputs into the graph as leafs so that `set_input` can fill
+them. In the KV-only graph no node reads them, so nobody checked their sizes: `pool_mask` `[n_pool,
+n_tokens]` of a 65-row catch-up batch grew past the slot it had in the 3-row graph before it (same node and
+leaf counts, so no re-reservation), and it was placed past the end of the buffer. Upstream has the same
+check. `ggml-alloc.c` now checks the leafs too. Regression test: `test_reallocation_unread_leaf` in
+`test-alloc` (it fails with the same assert without the fix; all 14 tests pass with it).
+
+**Qwen4 Q4** (two cards, f8 KV, MTP n2, KV-only `K` vs full `F` in one binary):
+
+| Run | full | KV-only | change |
+| --- | ---: | ---: | ---: |
+| MTP L1, decode | 131.29 / 130.87 | 132.92 / 133.55 | **+1.6%** |
+| MTP L1, prefill | 5017 / 5021 | 5067 / 5033 | +0.6% |
+| MTP L3, decode | 149.93 / 150.26 / 150.29 | 152.63 / 153.03 | **+1.8%** |
+| MTP L3, prefill | 4789 / 4784 / 4778 | 4782 / 4787 | 0 |
+| 52 prompts, mean tok/s | 152.1 | 154.5 | **+1.5%** |
+| default vs `=0`, L1 | 130.43 | 132.06 | +1.2% |
+
+Acceptance is the same in every pair (67/118, 153/204, 52 prompts 9391/14671, identical per prompt). The
+greedy texts are byte-identical (bench and record answers in every L1 and L3 pair; 52/52 chat answers). One
+more L3 `K` run (141.86, prefill 3922, Vulkan0 peak 15,251 MB) came right after the previous server exited,
+with its memory not yet released, and is left out: the repeat gave 153.03 / 4787 / 14,882 MB.
+
+**Qwen3.8 27B Q4** (MTP n3, same lane):
+
+| Run | full | KV-only | change |
+| --- | ---: | ---: | ---: |
+| 52 prompts, mean tok/s | 52.3 | 55.4 | **+5.9%** |
+| MTP L3, decode | 48.99 / 48.17 | 50.61 / 50.18 | **+3.7%** |
+| MTP L3, prefill | 1612 / 1611 | 1622 / 1610 | +0.3% |
+| default vs `=0`, L1 | 34.81 | 37.17 | +6.8% |
+
+Acceptance is identical (52 prompts 10882/17562, identical per prompt; L3 172/248; L1 62/189), and so are the
+texts (52/52, L1 and L3 answers). The dense MTP block of the 27B model costs more per catch-up row than the
+Qwen4 one, hence the larger gain. VRAM peaks do not change beyond run-to-run noise.
+
+**Artifacts:** `build_logs/d165-decode/envab.ps1`, `agree_pair.py`, `m6_agree.py` (variants `q4_kv*`,
+`q38_kv*`), `m6_agree_q4_kv*.json`, `m6_agree_q38_kv*.json`, `m6s2_agree_*.txt`, `d165_m6s2*_*.txt`,
+`d147-iq4xs/d162_d165_m6s2*`.
+
+### 8.17 G2, G4, M4, M7: closed from measurements (2026-12-13, no code change)
+
+- **G4, pipeline switches.** In the concurrent perf-logger census of 8.14, the small ops of the plain decode
+  graph, where pipelines alternate all the time, cost 0.9-1.2 us per dispatch including the switch
+  (SCALE_SILU 0.91, FILL 0.93, SIGMOID 1.08, CONT 1.22 us). The 17-19 us of RADV do not happen on the Windows
+  driver, so nothing is reordered.
+- **M4, draft context compute buffer.** MTP L1, Q4, default ubatch 1024 vs `LLAMA_MTP_CTX_UBATCH=256`: OS
+  VRAM peak 13,753 vs 13,746 MB, log peak on Vulkan0 12227 vs 12103 MiB, prefill 5008 vs 4994, decode 131.1
+  vs 129.8, acceptance 67/118 both. At most 0.1 GB, and slightly slower: the default stays.
+- **M7, draft length** (the updated Qwen4 MTP layer, 8.18; 52 prompts, greedy):
+
+  | Draft | acceptance | mean tok/s |
+  | --- | ---: | ---: |
+  | n2 (default) | 64.0% | 152.1 |
+  | n1 | 76.3% | 141.6 (-6.9%) |
+  | n3 | 52.7% | 144.3 (-5%, another run) |
+  | n3, `p_min` 0.5 | 65.0% | 125.7 (-17%) |
+
+  The confidence early stop costs more than it saves: a shorter draft still pays for the step. n2 stays the
+  default for Qwen4 (n3 for Qwen3.8). Probabilistic acceptance (#27694) only matters with sampling and was not
+  taken.
+- **G2, small-K mat-vec (#34261).** The upstream kernel covers the K-quants only (Q2_K-Q6_K). The hc mixing
+  weights (K = 256) are Q8_0 in the Q4 and Q6 trunks, so it does not apply to them; only the Q4 MTP block has
+  Q5_K hc tensors. What it would cover here is `ffn_down_exps` (K = 512: Q5_K x33 and Q6_K x8 layers in Q4,
+  Q6_K x40 in Q6), about 0.67 of 9.7 ms GPU per token at about 340 GB/s against 395 GB/s for gate/up. The
+  ceiling is about +1%, and the reduction order changes (not bit-exact, needs the KLD gate). Deferred.
+
+**Artifacts:** `build_logs/d165-decode/m4_L1.txt`, `m7_agree_1.txt`, `g2_shapes.py`, `g3_conc.py`,
+`build_logs/qwen38-update/q4_agree_n3.txt`.
+
+### 8.18 Model updates (2026-12-13)
+
+- **Qwen3.8-27B UD-Q4_K_M,** November re-quant (16,564,259,744 bytes, replaces the August file): a full
+  re-quant (41 tensors changed type, imatrix 496 -> 497 chunks); the MTP block `blk.64` is unchanged. Wikitext
+  perplexity (16 x 4096) 6.3895 -> 6.3400, paired ln-ratio -0.0063 +- 0.0014 (4.5 sigma better); KLD between
+  the two files 0.018. Plain decode -0.6% (L1) and -0.7% (L3), prefill the same. MTP acceptance on 52 prompts
+  72.9% -> 72.3%, tok/s -1.5%; MTP L3 +2.3%. All record answers correct.
+- **Qwen4-35B-A3B, official MTP update (HF commits of 2026-12-07):** only the 30 tensors of the MTP block
+  `blk.40` changed, in the first shard of each quant; the other 881 tensors and all 70 metadata keys are
+  identical, so plain decode is byte-identical. Q4, 52 prompts: n2 acceptance 59.0% -> 63.7% (+5.4 +- 0.7
+  points, higher on 46/52), tok/s +4.7%; n3 42.6% -> 52.7%, tok/s +14.9%. MTP L3: acceptance 67.3% -> 76.2%,
+  decode +8.1%. Q6: acceptance 59.0% -> 63.1% (+4.7 +- 0.7, higher on 43/52). Chinese characters in Russian
+  answers unchanged. A browser download of the Q6 shard was corrupt (its hash matched no HF revision, damaged
+  `blk.39.ffn_gate_exps`); the replacement was fetched with curl and checked against the HF LFS sha256.
+- The old files are deleted. New baselines on these files are part of R1.
+
+**Artifacts:** `build_logs/qwen38-update/` (`gguf_diff.py`, `meta_diff.txt`, `data_diff.txt`,
+`qwen4_q4_diff.txt`, `qwen4_q6_diff.txt`, `abba_*.txt`, `q4_*.txt`, `q6_*.txt`, `mtp_agree_big.txt`).
+
+### 8.19 M5 and S1 (2026-12-13)
+
+**M5, MTP layer weights: closed without a code change.** The Qwen4 Q4 MTP block `blk.40` is 566.4 MiB: 561.7 MiB
+Q5_K (the three expert tensors are 528 MiB of it), 2.5 MiB BF16 indexer, 2.1 MiB F32. Upstream #34216 stops
+`llama_moe_cache` from reserving expert slots for the MTP layer in the trunk context. The fork has no
+`llama_moe_cache`; its Vulkan expert cache only serves tensors that `LLAMA_VK_EXPERTS_HOST` moves to RAM, and the
+`serve.ps1` patterns cover trunk layers `0..L-1` only, so `blk.40` never gets slots. Without MTP the loader
+already skips the block (`TENSOR_SKIP`, "unused tensor blk.40.* -- ignoring"). A smaller quant of this one layer
+(Q4_K) would save about 100 MiB and lower acceptance, the number the official MTP update just raised by 5
+points (8.18). Not taken.
+
+**S1, ngram-mod.** `build_logs/d165-decode/s1_ngram.py`: Qwen4 Q4, two cards, f8 KV, greedy chat without
+thinking. Eight edit tasks give a file from this repository (Python, C, JSON, PowerShell, Markdown, a second
+turn over earlier code, a Russian text with typos) and ask for the whole file back with a small change, which is
+how an agent rewrites code. Six prose and code prompts come from the 52-prompt set.
+
+| Tokens / decode time | plain | MTP n2 | ngram-mod | ngram-mod + MTP n2 |
+| --- | ---: | ---: | ---: | ---: |
+| edit tasks | 116.9 | 193.3 | 150.4 | **213.3 (+10.3%)** |
+| prose and code | 109.5 | 149.2 | 117.0 | 148.4 (-0.5%) |
+
+- **ngram-mod alone** wins on the tasks that copy long spans verbatim (Markdown 234, JSON 228, C comments 220
+  tok/s against 195-197 for MTP), but loses badly where its 64-token drafts break early: the Python edits and the
+  PowerShell script run at 109-124 tok/s (acceptance 56-67%), the Russian typo fix at 98 (15%). Prose gets no
+  drafts at all.
+- **ngram-mod + MTP** (`--spec-type ngram-mod,draft-mtp`): ngram-mod drafts first when it has a match of at
+  least 48 tokens, MTP otherwise. +10.3% over MTP alone on the edits (208-222 tok/s on all copy-heavy ones),
+  prose unchanged. The texts equal the MTP texts on 13 of 14 tasks (the remaining one differs the way any MTP
+  text differs from plain decode, see 8.15).
+- **Bug fixed on the way.** This combination crashed on the first edit: "the last position stored in the memory
+  module ... X = 737 ... starting position Y = 680 ... for M-RoPE it is required that X < Y". With MTP on, the
+  target context of a hybrid model keeps `n_rs_seq` = n_max (2) recurrent snapshot planes and can roll back at
+  most that many positions (`llama-memory-recurrent.cpp:224`); ngram-mod drafts 64 tokens, the rollback after a
+  partial accept failed, and the rejected positions stayed in the cache. `server_slot::get_n_draft_max` now caps
+  every draft at `llama_n_rs_seq(ctx)` when the target is `PART_BOUNDED`. MTP alone is unchanged (its n_max is
+  `n_rs_seq`); ngram-mod alone keeps its 64-token drafts (no snapshot planes, so the target uses checkpoints).
+  Long ngram drafts next to MTP would need a checkpoint restore of the hybrid state; with the cap, ngram-mod
+  supplies 2-token drafts where it is sure, and that already gives the +10%.
+- Decision: MTP n2 stays the default. `ngram-mod,draft-mtp` is the better choice for agent sessions that
+  rewrite files and costs nothing on prose; whether the serve scripts turn it on is left to the user.
+
+**Artifacts:** `build_logs/d165-decode/m5_sizes.py`, `s1_ngram.py`, `s1_sum.py`, `s1_*.json`,
+`s1_*.server.log`, `s1_both.txt`, `d165_s1alloc_none0_L1_D1.txt` (plain L1 after the allocator fix: 112.61
+tok/s against 112.51 before, answers identical).
