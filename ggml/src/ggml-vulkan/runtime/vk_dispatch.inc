@@ -850,6 +850,19 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 }
 
+// D165 M6: on AMD, 2..4 columns (the MTP verify batch: n_max + 1) pick the kernel by the one-column rule. A
+// verify row is then computed like a decode token: q8_0 weights and k < 2048 keep f32 activations instead of a
+// q8_1 copy, and the q8_1 quantize dispatch and its barrier go away. MTP L1 +2%, L3 +1.4%; the verify logits
+// stay closer to plain decode (KLD against ub 1: 0.022 -> 0.0096). Plain decode (1 column) is unchanged.
+// GGML_VK_MMVQ_BATCH_AS_VEC=0 restores MMVQ for every batch.
+static bool ggml_vk_mmvq_batch_as_vec() {
+    static const bool on = [] {
+        const char * env = ggml_vk_getenv("GGML_VK_MMVQ_BATCH_AS_VEC");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return on;
+}
+
 // Device tuning
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type) {
     if (device->mmvq_mode == 1) {
@@ -859,7 +872,7 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     }
 
     // MMVQ is generally good for batches
-    if (n > 1) {
+    if (n > 1 && !(device->vendor_id == VK_VENDOR_ID_AMD && n <= 4 && ggml_vk_mmvq_batch_as_vec())) {
         return true;
     }
 
