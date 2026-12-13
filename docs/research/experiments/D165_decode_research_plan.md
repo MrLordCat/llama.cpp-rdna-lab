@@ -2,7 +2,7 @@
 
 Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2 and G5 steps 1-2 are on by default since
 2026-12-12 (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the logits
-readback instead (8.6); G1 is closed (8.9); G5 continues (8.10, 8.11); the other levers are still open.
+readback instead (8.6); G1 is closed (8.9); G5 is closed (8.10, 8.11); the other levers are still open.
 
 Goal: prefill is fast enough (Qwen4 Q4 on two cards reads 4900-5150 tok/s at L1). Decode is
 the weak part. Plain decode writes 74 tok/s at L1. MTP n2 writes only 77-81 tok/s and costs
@@ -985,8 +985,23 @@ session differs; compare only within one table. L1 does not change (dense attent
 **Lesson.** When a tool cannot separate a cost, put the old variant behind a temporary switch in the same
 binary and measure end to end.
 
-**Next in G5:** TOP_K over the 16K pools (0.17 ms per token at L3 by the logger), checked end to end first.
-Then H4.
+**TOP_K over the pools: no decode gain, G5 closed.** The logger put the QSA `TOP_K` (512 of 16128 pools)
+at 16 us per call. For k = 512 the tournament path makes five dependent passes (16128 -> 8192 -> 4096 ->
+2048 -> 1024 -> 512). An exact rewrite has to keep the tournament's tie order: equal scores are taken by
+their position in each pass, and identical pooled keys (repeated text) do give equal scores. Before
+building one, the ceiling was checked: a temporary switch sent the op to the one-pass radix select.
 
-**Artifacts:** `d147-iq4xs/d162_d165_g5c_*`, `build_logs/d165-decode/ppl/q4_g5c.log`, `runs/d165-ts_g5*`,
-`runs/d165-perf_g5*`.
+| Run (Q4, two cards, 98K, L3 plain, ABBA) | Tournament | Radix |
+| --- | ---: | ---: |
+| decode | 101.39, 101.36 | 99.96, 101.36 |
+| prefill | 4749, 4690 | 4995, 5038 |
+
+Decode does not move, so the five passes cost almost nothing end to end; nothing was changed. The radix
+select made the 64K prefill about 6% faster (the prefill top-k runs over 1024 rows per ubatch), but the
+bench text differed (the record answers did not). The tie order is not the same, so it is not taken. It
+stays an open prefill lead: a radix select with the tournament's tie order.
+
+G5 is closed (2026-12-13): steps 1-2 are in; TOP_K_MASK (8.10) and decode TOP_K gave nothing end to end.
+
+**Artifacts:** `d147-iq4xs/d162_d165_g5c_*`, `d162_d165_g5tk_*`, `build_logs/d165-decode/ppl/q4_g5c.log`,
+`runs/d165-ts_g5*`, `runs/d165-perf_g5*`.
