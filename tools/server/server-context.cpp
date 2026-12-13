@@ -1184,10 +1184,15 @@ private:
 
         if (spec) {
             SRV_INF("%s", "speculative decoding context initialized\n");
+            // D165 S1: drafts never exceed the rollback bound of a hybrid target (server_slot::get_n_draft_max),
+            // so neither do the warmed verify widths: with ngram-mod (n_max 64) next to MTP the warmup used to
+            // reserve 65-row verify graphs, 0.6-0.8 GB more on the output device for nothing
+            int32_t n_warm = common_speculative_n_max(&params_base.speculative);
+            if (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART_BOUNDED) {
+                n_warm = std::min<int32_t>(n_warm, (int32_t) llama_n_rs_seq(ctx));
+            }
             if (server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
-                    !server_warmup_vulkan_mtp_verify_shapes(
-                    ctx, model, common_speculative_n_max(&params_base.speculative),
-                    server_params_use_vulkan(params_base))) {
+                    !server_warmup_vulkan_mtp_verify_shapes(ctx, model, n_warm, server_params_use_vulkan(params_base))) {
                 return false;
             }
         } else {
