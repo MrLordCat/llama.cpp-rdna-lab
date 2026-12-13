@@ -1426,9 +1426,41 @@ how an agent rewrites code. Six prose and code prompts come from the 52-prompt s
   `n_rs_seq`); ngram-mod alone keeps its 64-token drafts (no snapshot planes, so the target uses checkpoints).
   Long ngram drafts next to MTP would need a checkpoint restore of the hybrid state; with the cap, ngram-mod
   supplies 2-token drafts where it is sure, and that already gives the +10%.
-- Decision: MTP n2 stays the default. `ngram-mod,draft-mtp` is the better choice for agent sessions that
-  rewrite files and costs nothing on prose; whether the serve scripts turn it on is left to the user.
+- Decision (user, 2026-12-13): ngram-mod is on by default in `serve.ps1` / `serve.sh` (`--spec-type
+  ngram-mod`, with `-Mtp` `ngram-mod,draft-mtp`; `-NoNgram` / `--no-ngram` turn it off) and in GUI 2.0.
 
-**Artifacts:** `build_logs/d165-decode/m5_sizes.py`, `s1_ngram.py`, `s1_sum.py`, `s1_*.json`,
-`s1_*.server.log`, `s1_both.txt`, `d165_s1alloc_none0_L1_D1.txt` (plain L1 after the allocator fix: 112.61
+**Second fix: the verify warmup.** With ngram-mod next to MTP the Vulkan0 peak grew by 0.6-0.8 GB (L1 14,585
+against 13,742-13,764 MB, L3 15,480 against 14,866-14,891 MB of 16,304). `server_warmup_vulkan_mtp_verify_shapes`
+warmed verify widths up to `common_speculative_n_max + 1` = 65 rows (ngram-mod's n_max) and reserved compute
+buffers for them, although a draft is never longer than `n_rs_seq` = 2 now. The warmup takes the same bound:
+widths 1..3, peaks 13,734 / 14,863 MB, speed unchanged (132.65 / 152.48 tok/s).
+
+**Quality of the defaults.**
+
+| Check | ngram-mod alone | ngram-mod + MTP |
+| --- | --- | --- |
+| Qwen4 Q4, 52 prompts | texts = plain decode 52/52; CJK/Latin in Russian answers 2/60 = 2/60 | texts = MTP 52/52, acceptance 9390/14673 vs 9391/14671, CJK/Latin 4/59 = 4/59 |
+| Qwen4 Q4, L1 and L3 bench + record answers | identical to plain (both levels) | identical to MTP (both levels) |
+| Qwen4 Q4, 8 edit + 6 prose tasks | texts = plain 12/14 | texts = MTP 13/14 |
+| Qwen3.8 Q4, 52 prompts (MTP n3) | 12 prompts: texts = plain 12/12 | texts = MTP 52/52, acceptance 10881/17565 vs 10882/17562 |
+| Qwen3.8 Q4, 8 edit tasks | texts = plain 8/8 | texts = MTP 8/8 |
+| numerics of the verify batch (Q4 vs Q6 reference, 8188 tokens) | ub 64: KLD 0.03926 vs plain 0.03813, +0.00113 +- 0.00069 (1.6 sigma) | ub 3: 0.03811, -0.00002 +- 0.00054 (0 sigma) |
+
+The differing edit texts split at a near tie into an equally valid wording (`s1_textdiff.py`); none looks like a
+broken rollback. Next to MTP every verify batch has 3 (Qwen4) or 4 (Qwen3.8) rows and takes the decode
+kernels (8.15), so the output quality is that of MTP, which equals plain decode. Alone, an accepted ngram draft
+is verified in a batch of 49-65 rows by the prompt-processing kernels: not significantly different from plain
+decode at this sample, and the same class as every prompt token (prefill ub 1024: 0.03958). Prose gets no
+ngram drafts at all, so it is unchanged. Drafts of at most 3 tokens alone (`--spec-ngram-mod-n-max 3`, decode
+kernels) were tried: 124 tok/s on the edits against 150 for the default, because without MTP a hybrid target
+saves a state checkpoint for every draft. Rejected.
+
+**Qwen3.8 27B Q4 on the edit tasks** (tokens / decode time): plain 35.9, MTP n3 68.6, ngram-mod 64.2 (md_fix
+264, the Russian typo fix 34.2 = -5%), ngram-mod + MTP n3 **93.8 (+37% over MTP)**. Plain-decode speed with
+ngram-mod and no drafts: Qwen4 L1 112.20 vs 112.51-112.61, L3 103.07 vs 101.5-106.8; Qwen3.8 chat 36.1 = 36.1.
+
+**Artifacts:** `build_logs/d165-decode/m5_sizes.py`, `s1_ngram.py`, `s1_sum.py`, `s1_textdiff.py`, `s1_*.json`,
+`s1_q38_*.json`, `s1_*.server.log`, `s1_both.txt`, `s1_agree_*.txt`, `m6_agree_q4_ngram*.json`,
+`m6_agree_q38_ngram*.json`, `ppl/m6_ub64.kld`, `d165_s1n*_*.txt`, `d147-iq4xs/d162_d165_s1n*`,
+`d165_s1alloc_none0_L1_D1.txt` (plain L1 after the allocator fix: 112.61
 tok/s against 112.51 before, answers identical).

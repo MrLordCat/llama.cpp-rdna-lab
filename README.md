@@ -128,14 +128,21 @@ Keep Qwen4 on an NVMe drive: parts of it are read from disk while it runs.
 ```powershell
 .\serve.ps1 q6                  # or q4, qwen38
 .\serve.ps1 q4 -Mtp             # faster writing (MTP), where it pays
+.\serve.ps1 q6 -NoNgram         # without ngram-mod drafts (on by default)
 .\serve.ps1 q6 -Ctx 65536       # smaller context, more room on the cards
 .\serve.ps1 q6 -Devices Vulkan2 # one card (names: build-vulkan\bin\llama-server --list-devices)
 .\serve.ps1 q6 -DryRun          # only print the plan and the command
 ```
 
 ```bash
-./serve.sh q6        # same options: --mtp --ctx N --devices Vulkan0 --dry-run
+./serve.sh q6        # same options: --mtp --no-ngram --ctx N --devices Vulkan0 --dry-run
 ```
+
+ngram-mod drafts are on by default: the server proposes text the conversation already holds and
+checks it in one pass, which pays when an agent rewrites a file. On file edits Qwen4 Q4 writes 29%
+faster with ngram-mod alone and 10% faster with ngram-mod next to MTP; Qwen3.8 79% and 37%. Prose
+is unchanged, and in our checks the answers matched the runs without it
+([D165 S1](docs/research/experiments/D165_decode_research_plan.md)).
 
 The script finds the discrete cards and their free memory, the RAM and the CPU cores,
 chooses the plan, prints it with the exact command, and starts the server. Open
