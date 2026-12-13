@@ -2195,6 +2195,19 @@ static uint64_t ggml_vk_graph_replay_max_flops() {
     return max_flops;
 }
 
+// Graphs below this many nodes are recorded, never captured. The MTP draft splits a token into graphs of 1-3 nodes per
+// device whose widths alternate (1 row, then the 2-4 rows of the catch-up) under one cache key, so every capture was
+// replayed once and dropped; a capture costs its own command and descriptor pools plus a separate submit, recording a
+// few nodes costs almost nothing (Qwen3.8 MTP n3, 2 cards: 48 tok/s with these captures, 56 without).
+// GGML_VK_GRAPH_REPLAY_MIN_NODES changes the limit (0: capture every graph).
+static int ggml_vk_graph_replay_min_nodes() {
+    static const int min_nodes = [] {
+        const char * v = getenv("GGML_VK_GRAPH_REPLAY_MIN_NODES");
+        return v ? std::max(0, atoi(v)) : 32;
+    }();
+    return min_nodes;
+}
+
 // Limits the cache when graphs keep appearing at new addresses; it must hold all graphs of one token.
 static constexpr size_t VK_MAX_CACHED_GRAPHS = 256;
 
@@ -2440,7 +2453,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     vk_cached_graph * cached = nullptr;
     bool vk_graph_replay = false;
     bool vk_graph_capture = false;
-    const bool vk_graph_reuse = cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx);
+    const bool vk_graph_reuse = cgraph->n_nodes > 0 && cgraph->n_nodes >= ggml_vk_graph_replay_min_nodes() &&
+                                ggml_vk_graph_reuse_enabled(ctx);
     if (vk_graph_reuse) {
         cached = ggml_vk_graph_get(ctx, cgraph);
         if (ggml_vk_graph_update_required(ctx, cgraph, cached)) {
