@@ -20,7 +20,7 @@ from pathlib import Path
 
 from gui2.core.gguf import ModelFacts
 from gui2.core.memory import estimate
-from gui2.core.params import KV_TYPES, Param, aliases_of
+from gui2.core.params import KV_TYPES, Param, aliases_of, uses_mtp
 from gui2.core.runspec import ALL_LAYERS, Problem, RunSpec, to_argv
 
 CONTEXT_SOURCES = ("synthetic", "repo-snapshot", "file")
@@ -158,7 +158,7 @@ class BenchSpec:
             batch=str(spec.batch_size),
             ubatch=str(spec.ubatch_size),
             kv=spec.cache_type_k,
-            spec=spec.spec_type if spec.spec_type in SPEC_MODES else "none",
+            spec="mtp" if uses_mtp(spec.spec_type) else "none",
             spec_n=str(spec.spec_draft_n_max),
             levels=level_for_context(spec.ctx_size),
         )
@@ -736,7 +736,12 @@ def validate_bench(spec: RunSpec, bench: BenchSpec,
                 f"tokens, so {', '.join(large)} would measure a shorter prompt than the "
                 f"level names."))
 
-    if spec.spec_type not in SPEC_MODES:
+    if spec.spec_type == "ngram-mtp":
+        problems.append(Problem(
+            "note",
+            "bench2 cannot run the Server page's ngram-mod + MTP together: ngram-mod "
+            "is omitted; these runs use the speculation modes ticked above (none or mtp)."))
+    elif spec.spec_type not in SPEC_MODES:
         problems.append(Problem(
             "note",
             f"The Server page's {spec.spec_type} has no flag in bench2, which knows only "

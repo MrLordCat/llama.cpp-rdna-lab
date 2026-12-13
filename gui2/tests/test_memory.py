@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from gui2.core.gguf import read_facts
 from gui2.core.memory import (
     CONTEXT_PAD,
@@ -124,13 +126,14 @@ def test_without_a_model_the_estimate_says_so_instead_of_guessing():
     assert report.total_mib == 0
     assert report.notes
 
-def test_the_opt_in_mtp_f16_tail_is_priced_once_it_is_set(tmp_path: Path):
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+def test_the_opt_in_mtp_f16_tail_is_priced_once_it_is_set(tmp_path: Path, spec_type):
     facts = read_facts(qwen35(tmp_path))
 
     # the reference run: 12 of the 16 attention layers in f16, the rest f8_e4m3
     spec = DEFAULTS.with_values({
         "ctx_size": REFERENCE_CTX,
-        "spec_type": "mtp",
+        "spec_type": spec_type,
         "cache_type_k": "f8_e4m3",
         "cache_type_v": "f8_e4m3",
         "env_vars": "LLAMA_VK_MTP_KV_LAST_F16=12\nLLAMA_MTP_DEVICE_HANDOFF=1",
@@ -145,10 +148,11 @@ def test_the_opt_in_mtp_f16_tail_is_priced_once_it_is_set(tmp_path: Path):
                                   if term.label not in {"KV cache", "MTP f16 KV tail"}))
     assert any("f16 KV tail is priced" in note for note in report.notes)
 
-def test_the_tail_count_and_who_chose_it(tmp_path: Path):
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+def test_the_tail_count_and_who_chose_it(tmp_path: Path, spec_type):
     """The layer count the build picks, and whether it or the run is responsible."""
     facts = read_facts(qwen35(tmp_path))
-    base = {"spec_type": "mtp", "cache_type_k": "f8_e4m3", "cache_type_v": "f8_e4m3"}
+    base = {"spec_type": spec_type, "cache_type_k": "f8_e4m3", "cache_type_v": "f8_e4m3"}
 
     short = DEFAULTS.with_values({**base, "ctx_size": 49152, "build_dir": "build-vulkan-gcc16"})
     assert mtp_tail_layers_for(short, facts) == (8, True)
@@ -190,9 +194,10 @@ def test_the_tail_count_and_who_chose_it(tmp_path: Path):
     assert mtp_tail_layers_for(long_ctx, qwen4) == (0, False)
     assert mtp_tail_layers_for(explicit, qwen4) == (4, False)
 
-def test_the_vulkan_tail_is_automatic_but_rocm_stays_opt_in(tmp_path: Path):
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+def test_the_vulkan_tail_is_automatic_but_rocm_stays_opt_in(tmp_path: Path, spec_type):
     facts = read_facts(qwen35(tmp_path))
-    spec = DEFAULTS.with_values({"ctx_size": REFERENCE_CTX, "spec_type": "mtp",
+    spec = DEFAULTS.with_values({"ctx_size": REFERENCE_CTX, "spec_type": spec_type,
                                  "cache_type_k": "f8_e4m3", "cache_type_v": "f8_e4m3",
                                  "build_dir": "build-vulkan-linux"})
 
@@ -208,7 +213,7 @@ def test_the_vulkan_tail_is_automatic_but_rocm_stays_opt_in(tmp_path: Path):
     assert all(term.label != "MTP f16 KV tail"
                for term in estimate(disabled, facts, devices=2).terms)
     # an MTP run on an f16 cache has no delta to pay either
-    f16_spec = DEFAULTS.with_values({"spec_type": "mtp", "env_vars": "LLAMA_VK_MTP_KV_LAST_F16=12"})
+    f16_spec = DEFAULTS.with_values({"spec_type": spec_type, "env_vars": "LLAMA_VK_MTP_KV_LAST_F16=12"})
     assert mtp_tail_bytes(facts, REFERENCE_CTX, "f16", "f16", 12) == 0
     assert all(term.label != "MTP f16 KV tail"
                for term in estimate(f16_spec, facts, devices=2).terms)

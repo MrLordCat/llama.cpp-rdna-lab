@@ -419,6 +419,8 @@ def _choice_label(param: Param, choice: str) -> str:
         return f"{choice} — {KV_HELP[choice]}"
     if param.name == "split_mode" and choice in SPLIT_HELP:
         return f"{choice or 'default'} — {SPLIT_HELP[choice]}"
+    if param.name == "spec_type" and choice == "ngram-mtp":
+        return "ngram-mod + MTP (requires MTP GGUF)"
     return choice or "— default —"
 
 

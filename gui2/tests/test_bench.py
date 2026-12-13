@@ -207,16 +207,26 @@ def test_the_page_opens_on_the_largest_level_the_context_has_room_for(ctx, level
     assert level_for_context(ctx) == level
 
 
-def test_a_mode_bench2_cannot_reach_is_replaced_rather_than_forwarded():
-    spec = replace(DEFAULTS, spec_type="ngram-mod")
+@pytest.mark.parametrize("spec_type,bench_mode", [("ngram-mod", "none"), ("ngram-mtp", "mtp")])
+def test_a_mode_bench2_cannot_reach_is_replaced_rather_than_forwarded(spec_type, bench_mode):
+    spec = replace(DEFAULTS, spec_type=spec_type, spec_draft_n_max=3,
+                   ngram_n_min=50, ngram_n_match=25, ngram_n_max=70)
     bench = BENCH_DEFAULTS.seeded_from(spec)
-    assert bench.spec == "none"
-    extra = next(token for token in command(spec, bench) if token.startswith("--server-extra="))
-    # llama-server would obey the last --spec-type, so the run would be filed
-    # under one mode and measured under the other
+    assert bench.spec == bench_mode
+    argv = command(spec, bench, configurations(bench)[0])
+    assert value_after(argv, "--spec") == bench_mode
+    if bench_mode == "mtp":
+        assert value_after(argv, "--spec-n") == "3"
+    extra = next(token for token in argv if token.startswith("--server-extra="))
+    # The benchmark must be measured and filed under the same speculation mode.
     assert "--spec-type" not in extra
-    assert any("has no flag in bench2" in problem.message
-               for problem in validate_bench(spec, bench))
+    assert "--spec-draft-n-max" not in extra
+    assert "--spec-ngram-mod-" not in extra
+    notes = [problem.message for problem in validate_bench(spec, bench)]
+    if bench_mode == "mtp":
+        assert any("ngram-mod is omitted" in note and "ticked above" in note for note in notes)
+    else:
+        assert any("has no flag in bench2" in note for note in notes)
 
 
 def test_an_api_key_is_left_out_because_bench2_cannot_send_one():

@@ -14,7 +14,7 @@ from typing import Any, Iterable, Literal
 from gui2.core import params
 from gui2.core.gguf import context_text, read_facts
 from gui2.core.memory import CONTEXT_PAD, host_kv_active
-from gui2.core.params import SCHEMA, Param, aliases_of, flags_in, parse_extra
+from gui2.core.params import SCHEMA, Param, aliases_of, flags_in, parse_extra, uses_mtp
 
 THINKING_OFF = '{"enable_thinking":false,"preserve_thinking":false}'
 RPC_ENDPOINT_RE = re.compile(r"^[A-Za-z0-9_.\-]+:\d{1,5}$")
@@ -53,11 +53,11 @@ class RunSpec:
     checkpoint_every_n_tokens: int = 4096
     mmproj: str = ""
     mmproj_offload: bool = True
-    spec_type: str = "none"
+    spec_type: str = "ngram-mod"
     spec_draft_n_max: int = 2
-    ngram_n_min: int = 12
-    ngram_n_match: int = 16
-    ngram_n_max: int = 32
+    ngram_n_min: int = 48
+    ngram_n_match: int = 24
+    ngram_n_max: int = 64
     embeddings: bool = False
     flash_attn: str = "auto"
     no_warmup: bool = False
@@ -187,16 +187,21 @@ def rpc_device_names(count: int) -> list[str]:
 
 
 def _emit_spec_type(spec: RunSpec) -> list[str]:
-    if spec.spec_type == "mtp":
-        return ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(spec.spec_draft_n_max)]
-    if spec.spec_type == "ngram-mod":
-        return [
-            "--spec-type", "ngram-mod",
+    mtp = uses_mtp(spec.spec_type)
+    ngram = spec.spec_type in {"ngram-mod", "ngram-mtp"}
+    types = (["ngram-mod"] if ngram else []) + (["draft-mtp"] if mtp else [])
+    if not types:
+        return []
+    args = ["--spec-type", ",".join(types)]
+    if mtp:
+        args += ["--spec-draft-n-max", str(spec.spec_draft_n_max)]
+    if ngram:
+        args += [
             "--spec-ngram-mod-n-min", str(spec.ngram_n_min),
             "--spec-ngram-mod-n-match", str(spec.ngram_n_match),
             "--spec-ngram-mod-n-max", str(spec.ngram_n_max),
         ]
-    return []
+    return args
 
 
 #: -ngl 999 is llama.cpp's idiom for "as many layers as fit"
@@ -367,7 +372,7 @@ def validate(spec: RunSpec, backend: str = "", supports_rpc: bool | None = None,
         if not flash_on:
             problems.append(Problem("error", "f8_e4m3 KV requires flash attention set to on"))
 
-    if spec.spec_type == "mtp":
+    if uses_mtp(spec.spec_type):
         if spec.parallel != 1:
             problems.append(Problem("error", "MTP requires --parallel 1"))
         vulkan = backend == "vulkan" or "vulkan" in str(spec.build_dir).lower()
@@ -397,7 +402,7 @@ def validate(spec: RunSpec, backend: str = "", supports_rpc: bool | None = None,
             "Environment lines ignored, expected KEY=VALUE: "
             + ", ".join(bad_env_lines),
         ))
-    if spec.spec_type == "mtp" and "LLAMA_VK_MTP_KV_LAST_F16" in env:
+    if uses_mtp(spec.spec_type) and "LLAMA_VK_MTP_KV_LAST_F16" in env:
         tail = env["LLAMA_VK_MTP_KV_LAST_F16"]
         if tail.strip() == "0":
             note = ("MTP will run on the plain quantized KV cache: no f16 layer tail "

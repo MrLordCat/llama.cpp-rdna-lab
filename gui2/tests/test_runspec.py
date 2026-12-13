@@ -45,30 +45,32 @@ def test_env_vars_parse_lines_comments_and_reject_typos():
     assert env_var_problems("# only a comment\n\n") == []
 
 
-def test_env_vars_are_reported_as_a_problem_and_do_not_touch_argv():
-    spec = RunSpec(model="m.gguf", spec_type="mtp",
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+def test_env_vars_are_reported_as_a_problem_and_do_not_touch_argv(spec_type):
+    spec = RunSpec(model="m.gguf", spec_type=spec_type,
                    env_vars="LLAMA_VK_MTP_KV_LAST_F16=0")
     argv = to_argv(spec)
     assert "LLAMA_VK_MTP_KV_LAST_F16=0" not in argv
     notes = [problem.message for problem in validate(spec)]
     assert any("no f16 layer tail" in message for message in notes)
     kept = [problem.message for problem in validate(
-        RunSpec(model="m.gguf", spec_type="mtp", env_vars="LLAMA_VK_MTP_KV_LAST_F16=12"))]
+        RunSpec(model="m.gguf", spec_type=spec_type, env_vars="LLAMA_VK_MTP_KV_LAST_F16=12"))]
     assert any("last 12 KV layer(s) in f16" in message for message in kept)
     warned = [problem.message for problem in validate(RunSpec(model="m.gguf", env_vars="oops"))]
     assert any("KEY=VALUE" in message for message in warned)
 
 
-def test_mtp_on_quantized_kv_says_the_tail_is_opt_in():
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+def test_mtp_on_quantized_kv_says_the_tail_is_opt_in(spec_type):
     """The f16 tail is opt-in since E348: the note must not promise an automatic one."""
-    spec = RunSpec(model="m.gguf", spec_type="mtp",
+    spec = RunSpec(model="m.gguf", spec_type=spec_type,
                    cache_type_k="f8_e4m3", cache_type_v="f8_e4m3", flash_attn="on")
     notes = [problem.message for problem in validate(spec, backend="rocm")]
     assert any("opt-in" in message and "LLAMA_VK_MTP_KV_LAST_F16" in message for message in notes)
     assert not any("auto policy" in message for message in notes)
     # an explicit choice replaces the note
     chosen = [problem.message for problem in validate(
-        RunSpec(model="m.gguf", spec_type="mtp", cache_type_k="f8_e4m3", cache_type_v="f8_e4m3",
+        RunSpec(model="m.gguf", spec_type=spec_type, cache_type_k="f8_e4m3", cache_type_v="f8_e4m3",
                 flash_attn="on", env_vars="LLAMA_VK_MTP_KV_LAST_F16=8"), backend="rocm")]
     assert any("last 8 KV layer(s) in f16" in message for message in chosen)
 
@@ -96,14 +98,36 @@ def test_mtp_expands_to_draft_mtp_with_draft_budget():
     argv = to_argv(RunSpec(model="m.gguf", spec_type="mtp", spec_draft_n_max=3))
     assert flag_value(argv, "--spec-type") == "draft-mtp"
     assert flag_value(argv, "--spec-draft-n-max") == "3"
+    assert not any(token.startswith("--spec-ngram-mod-") for token in argv)
 
 
 def test_ngram_mod_expands_to_the_measured_profile():
-    argv = to_argv(RunSpec(model="m.gguf", spec_type="ngram-mod"))
+    assert DEFAULTS.spec_type == "ngram-mod"
+    argv = to_argv(RunSpec(model="m.gguf"))
     assert flag_value(argv, "--spec-type") == "ngram-mod"
-    assert flag_value(argv, "--spec-ngram-mod-n-min") == "12"
-    assert flag_value(argv, "--spec-ngram-mod-n-match") == "16"
-    assert flag_value(argv, "--spec-ngram-mod-n-max") == "32"
+    assert flag_value(argv, "--spec-ngram-mod-n-min") == "48"
+    assert flag_value(argv, "--spec-ngram-mod-n-match") == "24"
+    assert flag_value(argv, "--spec-ngram-mod-n-max") == "64"
+    assert "--spec-draft-n-max" not in argv
+
+
+def test_combined_speculation_emits_both_modes_and_form_values():
+    spec = RunSpec(model="m.gguf", spec_type="ngram-mtp", spec_draft_n_max=3,
+                   ngram_n_min=50, ngram_n_match=25, ngram_n_max=70)
+    argv = to_argv(spec)
+    assert flag_value(argv, "--spec-type") == "ngram-mod,draft-mtp"
+    assert flag_value(argv, "--spec-draft-n-max") == "3"
+    assert flag_value(argv, "--spec-ngram-mod-n-min") == "50"
+    assert flag_value(argv, "--spec-ngram-mod-n-match") == "25"
+    assert flag_value(argv, "--spec-ngram-mod-n-max") == "70"
+
+
+def test_combined_speculation_uses_measured_ngram_defaults():
+    argv = to_argv(RunSpec(model="m.gguf", spec_type="ngram-mtp"))
+    assert flag_value(argv, "--spec-draft-n-max") == "2"
+    assert flag_value(argv, "--spec-ngram-mod-n-min") == "48"
+    assert flag_value(argv, "--spec-ngram-mod-n-match") == "24"
+    assert flag_value(argv, "--spec-ngram-mod-n-max") == "64"
 
 
 def test_rpc_is_emitted_before_dev():
@@ -169,8 +193,9 @@ def test_validation_blocks_impossible_runs(tmp_path: Path):
     messages = " ".join(problem.message for problem in errors(validate(fp8, backend="cpu")))
     assert "Vulkan or ROCm" in messages and "flash attention" in messages
 
-    mtp = RunSpec(model=str(model), build_dir="build-rocm", spec_type="mtp", parallel=4)
-    assert any("--parallel 1" in problem.message for problem in errors(validate(mtp)))
+    for spec_type in ("mtp", "ngram-mtp"):
+        mtp = RunSpec(model=str(model), build_dir="build-rocm", spec_type=spec_type, parallel=4)
+        assert any("--parallel 1" in problem.message for problem in errors(validate(mtp)))
 
     rpc = RunSpec(model=str(model), build_dir="build-rocm", rpc_endpoints="10.0.0.5:50052")
     assert any("GGML_RPC=OFF" in problem.message for problem in errors(validate(rpc, supports_rpc=False)))
@@ -180,10 +205,11 @@ def test_validation_blocks_impossible_runs(tmp_path: Path):
     assert any("RPC0" in problem.message for problem in errors(validate(orphan)))
 
 
-def test_validation_notes_do_not_block(tmp_path: Path):
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+def test_validation_notes_do_not_block(tmp_path: Path, spec_type):
     model = tmp_path / "m.gguf"
     model.write_bytes(b"x")
-    spec = RunSpec(model=str(model), build_dir="build-vulkan", spec_type="mtp",
+    spec = RunSpec(model=str(model), build_dir="build-vulkan", spec_type=spec_type,
                    cache_type_k="q8_0", cache_type_v="q8_0")
     problems = validate(spec, backend="vulkan")
     assert not errors(problems)
@@ -234,10 +260,13 @@ def test_server_extra_drops_only_bench_owned_flags():
     assert "--no-mmap" in tokens
 
 
-@pytest.mark.parametrize("spec_type,expected", [("none", 0), ("mtp", 1), ("ngram-mod", 1)])
+@pytest.mark.parametrize("spec_type,expected", [("none", 0), ("mtp", 1), ("ngram-mod", 1),
+                                                ("ngram-mtp", 1)])
 def test_spec_type_emits_at_most_one_spec_flag(spec_type: str, expected: int):
     argv = to_argv(RunSpec(model="m.gguf", spec_type=spec_type))
     assert argv.count("--spec-type") == expected
+    if spec_type == "none":
+        assert not any(token.startswith("--spec-") for token in argv)
 
 
 # -- the machine's own limits ----------------------------------------------

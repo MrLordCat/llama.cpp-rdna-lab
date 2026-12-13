@@ -15,7 +15,7 @@
 
 .EXAMPLE
   .\serve.ps1 q6            # Qwen4-35B-A3B Q6, 98K context
-  .\serve.ps1 q4 -Mtp       # Qwen4 Q4 with MTP
+  .\serve.ps1 q4 -Mtp       # Qwen4 Q4 with MTP (ngram-mod drafts are on by default; -NoNgram turns them off)
   .\serve.ps1 qwen38 -DryRun
   .\serve.ps1 q6 -Devices Vulkan2 -Ctx 65536
 #>
@@ -23,6 +23,7 @@ param(
     [Parameter(Position = 0)][ValidateSet('q6', 'q4', 'qwen38')][string]$Model = 'q6',
     [int]$Ctx = 0,
     [switch]$Mtp,
+    [switch]$NoNgram,
     [string]$Devices = '',
     [string]$Bin = '',
     [string]$ModelPath = '',
@@ -219,9 +220,16 @@ if ($env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS
     # pinned experts and the PLE table (10.7 GB for Q4) do not fit in RAM together: stream the table (D160)
     $env_.LLAMA_PLE_STREAM = '1'
 }
+# D165 S1: ngram-mod drafts what the conversation already holds (an agent rewriting a file). Next to MTP it
+# takes the steps where it is sure: +10% on file edits, prose unchanged. Alone: edits +29% on average (a few
+# rewrites whose matches break early run 7-17% slower), prose unchanged.
+$specTypes = @()
+if (-not $NoNgram) { $specTypes += 'ngram-mod' }
+if ($Mtp) { $specTypes += 'draft-mtp' }
+if ($specTypes.Count -gt 0) { $args_ += @('--spec-type', ($specTypes -join ',')) }
 if ($Mtp) {
     $draftN = 2; if (-not $p.moe) { $draftN = 3 }
-    $args_ += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', "$draftN")
+    $args_ += @('--spec-draft-n-max', "$draftN")
 }
 $args_ += $Extra
 
@@ -229,7 +237,7 @@ $args_ += $Extra
 Write-Host "model : $($p.name)  ($file)"
 foreach ($g in $gpus) { Write-Host ("GPU   : {0} {1}: {2} MiB, {3} MiB free" -f $g.dev, $g.name, $g.total, $g.free) }
 Write-Host ("RAM   : {0} MiB, threads {1}" -f $ramMiB, $Threads)
-Write-Host "plan  : $tier, context $Ctx, KV $kvType$(if ($Mtp) { ', MTP' })"
+Write-Host "plan  : $tier, context $Ctx, KV $kvType$(if ($Mtp) { ', MTP' })$(if (-not $NoNgram) { ', ngram-mod' })"
 foreach ($nt in $notes) { Write-Host "note  : $nt" -ForegroundColor Yellow }
 Write-Host ''
 foreach ($k in $env_.Keys) { Write-Host "`$env:$k = '$($env_[$k])'" }

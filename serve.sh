@@ -3,13 +3,14 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: ./serve.sh [q6|q4|qwen38] [--ctx N] [--mtp]
+Usage: ./serve.sh [q6|q4|qwen38] [--ctx N] [--mtp] [--no-ngram]
                   [--devices Vulkan0,Vulkan1] [--bin PATH] [--model-path PATH]
                   [--host 127.0.0.1] [--port 8080] [--threads N] [--dry-run]
                   [-- extra llama-server args...]
 
 Selects a Vulkan memory plan and starts llama-server. The default model is q6.
 --dry-run prints the plan without starting the server; it still discovers GPUs.
+ngram-mod drafts are on by default (with --mtp next to MTP); --no-ngram turns them off.
 EOF
 }
 
@@ -25,7 +26,7 @@ integer() {
     }'
 }
 
-model=q6; model_set=0; ctx=0; mtp=0; devices=''; bin=''; model_path=''
+model=q6; model_set=0; ctx=0; mtp=0; ngram=1; devices=''; bin=''; model_path=''
 listen=127.0.0.1; port=8080; threads=0; dry_run=0; extra=()
 while (($#)); do
     case $1 in
@@ -44,6 +45,7 @@ while (($#)); do
             esac
             shift 2 ;;
         --mtp) mtp=1; shift ;;
+        --no-ngram) ngram=0; shift ;;
         --dry-run) dry_run=1; shift ;;
         --) shift; extra=("$@"); break ;;
         q6|q4|qwen38)
@@ -333,9 +335,16 @@ for ((i=0; i<env_count; i++)); do
             break ;;
     esac
 done
+# D165 S1: ngram-mod drafts what the conversation already holds (an agent rewriting a file). Next to MTP it
+# takes the steps where it is sure: +10% on file edits, prose unchanged. Alone: edits +29% on average (a few
+# rewrites whose matches break early run 7-17% slower), prose unchanged.
+spec_types=''
+if ((ngram)); then spec_types=ngram-mod; fi
+if ((mtp)); then spec_types=${spec_types:+$spec_types,}draft-mtp; fi
+if [[ -n $spec_types ]]; then args+=(--spec-type "$spec_types"); fi
 if ((mtp)); then
     draft_n=2; if (( ! moe )); then draft_n=3; fi
-    args+=(--spec-type draft-mtp --spec-draft-n-max "$draft_n")
+    args+=(--spec-draft-n-max "$draft_n")
 fi
 args+=("${extra[@]+"${extra[@]}"}")
 
@@ -345,6 +354,7 @@ for ((i=0; i<gpu_count; i++)); do
 done
 printf 'RAM   : %s MiB, threads %s\n' "$ram_mib" "$threads"
 mtp_label=''; if ((mtp)); then mtp_label=', MTP'; fi
+if ((ngram)); then mtp_label+=', ngram-mod'; fi
 printf 'plan  : %s, context %s, KV %s%s\n' "$tier" "$ctx" "$kv_type" "$mtp_label"
 for note in "${notes[@]+"${notes[@]}"}"; do printf 'note  : %s\n' "$note"; done
 printf '\n'

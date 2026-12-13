@@ -61,6 +61,8 @@ def test_server_page_renders_the_form_and_an_idle_process_panel(client):
     assert "Start server" in html
     assert 'id="runstate"' in html
     assert "Nothing has been started from this GUI." in html
+    assert 'value="ngram-mod" selected' in html
+    assert "ngram-mod + MTP (requires MTP GGUF)" in html
     # nothing alive means nothing polls
     assert "/server/status" not in html
 
@@ -137,20 +139,21 @@ def test_a_context_change_repriced_the_cache(client, models):
     assert re.search(r'id="kvline"[^>]*>\s*<', empty)
 
 
-def test_the_server_page_reopens_on_the_run_it_was_left_with(client, models):
+@pytest.mark.parametrize("spec_type", ["none", "mtp", "ngram-mtp"])
+def test_the_server_page_reopens_on_the_run_it_was_left_with(client, models, spec_type):
     """The settings live in the GUI's own state, so opening the page without a
     link shows the run that was last edited here, and the address bar stays
     empty. A ticked device list is part of it too."""
     response = client.post("/server/preview", data={
         "_form": "1", "model": models["long"], "ctx_size": "32768",
-        "devices": ["ROCm1", "ROCm0"], "spec_type": "mtp", "spec_draft_n_max": "2"})
+        "devices": ["ROCm1", "ROCm0"], "spec_type": spec_type, "spec_draft_n_max": "2"})
     assert "hx-push-url" not in response.headers
 
     html = client.get("/server").text.replace("'", '"')
     assert "long.gguf" in html
     assert 'name="ctx_size" value="32768"' in html
     assert 'name="devices" value="ROCm1,ROCm0"' in html
-    assert 'value="mtp" selected' in html
+    assert f'value="{spec_type}" selected' in html
     assert 'name="spec_draft_n_max" value="2"' in html
 
 
@@ -1130,13 +1133,16 @@ def test_balancer_input_listener_registers_once():
 
     assert "__gui2BalancerInputWired" in BALANCER_JS
 
-def test_split_bars_follow_a_device_count_change_without_a_reload(client):
+def test_split_bars_follow_a_device_count_change_without_a_reload(client, monkeypatch):
     """The picker refresh and the preview must carry the balancer along: a
     third card draws a third bar in the same response that adds the card."""
     import time
 
     from gui2.tests.test_rpc import FakeWorker, GIB
 
+    # Keep an extra, unselected adapter in the picker on every host.
+    monkeypatch.setattr("gui2.core.devices.display_adapters",
+                        lambda: [(f"Test adapter {index}", 16 * GIB) for index in range(3)])
     fake = FakeWorker(devices=((8 * GIB, 16 * GIB),))
     fake.start()
     try:
@@ -1153,9 +1159,10 @@ def test_split_bars_follow_a_device_count_change_without_a_reload(client):
                 break
             time.sleep(0.1)
         rows = re.findall(r'<span class="devname">([^<]+)</span>', text)
-        assert rows, "the picker found cards"
-        assert text.count('type="range"') == len(rows), \
-            "one split bar per card, in the same answer that drew the cards"
+        assert set(rows) == {"RPC0", "Vulkan0", "Vulkan1", "Vulkan2"}
+        bars = re.findall(r'<input type="range" name="split_([^"]+)"', text)
+        assert set(bars) == {"RPC0", "Vulkan0", "Vulkan1"}, \
+            "one split bar per selected card, in the same answer that drew the cards"
         assert 'hx-swap-oob="true"' in text, "the balancer rides along out of band"
 
         one = urlencode([("backend", "vulkan"), ("rpc_endpoints", fake.endpoint),

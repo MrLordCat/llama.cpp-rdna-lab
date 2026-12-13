@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from gui2.core.gguf import ModelFacts
+from gui2.core.params import uses_mtp
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
@@ -159,7 +160,7 @@ def mtp_tail_layers_for(spec, facts: ModelFacts) -> tuple[int, bool]:
     quantized = (spec.cache_type_k == spec.cache_type_v
                  and spec.cache_type_k in {"f8_e4m3", "q8_0"})
     # D165 M1: the KV cache drops the automatic tail for qwen4exp (faster and 1.2 GiB smaller without it)
-    if (spec.spec_type == "mtp" and "vulkan" in build and quantized and not host_kv_active(env_text)
+    if (uses_mtp(spec.spec_type) and "vulkan" in build and quantized and not host_kv_active(env_text)
             and getattr(facts, "architecture", "") != "qwen4exp"):
         return (12 if spec.cache_type_k == "f8_e4m3" and spec.ctx_size >= 98304 else 8), True
     return 0, False
@@ -237,7 +238,7 @@ def estimate(spec, facts: ModelFacts | None, devices: int = 1,
                           f"{recurrent} linear-attention layers, fixed per sequence"))
     tail, auto_tail = mtp_tail_layers_for(spec, facts)
     tail_mib = 0.0
-    if spec.spec_type == "mtp" and tail > 0:
+    if uses_mtp(spec.spec_type) and tail > 0:
         tail_mib = mtp_tail_bytes(facts, spec.ctx_size, spec.cache_type_k,
                                   spec.cache_type_v, tail) / MIB
         if tail_mib:
@@ -262,7 +263,7 @@ def estimate(spec, facts: ModelFacts | None, devices: int = 1,
     if facts.sliding_window and facts.full_attention_interval <= 1:
         notes.append(f"some layers of this model only keep a {facts.sliding_window}-token "
                      f"window, so the real KV cache will be smaller than shown")
-    if spec.spec_type == "mtp":
+    if uses_mtp(spec.spec_type):
         if tail_mib:
             notes.append("the automatic Vulkan MTP f16 KV tail is priced above; set "
                          "LLAMA_VK_MTP_KV_LAST_F16=0 to disable it"

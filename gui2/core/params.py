@@ -27,7 +27,14 @@ KV_HELP = {
     "f8_e4m3": "like q8_0 but needs flash attention on",
     "q4_0": "smallest KV cache, only for very long contexts",
 }
-SPEC_TYPES = ("none", "mtp", "ngram-mod")
+SPEC_TYPES = ("none", "mtp", "ngram-mod", "ngram-mtp")
+
+
+def uses_mtp(spec_type: str) -> bool:
+    """Whether a speculative mode uses the model's MTP draft head."""
+    return spec_type in {"mtp", "ngram-mtp"}
+
+
 SPLIT_MODES = ("", "auto", "layer", "none", "row")
 SPLIT_HELP = {
     "": "whatever llama.cpp does by default, which is layer",
