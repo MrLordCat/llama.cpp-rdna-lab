@@ -24,7 +24,7 @@ param(
     [int]$Ctx = 0,
     [switch]$Mtp,
     [switch]$NoNgram,
-    [string]$Devices = '',
+    [string[]]$Devices = @(),
     [string]$Bin = '',
     [string]$ModelPath = '',
     [string]$Listen = '127.0.0.1',
@@ -40,11 +40,16 @@ Set-Location $PSScriptRoot
 # W: weight MiB on the GPUs (input embedding and PLE table stay on the CPU), E: one layer of experts,
 # S: its 64-slot VRAM cache, L: layers, kv/idx: KiB per token of f8 KV / indexer cache (all layers),
 # rs: recurrent state MiB per card, attn: attention (KV) layers.
+# Two cards (D168): lw / ex: file MiB of each layer / of its experts, out: output layer, mtpw: MTP block (blk.L),
+# emb: token_embd, pad: what the Vulkan buffers add (Q6_K rows are padded); the KV layers are every 4th, from 3.
 $presets = @{
     q6 = @{ name = 'Qwen4-35B-A3B UD-Q6_K_XL'; moe = $true; W = 27792; E = 636; S = 159; L = 40; kv = 10; idx = 2.66; rs = 37; attn = 10
+            lw = @(678, 718, 678, 674) + @(678, 678, 678, 674) * 9; ex = @(630) * 40; out = 519.5; mtpw = 873; emb = 515.3; pad = 1.009
             file = 'models/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
             hf = 'hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K_XL/*" --local-dir models/Qwen4-35B-A3B' }
     q4 = @{ name = 'Qwen4-35B-A3B UD-Q4_K_M'; moe = $true; W = 21674; E = 459; S = 112; L = 40; kv = 10; idx = 2.66; rs = 37; attn = 10
+            lw = @(496, 536, 496, 492, 496, 496, 496, 492) + @(512, 512, 512, 508) * 6 + @(610, 610, 610, 606) * 2
+            ex = @(448) * 8 + @(464) * 24 + @(562) * 8; out = 519.5; mtpw = 566; emb = 333.4; pad = 1.0015
             file = 'models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'
             hf = 'hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B' }
     qwen38 = @{ name = 'Qwen3.8-27B (dense)'; moe = $false; kv = 32; kvq4 = 18; rs = 150; attn = 16
@@ -58,7 +63,9 @@ $p = $presets[$Model]
 if (-not $Bin) {
     foreach ($c in @('build-vulkan/bin/llama-server.exe', 'build/bin/llama-server.exe')) { if (Test-Path $c) { $Bin = $c; break } }
     if (-not $Bin) {
-        $found = Get-ChildItem -Directory -Filter 'build*' | ForEach-Object { Join-Path $_.FullName 'bin/llama-server.exe' } |
+        # Vulkan builds first: the plans are for Vulkan (build-rocm* sorts before build-vulkan-*)
+        $found = Get-ChildItem -Directory -Filter 'build*' | Sort-Object { $_.Name -notmatch 'vulkan' }, Name |
+            ForEach-Object { Join-Path $_.FullName 'bin/llama-server.exe' } |
             Where-Object { Test-Path $_ } | Select-Object -First 1
         if ($found) { $Bin = $found }
     }
@@ -70,21 +77,40 @@ $Bin = (Resolve-Path $Bin).Path
 if (Get-Process llama-server -ErrorAction SilentlyContinue) {
     throw 'another llama-server is running; stop it first (its memory would count as taken)'
 }
-$gpus = @()
-foreach ($line in (& $Bin --list-devices 2>&1 | ForEach-Object { "$_" })) {
-    if ($line -match '^\s*(\w+\d+): (.+) \((\d+) MiB, (\d+) MiB free\)') {
-        $gpu = [pscustomobject]@{ dev = $Matches[1]; name = $Matches[2]; total = [int]$Matches[3]; free = [int]$Matches[4] }
-        # integrated GPUs share the RAM ("AMD Radeon(TM) Graphics", "Radeon 780M Graphics", "Intel(R) UHD Graphics")
-        if ($gpu.name -match 'Graphics\s*$' -and $gpu.name -notmatch '\bRX\b') { continue }
-        $gpus += $gpu
+function Read-Devices {
+    $r = @{}
+    foreach ($line in (& $Bin --list-devices 2>&1 | ForEach-Object { "$_" })) {
+        if ($line -match '^\s*(\w+\d+): (.+) \((\d+) MiB, (\d+) MiB free\)') {
+            $r[$Matches[1]] = [pscustomobject]@{ dev = $Matches[1]; name = $Matches[2]; total = [int]$Matches[3]; free = [int]$Matches[4] }
+        }
     }
+    return $r
+}
+$listed = Read-Devices
+# what the other processes hold on each card (a desktop): GGML_VK_FREE_OS=1 drops the WDDM budget cap from "free"
+# (a binary older than D168 ignores it: every card then counts as shared and keeps within its budget)
+$env:GGML_VK_FREE_OS = '1'
+try { $listedOs = Read-Devices } finally { Remove-Item env:GGML_VK_FREE_OS }
+$gpus = @()
+foreach ($gpu in ($listed.Values | Sort-Object dev)) {
+    # integrated GPUs share the RAM ("AMD Radeon(TM) Graphics", "Radeon 780M Graphics", "Intel(R) UHD Graphics")
+    if ($gpu.name -match 'Graphics\s*$' -and $gpu.name -notmatch '\bRX\b') { continue }
+    $os = $listedOs[$gpu.dev]
+    $others = if ($os) { [math]::Max(0, $gpu.total - $os.free) } else { $gpu.total - $gpu.free }
+    # D168: a card of its own took 326 MiB past the WDDM budget at full speed; on the card that also held a desktop
+    # (143-269 MiB, dwm of a virtual display), 128 MiB past it cut prompt reading 4x; with an active RDP desktop
+    # (1268 MiB) 175 MiB under the budget still spilled. 200 MiB: driver memory outside the ggml buffers.
+    $limit = if ($others -lt 64) { $gpu.total - 350 } else { $gpu.free - 150 - [int]($others / 4) }
+    $gpu | Add-Member others $others
+    $gpu | Add-Member limit $limit
+    $gpus += $gpu
 }
 if ($Devices) {
-    $want = $Devices -split ','
+    $want = @($Devices -split ',' | Where-Object { $_ })
     $gpus = @($want | ForEach-Object { $d = $_; $gpus | Where-Object { $_.dev -eq $d } })
 } else {
-    # most free memory first: the card without the desktop takes the front of the split
-    $gpus = @($gpus | Sort-Object free -Descending | Select-Object -First 2)
+    # the two cards with the most room; a two-card Qwen4 plan then tries both orders
+    $gpus = @($gpus | Sort-Object limit -Descending | Select-Object -First 2)
 }
 if ($gpus.Count -eq 0) { throw 'no discrete GPU found (llama-server --list-devices)' }
 $ramMiB = [int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
@@ -116,42 +142,93 @@ if ($Mtp -and $p.moe -and $n -lt 2) {
     $notes += 'MTP is off: on one card its layer takes VRAM from the experts, and Qwen4 wrote slower with it than without'
 }
 
-function Split-Weights([double[]]$budget, [double]$weights) {
-    # layer split proportional to what each card can still take after its own buffers
-    $sum = ($budget | Measure-Object -Sum).Sum
-    return @($budget | ForEach-Object { [math]::Max(1, [math]::Round(10 * $_ / $sum)) })
+# D168: peak VRAM of the process (MiB) on a card that holds layers a..b-1 of a two-card Qwen4 at ub 1024. Calibrated
+# on Q6, 2x RX 9070 XT, 98K (measured peak, the model's value in brackets): 21 layers 15745 (15754); 19 layers and
+# the output 14861 (14857); the same with MTP 16410 (16525); 20 layers and the output 15547 (15548); 19 + output + MTP
+# with 5 expert layers in RAM and the KV in RAM 14323 (14339); the first card next to it 15374 (15379); Q4 22 layers
+# and token_embd 12853 (12882). 495: the compute buffer of the prefill graph (freed after it);
+# 65 + 157 (261 with the KV in RAM): the buffers that stay; MTP: its block, KV and draft context (673); RAM experts:
+# the prefetch ring (3 slots of an expert tensor) and 64 cache slots per layer.
+function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [int]$kRam, [bool]$mtp, [int]$free) {
+    $w = 0.0; $attnC = 0
+    for ($i = $a; $i -lt $b; $i++) { $w += $p.lw[$i]; if ($i % 4 -eq 3) { $attnC++ } }
+    if ($last) { $w += $p.out }
+    # llama-model.cpp keeps the input layer on the CPU unless the first card keeps 3 GiB free next to its weights
+    if ($first -and $w + $p.emb + 3072 -le $free) { $w += $p.emb }
+    if ($kRam -gt 0) { for ($i = $p.L - $kRam; $i -lt $p.L; $i++) { $w -= $p.ex[$i] } }
+    $w *= $p.pad
+    $ctx = $p.rs + $ctxK * $p.idx * ($b - $a) / $p.L
+    if (-not $kvRam) { $ctx += $ctxK * ($p.kv / $p.attn) * $attnC }
+    $fixed = 65 + 495 + $(if ($kvRam) { 261 } else { 157 })
+    if ($kRam -gt 0) { $fixed += 1.06 * $p.ex[$p.L - 1] + $kRam * $p.S }
+    if ($last -and $mtp) { $w += $p.mtpw; $fixed += 673 + $ctxK * $(if ($kvRam) { 0.27 } else { 1.27 }) }
+    return $w + $ctx + $fixed
 }
 
+# the layer split (and with no -Devices the card order) that leaves the most room on the tighter card
+function Find-Split([bool]$kvRam, [int]$kRam, [bool]$mtp) {
+    $best = $null
+    $orders = @(@(0, 1), @(1, 0))
+    if ($Devices) { $orders = @(, @(0, 1)) }
+    foreach ($o in $orders) {
+        $g0 = $gpus[$o[0]]; $g1 = $gpus[$o[1]]
+        for ($n0 = 1; $n0 -le $p.L - [math]::Max(1, $kRam); $n0++) {
+            $need0 = Card-Need 0 $n0 $true $false $kvRam 0 $false $g0.free
+            $need1 = Card-Need $n0 $p.L $false $true $kvRam $kRam $mtp $g1.free
+            $spare = [math]::Min($g0.limit - $need0, $g1.limit - $need1)
+            if ($null -eq $best -or $spare -gt $best.spare) {
+                $best = [pscustomobject]@{ order = $o; n0 = $n0; need = @($need0, $need1); spare = $spare }
+            }
+        }
+    }
+    return $best
+}
+
+# tiers: everything in VRAM, then the attention KV in RAM (D158), then k expert layers of the last card in RAM
+function Find-Plan([bool]$mtp) {
+    $s = Find-Split $false 0 $mtp
+    if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 0; k = 0; kvRam = $false; split = $s } }
+    $s = Find-Split $true 0 $mtp
+    if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 1; k = 0; kvRam = $true; split = $s } }
+    for ($k = 1; $k -le $p.L / 2; $k++) {
+        $s = Find-Split $true $k $mtp
+        if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 2; k = $k; kvRam = $true; split = $s } }
+    }
+    return [pscustomobject]@{ rank = 3; k = [int]($p.L / 2); kvRam = $true; split = $s }
+}
+
+$cardLines = @()
 if ($p.moe) {
     if ($Ctx -le 0) { $Ctx = 98304 }
     $ctxK = $Ctx / 1024.0
-    $mtpCost = 0; if ($Mtp) { $mtpCost = 400 }
-    if ($n -ge 2) {
-        $ctxFull = $p.rs + $ctxK * ($p.kv + $p.idx) / $n
-        $ctxHost = $p.rs + $ctxK * $p.idx / $n
-        $budA = @($gpus | ForEach-Object { $_.free - 400 - $ctxFull - 221 })
-        $budB = @($gpus | ForEach-Object { $_.free - 1100 - $ctxHost - 330 })
-        $needA = $p.W + $mtpCost
-        if (($budA | Measure-Object -Sum).Sum -ge $needA) {
-            $tier = 'full'; $ts = Split-Weights $budA $p.W
-        } else {
-            $env_.LLAMA_VK_KV_HOST_LAYERS = "$($p.attn)"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
-            $sumB = ($budB | Measure-Object -Sum).Sum
-            if ($sumB -ge $needA) {
-                $tier = 'kv-ram'; $ts = Split-Weights $budB $p.W
+    $mtpCost = 0
+    if ($n -gt 2) { throw "Qwen4 plans cover one or two cards; pick two with -Devices" }
+    if ($n -eq 2) {
+        $plan = Find-Plan $false
+        if ($Mtp) {
+            $planM = Find-Plan $true
+            if ($planM.rank -gt $plan.rank -or $planM.k -gt $plan.k) {
+                # D168, Q6 on 2x16 GB: MTP needs ~1.7 GB more on the last card. With 5 expert layers in RAM it read
+                # prompts at 1632 t/s and wrote 86 (4780 / 103 without MTP, all in VRAM); over-committing the card
+                # instead ran once at 4470 / 132, but one layer more on a card dropped a 64K prompt to 427 t/s
+                $Mtp = $false
+                $notes += "MTP is off: its block and draft buffers (~$([int]($p.mtpw + 673 + $ctxK * 1.27)) MiB) do not fit next to this model; with KV or experts moved to RAM for it, prompt reading drops ~3x"
             } else {
-                # expert layers of the last card (the most loaded one) go to RAM; the prefill ring costs ~1.5 layers once
-                $ring = [math]::Round(1.55 * $p.E)
-                $k = [math]::Ceiling(($needA + $ring - $sumB) / ($p.E - $p.S))
-                $k = [math]::Min($k, [math]::Floor($p.L / 2))
-                $first = $p.L - $k
-                $env_.LLAMA_VK_EXPERTS_HOST = 'blk[.](' + ((($first)..($p.L - 1)) -join '|') + ')[.]ffn_.*_exps'
-                $env_.GGML_VK_EXPERT_CACHE_SLOTS = '64'
-                $tier = "experts ($k layers in RAM)"
-                $b = @($budB); $b[$n - 1] += $k * ($p.E - $p.S) - $ring
-                $ts = Split-Weights $b $p.W
+                $plan = $planM
             }
         }
+        $s = $plan.split
+        $gpus = @($gpus[$s.order[0]], $gpus[$s.order[1]])
+        $ts = @($s.n0, ($p.L + 2 - $s.n0))   # n_layer counts the MTP block: L + 2 split units with the output
+        if ($plan.kvRam) { $env_.LLAMA_VK_KV_HOST_LAYERS = "$($p.attn)"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1' }
+        if ($plan.k -gt 0) {
+            $env_.LLAMA_VK_EXPERTS_HOST = 'blk[.](' + ((($p.L - $plan.k)..($p.L - 1)) -join '|') + ')[.]ffn_.*_exps'
+            $env_.GGML_VK_EXPERT_CACHE_SLOTS = '64'
+            $tier = "experts ($($plan.k) layers in RAM)"
+        } elseif ($plan.kvRam) { $tier = 'kv-ram' } else { $tier = 'full' }
+        if ($plan.rank -eq 3) { $notes += "even with $($plan.k) expert layers in RAM a card is $([int](-$s.spare)) MiB short: expect it to run slowly; lower -Ctx" }
+        $cardLines += "{0}: layers 0-{1}, peak ~{2:N0} MiB of {3:N0}" -f $gpus[0].dev, ($s.n0 - 1), $s.need[0], $gpus[0].limit
+        $cardLines += "{0}: layers {1}-{2} + output{3}, peak ~{4:N0} MiB of {5:N0}" -f $gpus[1].dev, $s.n0, ($p.L - 1), $(if ($Mtp) { ' + MTP' } else { '' }), $s.need[1], $gpus[1].limit
     } else {
         # one card: last k layers of experts in VRAM, then RAM up to the pinned cap, the rest on disk
         $tier = 'experts'
@@ -244,7 +321,11 @@ $args_ += $Extra
 
 # --------------------------------------------------------------------------- report
 Write-Host "model : $($p.name)  ($file)"
-foreach ($g in $gpus) { Write-Host ("GPU   : {0} {1}: {2} MiB, {3} MiB free" -f $g.dev, $g.name, $g.total, $g.free) }
+foreach ($g in $gpus) {
+    $held = if ($g.others -ge 64) { ", other processes hold $($g.others) MiB" } else { '' }
+    Write-Host ("GPU   : {0} {1}: {2} MiB, {3} MiB free{4}" -f $g.dev, $g.name, $g.total, $g.free, $held)
+}
+foreach ($c in $cardLines) { Write-Host "split : $c" }
 Write-Host ("RAM   : {0} MiB, threads {1}" -f $ramMiB, $Threads)
 Write-Host "plan  : $tier, context $Ctx, KV $kvType$(if ($Mtp) { ', MTP' })$(if ($ngram) { ', ngram-mod' })"
 foreach ($nt in $notes) { Write-Host "note  : $nt" -ForegroundColor Yellow }

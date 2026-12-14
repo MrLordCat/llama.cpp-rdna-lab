@@ -449,7 +449,11 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
         uint64_t used = 0;
         if (id_props.deviceLUIDValid && ggml_vk_os_dedicated_usage(id_props.deviceLUID.data(), &used)) {
             const size_t os_free = used < *total ? *total - (size_t) used : 0;
-            *free = std::min(*free, os_free);
+            // GGML_VK_FREE_OS=1 reports total minus what the other processes hold, without the WDDM budget cap
+            // (5.4% of a 16 GB card): serve.ps1 reads both to find the card that also holds a desktop. Going past
+            // the budget there cost prompt reading 4x (128 MiB over), on a card of its own 326 MiB over did not.
+            static const bool report_os_free = [] { const char * e = getenv("GGML_VK_FREE_OS"); return e != nullptr && atoi(e) != 0; }();
+            *free = report_os_free ? os_free : std::min(*free, os_free);
         }
     }
 #endif

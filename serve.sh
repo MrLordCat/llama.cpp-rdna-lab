@@ -58,17 +58,24 @@ done
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 # Weight, expert/cache and recurrent-state sizes are in MiB; KV/index sizes
-# are KiB per token over all layers, matching serve.ps1.
+# are KiB per token over all layers, matching serve.ps1. Two cards (D168): lw / ex: file MiB of each layer / of its
+# experts, out: output layer, mtpw: MTP block, emb: token_embd, pad: what the Vulkan buffers add.
+lw=''; ex=''; out=0; mtpw=0; emb=0; pad=1
 case $model in
     q6)
         name='Qwen4-35B-A3B UD-Q6_K_XL'; moe=1
         W=27792; E=636; S=159; L=40; kv=10; idx=2.66; rs=37; attn=10; kvq4=0
+        lw="678 718 678 674$(printf ' 678 678 678 674%.0s' {1..9})"; ex="$(printf ' 630%.0s' {1..40})"
+        out=519.5; mtpw=873; emb=515.3; pad=1.009
         default_file='models/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
         hf='hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K_XL/*" --local-dir models/Qwen4-35B-A3B'
         file2=''; hf2='' ;;
     q4)
         name='Qwen4-35B-A3B UD-Q4_K_M'; moe=1
         W=21674; E=459; S=112; L=40; kv=10; idx=2.66; rs=37; attn=10; kvq4=0
+        lw="496 536 496 492 496 496 496 492$(printf ' 512 512 512 508%.0s' {1..6})$(printf ' 610 610 610 606%.0s' {1..2})"
+        ex="$(printf ' 448%.0s' {1..8})$(printf ' 464%.0s' {1..24})$(printf ' 562%.0s' {1..8})"
+        out=519.5; mtpw=566; emb=333.4; pad=1.0015
         default_file='models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'
         hf='hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B'
         file2=''; hf2='' ;;
@@ -82,7 +89,8 @@ case $model in
 esac
 
 if [[ -z $bin ]]; then
-    for candidate in build-vulkan/bin/llama-server build/bin/llama-server build*/bin/llama-server; do
+    # Vulkan builds first: the plans are for Vulkan (build-rocm* sorts before build-vulkan-*)
+    for candidate in build-vulkan/bin/llama-server build/bin/llama-server build*vulkan*/bin/llama-server build*/bin/llama-server; do
         if [[ -f $candidate ]]; then bin=$candidate; break; fi
     done
 fi
@@ -181,7 +189,9 @@ if (( ! moe )); then file_bytes=$(wc -c < "$file"); fi
 plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
     -v moe="$moe" -v W="$W" -v E="$E" -v S="$S" -v L="$L" \
     -v kv="$kv" -v kvq4="$kvq4" -v idx="$idx" -v rs="$rs" -v attn="$attn" \
-    -v ctx="$ctx" -v mtp="$mtp" -v ram="$ram_mib" -v bytes="$file_bytes" '
+    -v ctx="$ctx" -v mtp="$mtp" -v ram="$ram_mib" -v bytes="$file_bytes" \
+    -v lw_s="$lw" -v ex_s="$ex" -v out="$out" -v mtpw="$mtpw" -v emb="$emb" -v pad="$pad" \
+    -v fixed_order="$([[ -n $devices ]] && echo 1 || echo 0)" '
     function floor_num(x, i) { i = int(x); return i - (x < i) }
     function ceil_num(x, i) { i = int(x); return i + (x > i) }
     function round_even(x, i, d) {
@@ -193,21 +203,54 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
     function min(a, b) { return a < b ? a : b }
     function max(a, b) { return a > b ? a : b }
     function env(name, value) { printf "ENV\t%s=%s\n", name, value }
-    function weights(b, count, sum, i, part) {
-        sum = 0
-        for (i = 1; i <= count; i++) sum += b[i]
-        if (sum == 0) { print "ERROR\tdevice weight budgets sum to zero"; return }
-        for (i = 1; i <= count; i++) {
-            part = max(1, round_even(10 * b[i] / sum))
-            printf "TS\t%.0f\n", part
-        }
-    }
     function expert_regex(first, last, i, result) {
         result = "blk[.]("
         for (i = first; i <= last; i++) result = result (i == first ? "" : "|") i
         return result ")[.]ffn_.*_exps"
     }
-    { free[++n] = $1 }
+    # D168: peak VRAM of the process (MiB) on a card holding layers a..b-1 of a two-card Qwen4 at ub 1024;
+    # the calibration is in serve.ps1 (Card-Need)
+    function card_need(a, b, first, last, kvram, kram, mtpon, freev,   w, attnC, i, c, fixed) {
+        w = 0; attnC = 0
+        for (i = a; i < b; i++) { w += lw[i]; if (i % 4 == 3) attnC++ }
+        if (last) w += out
+        if (first && w + emb + 3072 <= freev) w += emb
+        for (i = L - kram; kram > 0 && i < L; i++) w -= ex[i]
+        w *= pad
+        c = rs + ctxK * idx * (b - a) / L
+        if (!kvram) c += ctxK * (kv / attn) * attnC
+        fixed = 65 + 495 + (kvram ? 261 : 157)
+        if (kram > 0) fixed += 1.06 * ex[L - 1] + kram * S
+        if (last && mtpon) { w += mtpw; fixed += 673 + ctxK * (kvram ? 0.27 : 1.27) }
+        return w + c + fixed
+    }
+    # the layer split (and without --devices the card order) that leaves the most room on the tighter card
+    function find_split(kvram, kram, mtpon,   o, g0, g1, n0, need0, need1, spare, have) {
+        have = 0
+        for (o = 0; o < (fixed_order ? 1 : 2); o++) {
+            g0 = o ? 2 : 1; g1 = o ? 1 : 2
+            for (n0 = 1; n0 <= L - max(1, kram); n0++) {
+                need0 = card_need(0, n0, 1, 0, kvram, 0, 0, free[g0])
+                need1 = card_need(n0, L, 0, 1, kvram, kram, mtpon, free[g1])
+                spare = min(limit[g0] - need0, limit[g1] - need1)
+                if (!have || spare > best_spare) {
+                    have = 1; best_spare = spare; best_g0 = g0; best_g1 = g1; best_n0 = n0
+                    best_need0 = need0; best_need1 = need1
+                }
+            }
+        }
+    }
+    # tiers: everything in VRAM, then the attention KV in RAM, then k expert layers of the last card in RAM
+    function find_plan(mtpon,   k) {
+        plan_kvram = 0; plan_k = 0
+        find_split(0, 0, mtpon); plan_rank = 0; if (best_spare >= 0) return
+        plan_kvram = 1
+        find_split(1, 0, mtpon); plan_rank = 1; if (best_spare >= 0) return
+        plan_rank = 2
+        for (k = 1; k <= L / 2; k++) { plan_k = k; find_split(1, k, mtpon); if (best_spare >= 0) return }
+        plan_rank = 3
+    }
+    { free[++n] = $1; limit[n] = $1 - 350 }
     END {
         ctxK = ctx / 1024.0; tier = "full"; kvtype = "f8_e4m3"
         batch = 8192; ubatch = 1024
@@ -218,34 +261,32 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
                 mtp = 0; print "NOMTP\t1"
                 print "NOTE\tMTP is off: on one card its layer takes VRAM from the experts, and Qwen4 wrote slower with it than without"
             }
-            mtpCost = mtp ? 400 : 0
-            if (n >= 2) {
-                ctxFull = rs + ctxK * (kv + idx) / n
-                ctxHost = rs + ctxK * idx / n
-                sumA = 0; sumB = 0
-                for (i = 1; i <= n; i++) {
-                    a[i] = free[i] - 400 - ctxFull - 221
-                    b[i] = free[i] - 1100 - ctxHost - 330
-                    sumA += a[i]; sumB += b[i]
+            mtpCost = 0
+            if (n > 2) {
+                print "ERROR\tQwen4 plans cover one or two cards; pick two with --devices"
+            } else if (n == 2) {
+                nl = split(lw_s, t, " "); for (i = 1; i <= nl; i++) lw[i - 1] = t[i]
+                nl = split(ex_s, t, " "); for (i = 1; i <= nl; i++) ex[i - 1] = t[i]
+                if (mtp) { find_plan(1); rank1 = plan_rank; k1 = plan_k }
+                find_plan(0)
+                if (mtp && (rank1 > plan_rank || k1 > plan_k)) {
+                    # D168, Q6 on 2x16 GB: with 5 expert layers in RAM for MTP, 1632 / 86 t/s against 4780 / 103 without
+                    mtp = 0; print "NOMTP\t1"
+                    printf "NOTE\tMTP is off: its block and draft buffers (~%d MiB) do not fit next to this model; with KV or experts moved to RAM for it, prompt reading drops ~3x\n", mtpw + 673 + ctxK * 1.27
+                } else if (mtp) {
+                    find_plan(1)
                 }
-                need = W + mtpCost
-                if (sumA >= need) {
-                    weights(a, n)
-                } else {
-                    env("LLAMA_VK_KV_HOST_LAYERS", attn)
-                    env("LLAMA_VK_KV_HOST_DIRECT", "1")
-                    if (sumB >= need) {
-                        tier = "kv-ram"; weights(b, n)
-                    } else {
-                        ring = round_even(1.55 * E)
-                        k = min(ceil_num((need + ring - sumB) / (E - S)), floor_num(L / 2))
-                        env("LLAMA_VK_EXPERTS_HOST", expert_regex(L - k, L - 1))
-                        env("GGML_VK_EXPERT_CACHE_SLOTS", "64")
-                        tier = sprintf("experts (%d layers in RAM)", k)
-                        b[n] += k * (E - S) - ring
-                        weights(b, n)
-                    }
-                }
+                printf "ORDER\t%d %d\n", best_g0 - 1, best_g1 - 1
+                printf "TS\t%d\nTS\t%d\n", best_n0, L + 2 - best_n0
+                if (plan_kvram) { env("LLAMA_VK_KV_HOST_LAYERS", attn); env("LLAMA_VK_KV_HOST_DIRECT", "1") }
+                if (plan_k > 0) {
+                    env("LLAMA_VK_EXPERTS_HOST", expert_regex(L - plan_k, L - 1))
+                    env("GGML_VK_EXPERT_CACHE_SLOTS", "64")
+                    tier = sprintf("experts (%d layers in RAM)", plan_k)
+                } else if (plan_kvram) tier = "kv-ram"
+                if (plan_rank == 3) printf "NOTE\teven with %d expert layers in RAM a card is %d MiB short: expect it to run slowly; lower --ctx\n", plan_k, -best_spare
+                printf "CARD\t%d\tlayers 0-%d, peak ~%.0f MiB of %.0f\n", best_g0 - 1, best_n0 - 1, best_need0, limit[best_g0]
+                printf "CARD\t%d\tlayers %d-%d + output%s, peak ~%.0f MiB of %.0f\n", best_g1 - 1, best_n0, L - 1, mtp ? " + MTP" : "", best_need1, limit[best_g1]
             } else {
                 batch = 4096; ubatch = 4096
                 env("LLAMA_VK_KV_HOST_LAYERS", attn)
@@ -304,9 +345,11 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
 ') || die 'failed to calculate the memory plan'
 
 env_names=(); env_values=(); env_count=0
-splits=(); split_count=0; notes=()
+splits=(); split_count=0; notes=(); card_lines=(); plan_order=''
 while IFS=$'\t' read -r key value; do
     case $key in
+        ORDER) plan_order=$value ;;
+        CARD) card_lines+=("${gpu_dev[${value%%$'\t'*}]}: ${value#*$'\t'}") ;;
         ENV) env_names[env_count]=${value%%=*}; env_values[env_count]=${value#*=}; env_count=$((env_count + 1)) ;;
         TS) splits[split_count]=$value; split_count=$((split_count + 1)) ;;
         NOTE) notes+=("$value") ;;
@@ -319,6 +362,11 @@ while IFS=$'\t' read -r key value; do
         ERROR) die "$value" ;;
     esac
 done <<< "$plan"
+if [[ $plan_order == '1 0' ]]; then
+    # the plan puts the second card first (D168: the card that also holds a desktop takes the lighter part)
+    gpu_dev=("${gpu_dev[1]}" "${gpu_dev[0]}"); gpu_name=("${gpu_name[1]}" "${gpu_name[0]}")
+    gpu_total=("${gpu_total[1]}" "${gpu_total[0]}"); gpu_free=("${gpu_free[1]}" "${gpu_free[0]}")
+fi
 
 dev_list=$(IFS=,; printf '%s' "${gpu_dev[*]}")
 split_list=$(IFS=,; printf '%s' "${splits[*]}")
@@ -365,6 +413,7 @@ printf 'model : %s  (%s)\n' "$name" "$file"
 for ((i=0; i<gpu_count; i++)); do
     printf 'GPU   : %s %s: %s MiB, %s MiB free\n' "${gpu_dev[i]}" "${gpu_name[i]}" "${gpu_total[i]}" "${gpu_free[i]}"
 done
+for card in "${card_lines[@]+"${card_lines[@]}"}"; do printf 'split : %s\n' "$card"; done
 printf 'RAM   : %s MiB, threads %s\n' "$ram_mib" "$threads"
 mtp_label=''; if ((mtp)); then mtp_label=', MTP'; fi
 if ((ngram)); then mtp_label+=', ngram-mod'; fi
