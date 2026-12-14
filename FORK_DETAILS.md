@@ -1,9 +1,14 @@
 # Fork Details
 
-Fork-only capabilities, backend fixes beyond upstream, and the recommended
-runtime profiles. This file collects the larger README sections so the main
-`README.md` stays compact; production defaults and lane contracts are in
-[PERFORMANCE.md](PERFORMANCE.md).
+Fork-only capabilities, backend fixes beyond upstream, and historical runtime
+profiles. This file collects the larger README sections so the main `README.md`
+stays compact.
+
+**2026-12-14:** The runtime profiles below are historical. For current Vulkan
+launches use `serve.ps1` or `serve.sh`; see the [README quick start](README.md#quick-start)
+and the [D168 planner](docs/research/experiments/D168_two_card_planner.md).
+Device numbering can change between boots, and the scripts choose the order and
+split. [PERFORMANCE.md](PERFORMANCE.md) preserves further lane contracts.
 
 ## Key Fork Features
 
@@ -11,7 +16,8 @@ runtime profiles. This file collects the larger README sections so the main
 - Vulkan/ROCm-aware benchmark and autotune UI with live prompt progress.
 - OpenAI-compatible `llama-server` for local applications and coding agents.
 - Dual-GPU layer placement and explicit output-device controls.
-- Upstream-style Qwen3.5/3.6/3.8 MTP pipeline with backend-resident NextN handoff.
+- NextN MTP for Qwen3.8 and Qwen4 on Vulkan and ROCm, with backend-resident
+  handoff; Qwen3.5/3.6 lanes are historical.
 - ROCm KV-only sparse-history MTP with a bounded long-prompt prefill cost.
 - RDNA4 Q3_K prompt and small-N decode kernel specializations.
 - Native Prism `PQ2_0` GGUF loading, CPU support, and optimized HIP MMQ/MMVQ
@@ -65,7 +71,8 @@ claim about future llama.cpp releases.
   `-DGGML_HIP_ROCWMMA_FATTN=OFF` for the generic-tile rollback. See
   [E293](docs/research/experiments/E293_rocm_rdna4_rocwmma_fattn_restore.md).
 - **Q3_K and PQ2_0 kernels.** Packed Q3_K conversion/staging and RDNA4 small-N
-  MMQ/MMVQ specializations cover the primary Qwen model. The fork also adds
+  MMQ/MMVQ specializations cover the historical Q3_K research lane; the primary
+  model is now Qwen4. The fork also adds
   the Prism `PQ2_0` GGUF type plus CPU and native HIP kernels for Ternary
   Bonsai. `GGML_CUDA_Q3K_PADDED_DEQUANT_PACKED=0` restores the older Q3_K
   staging path. See
@@ -100,13 +107,18 @@ claim about future llama.cpp releases.
   copies for controlled concurrent-request experiments. See
   [E338](docs/research/experiments/E338_rocm_dual_long_context_scheduler_residency.md).
 
-## Recommended Runtime Profiles
+## Runtime Profiles (historical)
 
-### Vulkan Dual GPU
+These examples record older Qwen3.6 and Bonsai lanes, not current launch
+recommendations. `build-rocm-full` no longer exists in this checkout. For
+current Vulkan device order, split and models, use `serve.ps1` / `serve.sh` and
+see [D168](docs/research/experiments/D168_two_card_planner.md); for ROCm build
+instructions see [docs/build.md](docs/build.md).
 
-Use GPU1 as the output device. The profile below is the measured long-context
-route; the short headline lane instead uses `Vulkan0,Vulkan1`. Keep the chosen
-order fixed when comparing configurations:
+### Vulkan Dual GPU (historical)
+
+The measured long-context route used GPU1 as the output device; the short
+headline lane instead used `Vulkan0,Vulkan1`. The historical configuration was:
 
 ```powershell
 $env:LLAMA_OUTPUT_DEVICE = "Vulkan1"
@@ -120,23 +132,23 @@ build-vulkan\bin\llama-server.exe `
   --spec-type none
 ```
 
-Equal split is the current conservative general default; use autotune for a
-specific context and residency target. For MTP, replace the final line with:
+Equal split was the conservative default for that profile. For its MTP variant,
+the final line was replaced with:
 
 ```powershell
 --spec-type draft-mtp --spec-draft-n-max 3
 ```
 
-The server's built-in MTP prefill window is 256 tokens. Override it only for a
-controlled comparison:
+That profile used a built-in MTP prefill window of 256 tokens. Its controlled
+comparison override was:
 
 ```powershell
 $env:LLAMA_SPEC_PREFILL_WINDOW = "512"
 ```
 
-### ROCm Dual GPU
+### ROCm Dual GPU (historical)
 
-The reference MTP device order is:
+The reference MTP device order for that lane was:
 
 ```text
 -dev ROCm1,ROCm0 -sm layer -ts 1,1
@@ -160,7 +172,7 @@ the reference ROCm order, leave `LLAMA_OUTPUT_DEVICE` unset: forcing output to
 `ROCm1` adds a return transfer after the ROCm0 layers and severely reduces
 long-prompt evaluation throughput.
 
-The production long-context MTP profile needs no additional environment
+The historical long-context MTP profile used no additional environment
 variables:
 
 ```powershell
@@ -182,11 +194,10 @@ arenas. Multi-request experiments can override this with
 `LLAMA_MTP_DEVICE_HANDOFF=0` to restore the host hidden-state path for a
 diagnostic comparison.
 
-### Ternary Bonsai PQ2 Runtime Profile
+### Ternary Bonsai PQ2 Runtime Profile (historical)
 
-Bonsai does not use Qwen NextN MTP. Its recommended dual-GPU starting profile
-uses the same explicit ROCm order and the large prefill ubatch validated in
-E331:
+Bonsai does not use Qwen NextN MTP. Its historical dual-GPU profile used the
+same explicit ROCm order and the prefill ubatch validated in E331:
 
 ```powershell
 build-rocm-full\bin\llama-server.exe `
@@ -202,7 +213,7 @@ control. Dual GPU substantially raises prompt throughput, while single GPU can
 retain a modest decode advantage because it avoids the layer-boundary transfer.
 Vulkan does not yet implement the fork's `PQ2_0` kernels.
 
-### Why GPU Order Matters
+### Why GPU Order Matters (historical examples)
 
 `-sm layer` is pipeline/layer placement, not symmetric tensor parallelism. The
 first and second entries do not receive identical work: token embeddings,
@@ -212,8 +223,8 @@ order. `LLAMA_OUTPUT_DEVICE` changes output placement but does not make the
 rest of that topology symmetric.
 
 Consequently, swapping two identical GPUs can change both transfer direction
-and which device owns a synchronization-heavy graph boundary. On this machine,
-Vulkan's short lane uses `Vulkan0,Vulkan1`, while the matched long lane uses
-`Vulkan1,Vulkan0`; both place output on Vulkan1. ROCm's measured general order
-is `ROCm1,ROCm0`. A mature tensor-parallel implementation would reduce this
-asymmetry, but the current supported production mode is layer split.
+and which device owns a synchronization-heavy graph boundary. In the historical
+Vulkan measurements the short lane used `Vulkan0,Vulkan1`, while the matched
+long lane used `Vulkan1,Vulkan0`; both placed output on Vulkan1. The measured
+ROCm order was `ROCm1,ROCm0`. Device numbering can change between boots; for
+current Vulkan plans use `serve.ps1` / `serve.sh` and [D168](docs/research/experiments/D168_two_card_planner.md).

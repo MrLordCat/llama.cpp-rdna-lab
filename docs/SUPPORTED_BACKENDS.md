@@ -49,9 +49,9 @@ backends. See `FP8_ATTENTION.md` for the full description; the essentials:
 - **KV cache type `f8_e4m3`** (`--cache-type-k f8_e4m3 --cache-type-v f8_e4m3`)
   with a bit-level Vulkan encoder (`types.glsl` `f32_to_fp8_e4m3`) and
   byte-compatible HIP conversion on ROCm.
-- **Native fp8 attention paths** P2–P5 (Vulkan coopmat), selected by env
-  (`GGML_VK_FA_F8_P5` is the default for Vulkan in this fork; the kernel
-  ignores it for non-f8 KV). Plain f16-preconvert remains the fallback.
+- **Vulkan fp8 attention** uses direct or f16-preconverted paths depending on
+  batch shape and settings. See the [Vulkan flash attention switches](research/ENV_VARS.md#vulkan---flash-attention)
+  for the current routes.
 - **ROCm fp8 attention** consumes eligible F8 phases with gfx12 WMMA and uses
   device-resident F8-to-f16 conversion everywhere else. Native KQ owns
   D=64/80/96/112/128/256; native P*V owns D=64/128/256, while other supported
@@ -61,15 +61,14 @@ backends. See `FP8_ATTENTION.md` for the full description; the essentials:
   the production default after D098/D099; set
   `GGML_ROCM_FATTN_F8_NATIVE_KQ=0` for full rollback or
   `GGML_ROCM_FATTN_F8_NATIVE_V=0` for the KQ-only bisect.
-- **Hybrid KV cache**: `LLAMA_VK_MTP_KV_LAST_F16=N` keeps the last N KV
-  layers in f16 under MTP + f8/q8 KV. It is **opt-in**: unset means the cache
-  stays uniformly quantized. Before 2026-09-14 `common.cpp` set N=8 (12 at
-  `n_ctx >= 98304`) automatically; E348 measured on ROCm that the tail is never
-  read by the draft head on that backend (NextN arrives by device handoff) while
-  costing `+3552 MiB` and `-13.5%` prefill at `ctx 151552`, and that it broke
-  tool-using agent sessions on f8_e4m3 KV. The automatic policy was removed; the
-  D096/D097/W30 Vulkan lanes that measured an acceptance win pass N explicitly.
-- P5/native ROCm/hybrid are local performance work; when importing upstream
-  GPU changes, keep the `GGML_VK_FA_F8_*`, `GGML_ROCM_FATTN_F8_NATIVE_*` and
-  `LLAMA_VK_MTP_KV_LAST_F16` rollback contracts plus both byte-compatible
-  encoders intact.
+- **Hybrid KV cache**: In non-HIP builds, including Vulkan, `draft-mtp` with
+  matching `f8_e4m3` or `q8_0` K/V automatically keeps up to the last 8 target
+  KV layers in f16, or 12 for f8 when `n_ctx >= 98304`. The automatic tail is
+  dropped for `qwen4exp`; it is also skipped when `LLAMA_VK_KV_HOST_LAYERS > 0`,
+  `LLAMA_VK_KV_HOST_MODE` is unset or not `none`, and `LLAMA_KV_DEVICE` is
+  unset. HIP/ROCm has no automatic tail. `LLAMA_VK_MTP_KV_LAST_F16=N`
+  explicitly sets the tail, including on HIP, under host KV or for `qwen4exp`;
+  `=0` disables this tail.
+- The Vulkan fp8 routes, native ROCm routes and hybrid KV are local performance
+  work; when importing upstream GPU changes, keep their controls and rollback
+  contracts plus both byte-compatible encoders intact.

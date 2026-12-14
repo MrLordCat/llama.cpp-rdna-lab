@@ -25,9 +25,12 @@ nothing. The kernels therefore gather each token's own cells: one workgroup per
 
 **Vulkan** (`ggml/src/ggml-vulkan/runtime/vk_dispatch.inc`): the D147 sparse FA (mask row
 compacted to an index list, gather only those cells) now also runs on prefill batches, with
-GQA packing of one token per workgroup. The f8 cache is read directly instead of being
-converted to f16 as a whole before every FA call. Sparse prefill starts at
-KV >= 4 x n_kv_max; below that the per-token workgroups do not pay off.
+GQA packing of one token per workgroup. Eligible sparse prefill can read the f8 cache
+directly instead of converting it to f16 as a whole before every FA call. With sparse
+prefill enabled and sparse FA not globally disabled, a masked prefill with `N > 8` is a
+candidate when `n_kv_max > 0` and `KV >= max(4096, ratio * n_kv_max)`
+(`ratio` defaults to 4, with a minimum of 2). A later gate also checks GQA
+packing, the kernel path and mask constraints before selecting sparse FA.
 
 **ROCm/HIP** (`ggml/src/ggml-cuda/fattn-qsa-sparse.cu`, new): HIP had no sparse FA at all,
 and upstream has it only for NVIDIA, CDNA and GCN, not RDNA.
@@ -57,6 +60,10 @@ Qwen4-35B-A3B UD-Q4_K_M, two RX 9070 XT, layer split, KV `f8_e4m3`, batch 8192 /
 ubatch 1024, cold prompt, no speculation. Cells are prompt / decode tok/s. Every L1-L3 run
 answered its 6 fixed questions correctly.
 
+These D151 results were measured on 2026-12-05 on the previous Ryzen 7 7700
+machine; current numbers are in [README results](../README.md#results) and
+[detailed results](RESULTS.md).
+
 | Level | Prompt | Vulkan before | Vulkan D151 | ROCm dense | ROCm D151 |
 | --- | ---: | --- | --- | --- | --- |
 | L1 | 7.9K | 4844 / 89 | 4842 / 92 | 4789 / 82.8 | 4846 / 82.7 |
@@ -85,9 +92,9 @@ L6 (256K) has not been measured yet.
 
 | Variable | Effect |
 | --- | --- |
-| `GGML_VK_FA_SPARSE_PREFILL=0` | Vulkan: dense prefill FA |
+| `GGML_VK_FA_SPARSE_PREFILL=0` | Vulkan: disable the sparse prefill candidate gate for batches over 8 query rows |
 | `GGML_VK_FA_SPARSE_PREFILL_DIRECT=0` | Vulkan: convert the quantized cache to f16 first |
-| `GGML_VK_FA_SPARSE_PREFILL_RATIO=<n>` | Vulkan: sparse prefill from KV >= n x n_kv_max (default 4) |
+| `GGML_VK_FA_SPARSE_PREFILL_RATIO=<n>` | Vulkan: sparse prefill candidate when KV >= max(4096, n x n_kv_max) (default 4, minimum 2) |
 | `GGML_CUDA_FA_SPARSE=0` | ROCm: dense FA (prefill and decode) |
 | `GGML_CUDA_FA_SPARSE_WMMA=0` | ROCm: scalar sparse kernel instead of WMMA |
 | `GGML_CUDA_FA_SPARSE_RATIO=<n>` | ROCm: prefill threshold (default 4; decode uses 2) |

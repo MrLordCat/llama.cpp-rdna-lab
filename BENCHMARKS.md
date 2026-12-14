@@ -1,5 +1,9 @@
 # Benchmarks
 
+**2026-12-14:** Current models, machine and results are in the [README](README.md#results).
+New runs use [`scripts/bench2.py`](scripts/bench2.py); the measurements and
+profiles below are historical snapshots, not current launch defaults.
+
 ## D098 ROCm Native Full FP8 (2026-08-13)
 
 The guarded gfx1201 D=256 F8/F8 FlashAttention route is now native and enabled
@@ -84,11 +88,12 @@ prompt/decode/aggregate TPS vs ROCm 1679.20/32.33/5.7655 (Vulkan +2.4%/+33%/+6.4
 
 ## Primary Q4_K_M Baseline (2026-07-20)
 
-The project baseline is now `Qwen3.8-27B-Q4_K_M.gguf`. The safe production
-research lane is dual ROCm, `ctx=49152,b8192/ub1024,q8_0/q8_0`, one slot,
-FlashAttention, cold/no-reuse/no-warmup, and `-dev ROCm1,ROCm0 -sm layer -ts
-1,1`. The adjacent spec-none row measures `1778.59/21.98` prompt/decode tok/s;
-MTP n3 measures `1731.71/39.58`, `6.2802` aggregate TPS, and 74.36% acceptance.
+On 2026-07-20 the project baseline was `Qwen3.6-27B-Q4_K_M.gguf`;
+Qwen3.8 was the later rebase. The historical dual-ROCm research lane used
+`ctx=49152,b8192/ub1024,q8_0/q8_0`, one slot, FlashAttention,
+cold/no-reuse/no-warmup, and `-dev ROCm1,ROCm0 -sm layer -ts 1,1`. The
+adjacent spec-none row measured `1778.59/21.98` prompt/decode tok/s; MTP n3
+measured `1731.71/39.58`, `6.2802` aggregate TPS, and 74.36% acceptance.
 See [Q4_K_M_RESULTS.md](Q4_K_M_RESULTS.md) and
 [D089](docs/research/major-topology/D089_Q4_K_M_PRIMARY_BASELINE_PROMOTION.md).
 
@@ -112,8 +117,10 @@ fallback allreduces per ubatch and no native cross-device allreduce.
 
 ## E280 Vulkan GPU1 Residency (2026-07-11)
 
-For the local dual-RX 9070 XT Vulkan server, use explicit
+In this July 2026 dual-RX 9070 XT Vulkan profile, the server used
 `-dev Vulkan1,Vulkan0 -sm layer -ts 1,1` and GUI output placement on Vulkan1.
+Device numbering can change between boots; current `serve.ps1` / `serve.sh`
+choose order and split, as described in [D168](docs/research/experiments/D168_two_card_planner.md).
 `LLAMA_OUTPUT_DEVICE=Vulkan1` moved `1004 MiB` of accounted model memory away
 from display-attached GPU0 while retaining `1793.75 tok/s` prompt versus
 `1860.21 tok/s` in the r1 control. Literal `LLAMA_KV_DEVICE=Vulkan1` does put
@@ -123,20 +130,25 @@ an explicit residency option, not the performance default. A `54757`-token
 validation at `b8192/ub1024` completed at `1313.68 tok/s`; accounted memory was
 `Vulkan1 9604 MiB / Vulkan0 7972 MiB`.
 
-Главный локальный benchmark для этой ветки:
+### Исторический agent-workload runner
+
+Для новых измерений используется [`scripts/bench2.py`](scripts/bench2.py).
+`scripts/agent_workload_bench.py` — совместимая обёртка старого runner;
+команда и пути ниже описывают его исторические настройки, а не текущую установку.
+Каталога `build-rocm` больше нет.
 
 ```powershell
 python scripts\agent_workload_bench.py
 ```
 
-Он запускает короткую симуляцию агентной работы через OpenAI-compatible `llama-server`: triage diff, code review, ROCm log diagnosis и маленький patch simulation. По умолчанию инструмент ищет ROCm server binary в:
+Старый runner запускал короткую симуляцию агентной работы через OpenAI-compatible `llama-server`: triage diff, code review, ROCm log diagnosis и маленький patch simulation. По умолчанию он искал ROCm server binary в:
 
 ```text
 build-rocm\bin\llama-server.exe
 build-rocm\bin\Release\llama-server.exe
 ```
 
-и модель в:
+и исторические модели в:
 
 ```text
 models\Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
@@ -154,7 +166,7 @@ build_logs\agent-workload\<label>.server.log
 
 По умолчанию runner выбирает свободный порт сам. Для уже запущенного сервера укажи `--no-start --port 8080`.
 
-Для активной 130k performance lane runner по умолчанию держит thinking включённым. Для явного отключения thinking укажи `--disable-thinking`.
+В исторической 130k performance lane runner по умолчанию держал thinking включённым; для отключения использовался `--disable-thinking`.
 
 ## ROCm RDNA4 MTP small-N DP4A (2026-07-11)
 
@@ -168,8 +180,8 @@ verification batch MTP (`N=2..4`). Он включён по умолчанию �
 on, no reuse/no prime, MTP `n_max=3` вырос с `34.9170` до `41.2505` decode
 tok/s (`+18.14%`) и достиг `1.65x` относительно spec-none baseline
 `25.02 tok/s`. Новый default подтверждён отдельным r1: `41.35 tok/s`.
-`n_max=2` дал `39.06`, а `n_max=4` только `35.06`, поэтому текущая рекомендация
-для ROCm: `--spec-type draft-mtp --spec-draft-n-max 3`.
+`n_max=2` дал `39.06`, а `n_max=4` только `35.06`, поэтому для этой
+исторической ROCm lane рекомендовали `--spec-type draft-mtp --spec-draft-n-max 3`.
 
 На практическом long-prompt lane `ctx=131072`, 56,305 prompt tokens и 128 output
 tokens: spec none `1088.67` prompt / `19.02` decode tok/s; MTP n3 `1045.62`
@@ -220,8 +232,8 @@ thinking on, no reuse, quick tasks, `max_tokens=64`.
 | `mtp-single-mtp-n8-argmax-v3` | `mtp --spec-draft-n-max 8` | `23.12` | `+20.7%`; acceptance `51/89` then cumulative `98/202`; direct argmax replaced the MTP-only greedy sampler chain |
 
 `--spec-draft-n-max 4` was slower (`15.41 TPS`), and `12` was below `8`
-(`21.16 TPS`) on the same short lane, so `8` is the current practical MTP sanity
-knob for this model/shape. This is not a 130k headline claim.
+(`21.16 TPS`) on the same short lane, so `8` was the practical MTP sanity
+knob for this July 2026 Qwen3.6 model/shape. This is not a 130k headline claim.
 
 ## Retention boundary
 
@@ -264,7 +276,7 @@ Depth scan around the winner:
 | `12` | `37.2331` | `39.73` | `38.59%` | positive but slower than n8 |
 
 Decision: keep the code fixes and use `--spec-type mtp --spec-draft-n-max 8`
-as the current measured ROCm two-GPU generation-heavy profile for this local
+as the July 2026 ROCm two-GPU generation-heavy profile for this Qwen3.6
 MTP GGUF. Do not promote it as a 130k/60k-prompt headline yet: MTP still slows
 prompt eval because hook-prefill advances the MTP context, so long-prompt
 claims need a separate same-lane A/B.
@@ -287,8 +299,8 @@ decode throughput `-10.1%`. The MTP run adds `41.04 s` of prompt eval time on
 the same `56371`-token prompt. Acceptance is healthy (`207/379`, `54.62%`), so
 the gate fails on runtime overhead, not draft quality.
 
-Decision: reject MTP `n_max=8` as a cold large-prompt default for the current
-code. Keep E266 as the generation-heavy profile, but the 130k/60k-prompt route
+Decision: reject MTP `n_max=8` as a cold large-prompt default for the code
+at the time. Keep E266 as the generation-heavy profile, but the 130k/60k-prompt route
 needs an MTP prefill/hook optimization or a proven safe lazy MTP initialization
 before any speedup claim.
 

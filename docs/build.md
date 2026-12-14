@@ -11,28 +11,29 @@ Windows x64 builds.
   MSVC v143 toolset, and a Windows 10 or 11 SDK;
 - the current AMD display driver, including the Vulkan runtime;
 - for Vulkan builds: the LunarG Vulkan SDK (headers, loader and `glslc`;
-  nothing else from it is needed since D164);
+  nothing else from it is needed since D164) and MinGW-w64 GCC 13+ on
+  Windows (winlibs UCRT);
 - for ROCm builds: the AMD ROCm 10.2 Python SDK (`rocm` wheels from
   `stable.repo.amd.com`, installed into a venv; see below). The December
   Windows ROCm Q4_K_M results use this SDK;
-- Strawberry Perl for the reference MinGW Vulkan toolchain;
 - OpenSSL development files for HTTPS support and HTTPS model downloads.
   The reference ROCm build check used a local GGUF and passed with HTTPS
   disabled after CMake could not find the OpenSSL library. To explicitly
   build without HTTPS, pass `-DLLAMA_OPENSSL=OFF`.
 
-The tested Vulkan build uses the GCC 13.2 MinGW-w64 toolchain bundled with
-Strawberry Perl. A MinGW executable also needs `libgcc_s_seh-1.dll`,
-`libstdc++-6.dll`, and `libwinpthread-1.dll` either beside the executable or on
-`PATH`. The GUI launch environment handles the configured toolchain; for a
-manual launch, put `C:\Strawberry\c\bin` before other MinGW installations on
-`PATH` to avoid loading incompatible runtime DLLs.
+The Vulkan quick start uses MinGW-w64 GCC 13+ (winlibs UCRT on Windows). The
+maintainer's `build-vulkan-gcc16` profile uses winlibs GCC 16.2. A manually
+built MinGW executable needs runtime DLLs from the same toolchain, including
+`libgcc_s_seh-1.dll`, `libstdc++-6.dll`, and `libwinpthread-1.dll`, either
+beside the executable or on `PATH`. `build.ps1` copies the MinGW runtime DLLs
+beside the server; for a manual build, put the toolchain's `bin` directory
+before other MinGW installations on `PATH` when launching.
 
 The tested ROCm build uses `clang.exe` and `clang++.exe` from the ROCm SDK
 (AMD clang 24), not MSVC as the compiler, but still links against MSVC v143
 and Windows SDK host libraries. A full HIP compilation is memory intensive:
-the reference machine (32 GB RAM) builds it, `-j 4` is the safe default and
-higher job counts need more RAM. Allow
+the previous reference machine (32 GB RAM, used through 2026-12-11) built it
+with `-j 4` as the safe default, and higher job counts need more RAM. Allow
 roughly 30 GB of free disk space for source, two build trees, the ROCm SDK
 (~2 GB in the venv) and one local model.
 
@@ -40,14 +41,15 @@ Install the Python side and verify the native tools before opening the GUI:
 
 ```powershell
 python -m pip install --upgrade pip
-python -m pip install -r gui/requirements-gui.txt
+python -m pip install -r gui2/requirements.txt
 cmake --version
 ninja --version
 glslc --version
 ```
 
-The GUI's **Build & Setup** tab checks the configured dependencies and creates
-backend-specific build directories. Manual equivalents are shown below.
+Start GUI 2.0 with `python run.py`, `start-gui.bat` on Windows, or
+`./start-gui.sh` on Linux. Building and dependency installation are handled
+outside the GUI. The Vulkan quick-start scripts and manual builds are below.
 
 ## CPU
 
@@ -58,14 +60,28 @@ cmake --build build-cpu -j 4 --target llama-server
 
 ## Vulkan
 
+From the repository root, the quick-start scripts build `llama-server` into
+`build-vulkan/bin`:
+
+```powershell
+.\build.ps1 -MinGW C:\mingw64\bin
+```
+
+```bash
+./build.sh
+```
+
+For a manual Windows build, replace `C:\mingw64\bin` with the winlibs UCRT
+toolchain's `bin` directory:
+
 ```powershell
 $env:VULKAN_SDK = "C:\VulkanSDK\<version>"
-$env:PATH = "$env:VULKAN_SDK\Bin;C:\Strawberry\c\bin;$env:PATH"
+$env:PATH = "$env:VULKAN_SDK\Bin;C:\mingw64\bin;$env:PATH"
 
 cmake -S . -B build-vulkan -G Ninja `
   -DGGML_VULKAN=ON `
-  -DCMAKE_C_COMPILER=C:\Strawberry\c\bin\gcc.exe `
-  -DCMAKE_CXX_COMPILER=C:\Strawberry\c\bin\g++.exe `
+  -DCMAKE_C_COMPILER=C:\mingw64\bin\gcc.exe `
+  -DCMAKE_CXX_COMPILER=C:\mingw64\bin\g++.exe `
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build-vulkan -j 4 --target llama-server
 ```
@@ -139,7 +155,8 @@ Three steps are easy to miss and each fails in a different way:
   block above.
 
 If ROCm enumerates an integrated Radeon GPU, set `HIP_VISIBLE_DEVICES` to
-select the discrete cards before launch. The reference machine uses `1,2`.
+select the discrete cards before launch. The previous reference machine used
+`1,2`.
 The mask renumbers the visible devices, so check the names the server prints
 at startup before using a route such as `-dev ROCm1,ROCm0`. A single card can
 be used for models and contexts that fit its memory. The published Q4_K_M

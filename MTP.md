@@ -1,18 +1,22 @@
 # MTP / Multi-Token Prediction Notes
 
-Дата среза: 2026-05-17.
+**Актуально на 2026-12-14.** Страница начиналась как план от 2026-05-17; старые этапы ниже сохранены для истории.
+NextN MTP работает с Qwen3.8 и Qwen4 на Vulkan и ROCm; запуск Qwen4 Q4: `.\serve.ps1 q4 -Mtp` или `./serve.sh q4 --mtp`.
+На двух картах в замерах 8K/64K ускорение записи Qwen4 Q4 около 1.3x, Qwen3.8 — около 1.6–2x; ngram-mod по умолчанию включён.
+Скрипты оставляют MTP выключенным для Qwen4 Q6 на двух картах и для Qwen4 на одной карте. Нужен GGUF с NextN tensors.
+Результаты и условия: [README](README.md#results), [D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md), [D165](docs/research/experiments/D165_decode_research_plan.md); D148 упоминается в [D152](docs/research/experiments/D152_upstream_sync_ple_mtp_hnorm.md).
 
 ## Что такое MTP
 
 MTP, Multi-Token Prediction, это вариант speculative decoding, где модель имеет встроенные головы/модули для предсказания нескольких следующих токенов. В отличие от классического speculative decoding, отдельная маленькая draft-модель не обязательна: MTP-enabled GGUF может сам генерировать draft-токены, а основная модель затем проверяет и принимает удачные токены пачкой.
 
-Практический смысл: если acceptance rate высокий, generation throughput может вырасти примерно в 1.5-2x или выше. Prompt processing обычно почти не меняется.
+Практический смысл: при достаточном acceptance rate ускоряется генерация. В замерах на двух картах 2026-12-14 на синтетических промптах Qwen4 Q4 получил около 1.3x, а Qwen3.8 — около 1.6–2x по скорости записи; скорость чтения промпта менялась незначительно. Результат зависит от модели и задачи.
 
-## Статус в llama.cpp
+## Статус в llama.cpp (исторический срез)
 
-MTP поддержка в этом форке уже присутствует как experimental text-only path для Qwen3.5/3.6/3.8 MTP-enabled GGUF (Qwen3.8 проверен 2026-08-14).
+В исторических проверках форка использовался experimental text-only path для Qwen3.5/3.6/3.8 MTP-enabled GGUF (Qwen3.8 проверен 2026-08-14). Текущий статус Qwen3.8 и Qwen4 указан выше.
 
-Актуальная upstream работа:
+Upstream работа на момент исследования:
 
 - PR: `https://github.com/ggml-org/llama.cpp/pull/22673`
 - Название: `llama + spec: MTP Support`
@@ -22,7 +26,7 @@ MTP поддержка в этом форке уже присутствует к
 
 PR заявляет поддержку MTP heads и тесты на Qwen3.6 27B / Qwen3.6 35B-A3B. В описании PR показан steady-state acceptance около 72-75% с 3 draft tokens и wall time лучше baseline примерно в 2x на опубликованном benchmark.
 
-## Статус в этом форке
+## Статус в этом форке (исторический срез)
 
 Локально реализовано:
 
@@ -32,53 +36,21 @@ PR заявляет поддержку MTP heads и тесты на Qwen3.6 27B 
 - server integration с text-only MTP и `set_mtp: MTP draft head registered`;
 - default MTP path теперь создаёт MTP context из уже загруженной target model, без повторной загрузки MTP head model buffer.
 
-Legacy-путь с повторной загрузкой MTP head через `override_arch=qwen35_mtp/qwen35moe_mtp` сохранён как аварийный opt-out:
+## Текущий пример команды
 
 ```powershell
-$env:LLAMA_MTP_FORCE_LEGACY_HEAD_LOAD = "1"
+.\serve.ps1 q4 -Mtp
 ```
 
-## Как понять, что MTP уже можно включать
+## Старый GUI (исторический план, 2026-05)
 
-После обновления core llama.cpp проверить:
-
-```powershell
-rg -n "COMMON_SPECULATIVE_TYPE_MTP|spec.*mtp|--spec-type.*mtp|MTP Support" common src include tools examples docs
-```
-
-И проверить help:
-
-```powershell
-build-rocm\bin\Release\llama-server.exe --help | Select-String -Pattern "spec-type|mtp"
-```
-
-MTP можно считать доступным только если help явно показывает `mtp` или `draft-mtp` как допустимый `--spec-type`, а сервер стартует с MTP-enabled GGUF.
-
-## Пример команды
-
-```powershell
-build-rocm\bin\Release\llama-server.exe `
-  -m models\Qwen3.6-27B-MTP-Q4_K_M.gguf `
-  --spec-type mtp `
-  --spec-draft-n-max 3 `
-  --flash-attn on `
-  --cache-type-k q8_0 `
-  --cache-type-v q8_0 `
-  -ngl 999 `
-  -c 32768 `
-  -np 1 `
-  --port 8081
-```
-
-Через текущий GUI это временно можно будет проверить в `Launch Server -> Extra Arguments`:
+В старом GUI предполагалось проверять режим через `Launch Server -> Extra Arguments`:
 
 ```text
 --spec-type mtp --spec-draft-n-max 3
 ```
 
-Только после того, как локальный `llama-server --help` подтвердит поддержку.
-
-## Модели
+## Модели (исторический план, 2026-05)
 
 MTP не включается на любой GGUF. Нужен GGUF, в котором сохранены MTP/NextN tensors и модельная архитектура поддерживает такой режим. На момент исследования чаще всего упоминаются Qwen3.6 MTP variants:
 
@@ -94,19 +66,19 @@ MTP не включается на любой GGUF. Нужен GGUF, в кото
 - Ускорение зависит от acceptance rate. Для некоторых задач и prompt-стилей прирост может быть меньше.
 - Для ROCm/RDNA4 обязательно проверять не только старт сервера, но и длинную генерацию без memory faults.
 
-## План внедрения в форк
+## План внедрения в форк (исторический, 2026-05)
 
 1. Не включать MTP UI как стабильный режим, пока upstream PR не будет либо смержен, либо локально протестирован.
 2. Подтянуть MTP в отдельную ветку, не смешивая с GUI-документацией.
 3. Собрать ROCm и CPU sanity build.
-4. Проверить `llama-server --help` и запуск без MTP.
+4. Проверить запуск без MTP.
 5. Проверить запуск с MTP-enabled GGUF и `--spec-type mtp --spec-draft-n-max 3`.
 6. Сравнить tokens/sec на одинаковом prompt с MTP и без MTP.
 7. Только после успешного теста добавить GUI-переключатель:
    - `Speculative Type: none / draft / ngram / mtp`
    - `MTP draft tokens`
    - warning, если выбран multimodal/vision
-   - warning, если server binary не показывает `mtp` в `--help`
+   - warning, если сборка сервера не поддерживает MTP
 
 Более подробная карта портирования и Qwen speed roadmap: [QWEN_SPEED_RESEARCH.md](QWEN_SPEED_RESEARCH.md).
 

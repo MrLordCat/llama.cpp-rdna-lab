@@ -57,7 +57,10 @@ read once at backend init (some cached per pipeline family).
 | `GGML_VK_FA_F8_SMALL_DIRECT` | `=0` turns off the raw-f8 coopmat1 route for batches of <= 8 query rows (decode, MTP verify; default on, D146) |
 | `GGML_VK_FA_NO_PRECONVERT` | disable the f8/q8_0 -> f16 preconvert for prefill |
 | `GGML_VK_FA_PRECONVERT_MIN_ROWS` | preconvert only from this many query rows (default 2) |
+| `GGML_VK_FA_SPARSE_DISABLE` | disable sparse FA for prefill and decode; unset by default, any value including `0` disables it; unset to restore sparse selection ([D151](../LONG_CONTEXT_QWEN4.md)) |
+| `GGML_VK_FA_SPARSE_PREFILL` | allow sparse prefill candidates with more than 8 query rows (default on; `=0` disables this candidate gate; eligible batches of at most 8 rows may still use sparse FA; [D151](../LONG_CONTEXT_QWEN4.md)) |
 | `GGML_VK_FA_SPARSE_PREFILL_DIRECT` | `=0` preconverts the cache before a sparse (QSA) prefill instead of reading the picked cells raw (D151) |
+| `GGML_VK_FA_SPARSE_PREFILL_RATIO` | sparse prefill candidate threshold: `KV >= max(4096, ratio * n_kv_max)` (default 4, minimum 2); `GGML_VK_FA_SPARSE_PREFILL=0` disables the candidate gate ([D151](../LONG_CONTEXT_QWEN4.md)) |
 | `GGML_VK_FA_F32ACC` | f32 accumulation toggle |
 | `GGML_VK_FA_BLOCK_COLS` / `GGML_VK_FA_BLOCK_ROWS` | FA block size overrides |
 | `GGML_VK_FA_DISABLE_SPLIT_K` / `GGML_VK_FA_FORCE_SPLIT_K` | split-K controls |

@@ -1,15 +1,17 @@
 # Supported Backends, Models and Vision
 
-Detailed reference moved out of the README.
+Current reference as of 2026-12-14. See the [README quick start](../README.md#quick-start)
+for Vulkan build and launch commands and [results](../README.md#results) for
+measurement details.
 
 ## Backends
 
 | Backend | Role | Status |
 | --- | --- | --- |
-| ROCm/HIP | Primary prompt-eval, long-context MTP, and RDNA4 runtime | Supported and preferred for prompt-heavy MTP work |
-| Vulkan | General AMD runtime and backend comparison | Supported; competitive for decode-heavy work; q8/MTP path fixed (D094) |
-| CPU | Fallback, conversion, sanity checks, and tests | Supported |
-| RPC transport | Remote devices exposed to the Vulkan client | Supported in the Vulkan profile; not compiled into ROCm builds |
+| Vulkan | Primary local GPU path | `build.ps1` / `build.sh` build `build-vulkan/bin`; `serve.ps1` / `serve.sh` choose the launch plan |
+| ROCm/HIP | Secondary local GPU path | Supported; see [build instructions](build.md) and [README results](../README.md#results) |
+| CPU | Local fallback, conversion, sanity checks, and tests | Supported |
+| RPC transport | Remote devices exposed to the Vulkan client | Transport, not a local compute backend; compiled in the Vulkan profile, not ROCm |
 
 ROCm still builds HIP-compatible kernels from `ggml/src/ggml-cuda`. That is an
 internal HIP implementation detail and does not mean that this fork supports
@@ -17,44 +19,52 @@ NVIDIA hardware. See [Supported Backends](SUPPORTED_BACKENDS.md).
 
 ## Model and Format Matrix
 
-| Model / feature | CPU | ROCm/HIP | Vulkan | Notes |
-| --- | --- | --- | --- | --- |
-| Qwen3.8 GGUF (Q4_K_M primary; Qwen3.6 family also supported) | Yes | Yes | Yes | Primary supported family |
-| Qwen3.8 NextN MTP | Yes | Yes | Yes | Requires an MTP-enabled GGUF |
-| Ternary Bonsai 27B `PQ2_0` | Yes | Yes | Not yet | Native loader, CPU kernels, and HIP MMQ/MMVQ path |
-| Qwen3.5/3.6/3.8 vision projector | Yes | Yes | Yes | Use a matching `mmproj-*.gguf` |
+| Model | Preset / role | MTP and backend notes |
+| --- | --- | --- |
+| Qwen4-35B-A3B (`qwen4exp`) | Main model: `q6` = UD-Q6_K_XL, `q4` = UD-Q4_K_M | NextN MTP works on Vulkan and ROCm with an MTP-enabled GGUF |
+| Qwen3.8-27B | Control model: `qwen38` selects UD-Q4_K_M on two cards and UD-IQ4_XS on one card | NextN MTP works on Vulkan and ROCm with an MTP-enabled GGUF |
+| Ternary Bonsai 27B (`Ternary-Bonsai-27B-PQ2_0.gguf`) | BitNet loader; the only non-Qwen runtime model | CPU and HIP kernels; Vulkan does not implement the fork's `PQ2_0` kernels |
+
+The scripts enable ngram-mod drafts by default, except for plans with experts
+in RAM and no MTP. MTP is optional: for example, `.\serve.ps1 q4 -Mtp` or
+`./serve.sh q4 --mtp`. The scripts leave MTP off for Qwen4 Q6 on two cards,
+where it does not fit the full model, and for Qwen4 on one card. See the
+[README results](../README.md#results) for the measured trade-offs.
+
+The runtime source whitelist is limited to the Qwen family and BitNet/Ternary
+Bonsai. Qwen3.5/3.6 benchmark lanes are historical. Other architecture names
+may still be recognized by the GGUF metadata layer, but their model
+implementations are not compiled. `PQ2_0` is an experimental Prism format,
+not conventional `Q2_0` quantization. Historical benchmark evidence is in
+[BENCHMARKS.md](../BENCHMARKS.md) and [Q4_K_M_RESULTS.md](../Q4_K_M_RESULTS.md).
+
+## Measurement machine
+
+Since 2026-12-13 the reference machine is AM4 with a Ryzen 7 5800X3D, 64 GB
+DDR4 and two RX 9070 XT 16 GB cards. A hardware fault leaves one card at PCIe
+4.0 x4. Neither card drives a display; Remote Desktop renders on the CPU.
+Vulkan numbering can change between boots, so the serve scripts choose the
+order and split; see [D168](research/experiments/D168_two_card_planner.md).
+
+## Historical Qwen results
 
 D094 (2026-08-07, `Qwen3.6-27B-Q4_K_M.gguf` and
-`Qwen3.6-27B-Q3_K_S_mtp.gguf`, 2x RX 9070 XT): the Vulkan q8_0 vec/mmq
-numerical divergence vs ROCm was root-caused and fixed (CUDA-style dp4a
-accumulation, round-half-away q8_1 quantize, mmq variant-B math). MTP
-acceptance recovered from 0.33 to 0.80+ on 52k-token drafts (target 0.53).
-Benchmark numbers are archived in [BENCHMARKS.md](../BENCHMARKS.md) and
-[Q4_K_M_RESULTS.md](../Q4_K_M_RESULTS.md); Windows re-runs are planned.
+`Qwen3.6-27B-Q3_K_S_mtp.gguf`, 2x RX 9070 XT) fixed a Vulkan q8_0
+vec/mmq numerical divergence versus ROCm: CUDA-style dp4a accumulation,
+round-half-away q8_1 quantize, and mmq variant-B math. MTP acceptance
+recovered from 0.33 to 0.80+ on 52k-token drafts (target 0.53). Earlier
+results are archived in [BENCHMARKS.md](../BENCHMARKS.md) and
+[Q4_K_M_RESULTS.md](../Q4_K_M_RESULTS.md).
 
-Qwen3.8-27B-Q4_K_M is the primary practical Qwen model on this 2x16 GB
-machine (rebased 2026-08-14; it shares the qwen35 architecture family with
-Qwen3.6 and runs the same MTP/vision paths). The one-copy ROCm scheduler and
-bounded Q8 Flash Attention route make its measured 49K and 98K lanes viable.
-Q3_K_S (Qwen3.6) remains the secondary choice for maximum
-context/VRAM headroom, vision, and Q3-specific kernel research. `PQ2_0` is an
-experimental Prism format and should not be confused with conventional `Q2_0`
-quantization.
-
-The runtime source whitelist is intentionally limited to BitNet/Ternary Bonsai
-and the full Qwen family. Other architecture names may still be recognized by
-the GGUF metadata layer so that loading fails with a precise unsupported-build
-error, but their model implementations are not compiled or shipped.
+Qwen3.8 Q4_K_M later became the primary practical model; it shares the qwen35
+architecture family with Qwen3.6 and the same MTP/vision paths. The one-copy
+ROCm scheduler and bounded Q8 Flash Attention route supported its measured 49K
+and 98K lanes. Qwen3.6 Q3_K_S served as a headroom, vision and kernel-research
+lane. These are historical model-specific results, not current defaults.
 
 ## Vision
 
-Qwen3.6 vision requires a projector that matches the text model architecture
-and embedding dimension. In the GUI, enable Vision and select
-`models/mmproj-F16.gguf`. The equivalent server argument is:
-
-```text
---mmproj models/mmproj-F16.gguf
-```
-
-Use `Spec: None` for the first image request so vision-pipeline issues can be
-separated from speculative decoding.
+Vision requires a compatible `mmproj-*.gguf` projector that matches the text
+model. In the GUI, enable Vision and select that projector; the equivalent
+server option is `--mmproj <path-to-projector>`. Use `Spec: None` for the
+first image request to isolate vision-pipeline issues.

@@ -42,36 +42,42 @@ about its prompt correctly.
 > on that card, so the "1 card" rows use the x8 card; a model that fits in the VRAM of both
 > cards is not affected ([D168](docs/research/experiments/D168_two_card_planner.md)).
 
-- **Now**, 2026-12-13: the cards moved back to the AM4 machine. Windows 11, Ryzen 7 5800X3D,
-  64 GB DDR4, two RX 9070 XT 16 GB. One card runs at only PCIe 4.0 x4 (the other at x8).
-  On 12-13 the remote desktop rendered on a card (1.4 GB), and Q6 on 2 cards had to keep
-  expert layers in RAM. Since 12-14 it renders on the CPU (see Tips under Run), Q6 fits in
-  VRAM again and the x4 link no longer matters for it ([D168](docs/research/experiments/D168_two_card_planner.md)).
-  "1 card" is the x8 card, without a display. Includes all decode work of
-  [D165](docs/research/experiments/D165_decode_research_plan.md) and the current model files
-  (Qwen4 with the 2026-12-07 MTP update, the November Qwen3.8).
+- **Now**, 2026-12-13/14: the AM4 machine. Windows 11, Ryzen 7 5800X3D, 64 GB DDR4, two
+  RX 9070 XT 16 GB, one of them at PCIe 4.0 x4 (above). The cards drive no display: the
+  machine is reached by Remote Desktop, which renders on the CPU (see Tips under Run).
+  "1 card" is the x8 card. Includes all decode work of
+  [D165](docs/research/experiments/D165_decode_research_plan.md), the two-card plan and
+  keepalive of [D168](docs/research/experiments/D168_two_card_planner.md), and the current
+  model files (Qwen4 with the 2026-12-07 MTP update, the November Qwen3.8).
 - **(Before)**, 2026-12-11: Ryzen 7 7700, 32 GB RAM, the same cards in PCIe 5.0 x8 and x4
   slots, before D165. With 32 GB, Q6 on one card read 15 expert layers from NVMe.
 - ngram-mod drafts (on by default) find almost nothing to copy in these synthetic prompts, so
-  they do not change these numbers; on file edits they do (see Run).
+  they do not change these numbers; on file edits they do (see Run). One exception: Qwen3.8 on
+  2 cards at 8K drafts 36 tokens and 1 is accepted, 32 t/s instead of 35 (35 with the 12-13
+  split, where nothing is drafted).
 
 | Machine | Model (`serve` preset) | 8K prompt | 64K prompt | What the script does |
 | --- | --- | --- | --- | --- |
-| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 4757-4935 / 104-107 (2284 / 79) | 4742-4853 / 98-103 (2395 / 78) | everything in VRAM, 12-14 (brackets: 12-13, the desktop on a card: KV and 4 expert layers in RAM) |
+| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 4757-4935 / 104-107 (2284 / 79) | 4742-4853 / 98-103 (2395 / 78) | everything in VRAM (brackets: 12-13, the plan before D168 kept KV and 4 expert layers in RAM) |
 | 2 cards | Qwen4-35B-A3B Q4 (`q4`) | 4991 / 110 (4987 / 75) | 4881 / 105 (4933 / 71) | everything in VRAM |
-| 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1895 / 35 (1833 / 32) | 1545 / 31 (1518 / 27) | everything in VRAM |
-| 1 card | Qwen4-35B-A3B Q6 (`q6`) | 1804 / 57 (1704 / 41) | 1957 / 60 (1678 / 41) | KV and 34 of 40 expert layers in RAM (before: 15 of them on NVMe) |
-| 1 card | Qwen4-35B-A3B Q4 (`q4`) | 2345 / 72 (2593 / 62) | 2545 / 72 (2435 / 56) | KV and 29 of 40 expert layers in RAM |
+| 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1913 / 32 (1833 / 32) | 1546 / 31 (1518 / 27) | everything in VRAM |
+| 1 card | Qwen4-35B-A3B Q6 (`q6`) | 1805 / 59 (1704 / 41) | 1990 / 59 (1678 / 41) | KV and 34 of 40 expert layers in RAM (before: 15 of them on NVMe) |
+| 1 card | Qwen4-35B-A3B Q4 (`q4`) | 2796 / 72 (2593 / 62) | 2616 / 71 (2435 / 56) | KV and 29 of 40 expert layers in RAM |
 | 1 card | Qwen3.8-27B IQ4_XS (`qwen38`) | 1237 / 37 (1175 / 35) | 31K: 1103 / 35 (1050 / 33) | everything in VRAM, 48K context |
 
 With MTP (`-Mtp`: the model drafts 2-3 tokens ahead and checks them in one pass):
 
 | Machine | Model | 8K prompt | 64K prompt |
 | --- | --- | --- | --- |
-| 2 cards | Qwen4-35B-A3B Q4 | 4899 / 142 (4569-4653 / 79-81) | 4842 / 152 (4812-4857 / 74-78) |
-| 2 cards | Qwen3.8-27B Q4_K_M | 1912 / 57 (1784 / 45) | 1603 / 62 (1536 / 47) |
+| 2 cards | Qwen4-35B-A3B Q4 | 4801 / 144 (4569-4653 / 79-81) | 4765 / 140 (4812-4857 / 74-78) |
+| 2 cards | Qwen3.8-27B Q4_K_M | 1922 / 54 (1784 / 45) | 1605 / 63 (1536 / 47) |
 | 2 cards | Qwen4-35B-A3B Q6 | the script leaves MTP off (below) | |
 | 1 card | Qwen3.8-27B IQ4_XS, 48K context, q4_0 KV | 1136 / 59 (1095 / 54) | 31K: 930 / 65 (894 / 58) |
+
+How many drafts these synthetic prompts accept depends on how the layers are split between the
+cards: the last bits of a sum differ at the card boundary and flip near ties. So a row moves by
+a few percent when the plan changes (Q4 at 64K: 140-152 t/s for splits 21/21 to 23/19,
+[D168](docs/research/experiments/D168_two_card_planner.md)).
 
 MTP does not pay where it pushes weights or KV out of VRAM. With 2 cards, Q6 with MTP does not
 fit next to the whole model (its block and buffers take ~1.7 GB on the last card): with 5 expert
@@ -181,7 +187,7 @@ checks it in one pass, which pays when an agent rewrites a file. On file edits Q
 faster with ngram-mod alone and 10% faster with ngram-mod next to MTP; Qwen3.8 79% and 37%. Prose
 is unchanged, and in our checks the answers matched the runs without it
 ([D165 S1](docs/research/experiments/D165_decode_research_plan.md)). Without MTP the scripts
-turn it off when expert layers sit in RAM (one card, or Q6 on 2 cards with the desktop): its
+turn it off when expert layers sit in RAM (one card, or 2 cards when a desktop leaves too little VRAM): its
 long drafts are checked in one pass that reads every RAM expert over PCIe, and one rejected
 draft cost Q6 on one card 2 seconds.
 

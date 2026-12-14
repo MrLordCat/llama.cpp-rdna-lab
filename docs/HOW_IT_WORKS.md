@@ -14,7 +14,7 @@ issue [#34375](https://github.com/ggml-org/llama.cpp/issues/34375), 2026-12-11).
 The fork gathers only the selected cells in the prompt FlashAttention on Vulkan
 and ROCm, and keeps the indexer cache K-only in q8_0 (255 MiB at 98K instead of
 960). A 64K prompt is read as fast as an 8K one: on two RX 9070 XT, Qwen4 Q6,
-4449 t/s at 64K vs 3779 t/s at 8K.
+4742-4853 t/s at 64K vs 4757-4935 t/s at 8K (2026-12-14).
 
 - Against upstream on the same machine (Qwen4 Q4, Vulkan, upstream `59b716523`,
   2026-12-04): prompt +14% at 8K, +35% at 64K, +64% at 64K with MTP.
@@ -27,8 +27,10 @@ and ROCm, and keeps the indexer cache K-only in q8_0 (255 MiB at 98K instead of
 which is what lets Qwen4 Q6 keep a 98K context on two 16 GB cards. Upstream added
 the type in v1.0.0, but on Vulkan it aborts at load (upstream issue
 [#32315](https://github.com/ggml-org/llama.cpp/issues/32315), open). Answers
-stayed correct in every long-prompt check. With MTP the last 8 KV layers (12 at
-98K+) stay in f16 for the draft head, except when the KV lives in RAM. Writing is as
+stayed correct in every long-prompt check. With MTP on Vulkan, Qwen3.8 keeps the last
+8 KV layers (12 with f8 at 98K+) in f16 for the draft head; Qwen4 keeps the whole KV
+in f8 (D165 M1), and there is no automatic tail when the KV lives in RAM
+(`LLAMA_VK_MTP_KV_LAST_F16=N` sets one; on ROCm the tail is opt-in). Writing is as
 fast as with f16; the quality cost is nil on Qwen4 and small on Qwen3.8 (KLD 0.003
 against 0.001 with f16, [D167](research/experiments/D167_output_layer_f32_accumulation.md); D166:
 0.005 against 0.002; D163 with the August file: 0.008 against 0.005).
@@ -38,14 +40,15 @@ against 0.001 with f16, [D167](research/experiments/D167_output_layer_f32_accumu
   [D161](research/experiments/D161_strata_items.md) (f8 tail under host KV),
   [D164](research/experiments/D164_fp8_cleanup_mtp_one_card.md).
 
-## Qwen4's 20 GB lookup table stays out of VRAM and RAM
+## Qwen4's 20 GB lookup table stays out of VRAM
 
 Qwen4 has a per-layer embedding (PLE) table of 10.7 GB (Q4) or 20.3 GB (Q6)
 that is read a few rows per token. The fork keeps it on the CPU by default
 (no `-ot` needed) and streams it from the NVMe drive when it would take more
 than 40% of the RAM (the serve scripts also stream it when experts are in RAM):
 the rows of each batch are prefetched in one request.
-That costs 5-14% prompt speed and is what lets full Q6 run with 32 GB RAM.
+That costs 5-14% prompt speed and is what let full Q6 run on the previous machine
+with 32 GB RAM.
 Upstream streams PLE rows from disk too (lazy mmap and row prefetch).
 
 - Switch: `LLAMA_PLE_STREAM=1` / `=0` forces streaming / RAM.
@@ -68,16 +71,17 @@ Upstream streams PLE rows from disk too (lazy mmap and row prefetch).
   the file cache. Q3_K/Q6_K tensors get a padded copy next to the model once
   (`<model>.vkpad`). [D160](research/experiments/D160_prompt_cache_disk_and_single_gpu.md)
 
-Together these run Qwen4 Q6 at 98K on one 16 GB card (~1700 / 41 t/s) and keep
-two cards working when the desktop takes 1.5-2 GB of one of them.
+Together these run Qwen4 Q6 at 98K on one 16 GB card (1805 / 59 t/s at an 8K prompt,
+1990 / 59 at 64K, 2026-12-14) and keep two cards working when a desktop or other
+apps hold 1.5-2 GB of one of them.
 
 ## Sized to the machine
 
 - **Free VRAM as Windows sees it.** The AMD driver reports a fixed budget (15419
   of 16304 MiB) whatever the desktop, browser or games hold. On Windows the fork
   caps it with the OS counter Task Manager uses (`GPU Adapter Memory\Dedicated
-  Usage`), so the layer split, `-fit` and the rules below see the display card
-  as it is. Off: `GGML_VK_OS_MEMORY_USAGE=0`. `GGML_VK_FREE_OS=1` reports the OS
+  Usage`), so the layer split, `-fit` and the rules below see a card that also
+  drives a desktop as it is. Off: `GGML_VK_OS_MEMORY_USAGE=0`. `GGML_VK_FREE_OS=1` reports the OS
   figure without the budget cap; `serve.ps1` reads both to find the card that also
   holds a desktop ([D168](research/experiments/D168_two_card_planner.md)).
 - **Warning before a silent spill.** When a GPU has less than 128 MiB free after
@@ -102,9 +106,12 @@ two cards working when the desktop takes 1.5-2 GB of one of them.
 `--spec-type draft-mtp --spec-draft-n-max 2` uses the model's own MTP head to
 draft tokens (Qwen4: n=2, Qwen3.8: n=3). Upstream runs Qwen4 MTP as well. The
 fork keeps the prompt speed with MTP on (upstream lost 12-18% in the 2026-12-04
-comparison) and runs it on Vulkan next to KV and experts in RAM. On one card it
-does not pay at long prompts (Qwen4: its MoE layer takes VRAM from the experts;
-Qwen3.8 at 98K: the KV moves to RAM), so the serve scripts leave it off there.
+comparison) and runs it on Vulkan next to KV and experts in RAM. Two cards, 2026-12-14:
+Qwen4 Q4 writes 144 / 140 t/s with MTP against 110 / 105 (8K / 64K prompt), Qwen3.8
+54 / 63 against 32-35 / 31. On one card the serve scripts leave it off for Qwen4
+(on the 32 GB machine its MoE layer took VRAM from the experts and it wrote slower;
+on the 64 GB machine it now writes about as fast at 8K and faster at 64K) and for
+Qwen3.8 when the KV has to go to RAM; Qwen3.8 keeps it with f8 or q4_0 KV on the card.
 [MTP.md](../MTP.md), [D161](research/experiments/D161_strata_items.md),
 [D164](research/experiments/D164_fp8_cleanup_mtp_one_card.md)
 
@@ -119,7 +126,8 @@ conversation, or one after a restart, skips its prompt (1.2-1.4 s instead of
 
 Fused Vulkan ops (`RMS_NORM+MUL`, `SSM_CONV+SILU`, `UNARY+MUL`), the
 `MUL_MAT_ID` prepass, radix `TOP_K`, in-place recurrent states, a device
-keepalive for two-card decode, and on ROCm a warp-per-row MMVQ kernel and a
+keepalive for two-card decode (on its own queue since
+[D168](research/experiments/D168_two_card_planner.md)), and on ROCm a warp-per-row MMVQ kernel and a
 sparse FlashAttention WMMA kernel. Older fork-only fixes and profiles:
 [FORK_DETAILS.md](../FORK_DETAILS.md). All switches:
 [research/ENV_VARS.md](research/ENV_VARS.md).

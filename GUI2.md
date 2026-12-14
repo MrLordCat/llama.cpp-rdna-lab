@@ -1,22 +1,18 @@
 # GUI 2.0 — handoff
 
-Read this before `AGENTS.md`. It overrides the parts of `AGENTS.md` that
-describe the location and purpose of this checkout.
+This document is the operational reference for GUI 2.0 and also preserves the
+original rewrite handoff. The old `gui-2.0` worktree handoff is historical.
 
-## Where you are
+## Where you are (2026-12-14)
 
 | | |
 |---|---|
-| This worktree | `D:\GitHub\llama.cpp-gui2` |
-| Branch | `gui-2.0`, branched from `master` |
-| Other checkout | `D:\GitHub\llama.cpp-with-GUI` — **another agent works there** (branch moves between `rpc-vulkan` and `master`) |
+| Repository root | `C:\Users\ChirsWork\Documents\GitHub\llama.cpp-with-GUI` |
+| Branch | `master` |
+| GUI | `gui2/` in this checkout |
 
-`AGENTS.md` says the canonical root is `D:\GitHub\llama.cpp-with-GUI`. That is
-true for the performance lab, not for this task. Both directories are git
-worktrees of the same repository and coexist on disk.
-
-Never switch or reset the branch in the other checkout, and never revert
-changes you did not make there. It is safe to *read* files from it.
+There is no separate `gui-2.0` worktree or `D:` checkout on this machine. Never
+revert changes you did not make.
 
 ## Inherited constraints that still apply
 
@@ -30,14 +26,14 @@ changes you did not make there. It is safe to *read* files from it.
 
 ## What is being built
 
-A from-scratch rewrite of the PyQt6 GUI as a **local web UI**. Same
-capabilities, smaller and cleaner codebase. The old PyQt6 GUI (`gui/`, plus
-its `run.py`, `start-gui.bat` and PyInstaller scripts) is deleted: GUI 2.0 is
-the GUI, and `python -m gui2` is its entry point.
+GUI 2.0 is a **local web UI**, rewritten from the old PyQt6 GUI. The old
+`gui/` package is deleted. `run.py`, `start-gui.bat` and `start-gui.sh`
+remain and launch GUI 2.0; its module entry point is `python -m gui2` and its
+requirements are in `gui2/requirements.txt`.
 
-### How it starts from the desktop
+### Desktop launch on Linux (historical, 2026-09)
 
-The worktree lives on a second NTFS volume that this machine mounts **on
+The former Linux worktree lived on a second NTFS volume mounted **on
 demand**, not at boot. A shortcut pointing into the worktree therefore dies with
 "No such file or directory" in a terminal that closes before the message can be
 read when it is clicked in the first minutes after a reboot (measured
@@ -45,13 +41,12 @@ read when it is clicked in the first minutes after a reboot (measured
 12:08:06). A second click while the GUI already runs looked the same, because
 uvicorn's bind error also vanished with the window.
 
-**Linux, since 2026-09-18:** the launcher points at this checkout
-(`llama.cpp-with-GUI`, branch `master`), not at the retired
-`llama.cpp-gui2` worktree. Both were worktrees of the same repository, but only
-the mirror held the Linux `build-rocm-linux`/`build-vulkan-linux` builds; those
-now live here, with `RUNPATH` baked to this path. `gui2.config.json` keeps
-`data_root`/`builds_root` on this checkout, so history, state and the device
-logs the scan reads all sit next to the lab's own records.
+**Linux snapshot, 2026-09-18:** the launcher pointed at the then-current
+`llama.cpp-with-GUI` checkout on `master`, rather than the retired
+`llama.cpp-gui2` worktree. The Linux `build-rocm-linux`/`build-vulkan-linux`
+builds had `RUNPATH` baked to that checkout; `gui2.config.json` kept
+`data_root`/`builds_root` there too. The shortcut table below describes that
+Linux setup, not the current Windows checkout.
 
 | Step | File | What it does |
 |---|---|---|
@@ -63,6 +58,8 @@ logs the scan reads all sit next to the lab's own records.
 
 Knobs used by the tests and by unusual setups: `GUI2_REPO_DIR`, `GUI2_VENV`,
 `GUI2_HOST`, `GUI2_PORT`, `GUI2_MOUNT_WAIT`, `GUI2_OPEN_CMD`.
+
+## Design
 
 **Stack: FastHTML + HTMX + Jinja partials, SSE for log/metric streams.**
 Server-rendered, no npm, no SPA build step, one language.
@@ -140,7 +137,8 @@ One `RunSpec` serves both Server launch and Autotune. There must be no second
 place that builds a command line.
 
 Paths to models and builds are **configuration**, not constants: build
-directories are gitignored and exist only in `D:\GitHub\llama.cpp-with-GUI`.
+directories are gitignored. The current repository root is
+`C:\Users\ChirsWork\Documents\GitHub\llama.cpp-with-GUI`.
 
 ## Scope
 
@@ -161,8 +159,8 @@ download, dependency install. That is ~3 300 lines of the old GUI
 - The RPC and device-placement contract now lives on `master` (`--rpc` before
   `-dev`, `RPC0`-naming per device). Read `ggml/src/ggml-rpc/` and
   `tools/rpc/` for the wire protocol.
-- Benchmark runner CLI: `scripts/bench2.py`, in this worktree after the merge
-  with `master`. GUI 2.0 calls it the same way the lab does.
+- Benchmark runner CLI: `scripts/bench2.py`. GUI 2.0 calls it the same way the
+  lab does.
 - History data, tracked in git: `build_logs/agent-workload/BENCH_RUNS.csv`
   (~1650 rows), `BENCH_RECENT.md`, `BENCH_LANES.md`.
 
@@ -176,9 +174,8 @@ download, dependency install. That is ~3 300 lines of the old GUI
   starts backend discovery and risks a driver drop. Read `CMakeCache.txt`
   (`GGML_RPC:BOOL=ON`, `GGML_VULKAN:BOOL=ON`, `GGML_HIP:BOOL=ON`) or a sidecar
   `llama-server.exe.capabilities.json` instead.
-- Every subprocess on Windows must run with a hidden console (see
-  `gui/proc_utils.py::run_hidden` in the old GUI). Otherwise `cmd` windows pop
-  up and the UI freezes.
+- Child processes on Windows need hidden consoles; see `gui2/proc/hidden.py`.
+  Server processes need a signalable console for graceful shutdown.
 - `-sm layer` without `-ts` makes llama.cpp split by free VRAM, which is the
   right default for a mixed 16 GB + 10 GB set of devices.
 
@@ -188,18 +185,18 @@ download, dependency install. That is ~3 300 lines of the old GUI
 TPS chart. No process control, no GPU, nothing to break. It proves both the
 stack and the code-size claim before anything risky is written. **Done.**
 
-## What exists now
+## What existed at the rewrite handoff (historical snapshot)
 
-`gui2/` is 9 558 lines of Python plus 3 367 of tests, against the old GUI's
-15 458 with none. The suite is 234 tests and runs in about 20 seconds without
-touching a GPU.
+`gui2/` was 9 558 lines of Python plus 3 367 of tests, against the old GUI's
+15 458 with none. The suite then had 234 tests and ran in about 20 seconds
+without touching a GPU.
 
 | Module | What it answers |
 |---|---|
 | `core/gguf.py` | what a model file says about itself — layers, context, head counts, SSM shape. Header only, a few KB, no binary |
 | `core/params.py` | one `Param` per flag; forms and argv both generated from it |
 | `core/runspec.py` | the single description of a run, `to_argv`, `validate`, and the slot arithmetic `slot_context` |
-| `core/bench.py` | the same run handed to `agent_workload_bench.py` as a sweep, plus `plan` — how many requests a choice of prompts, repeats and sweep axes comes to — and `fit`, which of those configurations the cards have room for |
+| `core/bench.py` | the same run handed to `bench2.py` as a sweep, plus `plan` — how many requests a choice of prompts, repeats and sweep axes comes to — and `fit`, which of those configurations the cards have room for |
 | `core/memory.py` | what a run *will* cost: weights + KV + compute, from the header; and `capacity`, the context a model has room for on a given card |
 | `core/measured.py` | what a run *did* cost, read from its own log as it is written |
 | `core/memstore.py` | the same, kept between runs and rescaled across contexts |
