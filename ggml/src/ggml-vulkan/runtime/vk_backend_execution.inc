@@ -1184,8 +1184,8 @@ static void ggml_vk_find_gdn_state_cpy(ggml_backend_vk_context * ctx, const stru
 // qwen4exp indexer gathers all pooled keys of its cache (q8_0 rows to f32, about 4x the bytes) and reads them once.
 // The indexer reads the cache rows through the GET_ROWS indices instead and the GET_ROWS is skipped; the keys get
 // the same values. Conditions: the GET_ROWS result has no other reader and is no graph output, nothing between the
-// two nodes writes its sources, and a key row is 128 values of a type the indexer reads, starting on a block.
-// Fills ctx->li_gather for the graph.
+// two nodes writes its sources, a key row is 128 values of a type the indexer reads, starting on a block, and the
+// indexer scores all tokens of its query (no QSA prefill slice, D166). Fills ctx->li_gather for the graph.
 static void ggml_vk_find_li_gather(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph) {
     ctx->li_gather.clear();
     static const bool on = [] {
@@ -1215,6 +1215,15 @@ static void ggml_vk_find_li_gather(ggml_backend_vk_context * ctx, const struct g
         }
         const ggml_tensor * k = li->src[1];
         if (k->type != GGML_TYPE_F32 || k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1 || li->src[0]->ne[3] != 1) {
+            continue;
+        }
+        // D166: no slice of a chunked QSA prefill (qwen4exp build_attn_qsa_chunked, ubatch > LLAMA_QSA_CHUNK). The
+        // indexers of all slices read the same gathered keys, and the scheduler can put them in different graph
+        // splits (each slice adds its own input views, so a split reaches its input limit inside the layer). The
+        // reader check below sees only this graph: the GET_ROWS was skipped and the slices in the next split read
+        // stale keys (Q4 KLD 0.036 instead of 0.019 at ubatch 4096, every one-card serve plan).
+        const ggml_tensor * q = li->src[0];
+        if (q->view_src != nullptr && ggml_nelements(q) != ggml_nelements(q->view_src)) {
             continue;
         }
 

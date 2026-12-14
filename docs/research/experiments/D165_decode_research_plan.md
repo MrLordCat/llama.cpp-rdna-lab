@@ -909,6 +909,15 @@ candidates removed it (111.4 vs 111.4). Graph prepasses must stay linear in the 
 - `test-backend-ops -o LIGHTNING_INDEXER`: 300/300 on both cards with the fusion on and off. 36 new cases
   (`test_lightning_indexer_gather`) run the GET_ROWS + reshape + indexer chain for q8_0, f16, f32 and q4_0.
 
+**Correction (D166).** All the checks above ran at ubatch 1024 or less. With a larger ubatch (the one-card
+serve plans use 4096), the QSA prefill is chunked: one indexer per 1024-token slice, all reading the same
+gathered keys. The scheduler can put the slices in different graph splits, and the reader check sees only
+the current graph. The GET_ROWS was then skipped, and the slices in the next split read stale keys:
+- Q4 KLD 0.036 instead of 0.019;
+- top-1 92.6% instead of 94.3%.
+
+The fix: no fusion for an indexer that scores only a slice of its query. See D166.
+
 **Speed** (Q4, two cards, 98K, `run.ps1`, ABBA, 2 runs each; a PalServer game server was running in the
 background for all runs):
 
