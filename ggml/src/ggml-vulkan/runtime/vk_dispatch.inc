@@ -541,14 +541,20 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const vk_matmul_pipeline q8_candidate_pipeline = quantize_y ? ctx->device->pipeline_dequant_mul_mat_mat_q8_1[src0->type].f32acc : nullptr;
     const bool q8_candidate_empty = q8_candidate_pipeline == nullptr || q8_candidate_pipeline->is_empty();
 
+    // D167: GGML_VK_MM_F32ACC=1 accumulates every matmul in f32 (coopmat otherwise uses f16 accumulators unless the
+    // graph asks for GGML_PREC_F32, as for the output layer). Opt-in: against upstream, Qwen3.8 top-1 98.8% -> 99.1%
+    // but mean KLD 0.0010 -> 0.0012; GPU time of a prefill +3% (Qwen3.8), +1% (Qwen4, experts included).
+    static const bool mm_f32acc = [] { const char * e = ggml_vk_getenv("GGML_VK_MM_F32ACC"); return e && atoi(e) != 0; }();
+    const ggml_prec mm_prec = mm_f32acc ? GGML_PREC_F32 : (ggml_prec)dst->op_params[0];
+
     // Check for mmq first
     vk_matmul_pipeline mmp = quantize_y && cm1_candidate ? ctx->device->pipeline_dequant_mul_mat_mat_cm1_q8_1[src0->type].f32acc :
-        (quantize_y ? ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0]) : nullptr);
+        (quantize_y ? ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, mm_prec) : nullptr);
     const bool q8_mmp_found = mmp != nullptr;
 
     if (mmp == nullptr) {
         // Fall back to f16 dequant mul mat
-        mmp = ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, y_non_contig ? f16_type : src1->type, (ggml_prec)dst->op_params[0]);
+        mmp = ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, y_non_contig ? f16_type : src1->type, mm_prec);
         quantize_y = false;
     }
 
@@ -562,7 +568,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (qx_needs_dequant) {
         // Fall back to dequant + f16 mulmat
-        mmp = ggml_vk_get_mul_mat_mat_pipeline(ctx, f16_type, y_f32_kernel ? GGML_TYPE_F32 : f16_type, (ggml_prec)dst->op_params[0]);
+        mmp = ggml_vk_get_mul_mat_mat_pipeline(ctx, f16_type, y_f32_kernel ? GGML_TYPE_F32 : f16_type, mm_prec);
     }
 
     // Not implemented
@@ -608,7 +614,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (q3_k_quad_dequant && src0->type == GGML_TYPE_Q3_K && src1->type == GGML_TYPE_F32 &&
         !quantize_y && !qx_needs_dequant && !qy_needs_dequant && aligned && q3_k_quad_shape) {
         vk_matmul_pipeline q3_quad_mmp = nullptr;
-        const ggml_prec prec = (ggml_prec) dst->op_params[0];
+        const ggml_prec prec = mm_prec;
         if (ctx->device->coopmat_support) {
             q3_quad_mmp = (ctx->device->fp16 && ctx->device->coopmat_acc_f16_support && prec == GGML_PREC_DEFAULT) ?
                 ctx->device->pipeline_dequant_mul_mat_mat_q3_k_quad.f16acc :
@@ -1546,12 +1552,16 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0;
 
+    // D167: GGML_VK_MM_F32ACC=1 accumulates the expert matmuls in f32 too (see ggml_vk_mul_mat_q_f16)
+    static const bool mm_f32acc = [] { const char * e = ggml_vk_getenv("GGML_VK_MM_F32ACC"); return e && atoi(e) != 0; }();
+    const ggml_prec mm_prec = mm_f32acc ? GGML_PREC_F32 : (ggml_prec)dst->op_params[0];
+
     // Check for mmq first
-    vk_matmul_pipeline mmp = quantize_y ? ggml_vk_get_mul_mat_mat_id_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0]) : nullptr;
+    vk_matmul_pipeline mmp = quantize_y ? ggml_vk_get_mul_mat_mat_id_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, mm_prec) : nullptr;
 
     if (mmp == nullptr) {
         // Fall back to f16 dequant mul mat
-        mmp = ggml_vk_get_mul_mat_mat_id_pipeline(ctx, src0->type, y_non_contig ? f16_type : src1->type, (ggml_prec)dst->op_params[0]);
+        mmp = ggml_vk_get_mul_mat_mat_id_pipeline(ctx, src0->type, y_non_contig ? f16_type : src1->type, mm_prec);
         quantize_y = false;
     }
 
@@ -1561,7 +1571,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     if (qx_needs_dequant) {
         // Fall back to dequant + f16 mulmat
-        mmp = ggml_vk_get_mul_mat_mat_id_pipeline(ctx, f16_type, y_f32_kernel ? GGML_TYPE_F32 : f16_type, (ggml_prec)dst->op_params[0]);
+        mmp = ggml_vk_get_mul_mat_mat_id_pipeline(ctx, f16_type, y_f32_kernel ? GGML_TYPE_F32 : f16_type, mm_prec);
     }
 
     // Not implemented

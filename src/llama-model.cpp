@@ -2167,8 +2167,32 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     return res;
 }
 
+// D167: the output layer accumulates in f32. Over several rows (perplexity, embeddings, ngram-mod verify) Vulkan
+// ran a quantized LM head as a coopmat matmul with f16 accumulators across n_embd: Qwen3.8 KLD against upstream
+// 0.0023 instead of 0.0010. Free: the head's kernel time is the same with f32 accumulators (RX 9070 XT), and
+// one-row logits (server prompts, decode) take the mat-vec route, which does not look at the precision.
+// The logits tensor is the head's MUL_MAT or a few element-wise ops on it (bias, scale, softcap, LoRA delta).
+// LLAMA_OUTPUT_F32ACC=0 restores the default precision.
+static void llama_output_prec_f32(ggml_tensor * t) {
+    static const bool enabled = [] { const char * e = getenv("LLAMA_OUTPUT_F32ACC"); return e == nullptr || atoi(e) != 0; }();
+    if (!enabled) {
+        return;
+    }
+    for (int i = 0; t != nullptr && i < 6; ++i, t = t->src[0]) {
+        if (t->op == GGML_OP_MUL_MAT) {
+            ggml_mul_mat_set_prec(t, GGML_PREC_F32);
+            return;
+        }
+        if (t->op != GGML_OP_SCALE && t->op != GGML_OP_UNARY && t->op != GGML_OP_ADD && t->op != GGML_OP_MUL) {
+            return;
+        }
+    }
+}
+
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
+
+    llama_output_prec_f32(llm->res->get_logits());
 
     // add on pooling layer
     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
