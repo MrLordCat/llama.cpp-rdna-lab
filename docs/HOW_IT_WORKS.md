@@ -77,7 +77,9 @@ two cards working when the desktop takes 1.5-2 GB of one of them.
   of 16304 MiB) whatever the desktop, browser or games hold. On Windows the fork
   caps it with the OS counter Task Manager uses (`GPU Adapter Memory\Dedicated
   Usage`), so the layer split, `-fit` and the rules below see the display card
-  as it is. Off: `GGML_VK_OS_MEMORY_USAGE=0`.
+  as it is. Off: `GGML_VK_OS_MEMORY_USAGE=0`. `GGML_VK_FREE_OS=1` reports the OS
+  figure without the budget cap; `serve.ps1` reads both to find the card that also
+  holds a desktop ([D168](research/experiments/D168_two_card_planner.md)).
 - **Warning before a silent spill.** When a GPU has less than 128 MiB free after
   loading, the server says so: Windows would otherwise move the overflow to shared
   RAM and run 5-15x slower without an error.
@@ -87,7 +89,11 @@ two cards working when the desktop takes 1.5-2 GB of one of them.
 - **`serve.ps1` / `serve.sh`** read the GPUs, their free memory and the RAM and
   pick a tier: everything on the GPUs, KV in RAM, or KV plus expert layers in RAM
   (and on disk for one card). The constants come from the measured runs in
-  [D162](research/experiments/D162_easy_start.md). Upstream's `-fit` does not
+  [D162](research/experiments/D162_easy_start.md). On two cards (Qwen4) they
+  estimate each card's peak, prefill buffers and MTP included, and choose the
+  card order and the layer split that leave the most room; the card with a
+  desktop must stay within its budget, a card of its own may go past it
+  ([D168](research/experiments/D168_two_card_planner.md)). Upstream's `-fit` does not
   know these tiers; on two cards it moved all experts of the second card to the
   CPU (1330 t/s instead of 3800).
 

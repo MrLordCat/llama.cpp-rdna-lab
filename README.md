@@ -35,9 +35,10 @@ tokens per second; in brackets the previous measurement. Every run answers fixed
 about its prompt correctly.
 
 - **Now**, 2026-12-13: the cards moved back to the AM4 machine. Windows 11, Ryzen 7 5800X3D,
-  64 GB DDR4, two RX 9070 XT 16 GB. One card runs at only PCIe 4.0 x4 (the other at x8),
-  and it also holds the remote desktop (1.4 GB). Where expert layers sit in RAM they cross
-  that link, so prompt reading is lower than before (Q6 on 2 cards: 2284 instead of 3779).
+  64 GB DDR4, two RX 9070 XT 16 GB. One card runs at only PCIe 4.0 x4 (the other at x8).
+  On 12-13 the remote desktop rendered on a card (1.4 GB), and Q6 on 2 cards had to keep
+  expert layers in RAM. Since 12-14 it renders on the CPU (see Tips under Run), Q6 fits in
+  VRAM again and the x4 link no longer matters for it ([D168](docs/research/experiments/D168_two_card_planner.md)).
   "1 card" is the x8 card, without a display. Includes all decode work of
   [D165](docs/research/experiments/D165_decode_research_plan.md) and the current model files
   (Qwen4 with the 2026-12-07 MTP update, the November Qwen3.8).
@@ -48,8 +49,7 @@ about its prompt correctly.
 
 | Machine | Model (`serve` preset) | 8K prompt | 64K prompt | What the script does |
 | --- | --- | --- | --- | --- |
-| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 2284 / 79 (3779 / 66) | 2395 / 78 (4449 / 62) | KV and 4 expert layers in RAM (the desktop takes the room); the experts cross the x4 link |
-| 2 cards, no desktop on them | Qwen4-35B-A3B Q6 (`q6`) | (3732-3845 / 83-87) | 4722 / 73 (4490-4499 / 80-82) | everything in VRAM, so the x4 link does not matter; AM4 on 12-12 before D165 (brackets: 12-06) |
+| 2 cards | Qwen4-35B-A3B Q6 (`q6`) | 4757-4935 / 104-107 (2284 / 79) | 4742-4853 / 98-103 (2395 / 78) | everything in VRAM, 12-14 (brackets: 12-13, the desktop on a card: KV and 4 expert layers in RAM) |
 | 2 cards | Qwen4-35B-A3B Q4 (`q4`) | 4991 / 110 (4987 / 75) | 4881 / 105 (4933 / 71) | everything in VRAM |
 | 2 cards | Qwen3.8-27B Q4_K_M (`qwen38`) | 1895 / 35 (1833 / 32) | 1545 / 31 (1518 / 27) | everything in VRAM |
 | 1 card | Qwen4-35B-A3B Q6 (`q6`) | 1804 / 57 (1704 / 41) | 1957 / 60 (1678 / 41) | KV and 34 of 40 expert layers in RAM (before: 15 of them on NVMe) |
@@ -62,11 +62,14 @@ With MTP (`-Mtp`: the model drafts 2-3 tokens ahead and checks them in one pass)
 | --- | --- | --- | --- |
 | 2 cards | Qwen4-35B-A3B Q4 | 4899 / 142 (4569-4653 / 79-81) | 4842 / 152 (4812-4857 / 74-78) |
 | 2 cards | Qwen3.8-27B Q4_K_M | 1912 / 57 (1784 / 45) | 1603 / 62 (1536 / 47) |
-| 2 cards | Qwen4-35B-A3B Q6, 5 expert layers in RAM (before: 6) | 1613 / 84 (3462 / 76) | 1692 / 82 (3978 / 76) |
+| 2 cards | Qwen4-35B-A3B Q6 | the script leaves MTP off (below) | |
 | 1 card | Qwen3.8-27B IQ4_XS, 48K context, q4_0 KV | 1136 / 59 (1095 / 54) | 31K: 930 / 65 (894 / 58) |
 
-MTP does not pay where it pushes weights or KV out of VRAM. With 2 cards, Q6 with MTP moves one
-more expert layer to RAM: prompt reading drops by 30% for 5% faster writing.
+MTP does not pay where it pushes weights or KV out of VRAM. With 2 cards, Q6 with MTP does not
+fit next to the whole model (its block and buffers take ~1.7 GB on the last card): with 5 expert
+layers in RAM it read 1613-1632 and wrote 84-86 t/s, against 4856 / 107 without MTP. Squeezed
+into VRAM regardless it ran once at 4470 / 132, but with one layer more on the other card a 64K
+prompt dropped to 427 t/s, so the script does not plan it.
 On one card the scripts leave MTP off for Qwen4: on the 32 GB machine before D165, Q4 at a 64K
 prompt wrote 52 t/s with MTP and 56 without (its layer takes VRAM from the experts), and
 Qwen3.8 at a 98K context 20 against 32 (the KV moves to RAM)
@@ -182,7 +185,15 @@ agent at `http://127.0.0.1:8080/v1`. Ctrl+C stops it.
 Tips:
 
 - The plan uses the memory that is free at start. Close games and other GPU-heavy apps
-  first. Cards are ordered by free memory, so the one that drives the display goes last.
+  first. On Windows the script also sees what other processes hold on each card: the card
+  that drives a desktop gets the lighter part and stays within its memory budget (past it,
+  prompt reading ran 4x slower there; a card of its own took it).
+- A machine without monitors, reached by Remote Desktop: set the group policy "Use hardware
+  graphics adapters for all Remote Desktop Services sessions" (Computer Configuration >
+  Administrative Templates > Windows Components > Remote Desktop Services > Remote Desktop
+  Session Host > Remote Session Environment) to Disabled, run `gpupdate /force` and sign out.
+  The session then renders on the CPU and leaves the cards free (Q6 on 2 cards: 4856 instead
+  of 2284 t/s prompt reading).
 - The first request is slow (the GPU warms up); the next ones run at full speed.
 - If the server warns `only N MiB ... are free`, lower `-Ctx` or close apps: a full card
   spills into shared RAM and runs 5-15x slower.
