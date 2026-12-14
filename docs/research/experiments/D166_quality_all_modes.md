@@ -165,9 +165,10 @@ With D163's August file the fork read Qwen3.8 at ΔPPL -0.06% (f16). With the No
   the tail: low-probability tokens get lower probabilities, and PPL weighs those while KLD does not.
 - Qwen4 does not show it above its chaos floor: its ΔPPL scatters around zero.
 
-Open (D167): which coopmat matmul variant of the fork differs from upstream's (accumulator type,
-tile, or the fork's own Q4_K/Q6_K paths), and what an exact route costs in prefill speed. This was
-not changed in D166.
+Resolved in [D167](D167_output_layer_f32_accumulation.md). The cause is mostly the output layer: the fork ran it
+as a coopmat matmul with f16 accumulators. Its MUL_MAT now asks for f32, at the same kernel time.
+Qwen3.8 f16 reads ΔPPL +0.34%, KLD 0.00096, top-1 98.75%. The numbers of this document are from
+before that change.
 
 ## Block B: the kernels of writing (4 x 4K)
 
@@ -302,8 +303,8 @@ answers. Total: 2 of 296 against 0 of 296, which is chance (Fisher, one-sided p 
 - ngram-mod changes no text.
 - MTP changes the greedy text, not its quality.
 - Language mixing is at upstream's level.
-- Open: Qwen3.8 reads +0.5% PPL above upstream through the fork's coopmat matmul, since before D165
-  (D167).
+- Qwen3.8 read +0.5% PPL above upstream through the fork's coopmat matmul, since before D165.
+  D167 gives the output layer f32 accumulators: +0.34%, KLD 0.0023 -> 0.0010.
 
 Artifacts: `build_logs/d166-quality/`:
 - `matrix.ps1`, `run_ppl.ps1`, `ppl_sum.py`, `ppl_summary.txt`, `ppl/*.log`;

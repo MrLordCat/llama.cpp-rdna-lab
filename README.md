@@ -84,18 +84,21 @@ KV cache (wikitext-2, 3 x 16K tokens; 0 = identical):
 
 | Model | fork, f16 KV | fork, f8 KV | `serve` plans, 1 card | upstream against itself |
 | --- | --- | --- | --- | --- |
-| Qwen4-35B-A3B Q6 | 0.019 | 0.019 | 0.019 | 0.016 |
-| Qwen4-35B-A3B Q4 | 0.019 | 0.020 | 0.019 | 0.016 |
-| Qwen3.8-27B Q4_K_M | 0.002 | 0.005 | - | 0.001-0.002 |
+| Qwen4-35B-A3B Q6 | 0.018 | 0.019 | 0.019 | 0.016 |
+| Qwen4-35B-A3B Q4 | 0.019 | 0.019 | 0.019 | 0.016 |
+| Qwen3.8-27B Q4_K_M | 0.001 | 0.003 | - | 0.001-0.002 |
 
 "Upstream against itself" changes nothing but upstream's ubatch size or matmul route:
 that is how far correct kernels drift apart.
 
-- **Qwen4.** The fork stays at that level, and its perplexity is within 0.3% of upstream with both
+- **Qwen4.** The fork stays at that level, and its perplexity is within 0.2% of upstream with both
   signs. The two-card plans are bit-identical to the f8 column, and 32K prompts on one card read the same.
-- **Qwen3.8.** f8 costs a little (97.1% of tokens keep the same top-1, 97.4% with f16), and q8_0 KV
-  matches f16. Perplexity reads 0.5% above upstream. This comes from the fork's coopmat matmul and
-  predates D165; it is still open.
+- **Qwen3.8.** f8 costs a little (98.4% of tokens keep the same top-1, 98.8% with f16, 99.2% for
+  upstream against itself), and q8_0 KV matches f16. Perplexity reads 0.3% above upstream.
+  - It was 0.5% before D167, which gave the output layer f32 accumulators at no cost.
+  - The rest comes from the f16 accumulators of the other matmuls.
+  - `GGML_VK_MM_F32ACC=1` makes those f32 too: +0.2% above upstream, 1-3% more GPU time in prefill,
+    with no clear gain in KL divergence.
 
 **Writing** is as close to upstream as upstream's own decode: decode, MTP verify and ngram-mod verify
 (KLD with ubatch 1, 3-4 and 64).
@@ -108,8 +111,9 @@ that is how far correct kernels drift apart.
 - Sampled Russian answers mix in Chinese words as often as upstream's.
 
 Fixed on 2026-12-14: the one-card plans read prompts at twice this distance (KLD 0.036). A D165 change
-broke ubatches above 1024. ([D166](docs/research/experiments/D166_quality_all_modes.md), 2026-12-14,
-upstream 59b716523; ROCm: [D163](docs/research/experiments/D163_quality_gate_and_fp8_review.md))
+broke ubatches above 1024. ([D166](docs/research/experiments/D166_quality_all_modes.md) and
+[D167](docs/research/experiments/D167_output_layer_f32_accumulation.md), 2026-12-14, upstream 59b716523;
+ROCm: [D163](docs/research/experiments/D163_quality_gate_and_fp8_review.md))
 
 ## Quick start
 

@@ -29,9 +29,9 @@ the type in v1.0.0, but on Vulkan it aborts at load (upstream issue
 [#32315](https://github.com/ggml-org/llama.cpp/issues/32315), open). Answers
 stayed correct in every long-prompt check. With MTP the last 8 KV layers (12 at
 98K+) stay in f16 for the draft head, except when the KV lives in RAM. Writing is as
-fast as with f16; the quality cost is nil on Qwen4 and small on Qwen3.8 (KLD 0.005
-against 0.002 with f16, [D166](research/experiments/D166_quality_all_modes.md); D163 with the
-August file: 0.008 against 0.005).
+fast as with f16; the quality cost is nil on Qwen4 and small on Qwen3.8 (KLD 0.003
+against 0.001 with f16, [D167](research/experiments/D167_output_layer_f32_accumulation.md); D166:
+0.005 against 0.002; D163 with the August file: 0.008 against 0.005).
 
 - Details: [FP8_ATTENTION.md](FP8_ATTENTION.md) (format, routes, tests),
   [D131](research/major-topology/D131_VULKAN_FP8_KV_STATE_REVIEW.md),
