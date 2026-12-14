@@ -82,25 +82,34 @@ More tables, ROCm and the upstream comparison: [docs/RESULTS.md](docs/RESULTS.md
 KL divergence of the next-token probabilities against upstream llama.cpp with an f16
 KV cache (wikitext-2, 3 x 16K tokens; 0 = identical):
 
-| Model | fork, f16 KV | fork, f8 KV | upstream against itself |
-| --- | --- | --- | --- |
-| Qwen4-35B-A3B Q6 | 0.019 | 0.019 | 0.016 |
-| Qwen4-35B-A3B Q4 | 0.019 | 0.020 | 0.016 |
-| Qwen3.8-27B Q4_K_M | 0.005 | 0.008 | 0.001-0.004 |
+| Model | fork, f16 KV | fork, f8 KV | `serve` plans, 1 card | upstream against itself |
+| --- | --- | --- | --- | --- |
+| Qwen4-35B-A3B Q6 | 0.019 | 0.019 | 0.019 | 0.016 |
+| Qwen4-35B-A3B Q4 | 0.019 | 0.020 | 0.019 | 0.016 |
+| Qwen3.8-27B Q4_K_M | 0.002 | 0.005 | - | 0.001-0.002 |
 
 "Upstream against itself" changes nothing but upstream's ubatch size or matmul route:
-that is how far correct kernels drift apart. With an f16 cache the fork stays at that
-level and its perplexity is within 0.3% of upstream; sparse prompt reading and the
-RAM/disk plans do not change it. The f8 cache costs Qwen4 nothing measurable and
-Qwen3.8 a little (97.2% of tokens keep the same top-1, 97.5% with f16); q8_0 KV matches
-f16 there. ROCm gives the same picture
-([details](docs/research/experiments/D163_quality_gate_and_fp8_review.md)).
+that is how far correct kernels drift apart.
 
-This table is from 2026-12-11 (D163, upstream 59b716523, the August Qwen3.8 file). Since then
-the Qwen4 files changed only their MTP layer, so the main model's next-token output is
-byte-identical, and Qwen3.8 is the November re-quant (perplexity 0.7% lower). The D165 decode
-work and the ngram-mod drafts were checked against a Q6 reference: MTP and ngram-mod + MTP
-write the same text as without them, and their next-token distance equals plain decode.
+- **Qwen4.** The fork stays at that level, and its perplexity is within 0.3% of upstream with both
+  signs. The two-card plans are bit-identical to the f8 column, and 32K prompts on one card read the same.
+- **Qwen3.8.** f8 costs a little (97.1% of tokens keep the same top-1, 97.4% with f16), and q8_0 KV
+  matches f16. Perplexity reads 0.5% above upstream. This comes from the fork's coopmat matmul and
+  predates D165; it is still open.
+
+**Writing** is as close to upstream as upstream's own decode: decode, MTP verify and ngram-mod verify
+(KLD with ubatch 1, 3-4 and 64).
+
+**Texts.** Greedy texts in every `serve` mode and plan, with 2 and 1 cards:
+- ngram-mod writes the same text as without it, also on top of MTP.
+- MTP writes different text of the same quality: its verify batch rounds differently from one-token
+  decode.
+- No wrong answers, and the code words in 6K and 24K prompts are found.
+- Sampled Russian answers mix in Chinese words as often as upstream's.
+
+Fixed on 2026-12-14: the one-card plans read prompts at twice this distance (KLD 0.036). A D165 change
+broke ubatches above 1024. ([D166](docs/research/experiments/D166_quality_all_modes.md), 2026-12-14,
+upstream 59b716523; ROCm: [D163](docs/research/experiments/D163_quality_gate_and_fp8_review.md))
 
 ## Quick start
 
