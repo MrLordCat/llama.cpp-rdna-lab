@@ -34,6 +34,14 @@ Vulkan, KV `f8_e4m3`, 98K context unless noted. Cells: prompt reading / writing 
 tokens per second; in brackets the previous measurement. Every run answers fixed questions
 about its prompt correctly.
 
+> **Current limitation of this machine.** One card runs at PCIe 4.0 x4 (7.2 GB/s) instead of
+> x8 (14.4 GB/s) because of a fault in the CPU or the motherboard: the CPU's PCIe lanes 8-15 do
+> not work (one card alone gets x8 instead of x16; with two cards the lower slot gets x4).
+> Drivers and reseating the cards are ruled out. It stays so until the CPU or the motherboard
+> is replaced. Plans that stream experts or KV from RAM over that link are slower
+> on that card, so the "1 card" rows use the x8 card; a model that fits in the VRAM of both
+> cards is not affected ([D168](docs/research/experiments/D168_two_card_planner.md)).
+
 - **Now**, 2026-12-13: the cards moved back to the AM4 machine. Windows 11, Ryzen 7 5800X3D,
   64 GB DDR4, two RX 9070 XT 16 GB. One card runs at only PCIe 4.0 x4 (the other at x8).
   On 12-13 the remote desktop rendered on a card (1.4 GB), and Q6 on 2 cards had to keep

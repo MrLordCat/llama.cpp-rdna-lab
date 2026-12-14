@@ -108,13 +108,72 @@ ties in one synthetic prompt flip); decode follows them in both directions.
 Qwen3.8 keeps its free-memory split; its peaks were 10.1 / 10.6 GB (13.0 GB with MTP), far from either
 limit.
 
-## Open
+## Qwen3.8 decode after the desktop left the cards: the keepalive gets its own queue
 
-- Qwen3.8 Q4_K_M, 2 cards, without MTP wrote 29.4-31.9 / 26.2-26.5 t/s (8K / 64K) on 12-14 against
-  34.9 / 30.6 on 12-13; prompt reading and Qwen3.8 MTP (47.0 / 59.2 against 48.1 / 53.1) did not
-  drop. Not the code since 12-13: `LLAMA_OUTPUT_F32ACC=0` (D167) gave 31.7 / 26.5,
-  `GGML_VK_GRAPH_REPLAY_MIN_NODES=0` (D165 H4) 31.9 / 26.5. A ~10% lower memory bandwidth would fit
-  (Qwen3.8 decode reads 16 GB per token, Qwen4 Q4 2.5 GB and lost 0-3%): the memory clock without a
-  desktop on the cards, or heat after an hour of runs. To check with a cold machine and with the
-  desktop back on a card.
-- A Palworld dedicated server ran on the CPU during all 12-14 runs.
+Qwen3.8 Q4_K_M, 2 cards, without MTP, 64K prompt: 29.4-30.9 t/s in 11 runs on 12-12 and 12-13,
+26.2-27.9 on 12-14 once the remote desktop rendered on the CPU. 8K and one card were not affected.
+
+Cause. The H2 cross-device path (D165, `vk_backend_buffers.inc`) submits the second card's graph while the
+first card still computes, behind a wait on a timeline semaphore. The D146 keepalive submitted its fill to the
+same compute queue, so the fill waited behind that graph and the second card got no work for the whole stage of
+the first card (14 ms per token at 8K, 16 ms at 64K): it ran its graph cold (D145/D146). Until 12-14 the desktop
+ran on exactly that card and kept it awake. Evidence:
+
+- `GGML_SCHED_SPLIT_TIMING` with log timestamps (`split_gaps.py`): the host submits both graphs in 0.2 ms per
+  token; the rest is waiting for the cards (28.2 ms at 8K, 34.8 ms at 64K).
+- `GGML_VK_PERF_LOGGER` (`perf_by_ctx.py`, H2 is off under the logger): kernel time 29.1 ms at 8K, 33.0 ms at 64K
+  (FA +3.7 ms, linear in the key length: 259 us per layer at 64K, 128 us on one card at 31K). The token took
+  6.6 ms longer at 64K, so about 2.7 ms per token at 64K were outside the kernels.
+- `GGML_VK_ASYNC_XDEV=0` (H2 off): 64K 30.48 against 27.21; `GGML_VK_ASYNC_HOST_INPUT=0` (H1 off) 26.62;
+  `GGML_VK_ASYNC_XDEV_SPIN=1` 27.12 (not the relay thread's wake-up).
+- Qwen4 Q4 still gains from H2 (110.5 / 105.9 against 106.0 / 102.4): its stage is about 4.5 ms.
+
+Fix (`vk_device.inc`, `vk_keepalive.inc`): a second queue of the compute family, used only by the keepalive;
+`GGML_VK_KEEPALIVE_QUEUE=0` keeps it on the compute queue. Measured 12-14 (x8 card first, adjacent runs, answers
+unchanged: the same accepted drafts, Qwen4 4/4):
+
+| Lane | Old keepalive (compute queue) | Own queue |
+| --- | ---: | ---: |
+| Qwen3.8 none, `-ts 14419,13884`, 8K / 64K | 35.00 / 27.11 | 34.98 / 30.65, 30.63 |
+| Qwen3.8 MTP n3 + ngram, 8K / 64K | 46.42 / 57.81 | 53.44 / 62.26 |
+| Qwen4 Q4 none, `-ts 21,21` | 110.47 / 105.62 | 110.65 / 107.01 |
+| Qwen4 Q4 MTP n2, `-ts 23,19` | 144.96 / 140.62 | 146.81 / 142.46 |
+
+Prompt reading is unchanged. The first Qwen4 run after Qwen3.8 runs read prompts at 1071-1203 / 2085-2344 t/s
+with either keepalive: the 11 GB PLE table (CPU, mmap) was out of the file cache; the next run was normal.
+
+Ruled out on the way (12-14): the code since 12-13 (the README binary 36d347520 rebuilt in a separate worktree
+gave the same), D167 (`LLAMA_OUTPUT_F32ACC=0`), D165 H4 (`GGML_VK_GRAPH_REPLAY_MIN_NODES=0`), ngram-mod, the
+keepalive period (50 us) and a keepalive that writes 1 or 16 MiB, PCIe ASPM, `EnableUlps=0` with
+`PP_GPUPowerDownEnabled=0` (kept at 0 after a full reboot, no change), Radeon Software, RAM speed (3933). The
+Radeon undervolt resets on a reboot: without it 64K decode was 26.2 and prompt reading ~1460 instead of 27.4 / 1541.
+
+Details of the investigation, in the order measured:
+  - 8K is not affected once the split is the same: with `-ts 14419,13884` (the 12-13 split, the desktop
+    took 515 MiB of Vulkan0 then) 34.79-34.90 against 34.9. With the D168 split `14419,14419` the text
+    differs at the card boundary and ngram-mod drafts 36 tokens of which 1 is accepted: 29.4-31.9.
+  - One card is not affected: IQ4_XS on Vulkan1 37.21 / 34.94 (8K / 31K), on Vulkan0 37.17 / 34.88,
+    README 37.31 / 34.80. The 31K single-card run reads as much KV per card and token as 2 cards at 64K.
+  - Not the code: the 12-13 README binary (36d347520, built again in a separate worktree) gives the same
+    today, 64K 27.48 / 26.69 (x8 / x4 card first) against 27.01 / 26.81 for the current binary. Earlier:
+    `LLAMA_OUTPUT_F32ACC=0` (D167) 26.50, `GGML_VK_GRAPH_REPLAY_MIN_NODES=0` (D165 H4) 26.48. The server
+    log of the 12-13 run matches today's line by line (buffers, input layer on the first card, keepalive
+    200 us / 50 ms); only the free memory of the desktop card differs (14904 against 15419 MiB).
+  - Not memory: peaks 10.2-10.5 GB dedicated per card, shared 0.6-1.1 GB (pinned host buffers) as on 12-13.
+  - Per token at 64K: 32.6 ms on 12-13, 36.4 ms now; at 8K 28.7 ms on both days. Prefill at 64K is the same
+    (1545 / 1522 t/s).
+  - The Vulkan order of the cards swapped after the device restart (`pcie_probe_chris.exe`): on 12-12 and
+    12-13 Vulkan0 = bus 47 (x4, 7.2 GB/s), Vulkan1 = bus 50 (x8, 14.4 GB/s); now Vulkan0 = bus 50,
+    Vulkan1 = bus 47. The x8 card first is about 1 t/s faster at 64K (27.0-27.9 against 26.4-26.8), but
+    does not explain the drop.
+  - Not Radeon Software: with `RadeonSoftware`, `AMDRSSrcExt` and `cncmd` closed 27.01.
+  - `EnableUlps=0`, `PP_GPUPowerDownEnabled=0` (set 12-14, applied by restarting both devices with
+    `pnputil /restart-device`, not by a reboot): 64K 27.92 (x8 first) / 26.41 (x4 first), no clear change.
+  - Not ngram-mod (`-NoNgram` 26.76), not the keepalive period (50 us 26.19), not a keepalive that writes
+    1 or 16 MiB each time (26.58 / 26.51), not PCIe ASPM off in the power plan (27.42).
+  - The power state of a card that idles about 16-18 ms per token: the previous Windows had `EnableUlps=0`,
+    `PP_GPUPowerDownEnabled=0` (D145). `build_logs/d168-power/set_amd_power.ps1` sets both (administrator,
+    then reboot); after the reboot at 13:10 64K was 26.28 / 25.83 / 26.20 (undervolt lost), so not this.
+- During the 12-14 runs a Palworld dedicated server ran on the CPU (0.1-0.5 cores, bursts of 3.5-7.3
+  cores when an instance starts, two instances at 11:51), and Radeon Software started its services
+  (`AMDRSServ`, `AMDRSSrcExt`) the second llama-server started.
