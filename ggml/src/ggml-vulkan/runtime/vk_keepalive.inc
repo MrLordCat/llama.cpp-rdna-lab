@@ -14,9 +14,17 @@
 // While any graph was computed within the window, a host thread keeps exactly one tiny
 // command buffer (a 4-byte vkCmdFillBuffer) queued on the compute queue of every device
 // that computed. A new one is submitted only after the previous one completed, so the
-// keepalive never piles up behind a long graph; it runs as soon as the device would
-// otherwise go idle. The thread only starts once graphs run on two or more devices.
-// Submissions take the shared queue_mutex like every other submit in this backend.
+// keepalive never piles up behind a long graph. The thread only starts once graphs run on
+// two or more devices. Submissions take the shared queue_mutex like every other submit in
+// this backend.
+//
+// D168: the fill goes to a second queue of the compute family (device->keepalive_queue,
+// GGML_VK_KEEPALIVE_QUEUE=0 for the compute queue). The H2 cross-device path submits the
+// second card's graph while the first card still computes, behind a semaphore wait; on the
+// compute queue the fill waited behind that graph and the second card idled through the
+// first card's whole stage. Qwen3.8 2 cards 64K decode 27.1 -> 30.6 t/s, MTP n3 57.8 -> 62.3,
+// Qwen4 Q4 +1%; prompt reading unchanged. Until 2026-12-14 a desktop rendered on that card
+// and hid the problem.
 
 #include <thread>
 
@@ -123,9 +131,11 @@ struct ggml_vk_keepalive {
             }
             dev.resetFences({ d.fence });
             vk::SubmitInfo si(0, nullptr, nullptr, 1, &d.cmd);
+            // D168: own queue when the device has one, so the fill does not wait behind a graph queued early
+            vk::Queue queue = d.device->keepalive_queue ? d.device->keepalive_queue : d.device->compute_queue.queue;
             try {
                 std::lock_guard<std::mutex> guard(queue_mutex);
-                d.device->compute_queue.queue.submit({ si }, d.fence);
+                queue.submit({ si }, d.fence);
                 d.pending = true;
             } catch (const vk::SystemError & e) {
                 GGML_LOG_WARN("%s: keepalive submit failed on %s: %s\n", __func__, d.device->name.c_str(), e.what());
@@ -199,8 +209,9 @@ struct ggml_vk_keepalive {
                 stop = false;
                 thread = std::thread([this] { run(); });
                 running.store(true, std::memory_order_release);
-                GGML_LOG_INFO("%s: Vulkan device keepalive every %lld us while active (window %lld ms)\n",
-                    __func__, (long long) period_us, (long long) (window_us / 1000));
+                GGML_LOG_INFO("%s: Vulkan device keepalive every %lld us while active (window %lld ms, %s)\n",
+                    __func__, (long long) period_us, (long long) (window_us / 1000),
+                    device->keepalive_queue ? "own queue" : "compute queue");
             }
         }
     }

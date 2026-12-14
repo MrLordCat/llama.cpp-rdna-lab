@@ -800,6 +800,9 @@ struct vk_device_struct {
     vk_device_architecture architecture;
     vk_queue compute_queue;
     vk_queue transfer_queue;
+    // D168: second queue of the compute family, only for the multi-device keepalive (vk_keepalive.inc); null when
+    // the family has one queue or GGML_VK_KEEPALIVE_QUEUE=0
+    vk::Queue keepalive_queue;
     bool single_queue;
     bool support_async;
     bool async_use_transfer_queue;

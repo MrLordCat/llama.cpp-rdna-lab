@@ -310,9 +310,16 @@ static vk_device ggml_vk_get_device(size_t idx) {
         const float priorities[] = { 1.0f, 1.0f };
         device->single_queue = compute_queue_family_index == transfer_queue_family_index && queue_family_props[compute_queue_family_index].queueCount == 1;
 
+        // D168: the keepalive gets its own compute queue. On the compute queue it waits behind a graph that the H2
+        // cross-device path submits early behind a semaphore wait, so the second card of a layer split got no work
+        // for the whole stage of the first card (Qwen3.8 64K decode 27.2 instead of 30.5 t/s).
+        const bool keepalive_queue = compute_queue_family_index != transfer_queue_family_index &&
+            queue_family_props[compute_queue_family_index].queueCount >= 2 &&
+            !(getenv("GGML_VK_KEEPALIVE_QUEUE") && atoi(getenv("GGML_VK_KEEPALIVE_QUEUE")) == 0);
+
         std::vector<vk::DeviceQueueCreateInfo> device_queue_create_infos;
         if (compute_queue_family_index != transfer_queue_family_index) {
-            device_queue_create_infos.push_back({vk::DeviceQueueCreateFlags(), compute_queue_family_index, 1, priorities});
+            device_queue_create_infos.push_back({vk::DeviceQueueCreateFlags(), compute_queue_family_index, keepalive_queue ? 2u : 1u, priorities});
             device_queue_create_infos.push_back({vk::DeviceQueueCreateFlags(), transfer_queue_family_index, 1, priorities + 1});
         } else if(!device->single_queue) {
             device_queue_create_infos.push_back({vk::DeviceQueueCreateFlags(), compute_queue_family_index, 2, priorities});
@@ -746,6 +753,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
         // Queues
         ggml_vk_init_trace(idx, "create_compute_queue_begin");
         ggml_vk_create_queue(device, device->compute_queue, compute_queue_family_index, 0, { vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer }, false);
+        if (keepalive_queue) {
+            device->keepalive_queue = device->device.getQueue(compute_queue_family_index, 1);
+        }
         ggml_vk_init_trace(idx, "create_compute_queue_done");
 
         // Shaders
