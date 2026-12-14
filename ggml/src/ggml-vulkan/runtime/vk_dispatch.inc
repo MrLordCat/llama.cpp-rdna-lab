@@ -1,4 +1,31 @@
 // Matmul/attention route selection and generic operation-to-pipeline dispatch.
+
+// D167/D170: accumulator precision of a mat-mat MUL_MAT / MUL_MAT_ID. The coopmat routes use f16 accumulators unless
+// the node asks for f32: op_params[0] = GGML_PREC_F32 (the D167 LM head, the qwen4exp expert matmuls), or the fork's
+// accumulator hint op_params[1] = GGML_PREC_F32 on a MUL_MAT. qwen4exp sets the hint on every MUL_MAT
+// (llama-model.cpp); unlike op_params[0] no other backend reads it (HIP picks routes by op_params[0]).
+// Against an all-f32 path (D170): Qwen4 Q4 prefill KLD 0.0186 -> 0.0099, -0.7% at 64K; Qwen3.8 0.00045 ->
+// 0.000001 but -1.5% prompt reading at 64K, so dense models keep f16 accumulators.
+// GGML_VK_MM_F32ACC=1: f32 for every matmul; =0: ignore the hint (op_params[0] still counts).
+static ggml_prec ggml_vk_mm_prec(const ggml_tensor * dst) {
+    static const int mode = [] { const char * e = ggml_vk_getenv("GGML_VK_MM_F32ACC"); return e == nullptr ? -1 : atoi(e) != 0 ? 1 : 0; }();
+    if (mode == 1 || (ggml_prec) dst->op_params[0] == GGML_PREC_F32) {
+        return GGML_PREC_F32;
+    }
+    if (mode == -1 && dst->op == GGML_OP_MUL_MAT && (ggml_prec) dst->op_params[1] == GGML_PREC_F32) {
+        return GGML_PREC_F32;
+    }
+    return GGML_PREC_DEFAULT;
+}
+
+// D170: an expert mat-vec (MUL_MAT_ID) whose node asks for GGML_PREC_F32 keeps f32 activations instead of the q8_1
+// ones of MMVQ (qwen4exp marks its MUL_MAT_ID nodes, llama-model.cpp; the graph cannot set a precision there
+// otherwise). Not MUL_MAT: the D167 f32 LM head of every model stays on MMVQ (Qwen3.8 decode -18% without it).
+// GGML_VK_MMVQ_PREC=0 ignores the request.
+static bool ggml_vk_mmvq_allowed(const ggml_tensor * dst) {
+    static const bool honor = [] { const char * e = ggml_vk_getenv("GGML_VK_MMVQ_PREC"); return e == nullptr || atoi(e) != 0; }();
+    return !honor || (ggml_prec) dst->op_params[0] != GGML_PREC_F32;
+}
 static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, ggml_type src0_type, const vk_pipeline& pipeline) {
     VK_LOG_DEBUG("ggml_vk_guess_split_k(" << m << ", " << n << ", " << k << ", " << disable_split_k << ", " << ggml_type_name(src0_type) << ")");
 
@@ -541,11 +568,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const vk_matmul_pipeline q8_candidate_pipeline = quantize_y ? ctx->device->pipeline_dequant_mul_mat_mat_q8_1[src0->type].f32acc : nullptr;
     const bool q8_candidate_empty = q8_candidate_pipeline == nullptr || q8_candidate_pipeline->is_empty();
 
-    // D167: GGML_VK_MM_F32ACC=1 accumulates every matmul in f32 (coopmat otherwise uses f16 accumulators unless the
-    // graph asks for GGML_PREC_F32, as for the output layer). Opt-in: against upstream, Qwen3.8 top-1 98.8% -> 99.1%
-    // but mean KLD 0.0010 -> 0.0012; GPU time of a prefill +3% (Qwen3.8), +1% (Qwen4, experts included).
-    static const bool mm_f32acc = [] { const char * e = ggml_vk_getenv("GGML_VK_MM_F32ACC"); return e && atoi(e) != 0; }();
-    const ggml_prec mm_prec = mm_f32acc ? GGML_PREC_F32 : (ggml_prec)dst->op_params[0];
+    // D167/D170: f16 or f32 accumulators (ggml_vk_mm_prec)
+    const ggml_prec mm_prec = ggml_vk_mm_prec(dst);
 
     // Check for mmq first
     vk_matmul_pipeline mmp = quantize_y && cm1_candidate ? ctx->device->pipeline_dequant_mul_mat_mat_cm1_q8_1[src0->type].f32acc :
@@ -1552,9 +1576,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0;
 
-    // D167: GGML_VK_MM_F32ACC=1 accumulates the expert matmuls in f32 too (see ggml_vk_mul_mat_q_f16)
-    static const bool mm_f32acc = [] { const char * e = ggml_vk_getenv("GGML_VK_MM_F32ACC"); return e && atoi(e) != 0; }();
-    const ggml_prec mm_prec = mm_f32acc ? GGML_PREC_F32 : (ggml_prec)dst->op_params[0];
+    // D167/D170: the expert matmuls of qwen4exp ask for f32 accumulators in op_params[0] (ggml_vk_mm_prec)
+    const ggml_prec mm_prec = ggml_vk_mm_prec(dst);
 
     // Check for mmq first
     vk_matmul_pipeline mmp = quantize_y ? ggml_vk_get_mul_mat_mat_id_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, mm_prec) : nullptr;
@@ -1834,7 +1857,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
+    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type) &&
+        ggml_vk_mmvq_allowed(dst);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;

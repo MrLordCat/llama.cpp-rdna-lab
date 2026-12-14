@@ -2189,10 +2189,35 @@ static void llama_output_prec_f32(ggml_tensor * t) {
     }
 }
 
+// D170: qwen4exp asks for f32 precision in its matmuls. Its hyper-connection gates and MoE routing amplify a rounding
+// difference about 1000x per layer (D170, against an all-f32 path, Vulkan; decode speed the same, 64K prompts -0.7%):
+// - MUL_MAT_ID: op_params[0] = GGML_PREC_F32 (it has no op params of its own; only Vulkan reads it). f32 accumulators
+//   in prefill, and f32 activations instead of MMVQ's q8_1 in decode (KLD 0.0082 -> 0.0052).
+// - MUL_MAT: the accumulator hint op_params[1] = GGML_PREC_F32, read by Vulkan only. Not op_params[0]
+//   (ggml_mul_mat_set_prec): HIP picks its routes by that one.
+// Prefill KLD 0.0186 -> 0.0099 with both. LLAMA_QWEN4_PREC_F32=0 turns it off.
+static void llama_qwen4_prec_f32(ggml_cgraph * gf) {
+    static const bool enabled = [] { const char * e = getenv("LLAMA_QWEN4_PREC_F32"); return e == nullptr || atoi(e) != 0; }();
+    if (!enabled || gf == nullptr) {
+        return;
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * t = ggml_graph_node(gf, i);
+        if (t->op == GGML_OP_MUL_MAT_ID) {
+            t->op_params[0] = GGML_PREC_F32;
+        } else if (t->op == GGML_OP_MUL_MAT) {
+            t->op_params[1] = GGML_PREC_F32;
+        }
+    }
+}
+
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
 
     llama_output_prec_f32(llm->res->get_logits());
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4_prec_f32(llm->res->get_gf());
+    }
 
     // add on pooling layer
     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);

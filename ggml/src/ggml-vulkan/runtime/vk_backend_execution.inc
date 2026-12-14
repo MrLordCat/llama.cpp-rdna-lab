@@ -1074,6 +1074,38 @@ static bool ggml_vk_can_fuse_scale_hc_post(const struct ggml_cgraph * cgraph, in
 // straight into the CPY destination, so the CPY dispatch, its read and write of the state and the scratch state
 // write go away; the cache gets the same values. Each invocation reads and writes the same state elements, so
 // writing over an in-place state source (the same cache rows) is race-free. Fills ctx->gdn_state_cpy for the graph.
+// D170 diagnostics: GGML_VK_FUSION_SKIP=NAME[,NAME...] keeps the listed fusions unfused. A name matches every fusion
+// whose name starts with it (TOPK_MOE, RMS_NORM_MUL, GDN_STATE_CPY, LI_GATHER, ...), to find one that changes results.
+static bool ggml_vk_fusion_skipped(const char * name) {
+    static const std::vector<std::string> skip = [] {
+        std::vector<std::string> v;
+        if (const char * e = getenv("GGML_VK_FUSION_SKIP")) {
+            const std::string s(e);
+            size_t p = 0;
+            while (p < s.size()) {
+                size_t q = s.find(',', p);
+                if (q == std::string::npos) {
+                    q = s.size();
+                }
+                if (q > p) {
+                    v.push_back(s.substr(p, q - p));
+                }
+                p = q + 1;
+            }
+        }
+        return v;
+    }();
+    if (name == nullptr) {
+        return false;
+    }
+    for (const auto & k : skip) {
+        if (strncmp(name, k.c_str(), k.size()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ggml_vk_find_gdn_state_cpy(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph) {
     ctx->gdn_state_cpy.clear();
     static const bool on = [] {
@@ -1396,6 +1428,38 @@ static bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b
         }
     }
     return false;
+}
+
+// D170: true if the router logits of the fused router at node_idx can be staged in its argsort tensor
+// (fused_topk_moe_stage_logits): the same [n_expert, rows] f32/i32 layout, contiguous, on the device, no overlap.
+// Not for the late-softmax form, whose argsort reads the logits itself.
+// GGML_VK_TOPK_MOE_STAGE=0 drops the fusion on such an overlap, as before.
+static bool ggml_vk_topk_moe_can_stage_logits(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool enabled = [] { const char * e = getenv("GGML_VK_TOPK_MOE_STAGE"); return e == nullptr || atoi(e) != 0; }();
+    if (!enabled) {
+        return false;
+    }
+    int argsort_idx = -1;
+    switch (ctx->fused_topk_moe_mode) {
+        case TOPK_MOE_EARLY_SOFTMAX_NORM:
+        case TOPK_MOE_EARLY_SOFTMAX:     argsort_idx = 2; break;
+        case TOPK_MOE_SIGMOID_NORM_BIAS: argsort_idx = 3; break;
+        default:                         return false;
+    }
+    const ggml_tensor * argsort = cgraph->nodes[node_idx + argsort_idx];
+    const ggml_tensor * logits  = cgraph->nodes[node_idx]->src[0];
+    if (argsort->op != GGML_OP_ARGSORT || argsort->type != GGML_TYPE_I32 || logits->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(logits) || !ggml_is_contiguous(argsort) ||
+        argsort->ne[0] != logits->ne[0] || ggml_nrows(argsort) != ggml_nrows(logits)) {
+        return false;
+    }
+    if (argsort->buffer == nullptr || logits->buffer == nullptr ||
+        ggml_backend_buffer_is_host(argsort->buffer) || ggml_backend_buffer_is_host(logits->buffer)) {
+        return false;
+    }
+    return !ggml_vk_tensors_overlap(logits, argsort, false);
 }
 
 static bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
@@ -2672,6 +2736,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     uint64_t flops_per_submit = std::min(uint64_t(200'000'000'000), prev_flops / 40u);
     ggml_vk_find_gdn_state_cpy(ctx, cgraph);
     ggml_vk_find_li_gather(ctx, cgraph);
+    if (ggml_vk_fusion_skipped("GDN_STATE_CPY")) {
+        ctx->gdn_state_cpy.clear();
+    }
+    if (ggml_vk_fusion_skipped("LI_GATHER")) {
+        ctx->li_gather.clear();
+    }
     for (int i = 0; i < cgraph->n_nodes; i++) {
         // D158: the batch starting at this node waits for the layer's KV copy
         if (ctx->kvpf_active && ctx->kvpf_wait_layer[i] >= 0) {
@@ -2708,6 +2778,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;
+        ctx->fused_topk_moe_stage_logits = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_scale_unary = false;
         ctx->fused_scale_hc_post = false;
@@ -2888,6 +2959,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 }
             }
         }
+        if (ctx->num_additional_fused_ops && ggml_vk_fusion_skipped(fusion_string)) {
+            ctx->num_additional_fused_ops = 0;
+            ctx->fused_ops_write_mask = 0;
+            ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
+            ctx->fused_topk_moe_scale = false;
+            ctx->fused_hc_post_gate = false;
+            ctx->fused_scale_unary = false;
+            ctx->fused_scale_hc_post = false;
+            ctx->fused_gdn_state_cpy = false;
+            ctx->fused_topk_qsa = false;
+        }
         GGML_ASSERT(ctx->num_additional_fused_ops < (int)(sizeof(op_srcs_fused_elementwise) / sizeof(op_srcs_fused_elementwise[0])));
         ctx->fused_ops_write_mask |= 1 << ctx->num_additional_fused_ops;
 
@@ -2905,6 +2987,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
 
             bool need_disable = false;
+            // D170: every overlap found is the routing weights over the router logits (see fused_topk_moe_stage_logits)
+            bool only_weights_over_logits = true;
 
             // topk_moe often overwrites the source, but for a given row all the src values are
             // loaded before anything is stored. If there's only one row, this is safe, so treat
@@ -2938,11 +3022,39 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                                 }
                                 if (!found) {
                                     need_disable = true;
+                                    if (j != 0 || k != 0 || s != 0) {
+                                        only_weights_over_logits = false;
+                                    }
+                                    static const bool trace_pair = getenv("GGML_VK_FUSION_TRACE") != nullptr && atoi(getenv("GGML_VK_FUSION_TRACE")) >= 3;
+                                    if (trace_pair) {
+                                        fprintf(stderr, "vk_fusion_pair: out%d %s [%lld,%lld] off=%llu size=%llu <- node+%d %s src%u %s [%lld,%lld] off=%llu size=%llu\n",
+                                                j, dst->name, (long long) dst->ne[0], (long long) dst->ne[1],
+                                                (unsigned long long) vk_tensor_view_offset(dst), (unsigned long long) ggml_vk_device_size(dst),
+                                                k, ggml_op_desc(cgraph->nodes[i + k]), s, src->name, (long long) src->ne[0], (long long) src->ne[1],
+                                                (unsigned long long) vk_tensor_view_offset(src), (unsigned long long) ggml_vk_device_size(src));
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+            // D170: whether the router fusion of a multi-row ubatch ran depended on where the allocator put the routing
+            // weights, so the same prompt took a different mix of fused and unfused routers from request to request
+            // (Qwen4 logits moved by up to 0.3 nats). When the weights overlap only the router logits, stage the logits
+            // in the argsort tensor (ggml_vk_topk_moe) and keep the fusion: the values are those of the fused path.
+            if (need_disable && only_weights_over_logits && ggml_vk_topk_moe_can_stage_logits(ctx, cgraph, i)) {
+                need_disable = false;
+                ctx->fused_topk_moe_stage_logits = true;
+            }
+            // D170 diagnostics: GGML_VK_FUSION_TRACE=1 reports every fusion dropped for an overlap
+            // (=2 also reports every TOPK_MOE fusion that is kept)
+            static const int trace_overlap = [] { const char * e = getenv("GGML_VK_FUSION_TRACE"); return e ? atoi(e) : 0; }();
+            if (trace_overlap && (need_disable || (trace_overlap >= 2 && ctx->fused_topk_moe_mode != TOPK_MOE_COUNT))) {
+                fprintf(stderr, "vk_fusion_%s: %s g=%d i=%d %s %s rows=%lld\n",
+                        need_disable ? "overlap" : ctx->fused_topk_moe_stage_logits ? "stage" : "keep", ctx->name.c_str(),
+                        cgraph->n_nodes, i, fusion_string ? fusion_string : "-", cgraph->nodes[i]->name,
+                        (long long) ggml_nrows(cgraph->nodes[i]));
             }
             if (need_disable) {
                 ctx->num_additional_fused_ops = 0;

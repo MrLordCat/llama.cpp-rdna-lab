@@ -853,6 +853,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (src1_type == GGML_TYPE_F32) {
                     switch (src0_type) {
                     case GGML_TYPE_F16:
+                    // D170: cpy_bf16_f32 (ggml_vk_get_cpy_pipeline). Unlisted, the qwen4exp BF16 weight cast ran on
+                    // the CPU and copied the weight to the host every ubatch: 64K prompts read at 2587 instead of 4750 t/s
+                    case GGML_TYPE_BF16:
                     case GGML_TYPE_Q1_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:

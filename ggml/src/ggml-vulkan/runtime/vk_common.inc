@@ -2758,6 +2758,10 @@ struct ggml_backend_vk_context {
     int fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
+    // D170: the routing weights overlap the router logits (the allocator reused their memory). The logits are
+    // copied into the argsort tensor first (same [n_expert, rows] layout, each row reads and writes only its own
+    // row there), so the fusion is kept and gives the same values as without the overlap
+    bool fused_topk_moe_stage_logits {};
     // D147: QSA indexer gather+add+top_k fused into one radix-select (upstream #28032)
     bool fused_topk_qsa {};
     // D147: SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST folded into the hc_post shader

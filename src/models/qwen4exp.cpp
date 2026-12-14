@@ -363,6 +363,22 @@ static bool qwen4exp_hc_split_scale() {
     return on;
 }
 
+// D170: a batched matmul of a BF16 weight rounds the f32 activations to bf16 (Vulkan, CPU): 1.3e-3 on the PLE value
+// of layer 1, while the one-row mat-vec keeps them f32. The BF16 weights (PLE key/value of layer 1, the indexer q/k)
+// are cast to f16 before a matmul of more than 8 rows: Qwen4 Q4 prefill KLD against an all-f32 path 0.0115 -> 0.0091
+// at the same prefill speed. LLAMA_QWEN4_BF16_CAST=0 turns it off, =f32 casts to f32 instead.
+static ggml_tensor * qwen4exp_bf16_w(ggml_context * ctx, ggml_tensor * w, int64_t n_rows) {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_QWEN4_BF16_CAST");
+        return e == nullptr ? 1 : strcmp(e, "f32") == 0 ? 2 : strcmp(e, "f16") == 0 ? 1 : 0;
+    }();
+    if (mode == 0 || w->type != GGML_TYPE_BF16 || n_rows <= 8) {
+        return w;
+    }
+    ggml_tensor * w32 = ggml_cast(ctx, w, GGML_TYPE_F32);
+    return mode == 2 ? w32 : ggml_cast(ctx, w32, GGML_TYPE_F16);
+}
+
 // The mix output is [n_embd, T]; `inject` receives the [hc, T] scatter weights (scaled by 1/hc only with
 // LLAMA_QWEN4_HC_SPLIT_SCALE=0; otherwise build_hc_combine scales them).
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
@@ -973,7 +989,7 @@ llama_model_qwen4exp::graph::qsa_prep llama_model_qwen4exp::graph::build_qsa_pre
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key
     // gets neither. The zero half also clears the pooled slot of every row this ubatch writes,
     // which is safe: a pool is only read once complete, and a completed pool is re-pooled below.
-    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+    ggml_tensor * k_raw = build_lora_mm(qwen4exp_bf16_w(ctx0, model.layers[il].index_k_proj, cur->ne[1]), cur);
     cb(k_raw, "indexer_k_raw", il);
 
     ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
@@ -1013,7 +1029,7 @@ llama_model_qwen4exp::graph::qsa_prep llama_model_qwen4exp::graph::build_qsa_pre
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
+    ggml_tensor * q = build_lora_mm(qwen4exp_bf16_w(ctx0, model.layers[il].index_q_proj, cur->ne[1]), cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
     q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
@@ -2157,8 +2173,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
-    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
-    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+    ggml_tensor * key   = build_lora_mm(qwen4exp_bf16_w(ctx0, model.layers[il].ple_key,   emb->ne[1]), emb);
+    ggml_tensor * value = build_lora_mm(qwen4exp_bf16_w(ctx0, model.layers[il].ple_value, emb->ne[1]), emb);
 
     // both norms are grouped over one hc stream, with an affine weight that
     // spans the whole hc*n_embd layout, exactly as in build_hc_mix

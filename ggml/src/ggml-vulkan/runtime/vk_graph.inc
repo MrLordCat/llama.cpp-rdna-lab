@@ -176,7 +176,12 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
     ggml_tensor * src2 = node->src[2];
     ggml_tensor * src3 = node->src[3];
 
-    if (node->op == GGML_OP_ADD) {
+    // D170 diagnostics: GGML_VK_FUSION_SKIP=...,ADD_RMS,... turns off the add + rms_norm partials fusion
+    static const bool skip_add_rms = [] {
+        const char * e = getenv("GGML_VK_FUSION_SKIP");
+        return e != nullptr && strstr(e, "ADD_RMS") != nullptr;
+    }();
+    if (node->op == GGML_OP_ADD && !skip_add_rms) {
         int next_node_idx = node_idx + 1 + ctx->num_additional_fused_ops;
         if (next_node_idx < cgraph->n_nodes &&
             cgraph->nodes[next_node_idx]->op == GGML_OP_RMS_NORM &&

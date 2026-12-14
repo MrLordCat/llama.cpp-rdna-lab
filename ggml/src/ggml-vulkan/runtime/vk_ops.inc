@@ -1528,6 +1528,22 @@ static void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, 
     vk_subbuffer weights_buf = ggml_vk_tensor_subbuffer(ctx, weights);
     vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids);
 
+    if (ctx->fused_topk_moe_stage_logits) {
+        // D170: the routing weights overlap the logits of other rows, so read the logits from a copy in the
+        // argsort tensor ([n_expert, rows], the ids are its first n_expert_used columns): each row reads its
+        // own row there before it writes its ids into it (ggml_vk_topk_moe_can_stage_logits)
+        const ggml_tensor * argsort = cgraph->nodes[node_idx + (mode == TOPK_MOE_SIGMOID_NORM_BIAS ? 3 : 2)];
+        GGML_ASSERT(argsort->op == GGML_OP_ARGSORT && ggml_nbytes(argsort) == ggml_nbytes(logits));
+        vk_subbuffer stage_buf = ggml_vk_tensor_subbuffer(ctx, argsort);
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_buffer_copy_async(subctx, stage_buf.buffer, stage_buf.offset, logits_buf.buffer, logits_buf.offset, ggml_nbytes(logits));
+        ggml_vk_sync_buffers(ctx, subctx);
+        logits_buf = stage_buf;
+        if (mode != TOPK_MOE_SIGMOID_NORM_BIAS) {
+            bias_buf = stage_buf;
+        }
+    }
+
     vk_op_topk_moe_push_constants pc {};
     pc.n_rows = n_rows;
     pc.n_experts_push = n_experts;
