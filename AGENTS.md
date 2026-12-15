@@ -161,6 +161,8 @@ scripts/bench2.py
 - When a game or other GPU workload is active, record it and use an adjacent
   baseline under the same load.
 - Use short runs for diagnosis and a long run only for final confirmation.
+- User rule (2026-12-15): at most two runs per benchmark configuration (`-r 2`, two adjacent A/B pairs). The
+  machine is stable and a third run adds nothing; more only when the user asks.
 - Keep cold-first and steady-session results separate.
 - Use `build_logs/agent-workload/BENCH_RUNS.csv`, `BENCH_RECENT.md` and
   `BENCH_LANES.md` as canonical generated history.
