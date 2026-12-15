@@ -129,7 +129,9 @@ LAYOUT: tuple[Section, ...] = (
                                      "ngram_n_min", "ngram_n_match", "ngram_n_max"),
             hint="Something cheap guesses the next few tokens and the model checks them all "
                  "at once. Faster when the guesses are right, slower when they are not, so "
-                 "it is worth measuring rather than assuming."),
+                 "it is worth measuring rather than assuming. The ngram-mod fields apply "
+                 "only to ngram-mod. Ngram-v2 uses the server defaults, with a shorter "
+                 "cap when experts are offloaded and MTP is on."),
     Section("Prompt cache", ("conversation_cache", "cache_ram",
                              "ctx_checkpoints", "checkpoint_every_n_tokens"),
             hint="Keeps the work already done on a prompt, so the next message in a "
@@ -421,6 +423,8 @@ def _choice_label(param: Param, choice: str) -> str:
         return f"{choice or 'default'} — {SPLIT_HELP[choice]}"
     if param.name == "spec_type" and choice == "ngram-mtp":
         return "ngram-mod + MTP (requires MTP GGUF)"
+    if param.name == "spec_type" and choice == "ngram-v2-mtp":
+        return "ngram-v2 + MTP (requires MTP GGUF)"
     return choice or "— default —"
 
 

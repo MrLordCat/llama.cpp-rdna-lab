@@ -374,12 +374,14 @@ def plan_panel(bench: BenchSpec) -> Div:
                cls="panel")
 
 
-def _weighed_label(item: Weighed, kinds: int, ubatches: int) -> str:
+def _weighed_label(item: Weighed, kinds: int, ubatches: int, modes: int) -> str:
     parts = [context_text(item.ctx)]
     if kinds > 1:
         parts.append(f"with {item.kv}")
     if ubatches > 1:
         parts.append(f"at ubatch {item.ubatch}")
+    if modes > 1:
+        parts.append(f"with spec {item.spec}")
     return " ".join(parts)
 
 
@@ -398,11 +400,12 @@ def memory_panel(spec: RunSpec, bench: BenchSpec, scan: Scan, backend: str) -> D
 
     kinds = len(set(items(bench.kv)))
     ubatches = len(set(items(bench.ubatch)))
+    modes = len(set(items(bench.spec)))
     where = f"{gib(budget)} {'free' if measured else 'installed'} ({' + '.join(parts)})"
     heaviest, over = report.heaviest, report.over
     assert heaviest is not None
 
-    name = _weighed_label(heaviest, kinds, ubatches)
+    name = _weighed_label(heaviest, kinds, ubatches, modes)
     if not over:
         verdict = Div(
             f"It fits: {name} wants {gib(heaviest.mib)} of {where}" if report.total == 1
@@ -424,7 +427,7 @@ def memory_panel(spec: RunSpec, bench: BenchSpec, scan: Scan, backend: str) -> D
                     f"here that is up to {lost} spent measuring nothing.", cls="problem muted")]
         if largest is not None:
             rest.append(Div(f"The most it has room for is "
-                            f"{_weighed_label(largest, kinds, ubatches)}, at "
+                            f"{_weighed_label(largest, kinds, ubatches, modes)}, at "
                             f"{gib(largest.mib)}.", cls="problem muted"))
 
     return Div(H3("Room for it"), verdict, *rest, cls="panel memory")

@@ -23,6 +23,7 @@ ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 #: addresses that mean "every network card", and therefore "the whole network"
 OPEN_HOSTS = frozenset({"0.0.0.0", "::", "*"})
+EXPERTS_OUT_ENV = frozenset({"LLAMA_VK_EXPERTS_HOST", "LLAMA_VK_EXPERTS_DISK"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +54,7 @@ class RunSpec:
     checkpoint_every_n_tokens: int = 4096
     mmproj: str = ""
     mmproj_offload: bool = True
-    spec_type: str = "ngram-mod"
+    spec_type: str = "ngram-v2"
     spec_draft_n_max: int = 2
     ngram_n_min: int = 48
     ngram_n_match: int = 24
@@ -188,19 +189,23 @@ def rpc_device_names(count: int) -> list[str]:
 
 def _emit_spec_type(spec: RunSpec) -> list[str]:
     mtp = uses_mtp(spec.spec_type)
-    ngram = spec.spec_type in {"ngram-mod", "ngram-mtp"}
-    types = (["ngram-mod"] if ngram else []) + (["draft-mtp"] if mtp else [])
+    ngram_mod = spec.spec_type in {"ngram-mod", "ngram-mtp"}
+    ngram_v2 = spec.spec_type in params.NGRAM_V2_TYPES
+    types = (["ngram-mod"] if ngram_mod else ["ngram-v2"] if ngram_v2 else [])
+    types += ["draft-mtp"] if mtp else []
     if not types:
         return []
     args = ["--spec-type", ",".join(types)]
     if mtp:
         args += ["--spec-draft-n-max", str(spec.spec_draft_n_max)]
-    if ngram:
+    if ngram_mod:
         args += [
             "--spec-ngram-mod-n-min", str(spec.ngram_n_min),
             "--spec-ngram-mod-n-match", str(spec.ngram_n_match),
             "--spec-ngram-mod-n-max", str(spec.ngram_n_max),
         ]
+    if ngram_v2 and mtp and EXPERTS_OUT_ENV & parse_env_vars(spec.env_vars).keys():
+        args += ["--spec-ngram-v2-n-max", str(spec.spec_draft_n_max)]
     return args
 
 
@@ -392,15 +397,15 @@ def validate(spec: RunSpec, backend: str = "", supports_rpc: bool | None = None,
                         "the old automatic value, 12 at 98K+)")
             problems.append(Problem("note", note))
 
-    if spec.spec_type == "ngram-mod" and ({"LLAMA_VK_EXPERTS_HOST", "LLAMA_VK_EXPERTS_DISK"} & env.keys()):
+    if spec.spec_type in {"ngram-mod", "ngram-v2"} and EXPERTS_OUT_ENV & env.keys():
         # D165 S1: a 64-token draft is verified as one batch, which streams every
         # RAM-resident expert layer over PCIe; one rejected draft cost Qwen4 Q6
         # on one card 2.2 s (64K decode 59.6 -> 39.5 tok/s).
         problems.append(Problem(
             "warn",
-            "ngram-mod with experts in RAM or on disk: every rejected draft streams those "
-            "experts over PCIe and can cost seconds. Choose None, or ngram-mod + MTP, "
-            "which keeps drafts at 2 tokens",
+            "ngram with experts in RAM or on disk: a rejected draft streams those "
+            f"experts over PCIe and can cost seconds. Choose None, or {spec.spec_type} + MTP "
+            "to keep drafts at the MTP depth",
         ))
 
     if spec.mmproj and not Path(spec.mmproj).is_file():

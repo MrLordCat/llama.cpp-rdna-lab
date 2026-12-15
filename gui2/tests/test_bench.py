@@ -207,7 +207,8 @@ def test_the_page_opens_on_the_largest_level_the_context_has_room_for(ctx, level
     assert level_for_context(ctx) == level
 
 
-@pytest.mark.parametrize("spec_type,bench_mode", [("ngram-mod", "none"), ("ngram-mtp", "mtp")])
+@pytest.mark.parametrize("spec_type,bench_mode", [("ngram-mod", "none"), ("ngram-mtp", "mtp"),
+                                                    ("ngram-v2", "none"), ("ngram-v2-mtp", "mtp")])
 def test_a_mode_bench2_cannot_reach_is_replaced_rather_than_forwarded(spec_type, bench_mode):
     spec = replace(DEFAULTS, spec_type=spec_type, spec_draft_n_max=3,
                    ngram_n_min=50, ngram_n_match=25, ngram_n_max=70)
@@ -222,11 +223,22 @@ def test_a_mode_bench2_cannot_reach_is_replaced_rather_than_forwarded(spec_type,
     assert "--spec-type" not in extra
     assert "--spec-draft-n-max" not in extra
     assert "--spec-ngram-mod-" not in extra
+    assert "--spec-ngram-v2-" not in extra
     notes = [problem.message for problem in validate_bench(spec, bench)]
     if bench_mode == "mtp":
-        assert any("ngram-mod is omitted" in note and "ticked above" in note for note in notes)
+        ngram = "ngram-v2" if spec_type == "ngram-v2-mtp" else "ngram-mod"
+        assert any(f"{ngram} is omitted" in note and "ticked above" in note for note in notes)
     else:
         assert any("has no flag in bench2" in note for note in notes)
+
+
+def test_bench_drops_generated_and_extra_v2_flags_with_offloaded_experts():
+    spec = replace(DEFAULTS, spec_type="ngram-v2-mtp", spec_draft_n_max=3,
+                   env_vars="LLAMA_VK_EXPERTS_HOST=1",
+                   extra_args="--spec-ngram-v2-n-match 11 --spec-ngram-v2-n-max=5")
+    extra = server_extra_tokens(spec)
+    assert not any(token.startswith("--spec-ngram-v2-") for token in extra)
+    assert "11" not in extra
 
 
 def test_an_api_key_is_left_out_because_bench2_cannot_send_one():
@@ -408,6 +420,34 @@ def test_the_configurations_too_big_for_the_cards_are_counted_before_the_first_l
     assert report.largest_fitting.mib <= 4096 < report.heaviest.mib
 
     assert fit(spec, facts, bench, budget_mib=1.0).largest_fitting is None
+
+
+def test_bench_memory_uses_selected_mode_without_ngram_overhead(tmp_path):
+    facts = read_facts(write_gguf(tmp_path / "qwen35.gguf", architecture="qwen35", layers=65,
+                                  context=262144, embedding=5120, hparams=QWEN35_27B))
+    server = replace(DEFAULTS, spec_type="ngram-v2", build_dir="build-vulkan")
+    none_bench = BENCH_DEFAULTS.with_values({"levels": "1", "spec": "none"})
+    mtp_bench = none_bench.with_values({"spec": "mtp"})
+    mixed_bench = none_bench.with_values({"spec": "none,mtp"})
+    v2_none = fit(server, facts, none_bench, budget_mib=100000, devices=2)
+    plain_none = fit(replace(server, spec_type="none"), facts, none_bench, budget_mib=100000, devices=2)
+    v2_mtp = fit(server, facts, mtp_bench, budget_mib=100000, devices=2)
+    mixed = fit(server, facts, mixed_bench, budget_mib=100000, devices=2)
+    assert v2_none.weighed == plain_none.weighed
+    assert v2_mtp.heaviest.mib > v2_none.heaviest.mib
+    assert mixed.total == 2
+    assert mixed.weighed == (*v2_none.weighed, *v2_mtp.weighed)
+
+    between = (v2_none.heaviest.mib + v2_mtp.heaviest.mib) / 2
+    split = fit(server, facts, mixed_bench, budget_mib=between, devices=2)
+    assert split.total == 2 and split.over_count == 1
+    assert split.largest_fitting.spec == "none" and split.heaviest.spec == "mtp"
+
+    # A too-large ubatch is excluded, and MTP draft choices do not duplicate none.
+    choices = mixed_bench.with_values({"batch": "512,2048", "ubatch": "1024", "spec_n": "2,3"})
+    counted = fit(server, facts, choices, budget_mib=100000, devices=2)
+    assert counted.total == 3
+    assert {item.spec: item.count for item in counted.weighed} == {"none": 1, "mtp": 2}
 
 
 def test_pricing_a_search_needs_a_model_a_budget_and_something_to_measure(tmp_path):

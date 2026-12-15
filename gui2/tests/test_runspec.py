@@ -45,7 +45,7 @@ def test_env_vars_parse_lines_comments_and_reject_typos():
     assert env_var_problems("# only a comment\n\n") == []
 
 
-@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp", "ngram-v2-mtp"])
 def test_env_vars_are_reported_as_a_problem_and_do_not_touch_argv(spec_type):
     spec = RunSpec(model="m.gguf", spec_type=spec_type,
                    env_vars="LLAMA_VK_MTP_KV_LAST_F16=0")
@@ -60,7 +60,7 @@ def test_env_vars_are_reported_as_a_problem_and_do_not_touch_argv(spec_type):
     assert any("KEY=VALUE" in message for message in warned)
 
 
-@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp", "ngram-v2-mtp"])
 def test_mtp_on_quantized_kv_says_the_tail_is_opt_in(spec_type):
     """The f16 tail is opt-in since E348: the note must not promise an automatic one."""
     spec = RunSpec(model="m.gguf", spec_type=spec_type,
@@ -102,13 +102,42 @@ def test_mtp_expands_to_draft_mtp_with_draft_budget():
 
 
 def test_ngram_mod_expands_to_the_measured_profile():
-    assert DEFAULTS.spec_type == "ngram-mod"
-    argv = to_argv(RunSpec(model="m.gguf"))
+    argv = to_argv(RunSpec(model="m.gguf", spec_type="ngram-mod"))
     assert flag_value(argv, "--spec-type") == "ngram-mod"
     assert flag_value(argv, "--spec-ngram-mod-n-min") == "48"
     assert flag_value(argv, "--spec-ngram-mod-n-match") == "24"
     assert flag_value(argv, "--spec-ngram-mod-n-max") == "64"
     assert "--spec-draft-n-max" not in argv
+
+
+def test_ngram_v2_is_the_default_and_uses_server_defaults():
+    assert DEFAULTS.spec_type == "ngram-v2"
+    argv = to_argv(RunSpec(model="m.gguf", ngram_n_min=50, ngram_n_match=25, ngram_n_max=70))
+    assert flag_value(argv, "--spec-type") == "ngram-v2"
+    assert [token for token in argv if token.startswith("--spec-")] == ["--spec-type"]
+
+
+def test_ngram_v2_with_mtp_uses_the_mtp_budget_and_server_ngram_defaults():
+    spec = RunSpec(model="m.gguf", spec_type="ngram-v2-mtp", spec_draft_n_max=2,
+                   ngram_n_min=50, ngram_n_match=25, ngram_n_max=70)
+    argv = to_argv(spec)
+    assert flag_value(argv, "--spec-type") == "ngram-v2,draft-mtp"
+    assert flag_value(argv, "--spec-draft-n-max") == "2"
+    assert [token for token in argv if token.startswith("--spec-")] == [
+        "--spec-type", "--spec-draft-n-max"]
+
+
+@pytest.mark.parametrize("variable", ["LLAMA_VK_EXPERTS_HOST", "LLAMA_VK_EXPERTS_DISK"])
+@pytest.mark.parametrize("draft_n", [2, 3])
+def test_ngram_v2_with_mtp_caps_drafts_when_experts_are_offloaded(variable, draft_n):
+    spec = RunSpec(model="m.gguf", spec_type="ngram-v2-mtp", spec_draft_n_max=draft_n,
+                   env_vars=f"# comment\n{variable}=0")
+    argv = to_argv(spec)
+    assert flag_value(argv, "--spec-type") == "ngram-v2,draft-mtp"
+    assert flag_value(argv, "--spec-draft-n-max") == str(draft_n)
+    assert flag_value(argv, "--spec-ngram-v2-n-max") == str(draft_n)
+    assert not any(token.startswith("--spec-ngram-mod-") for token in argv)
+    assert "--spec-ngram-v2-n-max" not in to_argv(spec.with_values({"env_vars": f"# {variable}=1"}))
 
 
 def test_combined_speculation_emits_both_modes_and_form_values():
@@ -134,11 +163,14 @@ def test_combined_speculation_uses_measured_ngram_defaults():
 def test_ngram_alone_with_experts_in_ram_is_warned(variable):
     def warnings(spec_type):
         spec = RunSpec(model="m.gguf", spec_type=spec_type, env_vars=f"{variable}=29")
-        return [p.message for p in validate(spec) if p.level == "warn" and "ngram-mod" in p.message]
+        return [p.message for p in validate(spec) if p.level == "warn" and "ngram with experts" in p.message]
 
-    assert warnings("ngram-mod")
-    assert not warnings("ngram-mtp")
-    assert not warnings("none")
+    for spec_type in ("ngram-mod", "ngram-v2"):
+        messages = warnings(spec_type)
+        assert len(messages) == 1
+        assert "None" in messages[0] and f"{spec_type} + MTP" in messages[0]
+    for spec_type in ("ngram-mtp", "ngram-v2-mtp", "mtp", "none"):
+        assert not warnings(spec_type)
     assert not [p for p in validate(RunSpec(model="m.gguf")) if "streams those experts" in p.message]
 
 
@@ -205,7 +237,7 @@ def test_validation_blocks_impossible_runs(tmp_path: Path):
     messages = " ".join(problem.message for problem in errors(validate(fp8, backend="cpu")))
     assert "Vulkan or ROCm" in messages and "flash attention" in messages
 
-    for spec_type in ("mtp", "ngram-mtp"):
+    for spec_type in ("mtp", "ngram-mtp", "ngram-v2-mtp"):
         mtp = RunSpec(model=str(model), build_dir="build-rocm", spec_type=spec_type, parallel=4)
         assert any("--parallel 1" in problem.message for problem in errors(validate(mtp)))
 
@@ -217,7 +249,7 @@ def test_validation_blocks_impossible_runs(tmp_path: Path):
     assert any("RPC0" in problem.message for problem in errors(validate(orphan)))
 
 
-@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp", "ngram-v2-mtp"])
 def test_validation_notes_do_not_block(tmp_path: Path, spec_type):
     model = tmp_path / "m.gguf"
     model.write_bytes(b"x")
@@ -273,7 +305,8 @@ def test_server_extra_drops_only_bench_owned_flags():
 
 
 @pytest.mark.parametrize("spec_type,expected", [("none", 0), ("mtp", 1), ("ngram-mod", 1),
-                                                ("ngram-mtp", 1)])
+                                                ("ngram-mtp", 1), ("ngram-v2", 1),
+                                                ("ngram-v2-mtp", 1)])
 def test_spec_type_emits_at_most_one_spec_flag(spec_type: str, expected: int):
     argv = to_argv(RunSpec(model="m.gguf", spec_type=spec_type))
     assert argv.count("--spec-type") == expected

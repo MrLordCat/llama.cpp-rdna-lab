@@ -109,6 +109,7 @@ BENCH_DROPPED: frozenset[str] = frozenset().union(*(
         "--api-key", "--spec-type", "--spec-draft-n-max", "--cache-ram",
         "--ctx-checkpoints", "--checkpoint-every-n-tokens",
         "--spec-ngram-mod-n-min", "--spec-ngram-mod-n-match", "--spec-ngram-mod-n-max",
+        "--spec-ngram-v2-n-match", "--spec-ngram-v2-n-max",
     )
 ))
 
@@ -406,6 +407,8 @@ class Weighed:
     kv: str
     ubatch: int
     mib: float
+    spec: str = "none"
+    count: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,12 +424,9 @@ class Fit:
     budget_mib: float = 0.0
     #: distinct bills, lightest first
     weighed: tuple[Weighed, ...] = ()
-    #: configurations each of those stands for -- the axes that cost nothing
-    each: int = 1
-
     @property
     def total(self) -> int:
-        return len(self.weighed) * self.each
+        return sum(item.count for item in self.weighed)
 
     @property
     def over(self) -> tuple[Weighed, ...]:
@@ -434,7 +434,7 @@ class Fit:
 
     @property
     def over_count(self) -> int:
-        return len(self.over) * self.each
+        return sum(item.count for item in self.over)
 
     @property
     def heaviest(self) -> Weighed | None:
@@ -450,34 +450,32 @@ def fit(spec: RunSpec, facts: ModelFacts | None, bench: BenchSpec, budget_mib: f
         devices: int = 1, mmproj_bytes: int = 0) -> Fit | None:
     """The search priced against the memory there is, or None if it cannot be.
 
-    Only the KV type and the ubatch move the bill: the context is the same for
-    every configuration, because bench2 sizes the server from the largest
-    scenario and that does not change from run to run.
+    The context is the same for every configuration. KV type, ubatch and
+    speculative mode can change the bill; group identical bills while counting
+    the batch and draft choices that lead to each one.
     """
     ctx = server_context(bench)
     if facts is None or not facts.known or budget_mib <= 0 or ctx <= 0:
         return None
-    values = axis_values(bench)
-    ubatches = sorted({int(value) for value in values["ubatch"] if value.isdigit()})
-    kv_types = [value for value in values["kv"] if value in BENCH_KV_TYPES]
-    if not (ubatches and kv_types):
+    counts: dict[tuple[str, int, str], int] = {}
+    for config in configurations(bench):
+        if config.kv not in BENCH_KV_TYPES or config.spec not in SPEC_MODES:
+            continue
+        key = (config.kv, config.ubatch, config.spec)
+        counts[key] = counts.get(key, 0) + 1
+    if not counts:
         return None
 
     weighed: list[Weighed] = []
-    for kv in kv_types:
-        for ubatch in ubatches:
-            probe = replace(spec, ctx_size=ctx, ubatch_size=ubatch,
-                            cache_type_k=kv, cache_type_v=kv)
-            report = estimate(probe, facts, devices=devices, mmproj_bytes=mmproj_bytes)
-            if not report.complete:
-                return None
-            weighed.append(Weighed(ctx, kv, ubatch, report.total_mib))
+    for (kv, ubatch, mode), count in counts.items():
+        probe = replace(spec, ctx_size=ctx, ubatch_size=ubatch,
+                        cache_type_k=kv, cache_type_v=kv, spec_type=mode)
+        report = estimate(probe, facts, devices=devices, mmproj_bytes=mmproj_bytes)
+        if not report.complete:
+            return None
+        weighed.append(Weighed(ctx, kv, ubatch, report.total_mib, mode, count))
     weighed.sort(key=lambda item: item.mib)
-    # batch and speculation multiply the bill without moving it; draft tokens
-    # do only where speculation is on, which is the same collapse as configurations()
-    each = (max(1, len(values["batch"])) * max(1, len(values["spec"]))
-            * max(1, len(values["spec_n"]) if "mtp" in values["spec"] else 1))
-    return Fit(budget_mib=budget_mib, weighed=tuple(weighed), each=each)
+    return Fit(budget_mib=budget_mib, weighed=tuple(weighed))
 
 
 # -- the command ------------------------------------------------------------
@@ -736,10 +734,11 @@ def validate_bench(spec: RunSpec, bench: BenchSpec,
                 f"tokens, so {', '.join(large)} would measure a shorter prompt than the "
                 f"level names."))
 
-    if spec.spec_type == "ngram-mtp":
+    if spec.spec_type in {"ngram-mtp", "ngram-v2-mtp"}:
+        ngram = "ngram-v2" if spec.spec_type == "ngram-v2-mtp" else "ngram-mod"
         problems.append(Problem(
             "note",
-            "bench2 cannot run the Server page's ngram-mod + MTP together: ngram-mod "
+            f"bench2 cannot run the Server page's {ngram} + MTP together: {ngram} "
             "is omitted; these runs use the speculation modes ticked above (none or mtp)."))
     elif spec.spec_type not in SPEC_MODES:
         problems.append(Problem(

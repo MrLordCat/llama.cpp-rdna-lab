@@ -27,12 +27,13 @@ KV_HELP = {
     "f8_e4m3": "like q8_0 but needs flash attention on",
     "q4_0": "smallest KV cache, only for very long contexts",
 }
-SPEC_TYPES = ("none", "mtp", "ngram-mod", "ngram-mtp")
+SPEC_TYPES = ("none", "mtp", "ngram-v2", "ngram-v2-mtp", "ngram-mod", "ngram-mtp")
+NGRAM_V2_TYPES = frozenset({"ngram-v2", "ngram-v2-mtp"})
 
 
 def uses_mtp(spec_type: str) -> bool:
     """Whether a speculative mode uses the model's MTP draft head."""
-    return spec_type in {"mtp", "ngram-mtp"}
+    return spec_type in {"mtp", "ngram-mtp", "ngram-v2-mtp"}
 
 
 SPLIT_MODES = ("", "auto", "layer", "none", "row")
@@ -159,9 +160,9 @@ SCHEMA: tuple[Param, ...] = (
           choices=SPEC_TYPES, emit="composite"),
     Param("spec_draft_n_max", "Draft tokens", "int", G_SPEC, minimum=1, maximum=16,
           emit="composite", help="--spec-draft-n-max, emitted with the MTP mode"),
-    Param("ngram_n_min", "Ngram n-min", "int", G_SPEC, minimum=1, emit="composite"),
-    Param("ngram_n_match", "Ngram n-match", "int", G_SPEC, minimum=1, emit="composite"),
-    Param("ngram_n_max", "Ngram n-max", "int", G_SPEC, minimum=1, emit="composite"),
+    Param("ngram_n_min", "Ngram-mod n-min", "int", G_SPEC, minimum=1, emit="composite"),
+    Param("ngram_n_match", "Ngram-mod n-match", "int", G_SPEC, minimum=1, emit="composite"),
+    Param("ngram_n_max", "Ngram-mod n-max", "int", G_SPEC, minimum=1, emit="composite"),
     Param("embeddings", "Embedding mode", "bool", G_SERVER, "--embeddings", emit="presence",
           help="the server answers embedding requests instead of chat"),
     Param("flash_attn", "Flash attention", "choice", G_ADVANCED, "--flash-attn",

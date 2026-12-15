@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from gui2.core.gguf import ModelFacts
-from gui2.core.params import uses_mtp
+from gui2.core.params import NGRAM_V2_TYPES, uses_mtp
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
@@ -250,8 +250,20 @@ def estimate(spec, facts: ModelFacts | None, devices: int = 1,
     terms.append(Term("Compute buffers",
                       compute_bytes(facts, spec.ubatch_size, sequences, devices) / MIB,
                       f"ubatch {spec.ubatch_size}"))
+    ngram_v2_gpu = (spec.spec_type in NGRAM_V2_TYPES
+                    and (spec.gpu_layers_all or spec.gpu_layers > 0))
+    v2_per_device = 0
+    if ngram_v2_gpu and facts.architecture == "qwen4exp":
+        v2_per_device = 140
+    elif ngram_v2_gpu and facts.architecture == "qwen35" and not uses_mtp(spec.spec_type):
+        v2_per_device = 100
+    if v2_per_device:
+        terms.append(Term("ngram-v2 buffers", v2_per_device * max(1, devices),
+                          f"about {v2_per_device} MiB per device; estimated from two-GPU Vulkan runs"))
 
     notes: list[str] = []
+    if ngram_v2_gpu and not v2_per_device:
+        notes.append("ngram-v2 GPU overhead is not estimated for this model and mode")
     complete = True
     if not facts.n_embd_k_gqa:
         notes.append("this header does not state the attention shape, so the KV cache "

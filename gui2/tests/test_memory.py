@@ -115,8 +115,33 @@ def test_the_estimate_adds_up_and_says_what_a_hybrid_model_costs(tmp_path: Path)
     assert report.complete
     assert report.total_mib == sum(term.mib for term in report.terms)
     assert [term.label for term in report.terms] == [
-        "Weights", "KV cache", "Recurrent state", "Compute buffers"]
+        "Weights", "KV cache", "Recurrent state", "Compute buffers", "ngram-v2 buffers"]
     assert any("every 4th layer" in note for note in report.notes)
+
+
+@pytest.mark.parametrize("spec_type,base_mode", [("ngram-v2", "none"), ("ngram-v2-mtp", "mtp")])
+@pytest.mark.parametrize("devices", [1, 2])
+def test_qwen4_v2_memory_is_priced_per_device(tmp_path: Path, spec_type, base_mode, devices):
+    facts = read_facts(write_gguf(tmp_path / "qwen4.gguf", architecture="qwen4exp", layers=41,
+                                  context=262144, embedding=2048, hparams=QWEN35_27B))
+    spec = DEFAULTS.with_values({"spec_type": spec_type})
+    report = estimate(spec, facts, devices=devices)
+    base = estimate(spec.with_values({"spec_type": base_mode}), facts, devices=devices)
+    term = next(term for term in report.terms if term.label == "ngram-v2 buffers")
+    assert term.mib == 140 * devices
+    assert report.total_mib == pytest.approx(base.total_mib + 140 * devices)
+    assert "two-GPU Vulkan" in term.detail
+
+
+def test_dense_v2_memory_is_priced_without_mtp_and_unknown_costs_are_named(tmp_path: Path):
+    facts = read_facts(qwen35(tmp_path))
+    report = estimate(DEFAULTS, facts, devices=2)
+    assert next(term.mib for term in report.terms if term.label == "ngram-v2 buffers") == 200
+    combined = estimate(DEFAULTS.with_values({"spec_type": "ngram-v2-mtp"}), facts, devices=2)
+    assert all(term.label != "ngram-v2 buffers" for term in combined.terms)
+    assert any("ngram-v2 GPU overhead is not estimated" in note for note in combined.notes)
+    cpu = estimate(DEFAULTS.with_values({"gpu_layers_all": False, "gpu_layers": 0}), facts, devices=2)
+    assert all(term.label != "ngram-v2 buffers" for term in cpu.terms)
 
 
 def test_without_a_model_the_estimate_says_so_instead_of_guessing():
@@ -126,7 +151,7 @@ def test_without_a_model_the_estimate_says_so_instead_of_guessing():
     assert report.total_mib == 0
     assert report.notes
 
-@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp", "ngram-v2-mtp"])
 def test_the_opt_in_mtp_f16_tail_is_priced_once_it_is_set(tmp_path: Path, spec_type):
     facts = read_facts(qwen35(tmp_path))
 
@@ -148,7 +173,7 @@ def test_the_opt_in_mtp_f16_tail_is_priced_once_it_is_set(tmp_path: Path, spec_t
                                   if term.label not in {"KV cache", "MTP f16 KV tail"}))
     assert any("f16 KV tail is priced" in note for note in report.notes)
 
-@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp", "ngram-v2-mtp"])
 def test_the_tail_count_and_who_chose_it(tmp_path: Path, spec_type):
     """The layer count the build picks, and whether it or the run is responsible."""
     facts = read_facts(qwen35(tmp_path))
@@ -194,7 +219,7 @@ def test_the_tail_count_and_who_chose_it(tmp_path: Path, spec_type):
     assert mtp_tail_layers_for(long_ctx, qwen4) == (0, False)
     assert mtp_tail_layers_for(explicit, qwen4) == (4, False)
 
-@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp"])
+@pytest.mark.parametrize("spec_type", ["mtp", "ngram-mtp", "ngram-v2-mtp"])
 def test_the_vulkan_tail_is_automatic_but_rocm_stays_opt_in(tmp_path: Path, spec_type):
     facts = read_facts(qwen35(tmp_path))
     spec = DEFAULTS.with_values({"ctx_size": REFERENCE_CTX, "spec_type": spec_type,

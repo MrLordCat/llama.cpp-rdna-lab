@@ -61,8 +61,10 @@ def test_server_page_renders_the_form_and_an_idle_process_panel(client):
     assert "Start server" in html
     assert 'id="runstate"' in html
     assert "Nothing has been started from this GUI." in html
-    assert 'value="ngram-mod" selected' in html
+    assert 'value="ngram-v2" selected' in html
+    assert "ngram-v2 + MTP (requires MTP GGUF)" in html
     assert "ngram-mod + MTP (requires MTP GGUF)" in html
+    assert "Ngram-mod n-min" in html and "Ngram-mod n-match" in html and "Ngram-mod n-max" in html
     # nothing alive means nothing polls
     assert "/server/status" not in html
 
@@ -139,7 +141,8 @@ def test_a_context_change_repriced_the_cache(client, models):
     assert re.search(r'id="kvline"[^>]*>\s*<', empty)
 
 
-@pytest.mark.parametrize("spec_type", ["none", "mtp", "ngram-mtp"])
+@pytest.mark.parametrize("spec_type", ["none", "mtp", "ngram-mod", "ngram-mtp",
+                                       "ngram-v2", "ngram-v2-mtp"])
 def test_the_server_page_reopens_on_the_run_it_was_left_with(client, models, spec_type):
     """The settings live in the GUI's own state, so opening the page without a
     link shows the run that was last edited here, and the address bar stays

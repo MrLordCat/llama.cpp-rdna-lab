@@ -31,6 +31,20 @@ GUI 2.0 is a **local web UI**, rewritten from the old PyQt6 GUI. The old
 remain and launch GUI 2.0; its module entry point is `python -m gui2` and its
 requirements are in `gui2/requirements.txt`.
 
+### Speculative decoding
+
+The Server page defaults to `ngram-v2`, using the server defaults of 12 matched
+and up to 63 drafted tokens. `ngram-v2 + MTP` also needs an MTP-enabled GGUF;
+Draft tokens sets the MTP depth. Existing `ngram-mod` and `ngram-mod + MTP`
+profiles remain available, and the three ngram-mod fields apply only to them.
+
+With `LLAMA_VK_EXPERTS_HOST` or `LLAMA_VK_EXPERTS_DISK` in the run environment,
+ngram without MTP warns that rejected drafts can stream experts over PCIe. For
+`ngram-v2 + MTP` the GUI caps ngram drafts at the selected MTP depth. The VRAM
+estimate uses approximate two-GPU Vulkan measurements: 140 MiB per device for
+Qwen4, or 100 MiB for dense Qwen3.8 without MTP. Other v2 costs are unpriced.
+Autotune uses bench2, which measures `none` or `mtp` and omits ngram.
+
 ### Desktop launch on Linux (historical, 2026-09)
 
 The former Linux worktree lived on a second NTFS volume mounted **on
