@@ -552,8 +552,19 @@ happened with MTP, and no other prose task was affected.
   - Qwen3.8 S1 MTP n3: 82.3 / 81.2, prose 65.0 (before 81.9 / 80.8 / 64.6), texts 14 of 14.
 - **ROCm** has the same 50 ms window (`GGML_HIP_KEEPALIVE_WINDOW_MS`); it is not changed because nothing was
   measured there.
-- **Side observation, not followed up.** In the same loop the dedicated memory of the process grew by about
-  2.4 MiB per request on one card and 1.3 MiB on the other (+184 / +100 MiB over 80 requests; `gpumem_ss3.csv`).
+- **Side observation, followed up on 2026-12-15 (not a leak).** In the same loop the dedicated memory of the
+  process grew by about 2.4 MiB per request on one card and 1.3 MiB on the other (+184 / +100 MiB over 80
+  requests; `gpumem_ss3.csv`). With `GGML_VK_MEM_REPORT` the backend's own accounting is flat: every request
+  allocates and frees the same four buffers (73, 105, 235 and 239 MiB - the prompt scheduler that
+  `LLAMA_TG_DROP_PP_SCHED` frees during decode and re-reserves for each prompt), 61-62 times in 60 requests,
+  and the totals return to 11650 / 11656 MiB each time. So the growth is the driver keeping freed device
+  memory mapped to the process, not the backend holding anything:
+  - `LLAMA_TG_DROP_PP_SCHED=0` (no free, no re-reserve) keeps the OS counters flat at 11902-11910 / 12030-12050
+    MiB for the whole run (`gpumem_drop0.csv` against `gpumem_drop1.csv`);
+  - with the default the growth saturates: over 300 requests (`gpumem_long.csv`) it reaches 11945-11954 MiB
+    after about 100 and stays there - about +230 MiB over the first request, the size of one such cycle;
+  - decode speed is unchanged across the run (116.1-117.3 t/s at request 1 and 150) and nothing moves to
+    shared memory.
 
 **Not measured:** ROCm, the one-card plans, `-np` above 1.
 
