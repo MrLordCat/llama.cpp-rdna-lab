@@ -382,9 +382,326 @@ text since then and accepts less (59 against 70 t/s).
 - a replay path for qwen35, so that Qwen3.8 loses its host checkpoint too;
 - then the serve and GUI default.
 
+## 9. ngram next to MTP (2026-12-15)
+
+The goal is ngram always on, with MTP wherever it fits. Next to MTP the ngram drafts are capped at the MTP
+rollback depth (Qwen4 2 tokens, Qwen3.8 3), and v2.2 is not used: the rollback stays the one of MTP.
+
+**Speed, S1** (t/s, one build; the second prose figure is the run in reversed order, see below):
+
+| Qwen4 Q4 | edits | prose |
+| --- | ---: | ---: |
+| MTP n2 | 190.6 | 152.5 / 151.7 |
+| ngram-mod + MTP | 212.6 | 151.0 |
+| **ngram-v2 + MTP** | **217.5** | 150.8 / **152.8** |
+| ngram-v2 alone (section 8) | 280.3 | 117.8 |
+
+| Qwen3.8 Q4_K_M | edits | prose |
+| --- | ---: | ---: |
+| MTP n3 | 81.2 | 65.0 / 64.7 |
+| ngram-mod + MTP | 100.7 | 63.7 |
+| **ngram-v2 + MTP** | **104.2** | 63.5 / **65.0** |
+| ngram-v2 alone (section 8) | 106.5 | |
+
+- **Edits:** ngram on top of MTP gives Qwen4 +14% (ngram-mod +12%) and Qwen3.8 +28% (ngram-mod +24%).
+- **Prose: no cost.**
+  - The first series ran MTP first and both ngram variants after it, about 10 minutes of continuous load.
+    Their prose came out 1-2% lower, and the MTP draft step 0.13 ms (Qwen4) and 0.64 ms (Qwen3.8) longer.
+  - In reversed order (ngram-v2 + MTP first, then MTP) the prose is equal: Qwen4 152.8 against 151.7,
+    Qwen3.8 65.0 against 64.7, MTP draft step 9.23 against 9.25 ms. The difference came from the run order.
+  - On prose ngram drafts almost nothing: only Qwen4 ru_list, 16 drafts, all accepted. Its lookup takes
+    1.2 us per step (the drafter statistics at `-lv 4`).
+- **Texts:** ngram + MTP writes the MTP text in 14 of 14 tasks on both models, with either ngram.
+
+**L3** (`serve -Mtp` plan, 64K prompt, 98K context, f8 KV, two cards, answers correct):
+
+| Model, ngram | `-ts` | prompt t/s | decode t/s | VRAM peak, MiB per card |
+| --- | --- | ---: | ---: | --- |
+| Qwen4, ngram-mod | 23,19 | 4570 | 143.0 | 13585 / 12362 |
+| Qwen4, ngram-v2 | 23,19 | 4574 | 142.5 | 13585 / 12362 |
+| Qwen3.8, ngram-v2 | plan | 1566 | 56.9 | 11346 / 12520 |
+| Qwen3.8, ngram-mod | plan | 1564 | 56.5 | 11346 / 12518 |
+
+- Qwen4 needed a fixed split for a fair pair. The plan depends on the free VRAM at start, and in the first pair
+  it gave ngram-mod 22,20 and ngram-v2 23,19 (one layer, 512 MiB, on the other card).
+- Side finding, one run, not followed up: with 22,20 Qwen4 read 4658 t/s at 141.9 decode, with a peak of
+  13070 / 12905 MiB.
+
+**Conclusion.** Next to MTP, ngram-v2 costs nothing on prose, writes the MTP text, uses the same VRAM, and
+beats ngram-mod on edits (+2.3% Qwen4, +3.5% Qwen3.8). Its long drafts stay capped there, though: Qwen4 edits
+217.5 with MTP against 280.3 without it. Long ngram drafts next to MTP are v2.4.
+
+## 10. v2.4: long ngram drafts next to MTP (2026-12-15)
+
+Qwen4 only: its rollback is the replay of section 8, so a 63-token draft costs no host copy. Qwen3.8 (qwen35)
+keeps the MTP depth of 3 until it has a replay path.
+
+**What changed:**
+1. **Depth.** ngram-v2 asks for a rollback of n_max (63) also next to MTP (`common.cpp`). qwen4exp raises
+   n_rs_seq to it, and the server caps the drafts there. MTP still drafts its own n_max (2). The MTP draft
+   context gets no replay depth. Archs without replay ignore the request.
+2. **TG limit.** A target whose rollback was raised this way takes n_rs_seq + 1 (64) as its TG limit. Its MTP
+   context takes the limit of its target, because its catch-up decodes the same batches. This is done in
+   `llama-context`, not with the process-wide `LLAMA_TG_SCHED_MAX_SEQ_TOKENS`, which would widen every context.
+3. **Parked graphs.** Each switch between the 64-row verify and the decode width rebuilt and re-split the target
+   graph: build 1.5 ms plus allocation 5.4 ms, on both sides of a wide draft. The MTP step right after a wide
+   verify took 21.9 ms instead of 14.7.
+   - Such a target now keeps two parked TG graphs (`LLAMA_TG_GRAPH_SLOTS_TARGET`, D148 slots).
+   - Next to MTP two graphs alternate (the 3-row verify always takes the replay path). One slot already gave
+     14.8 ms there.
+   - Without MTP three graphs rotate: the 64-row verify, the decode that replays the kept tokens after a partial
+     accept, and the plain decode. With one slot the LRU evicted each in turn. With two, the first decode after a
+     wide verify takes 12.9 ms instead of 16.5.
+4. **Warm-ups.** The MTP verify widths stay at the MTP depth (1..3), and ngram gets its single width of 64
+   (90 ms). Before, n_warm came from the largest draft and would have warmed 64 widths.
+5. **Agreement of equal matches.** When several matches are as long as the best one, the draft stops at the first
+   token where their continuations differ: a numbered list, table rows, code with indices. Before this, Qwen4
+   writing ten numbered lines ran at 152 t/s with v2.4 + MTP against 196 with MTP alone. Every line verified
+   64 rows for the few tokens before the next number (137 of 716 drafted tokens accepted). Now it runs at 195 t/s,
+   with the same text as plain and MTP (`stage24.py`).
+6. **NextN staging.** When the staging buffer grew mid-decode, it dropped row 0, which holds the pending MTP
+   continuation. A verify wider than every earlier batch did that. The draft context then cached a garbage hidden
+   state at that position: the text stays correct, only the MTP acceptance suffers. Growing now keeps the valid
+   rows (`LLAMA_MTP_DEVICE_HANDOFF_TRACE` prints `kept=1`). In practice the ngram warm-up already allocates
+   65 rows at start, so this is a safety net.
+
+**Speed, S1, Qwen4 Q4** (t/s):
+
+| Variant | Edits mean | Edits total | Prose |
+| --- | ---: | ---: | ---: |
+| plain | 117.1 | 117.1 | 117.9 |
+| MTP n2 | 191.0 | 190.8 | 152.0 |
+| ngram-v2 + MTP, capped (section 9) | 216.8 | 217.5 | 150.8 |
+| **ngram-v2 + MTP, v2.4** | **407.2** | **383.9** | **153.6** |
+| ngram-v2 alone, v2.2 (section 8) | 332.4 | 280.3 | 117.8 |
+| ngram-v2 alone, now | 337.6 | 288.1 | 117.4 |
+
+- **Edits:** v2.4 doubles MTP (+101%). md_fix reaches 800 against 194.6.
+- **ru_edit** is a draw: 191.6 against 190.3. Its long drafts accept about 11 of 63 tokens. Each costs a 64-row
+  verify (62 ms against 14.7 ms for an MTP step), which comes out even at those lengths. A cost-aware length
+  was planned for v2.3; section 11 shows that it would not help, and that re-anchoring does.
+- The intermediate builds measured 409.0 / 388.1 (one parked graph, no agreement rule) and 408.8 / 388.0 (two
+  parked graphs).
+- **Texts:**
+  - v2.4 + MTP equals MTP in 13 of 14 tasks. At turn2_code@403 it writes the plain text.
+  - Against plain, every edit task matches except c_comment@1039 and ps_param@1609, where it writes the MTP text.
+  - Each divergence falls on the plain or the MTP branch of a known near-tie, split by the verify width.
+  - ngram-v2 alone writes the v2.2 texts (14 of 14) until the agreement rule. After it, ps_param@1622 takes the
+    plain branch (13 of 14).
+
+**Long context** (`ltest.py`: 59K-token prompt, the function copied verbatim, 2356 tokens, 98K context;
+`-ts 23,19` with MTP):
+
+| Variant | t/s | VRAM peak, MiB per card |
+| --- | ---: | --- |
+| ngram-mod + MTP | 198.5 | 13544 / 12285 |
+| **ngram-v2 + MTP, v2.4** | **796.2** / 796.7 | 13652 / 12351 |
+| same, parked graphs off | 804.6 | 13648 / 12351 |
+| ngram-v2 alone | 767.4 / 771.9 | 13134 / 12114 |
+| ngram-v2 alone, v2.2 (section 8) | 773-777 | 13130 / 12151 |
+
+- Every text equals plain and the copy is verbatim.
+- The parked graphs cost 16 MiB here and do not help, because the wide verifies follow each other.
+
+**L3 `-Mtp`** (64K prompt, 98K context, `-ts 23,19`, answers correct):
+
+| Variant | Prompt t/s | Decode t/s | VRAM peak, MiB per card |
+| --- | ---: | ---: | --- |
+| ngram-mod + MTP | 4576.6 | 143.5 | 13585 / 12362 |
+| **ngram-v2 + MTP, v2.4** | **4628.8** | **142.5** | 13693 / 12498 |
+| same, parked graphs off | 4556.3 | 142.6 | 13688 / 12495 |
+
+- v2.4 takes +108 / +136 MiB. The RS buffer at depth 63 accounts for most of it (237 against 79 MiB, over both
+  cards), the 64-row TG reservation for the rest. The parked graphs add about 5 MiB.
+- Prompt reading is within run noise.
+
+**Qwen3.8** is unchanged: n_rs_seq 3, TG limit 16, MTP warm-up 1..4, no ngram warm-up.
+- ngram-v2 + MTP: edits 104.0 / 104.8 (section 9: 104.2), texts equal MTP in 14 of 14.
+- ngram-v2 alone gains from the agreement rule: 126.1 / 108.7 against 124.5 / 106.5, same texts in 8 of 8.
+
+**en_math slowdown: the keepalive window (fixed).** In 3 of about 9 S1 runs without MTP and with a TG limit
+of 64, en_math decoded at 10.8 ms per step instead of 8.45 (`plaintg64_plain`, `d170r_v2`, `v24b_v2`). It never
+happened with MTP, and no other prose task was affected.
+- **Trigger.** en_math is the only prose prompt over 64 tokens (79), so the only one that rebuilds the freed PP
+  scheduler after TG-only prompts. Its prompt phase takes ~195 ms, of which ~85 ms of host work runs without any
+  graph.
+- **Reproduction.** `enm_loop.py` runs one server over the four short prose prompts in a loop (120 tokens,
+  20 rounds). Only en_math slows down: 3 and 5 of 20 tasks with the per-split synchronized trace
+  (`GGML_SCHED_SPLIT_TIMING(_SYNC)`), from the first decode step for 47-134 tokens, and then recovering by itself.
+  Without the trace it is rarer.
+- **Where.** Only the output card. Its decode split (the second half of the layers plus the head) takes 6.6 ms
+  instead of 4.3. The first card, the copies and the host are unchanged (`pertask.py`, `splitcmp.py`).
+- **Not memory.** The OS counters of the process (`gpumem.ps1` every 100 ms, `memalign.py`) show no move to
+  shared memory, and the same profile in slow and normal requests.
+- **Not measurable per op.** The Vulkan perf logger slows every step to 19 ms and hides the effect.
+- **Cause: the keepalive restarting.** Its 50 ms window ran out during the ~85 ms gap, and the keepalive
+  restarted with the prompt graph. Slow en_math tasks out of 20:
+
+  | Keepalive (D146) | Slow out of 20 | Prose t/s |
+  | --- | ---: | --- |
+  | window 50 ms | 3 / 5 | 113.6-113.8 |
+  | window 2000 ms | 0 | 113.3-113.8 |
+  | off | 0 | 110.0-110.5 |
+
+  The default window is now 2000 ms (`vk_keepalive.inc`; `GGML_VK_KEEPALIVE_WINDOW_MS` still overrides it).
+  Continuous decode never leaves a 50 ms gap and is unchanged. Why only the output card, and why a restart
+  rather than a steady state, is not established: the GPU clocks cannot be read here without disturbing decode.
+- **Check of the new default:**
+  - the reproducing loop: 0 of 20;
+  - Qwen4 S1 ngram-v2 alone: 338.0 / 288.3, prose 117.6, en_math 116.5, no slow stretch, texts 14 of 14;
+  - Qwen3.8 S1 MTP n3: 82.3 / 81.2, prose 65.0 (before 81.9 / 80.8 / 64.6), texts 14 of 14.
+- **ROCm** has the same 50 ms window (`GGML_HIP_KEEPALIVE_WINDOW_MS`); it is not changed because nothing was
+  measured there.
+- **Side observation, not followed up.** In the same loop the dedicated memory of the process grew by about
+  2.4 MiB per request on one card and 1.3 MiB on the other (+184 / +100 MiB over 80 requests; `gpumem_ss3.csv`).
+
+**Not measured:** ROCm, the one-card plans, `-np` above 1.
+
+**Next:**
+- v2.3: cost-aware draft length (ru_edit); it became re-anchoring, see section 11;
+- a replay path for qwen35, so Qwen3.8 gets v2.4;
+- the serve and GUI default (ngram-mod -> ngram-v2).
+
 Artifacts: `build_logs/d169-ngram/`:
+- section 10 tags: `v24q_`, `v24t_`, `v24s_`, `v24a_`, `v24b_`, `v24c_`, `v24r*_`, `q38v24_`, `q38v24c_`,
+  `ltest_mtp*`, `vram_lt_*`, `vram_lt2_*`, `vram_v24l*`, `stage24_*`; L3 runs in
+  `build_logs/d147-iq4xs/d162_v24l*`; tools `mix24.py` (drafter mix per task), `after24.py` / `after24n.py`
+  (step cost by distance from a wide verify), `tstep.py`, `findslow.py`, `stage24.py`;
+- section 10 en_math: tags `enm_*`, `steps_enm_*`, `gpumem_ss3.csv`, `ka2k_`, `q38ka2k_`; tools `enm_loop.py`
+  (one server, prompts in a loop; waits for the async server log to drain before stopping it), `slowrun.py`,
+  `edges.py`, `splitsync.py`, `pertask.py`, `splitcmp.py`, `perfops.py`, `gpumem.ps1`, `memalign.py`. The ubatch
+  trace (`LLAMA_UBATCH_TIMING`) now also prints the graph's split count;
 - speed and texts: `*.json`, `steps_*.csv`, `*.server.log`, `tokens_*.json`, `cost_*.json`, `q4_*.txt`;
+- section 9 tags: `d173_`, `q38d173_`, `q4ord_`, `q38ord_`, `dbg_`, `vram_l3mtp_*`; L3 runs in
+  `build_logs/d147-iq4xs/d162_d173*`; tool `srcmix.py` (drafter mix per task);
 - section 8 tags: `d170_`, `d170tg64_`, `d170r_`, `d171_`, `d171ck_`, `d172_`, `q38d172_`, `q38d173_`, and
   `ltest_*`, `vram_*`, `ckpt_*`, `slotsr_*`;
 - section 8 tools: `summ.py`, `vstep.py`, `ltest.py`, `lcheck.py`, `ckpt.py`, `slotsr.py`, `vramwatch.ps1`;
 - the tools of section 7 are listed in D170.
+
+## 11. v2.3: re-anchoring after an edit (2026-12-15)
+
+**Problem.** In v2.4, ru_edit was the only edit task where ngram did not beat MTP: 191.6 against 190.3 t/s next to
+MTP, and 141.9 alone. The task: "Исправь в этом тексте только опечатки и верни его целиком", a 90-word paragraph with five typos
+(состовляет, используеться, помещатся, длиного, квантованый).
+- At each typo the draft copied from the input is rejected, and the model writes the corrected word.
+- The 12-gram matcher finds the input again only after 12 new tokens. A Russian word is 3-5 tokens, so after
+  every correction about three words were drafted by MTP, or decoded one by one without it.
+- The same gap follows every local edit in the other tasks: a renamed identifier, an added comment, an added
+  parameter.
+- The cost-aware draft length planned in section 10 does not address it. Rounding the drafts down to 7 / 15 / 31 /
+  63 rows changes nothing in the simulation (edits 444.6, ru_edit 191.4). An n_max of 31 helps ru_edit (227) but
+  costs md_fix 869 -> 686 and the edit mean 445 -> 418.
+
+**Design** (`common_speculative_impl_ngram_v2`, `common/speculative.cpp`):
+1. **Pointer.** The drafter remembers where in the history each of its drafts was copied from. `accept()` sets
+   a pointer to the input position of the first rejected token when both hold:
+   - the target rejected the draft partway;
+   - that token lies in the input, that is, in the prompt given to `begin()`.
+
+   A fully accepted draft, or a draft copied from the generated text, clears the pointer. Steps drafted by MTP
+   (`is_other`) leave it as it is.
+2. **Re-anchoring.** It applies when the 12-gram matcher finds nothing and fewer than 48 tokens have passed since
+   the rejection (`RE_GIVE`). The drafter then looks for its last 2 tokens (`RE_K`: the last committed token and
+   `id_last`) in the input, from the pointer to 16 tokens after it (`RE_WIN`). It drafts 31 tokens (`RE_LEN`)
+   from the first match.
+   - The search starts at the rejected token itself, so the drafter also finds the input again after an
+     insertion or a deletion.
+   - Thirty-one tokens make a 32-row verify (42.8 ms against 66.7 for 64 rows). Next to MTP, the 3-row MTP verify,
+     the 64-row draft and the 32-row draft use three TG graphs: the one in use plus the two parked graphs of
+     section 10.
+3. **Input only.** A list the model writes itself (the weeks of a plan in ru_list) repeats with other numbers.
+   Re-anchoring there drafted the wrong numbers: ru_list fell from 171 to 145 in the simulation.
+4. **Switch.** `LLAMA_NGRAM_V2_REANCHOR=0` turns it off. The 12-gram matcher, its agreement rule and the replay
+   rollback are unchanged.
+
+**Simulation** (`sim24.py`, S1 Qwen4 greedy texts, MTP modelled per task; t/s):
+
+| Policy, next to MTP | Edits mean | Prose | ru_edit | py_rename | json_add | turn2_code | ru_list |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v2.4 | 445.1 | 154.2 | 191.4 | 433.4 | 422.8 | 304.1 | 171.0 |
+| **re-anchor: window 16, 2 tokens, 31 drafted, input only** | **486.6** | **154.2** | **273.2** | **541.9** | 422.8 | 321.8 | 171.0 |
+| same, any source | 485.5 | 149.9 | 273.2 | 544.0 | 412.3 | 321.8 | 145.2 |
+| 63 drafted | 473.3 | 154.2 | 236.6 | 494.2 | 422.8 | 292.1 | 171.0 |
+| 15 drafted | 464.5 | 154.2 | 218.5 | 471.2 | 422.8 | 337.7 | 171.0 |
+| 1-token anchor | 467.6 | 154.2 | 273.2 | 541.9 | 384.8 | 240.5 | 171.0 |
+| 3-token anchor | 483.9 | 154.2 | 266.6 | 509.9 | 422.8 | 314.8 | 171.0 |
+
+- Windows of 8 and 32 tokens give 488.3 and 487.6.
+- A give-up distance of 16 or 128 tokens gives 484.2 and 486.9.
+- A 1-token anchor is found too easily (a space, a comma), and its drafts are rejected.
+- Without MTP (`NOMTP=1`), the chosen policy gives:
+  - edits 360.9 -> 420.5;
+  - ru_edit 141.7 -> 250.6;
+  - json_add 323.2 -> 310.8 (-4%). There, a failed re-anchored draft costs a 32-row verify instead of an 8.4 ms
+    decode step.
+
+**Speed, S1, Qwen4 Q4** (t/s, edits mean / total, then per task):
+
+| Variant | Edits | Prose | ru_edit | py_hints | py_rename | c_comment | json_add | ps_param | md_fix | turn2_code |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MTP n2 | 191.0 / 190.8 | 152.0 | 190.3 | 193.4 | 195.7 | 192.2 | 194.3 | 186.6 | 194.6 | 180.6 |
+| ngram-v2 + MTP, v2.4 | 407.2 / 383.9 | 153.6 | 191.6 | 430.3 | 414.7 | 464.3 | 390.4 | 276.2 | 800.0 | 290.0 |
+| **ngram-v2 + MTP, v2.3** | **448.0 / 433.4** | **153.8** | **275.4** | 485.9 | 510.5 | 499.6 | 389.4 | 315.3 | 799.3 | 308.5 |
+| ngram-v2 alone, v2.4 | 337.6 / 288.1 | 117.4 | 141.9 | 358.1 | 328.9 | 391.8 | 311.3 | 222.8 | 778.0 | 168.2 |
+| **ngram-v2 alone, v2.3** | **390.9 / 357.1** | **117.4** | **255.8** | 436.6 | 440.5 | 441.8 | 299.8 | 230.9 | 780.6 | 241.6 |
+
+- **ru_edit** next to MTP: 191.6 -> 275.4 (+44%), 1.45x MTP alone. Alone: 141.9 -> 255.8 (+80%). The short runs
+  before S1 gave 267.7 and 255.4; the simulation, 273.2 and 250.6.
+- **Edits:** next to MTP 407.2 / 383.9 -> 448.0 / 433.4 (+10% / +13%). Alone 337.6 / 288.1 -> 390.9 / 357.1.
+- **json_add** alone loses 3.7%, as simulated. Next to MTP it is unchanged.
+- **Prose** is unchanged: its prompts are too short to copy from.
+- **Numbered list** (`stage24.py`, ngram-v2 + MTP): 195.7 t/s against 195 for v2.4, with the same text.
+- **Step cost.** The decode right after a partly accepted draft replays the kept tokens: about 11 ms instead of
+  8.4 for a 32-row draft (section 8). The table above already includes that cost.
+
+**Texts** (greedy; checked with `agree.py` and `divshow.py`):
+- ngram-v2 + MTP equals v2.4 in 12 of 14 tasks:
+  - **ps_param@1553:** a third wording of the sentence after the code. The code is identical.
+  - **turn2_code:** at 403 it now takes the MTP branch (the order of `args = sys.argv[1:]` and
+    `sort_by_size = False`). At 566 it takes the branch ngram-v2 alone took in v2.4 (the order of `rows = []` and
+    `total = 0`).
+- ngram-v2 alone equals v2.4 in 11 of 14 tasks:
+  - c_comment@1056 now writes the MTP text;
+  - ps_param@1609 writes the MTP text;
+  - turn2_code@403 is the same order split as above.
+- ru_edit is identical to plain and MTP in every variant. All five typos are fixed. The model also replaces the
+  two hyphens with dashes, as plain does.
+- Every divergence is a near-tie between two orders of independent lines or two wordings of a sentence. Each
+  one was already written by plain, MTP or v2.4 at the same position.
+
+**Long context** (`ltest.py`, as in section 10):
+
+| Variant | t/s | VRAM peak, MiB per card |
+| --- | ---: | --- |
+| ngram-v2 + MTP | 794.7 | 13652 / 12351 |
+| ngram-v2 alone | 771.7 | 13138 / 12122 |
+
+- Speed and VRAM are those of v2.4.
+- The texts equal plain, and the copy is verbatim.
+- Re-anchoring adds no device memory: it keeps a few integers per sequence.
+
+**Qwen3.8** (edit tasks, t/s):
+- **ngram-v2 alone** (host checkpoint, drafts up to 63):
+  - edits 126.1 / 108.7 -> 146.2 / 129.3;
+  - ru_edit 54.2 -> 81.2;
+  - json_add 103.1 -> 100.1;
+  - its eight texts now all equal plain (`q38d172_plain`). turn2_code@1120 used to take the other branch.
+- **ngram-v2 + MTP n3** (drafts capped at the MTP depth):
+  - edits 103.9 / 104.8 -> 104.7 / 105.5;
+  - ru_edit 96.9 -> 98.5;
+  - texts 8 of 8 equal.
+
+  Long re-anchored drafts need the qwen35 replay path, as in v2.4.
+
+**Next:**
+- a replay path for qwen35 (Qwen3.8 v2.4 and v2.3 next to MTP);
+- the serve and GUI default (ngram-mod -> ngram-v2);
+- ROCm (keepalive window, verify costs).
+
+Artifacts: `build_logs/d169-ngram/`:
+- tags `re2_` (S1 Qwen4) and `q38re2_` (Qwen3.8, edits only);
+- `ltest_v2*` and `ltest_mtpv2*` now hold the v2.3 runs;
+- `stage24_*`;
+- `sim24.py`: policy keys `re`, `rem`, `relen`, `regive`, `rp`, `amin`, `buck`; `NOMTP=1` for the lane without MTP;
+- `divshow.py`: groups the equal texts of a task across runs and prints the first difference.
