@@ -170,7 +170,10 @@ llama-perplexity gives the same digits as without it.
   ngram-v2 in 12-14 of 14, where the rest are near-ties the model also writes without drafts).
 - MTP writes different text of the same quality: its verify batch rounds differently from one-token
   decode.
-- No wrong answers, and the code words in 6K and 24K prompts are found.
+- No wrong answers, and the code words in 6K and 24K prompts are found - except Q6 on one card, which
+  found 6 of 10: its 24K answer continues the prompt instead of answering, and that first token is a near
+  tie on every route, upstream included
+  ([D166](docs/research/experiments/D166_quality_all_modes.md)).
 - Sampled Russian answers mix in Chinese words as often as upstream's.
 
 Fixed on 2026-12-14: the one-card plans read prompts at twice this distance (KLD 0.036). A D165 change
