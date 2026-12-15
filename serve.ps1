@@ -283,7 +283,10 @@ if ($p.moe) {
     $W = [int]((Get-Item $file).Length / 1MB * 0.937)
     if ($Ctx -le 0) { if ($n -ge 2) { $Ctx = 98304 } else { $Ctx = 49152 } }
     $ctxK = $Ctx / 1024.0
-    $budget = (($gpus | ForEach-Object { $_.free - 400 - $p.rs - 130 }) | Measure-Object -Sum).Sum - $W
+    # D171: with ngram-v2 the dense model rolls its drafts back by replay too, and the recurrent buffer holds the
+    # inputs of 64 pending tokens: 367 MiB over both cards against 150 (and 163 against 598 under MTP alone)
+    $rsCard = if ($NoNgram) { $p.rs } else { 190 }
+    $budget = (($gpus | ForEach-Object { $_.free - 400 - $rsCard - 130 }) | Measure-Object -Sum).Sum - $W
     $needF8 = $ctxK * $p.kv
     $needQ4 = $ctxK * $p.kvq4
     if ($Mtp -and $budget -lt $needQ4 + 300) {
@@ -291,9 +294,9 @@ if ($p.moe) {
         $Mtp = $false
         $notes += 'MTP is off: with it the KV would not fit on the GPU, and MTP with the KV in RAM was slower than without; lower -Ctx to use MTP'
     }
-    # D169: without MTP ngram-v2 reserves the decode scheduler for its 64-row verify (next to MTP qwen35 drafts at
-    # most the MTP depth and keeps the MTP reservation)
-    if (-not $NoNgram -and -not $Mtp) { $budget -= $n * 100 }
+    # D169: ngram-v2 reserves the decode scheduler for its 64-row verify and parks the verify and decode graphs.
+    # D171: next to MTP too, now that qwen35 rolls long drafts back by replay (measured peaks grew by 132 and 274 MiB)
+    if (-not $NoNgram) { $budget -= $n * $(if ($Mtp) { 150 } else { 100 }) }
     if ($Mtp) {
         # Vulkan keeps the last 8 (12 at 98K+) KV layers in f16 under MTP: +2 KiB per layer and token over f8
         $tail = 8; if ($Ctx -ge 98304) { $tail = 12 }
@@ -326,8 +329,8 @@ if ($env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS
 }
 # D169: ngram-v2 drafts what the conversation already holds (an agent rewriting a file): the longest exact match
 # of the last 12+ tokens, drafts of up to 63 tokens, re-anchored after each edit. Qwen4 Q4 on 2 cards, file edits:
-# 391 t/s alone (117 without drafts), 448 next to MTP (191 with MTP alone); prose unchanged. Qwen3.8 drafts at
-# most the MTP depth next to MTP (no replay rollback for qwen35).
+# 391 t/s alone (117 without drafts), 448 next to MTP (191 with MTP alone); prose unchanged. D171: qwen35 rolls
+# back by replay too, so Qwen3.8 drafts as long next to MTP: 259 t/s (110 before, 86 with MTP alone).
 # Not with experts in RAM or on disk and no MTP: a long draft is verified as one batch, which streams every
 # RAM-resident expert layer over PCIe; one rejected draft cost Q6 on one card 2.2 s (64K: 59.6 -> 39.5 tok/s).
 # Next to MTP with experts in RAM the drafts are capped at the MTP depth and use the expert cache like decode.

@@ -2099,7 +2099,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* rs_replay         */ false,
+                            // D171: qwen35 rolls back by replay too; llama-context clears rs_replay for
+                            // every other arch on this path, so they keep the snapshot planes
+                            /* rs_replay         */ cparams.rs_replay,
                             /* is_mtp_context    */ cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
                     }
                 } else {

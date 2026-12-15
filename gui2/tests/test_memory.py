@@ -133,13 +133,14 @@ def test_qwen4_v2_memory_is_priced_per_device(tmp_path: Path, spec_type, base_mo
     assert "two-GPU Vulkan" in term.detail
 
 
-def test_dense_v2_memory_is_priced_without_mtp_and_unknown_costs_are_named(tmp_path: Path):
+def test_dense_v2_memory_is_priced_with_and_without_mtp(tmp_path: Path):
     facts = read_facts(qwen35(tmp_path))
     report = estimate(DEFAULTS, facts, devices=2)
     assert next(term.mib for term in report.terms if term.label == "ngram-v2 buffers") == 200
+    # D171: the dense model drafts as long next to MTP, and its replay buffer costs more there
     combined = estimate(DEFAULTS.with_values({"spec_type": "ngram-v2-mtp"}), facts, devices=2)
-    assert all(term.label != "ngram-v2 buffers" for term in combined.terms)
-    assert any("ngram-v2 GPU overhead is not estimated" in note for note in combined.notes)
+    assert next(term.mib for term in combined.terms if term.label == "ngram-v2 buffers") == 400
+    assert all("ngram-v2 GPU overhead is not estimated" not in note for note in combined.notes)
     cpu = estimate(DEFAULTS.with_values({"gpu_layers_all": False, "gpu_layers": 0}), facts, devices=2)
     assert all(term.label != "ngram-v2 buffers" for term in cpu.terms)
 

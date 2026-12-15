@@ -292,8 +292,8 @@ pending tokens, and the next ubatch replays the kept ones first. v2.2 sizes this
 - **Server:** with `n_rs_seq` > 0 the slot is `PART_BOUNDED`. There is no checkpoint per draft, and a partial
   accept is a `seq_rm`.
 - **Memory:** the RS buffer grows from 71 to 237 MiB (inputs and conv columns of 64 pending tokens).
-- **Qwen3.8** (qwen35) has no replay path. Snapshot planes would hold a full state per token (64 of them), so it
-  keeps the host checkpoint.
+- **Qwen3.8** (qwen35) has no replay path yet. Snapshot planes would hold a full state per token (64 of them),
+  so it keeps the host checkpoint. (Superseded by section 14: it has the replay path since 2026-12-15.)
 
 **Three fixes found by the measurements.**
 1. **Decode tokens took the replay graph.** `llm_rs_rep_active` sent every ubatch of up to n_rs_seq + 1 tokens
@@ -379,7 +379,7 @@ text since then and accepts less (59 against 70 t/s).
 **Next:**
 - v2.3: cost-aware draft length;
 - v2.4: long drafts next to MTP, which now has a 63-token replay rollback to use on Qwen4;
-- a replay path for qwen35, so that Qwen3.8 loses its host checkpoint too;
+- a replay path for qwen35, so that Qwen3.8 loses its host checkpoint too (done, section 14);
 - then the serve and GUI default.
 
 ## 9. ngram next to MTP (2026-12-15)
@@ -434,7 +434,7 @@ beats ngram-mod on edits (+2.3% Qwen4, +3.5% Qwen3.8). Its long drafts stay capp
 ## 10. v2.4: long ngram drafts next to MTP (2026-12-15)
 
 Qwen4 only: its rollback is the replay of section 8, so a 63-token draft costs no host copy. Qwen3.8 (qwen35)
-keeps the MTP depth of 3 until it has a replay path.
+keeps the MTP depth of 3 until it has a replay path (it got one in section 14, same day).
 
 **What changed:**
 1. **Depth.** ngram-v2 asks for a rollback of n_max (63) also next to MTP (`common.cpp`). qwen4exp raises
@@ -559,7 +559,7 @@ happened with MTP, and no other prose task was affected.
 
 **Next:**
 - v2.3: cost-aware draft length (ru_edit); it became re-anchoring, see section 11;
-- a replay path for qwen35, so Qwen3.8 gets v2.4;
+- a replay path for qwen35, so Qwen3.8 gets v2.4 (done, section 14);
 - the serve and GUI default (ngram-mod -> ngram-v2).
 
 Artifacts: `build_logs/d169-ngram/`:
@@ -695,7 +695,7 @@ MTP, and 141.9 alone. The task: "Исправь в этом тексте тол�
   Long re-anchored drafts need the qwen35 replay path, as in v2.4.
 
 **Next:**
-- a replay path for qwen35 (Qwen3.8 v2.4 and v2.3 next to MTP);
+- a replay path for qwen35 (Qwen3.8 v2.4 and v2.3 next to MTP) - done, section 14;
 - ROCm (keepalive window, verify costs).
 
 ## 12. The default, the two-card plan and the README runs (2026-12-15)
@@ -817,6 +817,57 @@ finding the cause; this is the second instance and the first with a price attach
 
 Artifacts: `np2.py` (the multi-slot harness), `np2*.log`, `np2_*.json`, `cmp2.py`, `trc_*`, `trcall_*`,
 `rep1_*` (the repeat that reproduced the reference), `np1chk_*` (the divergent run).
+
+## 14. The dense model rolls back by replay too (2026-12-15)
+
+The last open item of sections 8 and 10: Qwen3.8 (qwen35) kept the host checkpoint, so its drafts were capped
+at the MTP depth next to MTP and every draft without MTP paid 31 ms to save the recurrent state and 37 ms to
+restore it.
+
+**What moved.** `build_conv_state_replay_at` and `build_gdn_replay` were written for qwen4exp but use nothing
+of it: the conv history at an offset of the replay row, and the gdn op with the pending inputs. Both moved from
+`llama_model_qwen4exp::graph` to `llm_build_delta_net_base` (with the `rs_rows` gather they share), and
+`qwen35.cpp` calls them under `cparams.rs_replay`. qwen4exp keeps the PLE history in the same row at a second
+offset, which is why the helper takes `row_offset` and a window; the dense model passes offset 0.
+Three call sites follow the arch list: `llama-context.cpp` (`can_replay`), `llama-model.cpp` (the plain
+`llama_memory_hybrid` now forwards `cparams.rs_replay` instead of a hard `false`) and the k-head repeat that
+the fused op does itself. qwen35moe is not enabled: its MoE graph was not measured here.
+
+**Numerics are the same.** llama-perplexity, Qwen3.8 Q4_K_M, 3 x 16K wikitext-2 chunks, two cards, KV f16:
+`PPL = 5.4320 +/- 0.08184` with and without `LLAMA_RS_SEQ_REPLAY=63` - the same digits, as for Qwen4 in
+section 8. A 1024-token ubatch takes the replay graph (window gather, nothing kept pending) and computes the
+same state.
+
+**Speed** (S1 edit tasks, two cards, 32K, t/s; `LLAMA_NGRAM_V2_REPLAY=0` is the host checkpoint):
+
+| Qwen3.8 Q4_K_M, edits | checkpoint | replay |
+| --- | ---: | ---: |
+| ngram-v2, no MTP | 145.5 | **191.9** |
+| ngram-v2 + MTP n3 (checkpoint caps drafts at 3) | 110.0 | **258.7** |
+| MTP n3 alone | 82.1 | 85.8 |
+
+MTP alone gains 4.5% as well: `llama-context` raises its decode-scheduler limit with the rollback, so the
+verify no longer re-reserves the prompt scheduler (section 10). Per task the replay is worth 1.3-1.4x without
+MTP and 1.4-3.9x next to it (`md_fix` 118 -> 456, `py_hints` 113 -> 302, `ru_edit` 103 -> 151).
+
+**Texts.** Against plain decode, the replay writes the same text in 7 of 8 edit tasks. `turn2_code` is a known
+three-way near tie of this task: `divshow.py` over the 27 Qwen3.8 runs in this folder groups it as 1494, 1502
+and 1508 characters, and the replay writes the 1508 variant - the majority group, which plain decode, MTP alone
+and ngram-mod also write. The checkpoint route wrote the 1494 variant in this session. Nothing else changed:
+v2 and v2 + MTP agree with each other on all eight.
+
+**Memory.** The recurrent buffer grows from 149.6 to 366.8 MiB over both cards (the inputs and conv columns of
+64 pending tokens), and with MTP from 163.2 (depth 3) to the same 366.8. Measured peaks per card: without MTP
+8562/9188 -> 8677/9052 MiB (the checkpoint path's host buffers go away), with MTP 8671/10088 -> 8803/10362.
+`serve.ps1`/`serve.sh` now reserve 190 MiB per card instead of `rs` for the dense model with ngram-v2 and take
+150 MiB per card for the scheduler next to MTP (100 without), and the GUI prices 200 MiB per device with MTP.
+
+**Rollback:** `LLAMA_RS_REPLAY=0` puts qwen35 back on the snapshot planes, `LLAMA_NGRAM_V2_REPLAY=0` back on the
+host checkpoint.
+
+Artifacts: `build_logs/d169-ngram/` tags `q38rep_`, `q38ref_`, `q38mrep_`, `q38mref_`, `q38ri_`, `q38pl_`,
+`q38mtprep_`, `q38mtpsnap_`, `d171q4_` (the Qwen4 re-check: identical to `rep1_` token for token);
+`build_logs/d171-quality/q38_norep.log`, `q38_rep63.log`.
 
 Artifacts: `build_logs/d169-ngram/`:
 - tags `re2_` (S1 Qwen4) and `q38re2_` (Qwen3.8, edits only);

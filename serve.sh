@@ -331,15 +331,19 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
         } else {
             W = round_even(bytes / 1048576 * 0.937)
             budget = -W
-            for (i = 1; i <= n; i++) budget += free[i] - 400 - rs - 130
+            # D171: with ngram-v2 the dense model rolls its drafts back by replay too, and the recurrent buffer
+            # holds the inputs of 64 pending tokens: 367 MiB over both cards against 150
+            rsCard = ngram ? 190 : rs
+            for (i = 1; i <= n; i++) budget += free[i] - 400 - rsCard - 130
             needF8 = ctxK * kv; needQ4 = ctxK * kvq4
             if (mtp && budget < needQ4 + 300) {
                 # D164: with the KV in RAM, MTP was slower than plain decode at a 64K prompt
                 mtp = 0; print "NOMTP\t1"
                 print "NOTE\tMTP is off: with it the KV would not fit on the GPU, and MTP with the KV in RAM was slower than without; lower --ctx to use MTP"
             }
-            # D169: without MTP ngram-v2 reserves the decode scheduler for its 64-row verify
-            if (ngram && !mtp) budget -= n * 100
+            # D169: ngram-v2 reserves the decode scheduler for its 64-row verify and parks the verify and decode
+            # graphs. D171: next to MTP too, now that qwen35 rolls long drafts back by replay
+            if (ngram) budget -= n * (mtp ? 150 : 100)
             if (mtp) {
                 tail = (ctx >= 98304) ? 12 : 8
                 needF8 += ctxK * 2 * tail + 300

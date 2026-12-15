@@ -274,13 +274,13 @@ llama_context::llama_context(
     }
 
     // D148 (upstream #31669): the delta-net rollback keeps one state and the inputs of the last ubatch; the
-    // gdn op replays the kept tokens before the new ones. qwen4exp only; LLAMA_RS_REPLAY=0 keeps the
-    // per-token snapshot planes. qwen35/qwen35moe stay on the snapshots (their graphs have no replay path)
+    // gdn op replays the kept tokens before the new ones. LLAMA_RS_REPLAY=0 keeps the per-token snapshot
+    // planes. D171 gave qwen35 (the dense Qwen3.8) the same graph path; qwen35moe stays on the snapshots
     bool rs_seq_replay_raised = false; // n_rs_seq raised by params.n_rs_seq_replay (the verify widths grow with it)
     {
         const char * env = getenv("LLAMA_RS_REPLAY");
         const bool   off = env != nullptr && atoi(env) == 0;
-        const bool   can_replay = !off && model.arch == LLM_ARCH_QWEN4EXP;
+        const bool   can_replay = !off && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35);
         // D169 v2.2: a deeper rollback asked only from replay archs (ngram v2 drafts up to 63 tokens). Replay keeps
         // one state plus the inputs of the pending tokens; snapshot planes would need a full state per token
         // LLAMA_RS_SEQ_REPLAY=N asks for it from any caller (llama-perplexity: the numerics of the replay path)

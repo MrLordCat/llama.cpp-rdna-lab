@@ -378,53 +378,62 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
-    // Build the convolution states tensor
-    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
-    cb(conv_states, "conv_states", il);
-
     // Calculate convolution kernel size
     ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
     const int64_t conv_kernel_size = conv_kernel->ne[0];
     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
 
-    conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
-    cb(conv_states, "conv_states_reshaped", il);
-
-    qkv_mixed = ggml_transpose(ctx0, qkv_mixed);
-    cb(qkv_mixed, "qkv_mixed_transposed", il);
-
-    ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
-    cb(conv_input, "conv_input", il);
-
-    if (!keep_intermediates) {
-        // Update convolution state cache.
-        // Extract the last (conv_kernel_size - 1) states from conv_input
-        ggml_tensor * last_conv_states =
-            ggml_view_3d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, n_seqs, conv_input->nb[1],
-                         conv_input->nb[2], (conv_input->ne[0] - conv_states->ne[0]) * ggml_element_size(conv_input));
-        cb(last_conv_states, "last_conv_states", il);
-
-        ggml_tensor * state_update_target =
-            ggml_view_2d(ctx0, conv_states_all, (conv_kernel_size - 1) * conv_channels, n_seqs, conv_states_all->nb[1],
-                         kv_head * (conv_kernel_size - 1) * conv_channels * ggml_element_size(conv_states_all));
-        cb(state_update_target, "state_update_target", il);
-
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last_conv_states, state_update_target));
+    // D171 (D148 rs_replay): the history keeps the committed window followed by the pending columns of the
+    // last ubatch, and the helper builds the same [tokens, channels, n_seqs] conv input and stores the tail
+    ggml_tensor * conv_input = nullptr;
+    if (cparams.rs_replay) {
+        conv_input = build_conv_state_replay_at(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size - 1, conv_channels, /*row_offset =*/ 0, inp->rep_cols_r, il);
+        cb(conv_input, "conv_input", il);
     } else {
-        // store per-token intermediates
-        const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
-        const size_t  row_size  = row_count * ggml_element_size(conv_states_all);
-        for (int64_t t = 1; t <= n_seq_tokens; ++t) {
-            const uint32_t slot = (uint32_t)(n_seq_tokens - t);
-            ggml_tensor * src =
-                ggml_view_3d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, n_seqs,
-                             conv_input->nb[1], conv_input->nb[2],
-                             t * ggml_element_size(conv_input));
-            ggml_tensor * dst =
-                ggml_view_2d(ctx0, conv_states_all, row_count, n_seqs,
-                             conv_states_all->nb[1],
-                             ((size_t) slot * mem_size + kv_head) * row_size);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+        // Build the convolution states tensor
+        ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+        cb(conv_states, "conv_states", il);
+
+        conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
+        cb(conv_states, "conv_states_reshaped", il);
+
+        ggml_tensor * qkv_mixed_t = ggml_transpose(ctx0, qkv_mixed);
+        cb(qkv_mixed_t, "qkv_mixed_transposed", il);
+
+        conv_input = ggml_concat(ctx0, conv_states, qkv_mixed_t, 0);
+        cb(conv_input, "conv_input", il);
+
+        if (!keep_intermediates) {
+            // Update convolution state cache.
+            // Extract the last (conv_kernel_size - 1) states from conv_input
+            ggml_tensor * last_conv_states =
+                ggml_view_3d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, n_seqs, conv_input->nb[1],
+                             conv_input->nb[2], (conv_input->ne[0] - conv_states->ne[0]) * ggml_element_size(conv_input));
+            cb(last_conv_states, "last_conv_states", il);
+
+            ggml_tensor * state_update_target =
+                ggml_view_2d(ctx0, conv_states_all, (conv_kernel_size - 1) * conv_channels, n_seqs, conv_states_all->nb[1],
+                             kv_head * (conv_kernel_size - 1) * conv_channels * ggml_element_size(conv_states_all));
+            cb(state_update_target, "state_update_target", il);
+
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, last_conv_states, state_update_target));
+        } else {
+            // store per-token intermediates
+            const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
+            const size_t  row_size  = row_count * ggml_element_size(conv_states_all);
+            for (int64_t t = 1; t <= n_seq_tokens; ++t) {
+                const uint32_t slot = (uint32_t)(n_seq_tokens - t);
+                ggml_tensor * src =
+                    ggml_view_3d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, n_seqs,
+                                 conv_input->nb[1], conv_input->nb[2],
+                                 t * ggml_element_size(conv_input));
+                ggml_tensor * dst =
+                    ggml_view_2d(ctx0, conv_states_all, row_count, n_seqs,
+                                 conv_states_all->nb[1],
+                                 ((size_t) slot * mem_size + kv_head) * row_size);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+            }
         }
     }
 
@@ -478,7 +487,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     // if head keys and value keys are different, repeat to force tensors into matching shapes
     // note: need explicit repeat only if we are not using the fused GDN.
-    if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
+    // D148: the replay always runs the fused op (ggml_gated_delta_net_ext broadcasts the k heads)
+    if (num_k_heads != num_v_heads && !cparams.rs_replay && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
         GGML_ASSERT(num_v_heads % num_k_heads == 0);
         q_conv = ggml_repeat_4d(ctx0, q_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
         k_conv = ggml_repeat_4d(ctx0, k_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
@@ -490,7 +500,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     ggml_tensor * output;
 
-    if (!keep_intermediates) {
+    if (cparams.rs_replay) {
+        // D171 (D148 rs_replay): replay the kept pending tokens instead of restoring a snapshot plane
+        output = build_gdn_replay(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+    } else if (!keep_intermediates) {
         auto attn_out = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state, il);
 
         output                  = attn_out.first;

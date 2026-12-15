@@ -255,8 +255,10 @@ def estimate(spec, facts: ModelFacts | None, devices: int = 1,
     v2_per_device = 0
     if ngram_v2_gpu and facts.architecture == "qwen4exp":
         v2_per_device = 140
-    elif ngram_v2_gpu and facts.architecture == "qwen35" and not uses_mtp(spec.spec_type):
-        v2_per_device = 100
+    elif ngram_v2_gpu and facts.architecture == "qwen35":
+        # D171: qwen35 rolls long drafts back by replay too, so the recurrent buffer holds the inputs
+        # of 64 pending tokens next to MTP as well (measured peaks +132 / +274 MiB there)
+        v2_per_device = 200 if uses_mtp(spec.spec_type) else 100
     if v2_per_device:
         terms.append(Term("ngram-v2 buffers", v2_per_device * max(1, devices),
                           f"about {v2_per_device} MiB per device; estimated from two-GPU Vulkan runs"))

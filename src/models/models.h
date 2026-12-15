@@ -79,6 +79,36 @@ struct llm_build_delta_net_base : public llm_graph_context {
                 ggml_tensor * b,
                 ggml_tensor * s,
                         int   il);
+
+    // build_rs writes the state tensor in place, so run it at most once per layer; the convolutions of
+    // one layer share this gather (qwen4exp puts the delta-net and the PLE history in the same row)
+    std::map<int, ggml_tensor *> rs_rows;
+
+    // D148 (upstream #31669) rs_replay [TAG_RECURRENT_REPLAY]: the conv history [channels, state_cols + n_pend]
+    // (channels first) at row_offset of the replay row; returns [state_cols + n_seq_tokens, channels, n_seqs]
+    // like the plain conv-state build. D171: shared by qwen4exp and qwen35/qwen35moe.
+    ggml_tensor * build_conv_state_replay_at(
+         llm_graph_input_rs * inp,
+                ggml_tensor * conv_states_all,
+                ggml_tensor * x,
+                    int64_t   state_cols,
+                    int64_t   channels,
+                    int64_t   row_offset,
+                ggml_tensor * win_cols,
+                        int   il);
+
+    // D148 (upstream #31669) rs_replay: the gdn op replays the kept pending tokens, then runs the new ones;
+    // a short ubatch keeps its inputs pending and commits the state after the replay
+    ggml_tensor * build_gdn_replay(
+         llm_graph_input_rs * inp,
+                ggml_tensor * ssm_states_all,
+                ggml_tensor * q,
+                ggml_tensor * k,
+                ggml_tensor * v,
+                ggml_tensor * g,
+                ggml_tensor * b,
+                ggml_tensor * s,
+                        int   il);
 };
 
 struct llm_build_rwkv6_base : public llm_graph_context {
@@ -1907,11 +1937,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * gate,
                             int   layer);
 
-        // build_rs writes the state tensor in place, so run it at most once per
-        // layer; both convolutions share this gather.
-        std::map<int, ggml_tensor *> rs_rows;
-
         // conv history at an explicit offset: delta-net and PLE share the row
+        // (the rs_rows gather and the replay helpers are in llm_build_delta_net_base)
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
                     ggml_tensor * conv_states_all,
@@ -1919,31 +1946,6 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   state_cols,
                         int64_t   channels,
                         int64_t   row_offset,
-                            int   il);
-
-        // D148 (upstream #31669) rs_replay: the conv history [channels, state_cols + n_pend] (channels first) at
-        // row_offset of the replay row; returns [state_cols + n_seq_tokens, channels, n_seqs] like build_conv_state_at
-        ggml_tensor * build_conv_state_replay_at(
-             llm_graph_input_rs * inp,
-                    ggml_tensor * conv_states_all,
-                    ggml_tensor * x,
-                        int64_t   state_cols,
-                        int64_t   channels,
-                        int64_t   row_offset,
-                    ggml_tensor * win_cols,
-                            int   il);
-
-        // D148 (upstream #31669) rs_replay: the gdn op replays the kept pending tokens, then runs the new ones;
-        // a short ubatch keeps its inputs pending and commits the state after the replay
-        ggml_tensor * build_gdn_replay(
-             llm_graph_input_rs * inp,
-                    ggml_tensor * ssm_states_all,
-                    ggml_tensor * q,
-                    ggml_tensor * k,
-                    ggml_tensor * v,
-                    ggml_tensor * g,
-                    ggml_tensor * b,
-                    ggml_tensor * s,
                             int   il);
 
         // D147: the n-gram rows are the same for every PLE layer, so gather them once per graph

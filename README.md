@@ -118,8 +118,9 @@ Qwen4-35B-A3B Q4, two cards, writing speed in tokens per second (one run each, g
 | copy a 2.4K-token function out of a 59K prompt | 108 | 772 | - | **795** |
 | six prose answers, nothing to copy | 118 | 117 | 152 | 154 |
 
-Qwen3.8-27B Q4_K_M on the same edits: 36 -> 146 t/s without MTP, 81 -> 105 with it (next to MTP its drafts
-stay at the MTP depth until the dense models get the same rollback).
+Qwen3.8-27B Q4_K_M on the same edits: 36 -> 192 t/s without MTP, 86 -> 259 with it. Since 2026-12-15 the
+dense model rolls a rejected draft back on the device as Qwen4 does, so it drafts up to 63 tokens next to
+MTP too ([D169](docs/research/experiments/D169_ngram_v2.md) §14: 146 -> 192 alone, 110 -> 259 with MTP).
 
 - **Prose does not pay for it:** with nothing to copy the drafter finds no match, and its lookup costs about
   1 us per step.

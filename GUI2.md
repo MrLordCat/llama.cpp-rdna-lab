@@ -42,7 +42,8 @@ With `LLAMA_VK_EXPERTS_HOST` or `LLAMA_VK_EXPERTS_DISK` in the run environment,
 ngram without MTP warns that rejected drafts can stream experts over PCIe. For
 `ngram-v2 + MTP` the GUI caps ngram drafts at the selected MTP depth. The VRAM
 estimate uses approximate two-GPU Vulkan measurements: 140 MiB per device for
-Qwen4, or 100 MiB for dense Qwen3.8 without MTP. Other v2 costs are unpriced.
+Qwen4, and for dense Qwen3.8 100 MiB without MTP or 200 MiB with it (D171: it
+rolls long drafts back by replay there too). Other v2 costs are unpriced.
 Autotune uses bench2, which measures `none` or `mtp` and omits ngram.
 
 ### Desktop launch on Linux (historical, 2026-09)
