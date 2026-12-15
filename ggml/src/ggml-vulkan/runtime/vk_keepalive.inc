@@ -9,7 +9,13 @@
 // tok/s with 50, 200 or 1000 us alike, prefill unchanged; MTP n3 +1.5..2.5%; answers 12/12.
 //
 //   GGML_VK_KEEPALIVE_US=<period>       period in microseconds (default 200); 0 disables
-//   GGML_VK_KEEPALIVE_WINDOW_MS=<ms>    stay active this long after the last graph (default 50)
+//   GGML_VK_KEEPALIVE_WINDOW_MS=<ms>    stay active this long after the last graph (default 2000)
+//
+// D169: the window was 50 ms. A prompt that rebuilds the freed prompt scheduler (Qwen4, a 79-token prompt with a
+// decode-scheduler limit of 64) leaves ~85 ms without a graph, the keepalive stopped and restarted, and in 3-5 of
+// 20 such requests the output card then ran its decode split 54% slower (4.3 -> 6.6 ms, the other card unchanged)
+// for 50-400 tokens. With a 2000 ms window, or with no keepalive at all, none in 20 (OS memory counters showed
+// no residency change). Continuous decode never leaves a 50 ms gap, so its speed is unchanged.
 //
 // While any graph was computed within the window, a host thread keeps exactly one tiny
 // command buffer (a 4-byte vkCmdFillBuffer) queued on the compute queue of every device
@@ -205,7 +211,7 @@ struct ggml_vk_keepalive {
             if (!running.load(std::memory_order_relaxed) && users > 0) {
                 period_us = period;
                 const char * win = getenv("GGML_VK_KEEPALIVE_WINDOW_MS");
-                window_us = (win ? (int64_t) std::atoll(win) : 50) * 1000;
+                window_us = (win ? (int64_t) std::atoll(win) : 2000) * 1000;
                 stop = false;
                 thread = std::thread([this] { run(); });
                 running.store(true, std::memory_order_release);
