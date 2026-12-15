@@ -181,9 +181,11 @@ Before new performance work, read:
 ## MTP status
 
 MTP is implemented through the upstream NextN extraction pipeline. Vulkan has
-local warm-cache and safe small-row dispatch optimizations. Verified dual-GPU
-Vulkan lanes currently show about `1.29-1.42x` decode speedup depending on lane,
-acceptance and load. Do not document `1.6-2x` as achieved until measured.
+local warm-cache and safe small-row dispatch optimizations. Measured on the
+2026-12-15 README lanes (two cards, serve plans, one run per cell): Qwen4 Q4
+`1.17x` at 8K and `1.30x` at 64K, Qwen3.8 Q4_K_M `1.68x` and `2.05x`. The
+earlier `1.29-1.42x` range and the rule not to document `1.6-2x` described the
+state before D165/D169; quote a measured lane, not a range.
 
 For vision requests, validate with `Spec: None` first. MTP-enabled GGUF is
 required for `--spec-type draft-mtp`.
