@@ -10,7 +10,7 @@ Usage: ./serve.sh [q6|q4|qwen38] [--ctx N] [--mtp] [--no-ngram]
 
 Selects a Vulkan memory plan and starts llama-server. The default model is q6.
 --dry-run prints the plan without starting the server; it still discovers GPUs.
-ngram-mod drafts are on by default (with --mtp next to MTP); --no-ngram turns them off.
+ngram-v2 drafts are on by default (with --mtp next to MTP); --no-ngram turns them off.
 EOF
 }
 
@@ -189,7 +189,7 @@ if (( ! moe )); then file_bytes=$(wc -c < "$file"); fi
 plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
     -v moe="$moe" -v W="$W" -v E="$E" -v S="$S" -v L="$L" \
     -v kv="$kv" -v kvq4="$kvq4" -v idx="$idx" -v rs="$rs" -v attn="$attn" \
-    -v ctx="$ctx" -v mtp="$mtp" -v ram="$ram_mib" -v bytes="$file_bytes" \
+    -v ctx="$ctx" -v mtp="$mtp" -v ngram="$ngram" -v ram="$ram_mib" -v bytes="$file_bytes" \
     -v lw_s="$lw" -v ex_s="$ex" -v out="$out" -v mtpw="$mtpw" -v emb="$emb" -v pad="$pad" \
     -v fixed_order="$([[ -n $devices ]] && echo 1 || echo 0)" '
     function floor_num(x, i) { i = int(x); return i - (x < i) }
@@ -219,7 +219,9 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
         w *= pad
         c = rs + ctxK * idx * (b - a) / L
         if (!kvram) c += ctxK * (kv / attn) * attnC
-        fixed = 65 + 495 + (kvram ? 261 : 157)
+        # D169: ngram-v2 on Qwen4 (64-row verify, replay rollback of 63 tokens): +102 / +55 MiB per card at L3
+        # without MTP, +108 / +136 with it; planned as 140 (serve.ps1)
+        fixed = 65 + 495 + (kvram ? 261 : 157) + (ngram ? 140 : 0)
         if (kram > 0) fixed += 1.06 * ex[L - 1] + kram * S
         if (last && mtpon) { w += mtpw; fixed += 673 + ctxK * (kvram ? 0.27 : 1.27) }
         return w + c + fixed
@@ -250,6 +252,9 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
         for (k = 1; k <= L / 2; k++) { plan_k = k; find_split(1, k, mtpon); if (best_spare >= 0) return }
         plan_rank = 3
     }
+    # Linux reports what is really free, so both cards get the same allowance. On Windows serve.ps1 lets the
+    # first card go past the WDDM budget (measured safe) and keeps the last one, which holds the output layer,
+    # inside it.
     { free[++n] = $1; limit[n] = $1 - 350 }
     END {
         ctxK = ctx / 1024.0; tier = "full"; kvtype = "f8_e4m3"
@@ -275,6 +280,18 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
                     printf "NOTE\tMTP is off: its block and draft buffers (~%d MiB) do not fit next to this model; with KV or experts moved to RAM for it, prompt reading drops ~3x\n", mtpw + 673 + ctxK * 1.27
                 } else if (mtp) {
                     find_plan(1)
+                }
+                if (ngram) {
+                    # D169: ngram-v2 costs ~140 MiB per card. Where that is what moves layers or the KV cache
+                    # to RAM, the drafts are not worth the plan below
+                    rank1 = plan_rank; k1 = plan_k
+                    ngram = 0; find_plan(mtp)
+                    if (plan_rank < rank1 || (plan_rank == rank1 && plan_k < k1)) {
+                        print "NONGRAM\t1"
+                        print "NOTE\tngram is off: its buffers (~140 MiB per card) would move the layers or the KV cache to RAM, which costs more than the drafts give"
+                    } else {
+                        ngram = 1; find_plan(mtp)
+                    }
                 }
                 printf "ORDER\t%d %d\n", best_g0 - 1, best_g1 - 1
                 printf "TS\t%d\nTS\t%d\n", best_n0, L + 2 - best_n0
@@ -321,6 +338,8 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
                 mtp = 0; print "NOMTP\t1"
                 print "NOTE\tMTP is off: with it the KV would not fit on the GPU, and MTP with the KV in RAM was slower than without; lower --ctx to use MTP"
             }
+            # D169: without MTP ngram-v2 reserves the decode scheduler for its 64-row verify
+            if (ngram && !mtp) budget -= n * 100
             if (mtp) {
                 tail = (ctx >= 98304) ? 12 : 8
                 needF8 += ctxK * 2 * tail + 300
@@ -358,6 +377,7 @@ while IFS=$'\t' read -r key value; do
         BATCH) batch=$value ;;
         UBATCH) ubatch=$value ;;
         NOMTP) mtp=0 ;;
+        NONGRAM) ngram=0 ;;
         TOO_SMALL) die "this card has ${gpu_free[0]} MiB free; $name needs at least $value MiB" ;;
         ERROR) die "$value" ;;
     esac
@@ -383,29 +403,35 @@ for ((i=0; i<env_count; i++)); do
             break ;;
     esac
 done
-# D165 S1: ngram-mod drafts what the conversation already holds (an agent rewriting a file). Next to MTP it
-# takes the steps where it is sure: +10% on file edits, prose unchanged. Alone: edits +29% on average (a few
-# rewrites whose matches break early run 7-17% slower), prose unchanged.
+# D169: ngram-v2 drafts what the conversation already holds (an agent rewriting a file): the longest exact match
+# of the last 12+ tokens, drafts of up to 63 tokens, re-anchored after each edit. Qwen4 Q4 on 2 cards, file edits:
+# 391 t/s alone (117 without drafts), 448 next to MTP (191 with MTP alone); prose unchanged. Qwen3.8 drafts at
+# most the MTP depth next to MTP (no replay rollback for qwen35).
 # Not with experts in RAM or on disk and no MTP: a long draft is verified as one batch, which streams every
 # RAM-resident expert layer over PCIe; one rejected draft cost Q6 on one card 2.2 s (64K: 59.6 -> 39.5 tok/s).
-# Next to MTP the drafts stay at 2 tokens and use the expert cache like decode.
-if ((ngram && !mtp)); then
-    for ((i=0; i<env_count; i++)); do
-        case ${env_names[i]} in
-            LLAMA_VK_EXPERTS_HOST|LLAMA_VK_EXPERTS_DISK)
-                ngram=0
-                notes+=('ngram-mod is off: with experts in RAM a rejected draft streams them over PCIe')
-                break ;;
-        esac
-    done
+# Next to MTP with experts in RAM the drafts are capped at the MTP depth and use the expert cache like decode.
+experts_out=0
+for ((i=0; i<env_count; i++)); do
+    case ${env_names[i]} in
+        LLAMA_VK_EXPERTS_HOST|LLAMA_VK_EXPERTS_DISK) experts_out=1; break ;;
+    esac
+done
+ngram_label=''
+if ((ngram && experts_out && !mtp)); then
+    ngram=0
+    notes+=('ngram is off: with experts in RAM a rejected draft streams them over PCIe')
 fi
 spec_types=''
-if ((ngram)); then spec_types=ngram-mod; fi
+if ((ngram)); then spec_types=ngram-v2; ngram_label=', ngram-v2'; fi
 if ((mtp)); then spec_types=${spec_types:+$spec_types,}draft-mtp; fi
 if [[ -n $spec_types ]]; then args+=(--spec-type "$spec_types"); fi
 if ((mtp)); then
     draft_n=2; if (( ! moe )); then draft_n=3; fi
     args+=(--spec-draft-n-max "$draft_n")
+    if ((ngram && experts_out)); then
+        args+=(--spec-ngram-v2-n-max "$draft_n")
+        ngram_label=", ngram-v2 (drafts of up to $draft_n tokens: experts in RAM)"
+    fi
 fi
 args+=("${extra[@]+"${extra[@]}"}")
 
@@ -416,7 +442,7 @@ done
 for card in "${card_lines[@]+"${card_lines[@]}"}"; do printf 'split : %s\n' "$card"; done
 printf 'RAM   : %s MiB, threads %s\n' "$ram_mib" "$threads"
 mtp_label=''; if ((mtp)); then mtp_label=', MTP'; fi
-if ((ngram)); then mtp_label+=', ngram-mod'; fi
+mtp_label+=$ngram_label
 printf 'plan  : %s, context %s, KV %s%s\n' "$tier" "$ctx" "$kv_type" "$mtp_label"
 for note in "${notes[@]+"${notes[@]}"}"; do printf 'note  : %s\n' "$note"; done
 printf '\n'

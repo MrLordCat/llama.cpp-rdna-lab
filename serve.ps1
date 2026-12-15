@@ -15,7 +15,7 @@
 
 .EXAMPLE
   .\serve.ps1 q6            # Qwen4-35B-A3B Q6, 98K context
-  .\serve.ps1 q4 -Mtp       # Qwen4 Q4 with MTP (ngram-mod drafts are on by default; -NoNgram turns them off)
+  .\serve.ps1 q4 -Mtp       # Qwen4 Q4 with MTP (ngram-v2 drafts are on by default; -NoNgram turns them off)
   .\serve.ps1 qwen38 -DryRun
   .\serve.ps1 q6 -Devices Vulkan2 -Ctx 65536
 #>
@@ -101,16 +101,22 @@ foreach ($gpu in ($listed.Values | Sort-Object dev)) {
     # (143-269 MiB, dwm of a virtual display), 128 MiB past it cut prompt reading 4x; with an active RDP desktop
     # (1268 MiB) 175 MiB under the budget still spilled. 200 MiB: driver memory outside the ggml buffers.
     $limit = if ($others -lt 64) { $gpu.total - 350 } else { $gpu.free - 150 - [int]($others / 4) }
+    # 12-15: the card that holds the output layer spills where the other one does not. Q6 at 98K, measured peaks:
+    # 15,745 on the first card read prompts at 4856 t/s, while 15,724 on the last card gave 1708-4805 t/s from run
+    # to run (its logits and output buffers come on top of the counted peak). Keep the last card inside the budget.
     $gpu | Add-Member others $others
     $gpu | Add-Member limit $limit
+    $gpu | Add-Member limitLast ([math]::Min($limit, $gpu.free + 60))
     $gpus += $gpu
 }
 if ($Devices) {
     $want = @($Devices -split ',' | Where-Object { $_ })
     $gpus = @($want | ForEach-Object { $d = $_; $gpus | Where-Object { $_.dev -eq $d } })
 } else {
-    # the two cards with the most room; a two-card Qwen4 plan then tries both orders
-    $gpus = @($gpus | Sort-Object limit -Descending | Select-Object -First 2)
+    # the two cards with the most room; a two-card Qwen4 plan then tries both orders. Equal cards keep the
+    # listed order, and a tie in Find-Split then leaves the lighter part on the lower-numbered card: that is
+    # where a desktop usually sits, and D168 measured the same split 4x slower with the output layer there.
+    $gpus = @($gpus | Sort-Object @{ Expression = 'limit'; Descending = $true }, @{ Expression = 'dev' } | Select-Object -First 2)
 }
 if ($gpus.Count -eq 0) { throw 'no discrete GPU found (llama-server --list-devices)' }
 $ramMiB = [int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
@@ -136,6 +142,10 @@ $batch = 8192; $ubatch = 1024
 $tier = 'full'
 $ts = @()
 $notes = @()
+# D169: ngram-v2 (on unless -NoNgram) verifies drafts of up to 63 tokens. On Qwen4 its replay rollback keeps the
+# recurrent inputs of 64 pending tokens and the decode scheduler is reserved for 64 rows: L3 peaks +102 / +55 MiB
+# per card without MTP, +108 / +136 with it. Planned as 140 MiB per card.
+$ngramMiB = if ($NoNgram) { 0 } else { 140 }
 if ($Mtp -and $p.moe -and $n -lt 2) {
     # D164: its layer (0.5-0.8 GB), KV and draft buffers push expert layers to RAM and disk; Qwen4 Q4 wrote 53.6 t/s with MTP, 62.2 without
     $Mtp = $false
@@ -159,7 +169,7 @@ function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [i
     $w *= $p.pad
     $ctx = $p.rs + $ctxK * $p.idx * ($b - $a) / $p.L
     if (-not $kvRam) { $ctx += $ctxK * ($p.kv / $p.attn) * $attnC }
-    $fixed = 65 + 495 + $(if ($kvRam) { 261 } else { 157 })
+    $fixed = 65 + 495 + $(if ($kvRam) { 261 } else { 157 }) + $ngramMiB
     if ($kRam -gt 0) { $fixed += 1.06 * $p.ex[$p.L - 1] + $kRam * $p.S }
     if ($last -and $mtp) { $w += $p.mtpw; $fixed += 673 + $ctxK * $(if ($kvRam) { 0.27 } else { 1.27 }) }
     return $w + $ctx + $fixed
@@ -175,7 +185,7 @@ function Find-Split([bool]$kvRam, [int]$kRam, [bool]$mtp) {
         for ($n0 = 1; $n0 -le $p.L - [math]::Max(1, $kRam); $n0++) {
             $need0 = Card-Need 0 $n0 $true $false $kvRam 0 $false $g0.free
             $need1 = Card-Need $n0 $p.L $false $true $kvRam $kRam $mtp $g1.free
-            $spare = [math]::Min($g0.limit - $need0, $g1.limit - $need1)
+            $spare = [math]::Min($g0.limit - $need0, $g1.limitLast - $need1)
             if ($null -eq $best -or $spare -gt $best.spare) {
                 $best = [pscustomobject]@{ order = $o; n0 = $n0; need = @($need0, $need1); spare = $spare }
             }
@@ -217,6 +227,20 @@ if ($p.moe) {
                 $plan = $planM
             }
         }
+        if ($ngramMiB -gt 0) {
+            # D169: ngram-v2 costs ~140 MiB per card. Where that is what moves layers or the KV cache to RAM,
+            # the drafts are not worth the plan below.
+            $ngramMiB = 0
+            $planNo = Find-Plan $Mtp
+            if ($planNo.rank -lt $plan.rank -or ($planNo.rank -eq $plan.rank -and $planNo.k -lt $plan.k)) {
+                $NoNgram = $true
+                $notes += 'ngram is off: its buffers (~140 MiB per card) would move the layers or the KV cache to RAM, which costs more than the drafts give'
+                $plan = $planNo
+            } else {
+                $ngramMiB = 140
+                $plan = Find-Plan $Mtp
+            }
+        }
         $s = $plan.split
         $gpus = @($gpus[$s.order[0]], $gpus[$s.order[1]])
         $ts = @($s.n0, ($p.L + 2 - $s.n0))   # n_layer counts the MTP block: L + 2 split units with the output
@@ -228,7 +252,7 @@ if ($p.moe) {
         } elseif ($plan.kvRam) { $tier = 'kv-ram' } else { $tier = 'full' }
         if ($plan.rank -eq 3) { $notes += "even with $($plan.k) expert layers in RAM a card is $([int](-$s.spare)) MiB short: expect it to run slowly; lower -Ctx" }
         $cardLines += "{0}: layers 0-{1}, peak ~{2:N0} MiB of {3:N0}" -f $gpus[0].dev, ($s.n0 - 1), $s.need[0], $gpus[0].limit
-        $cardLines += "{0}: layers {1}-{2} + output{3}, peak ~{4:N0} MiB of {5:N0}" -f $gpus[1].dev, $s.n0, ($p.L - 1), $(if ($Mtp) { ' + MTP' } else { '' }), $s.need[1], $gpus[1].limit
+        $cardLines += "{0}: layers {1}-{2} + output{3}, peak ~{4:N0} MiB of {5:N0}" -f $gpus[1].dev, $s.n0, ($p.L - 1), $(if ($Mtp) { ' + MTP' } else { '' }), $s.need[1], $gpus[1].limitLast
     } else {
         # one card: last k layers of experts in VRAM, then RAM up to the pinned cap, the rest on disk
         $tier = 'experts'
@@ -267,6 +291,9 @@ if ($p.moe) {
         $Mtp = $false
         $notes += 'MTP is off: with it the KV would not fit on the GPU, and MTP with the KV in RAM was slower than without; lower -Ctx to use MTP'
     }
+    # D169: without MTP ngram-v2 reserves the decode scheduler for its 64-row verify (next to MTP qwen35 drafts at
+    # most the MTP depth and keeps the MTP reservation)
+    if (-not $NoNgram -and -not $Mtp) { $budget -= $n * 100 }
     if ($Mtp) {
         # Vulkan keeps the last 8 (12 at 98K+) KV layers in f16 under MTP: +2 KiB per layer and token over f8
         $tail = 8; if ($Ctx -ge 98304) { $tail = 12 }
@@ -297,25 +324,31 @@ if ($env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS
     # pinned experts and the PLE table (10.7 GB for Q4) do not fit in RAM together: stream the table (D160)
     $env_.LLAMA_PLE_STREAM = '1'
 }
-# D165 S1: ngram-mod drafts what the conversation already holds (an agent rewriting a file). Next to MTP it
-# takes the steps where it is sure: +10% on file edits, prose unchanged. Alone: edits +29% on average (a few
-# rewrites whose matches break early run 7-17% slower), prose unchanged.
+# D169: ngram-v2 drafts what the conversation already holds (an agent rewriting a file): the longest exact match
+# of the last 12+ tokens, drafts of up to 63 tokens, re-anchored after each edit. Qwen4 Q4 on 2 cards, file edits:
+# 391 t/s alone (117 without drafts), 448 next to MTP (191 with MTP alone); prose unchanged. Qwen3.8 drafts at
+# most the MTP depth next to MTP (no replay rollback for qwen35).
 # Not with experts in RAM or on disk and no MTP: a long draft is verified as one batch, which streams every
 # RAM-resident expert layer over PCIe; one rejected draft cost Q6 on one card 2.2 s (64K: 59.6 -> 39.5 tok/s).
-# Next to MTP the drafts stay at 2 tokens and use the expert cache like decode.
+# Next to MTP with experts in RAM the drafts are capped at the MTP depth and use the expert cache like decode.
 $ngram = -not $NoNgram
+$ngramLabel = ''
 $expertsOut = $env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS_DISK')
 if ($ngram -and $expertsOut -and -not $Mtp) {
     $ngram = $false
-    $notes += 'ngram-mod is off: with experts in RAM a rejected draft streams them over PCIe'
+    $notes += 'ngram is off: with experts in RAM a rejected draft streams them over PCIe'
 }
 $specTypes = @()
-if ($ngram) { $specTypes += 'ngram-mod' }
+if ($ngram) { $specTypes += 'ngram-v2'; $ngramLabel = ', ngram-v2' }
 if ($Mtp) { $specTypes += 'draft-mtp' }
 if ($specTypes.Count -gt 0) { $args_ += @('--spec-type', ($specTypes -join ',')) }
 if ($Mtp) {
     $draftN = 2; if (-not $p.moe) { $draftN = 3 }
     $args_ += @('--spec-draft-n-max', "$draftN")
+    if ($ngram -and $expertsOut) {
+        $args_ += @('--spec-ngram-v2-n-max', "$draftN")
+        $ngramLabel = ", ngram-v2 (drafts of up to $draftN tokens: experts in RAM)"
+    }
 }
 $args_ += $Extra
 
@@ -327,7 +360,7 @@ foreach ($g in $gpus) {
 }
 foreach ($c in $cardLines) { Write-Host "split : $c" }
 Write-Host ("RAM   : {0} MiB, threads {1}" -f $ramMiB, $Threads)
-Write-Host "plan  : $tier, context $Ctx, KV $kvType$(if ($Mtp) { ', MTP' })$(if ($ngram) { ', ngram-mod' })"
+Write-Host "plan  : $tier, context $Ctx, KV $kvType$(if ($Mtp) { ', MTP' })$ngramLabel"
 foreach ($nt in $notes) { Write-Host "note  : $nt" -ForegroundColor Yellow }
 Write-Host ''
 foreach ($k in $env_.Keys) { Write-Host "`$env:$k = '$($env_[$k])'" }
