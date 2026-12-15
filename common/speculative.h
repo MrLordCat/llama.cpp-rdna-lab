@@ -92,6 +92,11 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// D169: implementation that produced the last draft of seq_id ("none" before the first one) and the length of
+// that draft before the caller's cap (common_speculative_draft_params::n_max)
+std::string common_speculative_last_draft_type(const common_speculative * spec, llama_seq_id seq_id);
+int32_t     common_speculative_last_draft_n_raw(const common_speculative * spec, llama_seq_id seq_id);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);

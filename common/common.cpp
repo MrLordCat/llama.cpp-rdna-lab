@@ -1575,6 +1575,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     } else if (const char * env_mtp = std::getenv("LLAMA_MTP_RS_SEQ_MAX")) {
         LOG_INF("%s: speculative n_rs_seq=%u (LLAMA_MTP_RS_SEQ_MAX=%s)\n", __func__, cparams.n_rs_seq, env_mtp);
     }
+    // D169 v2.2: ngram v2 without MTP asks for a rollback as deep as its drafts. A target that rolls back by replay
+    // (qwen4exp) then drops the rejected tokens on the device; any other keeps the host checkpoint of the recurrent
+    // state per draft. Next to MTP the drafts stay capped at the MTP depth. LLAMA_NGRAM_V2_REPLAY=0: checkpoint
+    {
+        const auto & types = params.speculative.types;
+        const bool has_v2  = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_V2) != types.end();
+        const char * env   = std::getenv("LLAMA_NGRAM_V2_REPLAY");
+        const bool   off   = env != nullptr && std::atoi(env) == 0;
+        if (has_v2 && !off && cparams.n_rs_seq == 0 && params.speculative.ngram_v2.n_max > 0) {
+            cparams.n_rs_seq_replay = (uint32_t) params.speculative.ngram_v2.n_max;
+        }
+    }
     cparams.n_outputs_max     = params.n_outputs_max;
     cparams.n_batch           = params.n_batch;
     cparams.n_ubatch          = params.n_ubatch;
@@ -1654,6 +1666,27 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         }
     }
 #endif
+
+    // D169 ngram v2 without MTP: its drafts (up to n_max tokens) are verified on the decode (TG) scheduler. With the
+    // default limit (16 rows with an MTP layer, else 1) every wider verify re-reserved the prompt scheduler that
+    // LLAMA_TG_DROP_PP_SCHED frees during decode, ~70 ms per draft on Qwen4. Next to MTP the drafts are capped at
+    // n_rs_seq anyway. An explicit LLAMA_TG_SCHED_MAX_SEQ_TOKENS always wins.
+    {
+        const auto & types = params.speculative.types;
+        const bool has_v2  = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_V2) != types.end();
+        const bool has_mtp = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end();
+        if (has_v2 && !has_mtp && params.speculative.ngram_v2.n_max > 0 &&
+                std::getenv("LLAMA_TG_SCHED_MAX_SEQ_TOKENS") == nullptr) {
+            const std::string n_tg = std::to_string(params.speculative.ngram_v2.n_max + 1);
+            LOG_INF("%s: ngram-v2: verify drafts on the decode scheduler (LLAMA_TG_SCHED_MAX_SEQ_TOKENS=%s)\n",
+                    __func__, n_tg.c_str());
+#ifdef _WIN32
+            _putenv_s("LLAMA_TG_SCHED_MAX_SEQ_TOKENS", n_tg.c_str());
+#else
+            setenv("LLAMA_TG_SCHED_MAX_SEQ_TOKENS", n_tg.c_str(), 0);
+#endif
+        }
+    }
 
     return cparams;
 }

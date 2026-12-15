@@ -149,6 +149,10 @@ private:
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+
+    // D169 v2.2: the live byte ranges (offset, size) in one cell's row of t with n_kept pending tokens; the state
+    // carries only these, see state_write_data. kind: 0 a replay R row, 1 spk/spv, 2 spgb (gates, then betas)
+    void replay_live(const ggml_tensor * t, int kind, uint32_t n_kept, std::vector<std::pair<size_t, size_t>> & out) const;
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {

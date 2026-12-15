@@ -166,6 +166,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_V2,      // D169: exact suffix match over the sequence, drafts up to 63 tokens
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -370,6 +371,12 @@ struct common_params_speculative_ngram_mod {
     std::shared_ptr<common_ngram_mod> obj;
 };
 
+// D169 ngram v2 (see docs/research/experiments/D169_ngram_v2.md)
+struct common_params_speculative_ngram_v2 {
+    int32_t n_match = 12; // shortest suffix match (tokens, the sampled one included) that gives a draft
+    int32_t n_max   = 63; // longest draft: with the sampled token a 64-row verify, one matmul tile
+};
+
 struct common_params_speculative_ngram_map {
     uint16_t size_n   = 12; // ngram size for lookup
     uint16_t size_m   = 48; // mgram size for speculative tokens
@@ -388,6 +395,7 @@ struct common_params_speculative {
     common_params_speculative_draft draft;
 
     common_params_speculative_ngram_mod ngram_mod;
+    common_params_speculative_ngram_v2  ngram_v2;
     common_params_speculative_ngram_map ngram_simple;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;

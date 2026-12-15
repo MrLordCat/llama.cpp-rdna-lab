@@ -44,6 +44,46 @@ static bool server_env_enabled(const char * name) {
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
+// D169: per-step log of the generation loop (LLAMA_SPEC_STEP_LOG=<file>, appended; off by default). One CSV line
+// per step of a generating slot: who drafted, how many tokens, how many the target accepted, and where the wall
+// time went (draft, target state checkpoint, restore after a partial accept, the whole step).
+struct server_spec_step_log {
+    FILE * f = nullptr;
+
+    server_spec_step_log() {
+        const char * path = std::getenv("LLAMA_SPEC_STEP_LOG");
+        if (path == nullptr || path[0] == '\0') {
+            return;
+        }
+        f = std::fopen(path, "a");
+        if (f == nullptr) {
+            return;
+        }
+        std::fseek(f, 0, SEEK_END);
+        if (std::ftell(f) == 0) {
+            std::fprintf(f, "t_us,task,n_past,src,n_draft,n_raw,n_acc,n_emit,restore,draft_ms,ckpt_ms,restore_ms,step_ms\n");
+        }
+    }
+
+    ~server_spec_step_log() {
+        if (f != nullptr) {
+            std::fclose(f);
+        }
+    }
+
+    void write(int64_t t_us, int task, int n_past, const std::string & src, int n_draft, int n_raw, int n_acc, int n_emit,
+               bool restore, double draft_ms, double ckpt_ms, double restore_ms, double step_ms) {
+        std::fprintf(f, "%lld,%d,%d,%s,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f\n", (long long) t_us, task, n_past, src.c_str(),
+                     n_draft, n_raw, n_acc, n_emit, restore ? 1 : 0, draft_ms, ckpt_ms, restore_ms, step_ms);
+        std::fflush(f);
+    }
+};
+
+static server_spec_step_log * server_spec_step_log_get() {
+    static server_spec_step_log log;
+    return log.f != nullptr ? &log : nullptr;
+}
+
 static bool server_spec_has_type(const common_params_speculative & spec, common_speculative_type type) {
     return std::find(spec.types.begin(), spec.types.end(), type) != spec.types.end();
 }
@@ -107,6 +147,52 @@ static bool server_warmup_vulkan_mtp_verify_shapes(
     llama_memory_clear(llama_get_memory(ctx), true);
     llama_perf_context_reset(ctx);
     llama_batch_free(warm);
+    return ok;
+}
+
+// D169 v2.2: ngram v2 verifies up to n_max + 1 rows on the decode scheduler. With the f32 accumulators the first
+// 64-row verify of a Qwen3.8 server took 1.4 s instead of 0.19 s, a first-use cost of that width on Vulkan (not
+// the pipeline compile alone: this warm-up decode takes 0.17 s and removes it). One decode of that width at start
+// (the TG compute buffer is already reserved for it). LLAMA_VK_NGRAM_VERIFY_WARMUP=0 disables it
+static bool server_warmup_vulkan_ngram_verify(llama_context * ctx, const llama_model * model, int32_t width, bool uses_vulkan) {
+    const char * env = std::getenv("LLAMA_VK_NGRAM_VERIFY_WARMUP");
+    if (!uses_vulkan || width <= 1 || (env != nullptr && std::strcmp(env, "0") == 0)) {
+        return true;
+    }
+    width = std::min<int32_t>(width, llama_n_batch(ctx));
+
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    llama_token token = llama_vocab_bos(vocab);
+    if (token == LLAMA_TOKEN_NULL) {
+        token = llama_vocab_eos(vocab);
+    }
+    if (token == LLAMA_TOKEN_NULL) {
+        token = 0;
+    }
+
+    SRV_INF("warming the Vulkan ngram verify width %d (LLAMA_VK_NGRAM_VERIFY_WARMUP=0 to disable)\n", width);
+
+    const int64_t t0 = ggml_time_us();
+    llama_batch warm = llama_batch_init(width, 0, 1);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    warm.n_tokens = width;
+    for (int32_t i = 0; i < width; ++i) {
+        warm.token[i]     = token;
+        warm.pos[i]       = i;
+        warm.n_seq_id[i]  = 1;
+        warm.seq_id[i][0] = 0;
+        warm.logits[i]    = 1;
+    }
+    const bool ok = llama_decode(ctx, warm) == 0;
+    llama_synchronize(ctx);
+    if (!ok) {
+        SRV_WRN("Vulkan ngram verify warmup failed at width=%d\n", width);
+    }
+
+    llama_memory_clear(llama_get_memory(ctx), true);
+    llama_perf_context_reset(ctx);
+    llama_batch_free(warm);
+    SRV_INF("ngram verify warmup took %.1f ms\n", (ggml_time_us() - t0) / 1000.0);
     return ok;
 }
 
@@ -279,6 +365,14 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     server_prompt_checkpoint spec_ckpt;
     common_speculative * spec = nullptr;
+
+    // D169 step log (LLAMA_SPEC_STEP_LOG): the current step, from the entry of update_batch
+    int64_t     step_t0       = 0;
+    int32_t     step_n_past   = 0;
+    int32_t     step_n_raw    = 0;
+    double      step_draft_ms = 0.0;
+    double      step_ckpt_ms  = 0.0;
+    std::string step_src;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -538,6 +632,17 @@ struct server_slot {
     }
 
     void update_batch(llama_batch & batch) {
+        const bool step_log = server_spec_step_log_get() != nullptr;
+        if (step_log) {
+            step_t0       = ggml_time_us();
+            step_n_past   = prompt.n_tokens();
+            step_n_raw    = 0;
+            step_draft_ms = 0.0;
+            step_ckpt_ms  = 0.0;
+            // a draft left over from a partial accept with a restored checkpoint is verified again
+            step_src      = spec_draft.empty() ? "none" : "replay";
+        }
+
         const int n_draft_max = get_n_draft_max();
         if (n_draft_max > 0) {
             GGML_ASSERT(can_speculate());
@@ -577,8 +682,15 @@ struct server_slot {
                     /* .result   = */ &spec_draft,
                 };
                 const bool trace_spec_phase = server_env_enabled("LLAMA_SPEC_SERVER_PHASE_TIMING");
-                const int64_t t_draft_start = trace_spec_phase ? ggml_time_us() : 0;
+                const int64_t t_draft_start = trace_spec_phase || step_log ? ggml_time_us() : 0;
                 common_speculative_draft(spec);
+                if (step_log) {
+                    step_draft_ms = (ggml_time_us() - t_draft_start) / 1000.0;
+                    if (!spec_draft.empty()) {
+                        step_src   = common_speculative_last_draft_type(spec, id);
+                        step_n_raw = common_speculative_last_draft_n_raw(spec, id);
+                    }
+                }
                 if (trace_spec_phase) {
                     SLT_INF(*this, "spec phase=draft rows=%zu wall=%.3f ms t0=%lld\n",
                             spec_draft.size(), (ggml_time_us() - t_draft_start) / 1000.0, (long long) t_draft_start);
@@ -605,12 +717,13 @@ struct server_slot {
                 if (!spec_draft.empty() && ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
                     const auto n_tokens = prompt.tokens.size();
 
-                    //const int64_t t_start = ggml_time_us();
+                    const int64_t t_ckpt_start = step_log ? ggml_time_us() : 0;
 
                     server_prompt_checkpoint_update_tgt(spec_ckpt, ctx, this->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
-                    //const int64_t t_total = ggml_time_us() - t_start;
-                    //printf("checkpoint total: %f ms\n", t_total / 1000.0);
+                    if (step_log) {
+                        step_ckpt_ms = (ggml_time_us() - t_ckpt_start) / 1000.0;
+                    }
 
                     SLT_DBG(*this, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %zu, size = %.3f MiB, draft = %.3f MiB)\n",
                             spec_ckpt.pos_min, spec_ckpt.pos_max, n_tokens,
@@ -1193,6 +1306,12 @@ private:
             }
             if (server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
                     !server_warmup_vulkan_mtp_verify_shapes(ctx, model, n_warm, server_params_use_vulkan(params_base))) {
+                return false;
+            }
+            // D169 v2.2: next to MTP the drafts stay within the widths warmed above
+            if (server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_NGRAM_V2) &&
+                    !server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
+                    !server_warmup_vulkan_ngram_verify(ctx, model, n_warm + 1, server_params_use_vulkan(params_base))) {
                 return false;
             }
         } else {
@@ -3453,6 +3572,14 @@ private:
 
                 slot.n_decoded += 1;
 
+                // D169: the first token comes from the prompt batch, every later one from update_batch
+                if (slot.n_decoded > 1 && slot.step_t0 > 0) {
+                    if (auto * step_log = server_spec_step_log_get()) {
+                        step_log->write(t_current, slot.task->id, slot.step_n_past, slot.step_src, 0, 0, 0, 1, false,
+                                        slot.step_draft_ms, slot.step_ckpt_ms, 0.0, (t_current - slot.step_t0) / 1000.0);
+                    }
+                }
+
                 if (slot.n_decoded == 1) {
                     slot.t_start_generation = t_current;
                     slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
@@ -3531,6 +3658,8 @@ private:
                             SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n",
                                     ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                            const int64_t t_restore_start = ggml_time_us();
+
                             if (!server_prompt_checkpoint_load_data(ckpt.data_tgt, slot.ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                 GGML_ABORT("%s: failed to restore context checkpoint (pos_min=%d, pos_max=%d, size=%zu)\n",
                                         __func__, ckpt.pos_min, ckpt.pos_max, ckpt.data_tgt.size());
@@ -3549,6 +3678,14 @@ private:
 
                             slot.prompt.tokens.keep_first(ckpt.n_tokens);
                             slot.smpl = std::move(smpl_save);
+
+                            if (auto * step_log = server_spec_step_log_get(); step_log != nullptr && slot.step_t0 > 0) {
+                                const int64_t t_now = ggml_time_us();
+                                step_log->write(t_now, slot.task->id, slot.step_n_past, slot.step_src, (int) n_draft,
+                                                slot.step_n_raw, (int) slot.spec_draft.size() - 1, 0, true,
+                                                slot.step_draft_ms, slot.step_ckpt_ms, (t_now - t_restore_start) / 1000.0,
+                                                (t_now - slot.step_t0) / 1000.0);
+                            }
 
                             continue;
                         }
@@ -3581,6 +3718,12 @@ private:
 
                 // update how many tokens out of those tested were accepted
                 slot.n_draft_accepted += ids.size() - 1;
+
+                if (auto * step_log = server_spec_step_log_get(); step_log != nullptr && slot.step_t0 > 0) {
+                    step_log->write(t_current, slot.task->id, slot.step_n_past, slot.step_src, (int) n_draft, slot.step_n_raw,
+                                    (int) ids.size() - 1, (int) ids.size(), false, slot.step_draft_ms, slot.step_ckpt_ms, 0.0,
+                                    (t_current - slot.step_t0) / 1000.0);
+                }
 
                 // add accepted tokens to the prompt
                 slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);

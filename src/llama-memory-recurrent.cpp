@@ -870,9 +870,47 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
+// D169 v2.2: a replay R row is [delta-net history | PLE history], each [channels, window + n_pend] channels first,
+// and the pending tensors hold n_pend token slots (spgb: the gates, then the betas). Only the window and the first
+// n_kept pending columns or slots are live. After a prompt ubatch nothing is pending, yet the full rows made every
+// prompt checkpoint of Qwen4 with ngram v2 (n_pend 64) 237 instead of 71 MiB: -2.5% prompt reading at 59K
+void llama_memory_recurrent::replay_live(const ggml_tensor * t, int kind, uint32_t n_kept, std::vector<std::pair<size_t, size_t>> & out) const {
+    out.clear();
+    GGML_ASSERT(!ggml_is_quantized(t->type));
+    const int64_t n_pend = (int64_t) n_rs_seq + 1;
+    const size_t  esz    = ggml_type_size(t->type);
+    const auto add = [&](int64_t off, int64_t n) {
+        if (n > 0) {
+            out.emplace_back((size_t) off*esz, (size_t) n*esz);
+        }
+    };
+    if (kind == 0) {
+        GGML_ASSERT(t->ne[0] == (int64_t) hparams.n_embd_r_replay((uint32_t) n_pend));
+        const int64_t n_ch = (int64_t) hparams.ssm_d_inner + 2*(int64_t) hparams.ssm_n_group*hparams.ssm_d_state;
+        const int64_t w_r  = hparams.ssm_d_conv > 0 ? (int64_t) hparams.ssm_d_conv - 1 : 0;
+        add(0, n_ch*(w_r + n_kept));
+        if (hparams.ple_conv_state() > 0) {
+            const int64_t c_p = (int64_t) hparams.dsv4_hc_mult*hparams.n_embd;
+            const int64_t w_p = ((int64_t) hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size;
+            add(n_ch*(w_r + n_pend), c_p*(w_p + n_kept));
+        }
+        return;
+    }
+    const int64_t n_grp = kind == 2 ? 2 : 1;
+    GGML_ASSERT(t->ne[0] % (n_grp*n_pend) == 0);
+    const int64_t slot = t->ne[0] / (n_grp*n_pend);
+    for (int64_t g = 0; g < n_grp; ++g) {
+        add(g*n_pend*slot, slot*n_kept);
+    }
+}
+
+// D169 v2.2: marks a replay tensor written in its live ranges only (in place of the row size)
+static constexpr uint64_t LLAMA_RS_REPLAY_LIVE = UINT64_MAX;
+
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer;
+    std::vector<std::pair<size_t, size_t>> live;
 
     io.write(&s_trans, sizeof(s_trans));
     io.write(&n_layer,   sizeof(n_layer));
@@ -889,6 +927,25 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
         // Write row size of R tensor (D148: the replay rows are wider than n_embd_r)
         const uint64_t r_size_row = r_l[il]->nb[1];
+
+        // D169 v2.2: a replay row goes in its live ranges, after the marker and the row size without pending
+        // columns (checked on read; the reader takes the ranges from the rs_pend of each cell)
+        if (rs_replay) {
+            const uint64_t marker = LLAMA_RS_REPLAY_LIVE;
+            const uint64_t base   = ggml_row_size(r_l[il]->type, hparams.n_embd_r_replay(0));
+            io.write(&marker, sizeof(marker));
+            io.write(&base,   sizeof(base));
+            for (const auto & range : cell_ranges) {
+                for (uint32_t i = range.first; i < range.second; ++i) {
+                    replay_live(r_l[il], 0, cells[i].rs_pend, live);
+                    for (const auto & [off, n] : live) {
+                        io.write_tensor(r_l[il], i*r_size_row + off, n);
+                    }
+                }
+            }
+            continue;
+        }
+
         io.write(&r_size_row, sizeof(r_size_row));
 
         // Write each range of cells of r_size_row length
@@ -952,17 +1009,27 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         }
     }
 
-    // D148 (upstream #31669): rs_replay pending inputs travel with their cells
+    // D148 (upstream #31669): rs_replay pending inputs travel with their cells. D169 v2.2: only the slots of the
+    // pending tokens, after the marker and the size of one slot
     if (rs_replay) {
         for (uint32_t il = 0; il < n_layer; ++il) {
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t == nullptr) continue;
 
+                const int      kind     = t == spgb_l[il] ? 2 : 1;
                 const uint64_t size_row = t->nb[1];
-                io.write(&size_row, sizeof(size_row));
+                const uint64_t marker   = LLAMA_RS_REPLAY_LIVE;
+                const uint64_t slot     = size_row / ((uint64_t) kind*(n_rs_seq + 1));
+                io.write(&marker, sizeof(marker));
+                io.write(&slot,   sizeof(slot));
 
                 for (const auto & range : cell_ranges) {
-                    io.write_tensor(t, range.first * size_row, (range.second - range.first) * size_row);
+                    for (uint32_t i = range.first; i < range.second; ++i) {
+                        replay_live(t, kind, cells[i].rs_pend, live);
+                        for (const auto & [off, n] : live) {
+                            io.write_tensor(t, i*size_row + off, n);
+                        }
+                    }
                 }
             }
         }
@@ -998,6 +1065,10 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
             if (rs_replay) {
                 io.read(&rs_pend[i], sizeof(rs_pend[i]));
+                if (rs_pend[i] > n_rs_seq + 1) {
+                    LLAMA_LOG_ERROR("%s: %u pending tokens, the context keeps at most %u\n", __func__, rs_pend[i], n_rs_seq + 1);
+                    return false;
+                }
             }
 
             ubatch.pos[i] = pos;
@@ -1063,6 +1134,10 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
             if (rs_replay) {
                 io.read(&cell.rs_pend, sizeof(cell.rs_pend));
+                if (cell.rs_pend > n_rs_seq + 1) {
+                    LLAMA_LOG_ERROR("%s: %u pending tokens, the context keeps at most %u\n", __func__, cell.rs_pend, n_rs_seq + 1);
+                    return false;
+                }
             }
         }
 
@@ -1082,6 +1157,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count) {
     uint32_t s_trans;
     uint32_t n_layer;
+    std::vector<std::pair<size_t, size_t>> live;
     io.read(&s_trans, sizeof(s_trans));
     io.read(&n_layer, sizeof(n_layer));
 
@@ -1116,6 +1192,25 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         uint64_t r_size_row_ref;
         io.read(&r_size_row_ref, sizeof(r_size_row_ref));
         const size_t r_size_row = r_l[il]->nb[1];
+
+        // D169 v2.2: a replay row in its live ranges (an older state with whole rows reads below)
+        if (rs_replay && r_size_row_ref == LLAMA_RS_REPLAY_LIVE) {
+            uint64_t base_ref;
+            io.read(&base_ref, sizeof(base_ref));
+            const uint64_t base = ggml_row_size(r_l[il]->type, hparams.n_embd_r_replay(0));
+            if (base != base_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched replay r row (%zu != %zu, layer %d)\n", __func__, (size_t) base, (size_t) base_ref, il);
+                return false;
+            }
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                replay_live(r_l[il], 0, cells[head + i].rs_pend, live);
+                for (const auto & [off, n] : live) {
+                    io.read_tensor(r_l[il], (head + i)*r_size_row + off, n);
+                }
+            }
+            continue;
+        }
+
         if (r_size_row != r_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched r row size (%zu != %zu, layer %d)\n", __func__, r_size_row, (size_t) r_size_row_ref, il);
             return false;
@@ -1208,6 +1303,26 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
 
                 uint64_t size_row_ref;
                 io.read(&size_row_ref, sizeof(size_row_ref));
+
+                // D169 v2.2: the slots of the pending tokens only
+                if (size_row_ref == LLAMA_RS_REPLAY_LIVE) {
+                    const int      kind = t == spgb_l[il] ? 2 : 1;
+                    const uint64_t slot = t->nb[1] / ((uint64_t) kind*(n_rs_seq + 1));
+                    uint64_t slot_ref;
+                    io.read(&slot_ref, sizeof(slot_ref));
+                    if (slot_ref != slot) {
+                        LLAMA_LOG_ERROR("%s: mismatched pending slot (%zu != %zu, layer %d)\n", __func__, (size_t) slot, (size_t) slot_ref, il);
+                        return false;
+                    }
+                    for (uint32_t i = 0; i < cell_count; ++i) {
+                        replay_live(t, kind, cells[head + i].rs_pend, live);
+                        for (const auto & [off, n] : live) {
+                            io.read_tensor(t, (head + i)*t->nb[1] + off, n);
+                        }
+                    }
+                    continue;
+                }
+
                 if (size_row_ref != t->nb[1]) {
                     LLAMA_LOG_ERROR("%s: mismatched pending row size (%zu != %zu, layer %d)\n", __func__, t->nb[1], (size_t) size_row_ref, il);
                     return false;

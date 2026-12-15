@@ -279,7 +279,18 @@ llama_context::llama_context(
     {
         const char * env = getenv("LLAMA_RS_REPLAY");
         const bool   off = env != nullptr && atoi(env) == 0;
-        cparams.rs_replay = cparams.n_rs_seq > 0 && !off && model.arch == LLM_ARCH_QWEN4EXP;
+        const bool   can_replay = !off && model.arch == LLM_ARCH_QWEN4EXP;
+        // D169 v2.2: a deeper rollback asked only from replay archs (ngram v2 drafts up to 63 tokens). Replay keeps
+        // one state plus the inputs of the pending tokens; snapshot planes would need a full state per token
+        // LLAMA_RS_SEQ_REPLAY=N asks for it from any caller (llama-perplexity: the numerics of the replay path)
+        uint32_t n_replay = params.n_rs_seq_replay;
+        if (const char * e = getenv("LLAMA_RS_SEQ_REPLAY"); e != nullptr && atoi(e) > 0) {
+            n_replay = std::max<uint32_t>(n_replay, (uint32_t) atoi(e));
+        }
+        if (can_replay && n_replay > cparams.n_rs_seq) {
+            cparams.n_rs_seq = n_replay;
+        }
+        cparams.rs_replay = cparams.n_rs_seq > 0 && can_replay;
         if (cparams.n_rs_seq > 0) {
             LLAMA_LOG_INFO("%s: n_rs_seq = %u, rs_replay = %s\n", __func__, cparams.n_rs_seq, cparams.rs_replay ? "true" : "false");
         }
@@ -4485,6 +4496,7 @@ llama_context_params llama_context_default_params() {
         /*.n_ubatch                    =*/ 512,
         /*.n_seq_max                   =*/ 1,
         /*.n_rs_seq                    =*/ 0,
+        /*.n_rs_seq_replay             =*/ 0,
         /*.n_outputs_max               =*/ 0,
         /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
         /*.n_threads_batch             =*/ GGML_DEFAULT_N_THREADS,

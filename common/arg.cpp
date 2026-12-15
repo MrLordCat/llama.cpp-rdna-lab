@@ -3661,6 +3661,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.ngram_mod.n_match = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-v2-n-match"}, "N",
+        string_format("ngram-v2: shortest suffix match, in tokens, that gives a draft (default: %d)", params.speculative.ngram_v2.n_match),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 256) {
+                throw std::invalid_argument("ngram-v2 n-match must be between 1 and 256 inclusive");
+            }
+            params.speculative.ngram_v2.n_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-v2-n-max"}, "N",
+        string_format("ngram-v2: longest draft in tokens (default: %d; with the sampled token a 64-row verify)", params.speculative.ngram_v2.n_max),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 1024) {
+                throw std::invalid_argument("ngram-v2 n-max must be between 0 and 1024 inclusive");
+            }
+            params.speculative.ngram_v2.n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
         {"--spec-ngram-simple-size-n"}, "N",

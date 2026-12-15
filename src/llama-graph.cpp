@@ -444,7 +444,11 @@ static bool llm_rs_rep_active(const llama_memory_recurrent_context * mctx, const
     if (!mctx->get_rs_replay()) {
         return false;
     }
-    if (ubatch.n_seq_tokens <= n_rs_seq + 1) {
+    // a ubatch that stays pending (2..n_rs_seq+1 tokens per seq) always takes the replay path. D169 v2.2: a decode
+    // token takes it only with kept tokens to replay, as a prompt ubatch does. With nothing kept the window is the
+    // committed one and the plain gdn op gives the same state; with ngram v2 (n_rs_seq 63) the replay graph of
+    // every decode token cost 1% (the conv window gathered from a 67-column history, the 64-slot pending inputs)
+    if (llama_rs_replay_keep(n_rs_seq, ubatch.n_seq_tokens)) {
         return true;
     }
     for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
