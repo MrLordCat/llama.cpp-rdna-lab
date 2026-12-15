@@ -742,6 +742,11 @@ their defaults, answers correct in every run):
 | 1 card, Qwen3.8 IQ4_XS, 48K context | 1207 / 33.3 | 31K: 1085 / 36.3 |
 | 1 card, Qwen3.8 + MTP, q4_0 KV | 1119 / 60.6 | 31K: 921 / 61.0 |
 
+- **Card tuning.** Both cards ran with the Radeon Software tuning of this machine: -90 mV on the voltage
+  curve and a raised clock limit. It is not part of any change in this note, and it is worth about 5% here
+  (D168 measured Qwen3.8 at 64K: 1541 / 27.4 t/s with it, ~1460 / 26.2 without). Windows drops it on a
+  reboot, so a run right after one lands a few percent lower. Every A/B pair in sections 6-11 was measured
+  inside one session, so the comparisons are unaffected; the absolute numbers of this table are not.
 - The one-card Qwen3.8 rows run at levels 1 and 2: their plan gives a 48K context, and level 3 needs 98K.
 - The synthetic prompts have nothing to copy, so the drafts change nothing in this table; the edit
   tasks of section 11 are what ngram-v2 is for.

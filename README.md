@@ -51,6 +51,12 @@ about its prompt correctly.
   [D170](docs/research/experiments/D170_qwen4_vulkan_precision.md), the ngram-v2 drafter of
   [D169](docs/research/experiments/D169_ngram_v2.md), and the current model files (Qwen4 with
   the 2026-12-07 MTP update, the November Qwen3.8).
+  - **Both cards are tuned in Radeon Software**: -90 mV on the voltage curve and a raised clock
+    limit. That is not a code change, and part of the gain over the earlier numbers comes from it:
+    the one A/B we have (Qwen3.8 Q4_K_M, 2 cards, 64K) read 1541 t/s and wrote 27.4 with the tuning
+    against ~1460 / 26.2 without it, about +5%
+    ([D168](docs/research/experiments/D168_two_card_planner.md)). Windows drops the setting on
+    every reboot, so a stock card is a few percent below these tables.
 - **(Before)**, 2026-12-11: Ryzen 7 7700, 32 GB RAM, the same cards in PCIe 5.0 x8 and x4
   slots, before D165. With 32 GB, Q6 on one card read 15 expert layers from NVMe.
 - ngram-v2 drafts (on by default) find almost nothing to copy in these synthetic prompts, so
