@@ -3737,7 +3737,14 @@ private:
 
                 const bool trace_spec_phase = server_env_enabled("LLAMA_SPEC_SERVER_PHASE_TIMING");
                 const int64_t t_rm_start = trace_spec_phase ? ggml_time_us() : 0;
-                llama_context_seq_rm(slot.ctx, slot.id, slot.prompt.tokens.pos_next(), -1);
+                // D169: a failure here leaves the rejected positions in the cache, and the next batch of this
+                // sequence starts behind them (llama_decode then fails with inconsistent positions). The
+                // bounded rollback can only drop what the last ubatch of the sequence kept pending, so the
+                // callers keep the draft within it; this says so loudly instead of failing one batch later.
+                if (!llama_context_seq_rm(slot.ctx, slot.id, slot.prompt.tokens.pos_next(), -1)) {
+                    SLT_ERR(slot, "failed to roll back the rejected draft to position %d: the cache keeps them and "
+                                  "the next batch of this sequence will fail\n", slot.prompt.tokens.pos_next());
+                }
                 const int64_t t_rm_target = trace_spec_phase ? ggml_time_us() : 0;
                 if (slot.ctx_dft) {
                     llama_context_seq_rm(slot.ctx_dft, slot.id, slot.prompt.tokens.pos_next(), -1);

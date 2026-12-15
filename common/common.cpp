@@ -1584,8 +1584,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         const bool has_v2  = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_V2) != types.end();
         const char * env   = std::getenv("LLAMA_NGRAM_V2_REPLAY");
         const bool   off   = env != nullptr && std::atoi(env) == 0;
-        if (has_v2 && !off && cparams.n_rs_seq < (uint32_t) std::max(0, params.speculative.ngram_v2.n_max)) {
+        // D169: one sequence only. The replay rollback drops what the last ubatch of a sequence kept pending,
+        // and llama_batch_allocr::split_equal takes one token per sequence per round: with a second busy slot
+        // a long verify is split, and the rollback of the rejected tail fails (the server then decoded a batch
+        // behind its own cache and answered 500). With more than one slot ngram v2 keeps the host checkpoint,
+        // which is what ngram-mod has always used there.
+        if (has_v2 && !off && params.n_parallel <= 1 &&
+                cparams.n_rs_seq < (uint32_t) std::max(0, params.speculative.ngram_v2.n_max)) {
             cparams.n_rs_seq_replay = (uint32_t) params.speculative.ngram_v2.n_max;
+        } else if (has_v2 && !off && params.n_parallel > 1) {
+            LOG_INF("%s: ngram v2 keeps the host checkpoint: the device rollback needs a single slot (-np 1)\n", __func__);
         }
     }
     cparams.n_outputs_max     = params.n_outputs_max;

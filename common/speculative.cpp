@@ -2031,6 +2031,12 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
 
     std::vector<seq_info> sinfos;
     bool reanchor = true;
+    // D169: LLAMA_NGRAM_V2_TRACE=1 prints how often re-anchoring was armed and how often it drafted
+    bool     re_trace   = false;
+    uint64_t n_re_arm   = 0;  // accept() marked a draft rejected at a token copied from the input
+    uint64_t n_re_try   = 0;  // draft_reanchor ran (the ordinary match found nothing)
+    uint64_t n_re_hit   = 0;  // it found the input again and drafted from there
+    uint64_t n_re_blind = 0;  // the ordinary match found nothing and re-anchoring was not armed
 
     common_speculative_impl_ngram_v2(
             const common_params_speculative & params,
@@ -2046,6 +2052,16 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         }
         const char * env = std::getenv("LLAMA_NGRAM_V2_REANCHOR");
         reanchor = env == nullptr || std::atoi(env) != 0;
+        const char * tr = std::getenv("LLAMA_NGRAM_V2_TRACE");
+        re_trace = tr != nullptr && std::atoi(tr) != 0;
+    }
+
+    ~common_speculative_impl_ngram_v2() override {
+        if (re_trace) {
+            fprintf(stderr, "ngram-v2 re-anchoring: armed %llu, tried %llu, drafted %llu, not armed %llu\n",
+                    (unsigned long long) n_re_arm, (unsigned long long) n_re_try,
+                    (unsigned long long) n_re_hit, (unsigned long long) n_re_blind);
+        }
     }
 
     static uint64_t hash(const llama_token * p, int32_t n) {
@@ -2139,7 +2155,15 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
 
         int64_t src = draft_match(s, dp, n_max);
         if (result.empty() && reanchor) {
+            if (s.ptr >= 0) {
+                ++n_re_try;
+            } else {
+                ++n_re_blind;
+            }
             src = draft_reanchor(s, dp, n_max);
+            if (src >= 0) {
+                ++n_re_hit;
+            }
         }
         if (!result.empty() && src >= 0) {
             s.last_src  = src;
@@ -2299,6 +2323,7 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         if ((int32_t) n_accepted < s.last_n && s.last_src + n_accepted < s.n_prompt) {
             s.ptr    = s.last_src + n_accepted;
             s.rej_at = s.last_base + 1 + n_accepted;
+            ++n_re_arm;
         } else {
             s.ptr = -1;
         }

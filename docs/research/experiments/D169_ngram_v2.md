@@ -753,6 +753,71 @@ their defaults, answers correct in every run):
 - Logs: `final_readme.log`, `final_readme2.log`, `final_readme3.log`; `ctx64_q6.log` and `f32off_q6.log`
   hold the two probes of the paragraph above.
 
+## 13. More than one slot (2026-12-15)
+
+Section 10 left `-np` above 1 unmeasured. `np2.py` runs the eight edit tasks of S1 on a server with two
+slots, first in concurrent pairs and then one at a time, and compares both against the one-slot run.
+
+**ngram v2 next to MTP answered 500 to half the concurrent requests.**
+
+| Variant, 2 slots | concurrent | one at a time |
+| --- | --- | --- |
+| MTP alone | 8/8 answered | 8/8 |
+| ngram-mod + MTP | 8/8 | 8/8 |
+| ngram-v2, no MTP | 8/8 | 8/8 |
+| **ngram-v2 + MTP** | **4/8**, the rest `Invalid input batch` | 8/8 |
+| ngram-v2 + MTP, drafts capped at 16 | 4/8 | 8/8 |
+| ngram-v2 + MTP, drafts capped at the MTP depth | 8/8 | 8/8 |
+
+**Cause.** The server log ends with
+
+```text
+find_slot: non-consecutive token position 706 after 33 for sequence 1
+init: ... the last position stored in the memory module ... for sequence 1 is X = 900
+      ... the tokens for sequence 1 in the input batch have a starting position of Y = 838
+decode: failed to initialize batch
+```
+
+62 rejected positions stayed in the cache. The replay rollback drops only what the **last ubatch** of a
+sequence left pending (`llama_memory_recurrent::seq_rm`, `cell.rs_pend`), and
+`llama_batch_allocr::split_equal` takes one token from every sequence per round: it stops as soon as the
+shortest sequence runs out. With a second busy slot a 63-row verify is therefore split across ubatches,
+only its tail stays pending, and `seq_rm` returns false. The server ignored that return value, so the
+failure surfaced one batch later as a 500 for both slots.
+
+MTP alone never hits it because every slot verifies exactly the same width (2 or 3 rows) and nothing is
+split; ngram drafts have variable length by nature. ngram-mod is safe because without the v2 request the
+context has no bounded rollback at all and the server keeps host checkpoints.
+
+**Fix.** `common_context_params_to_llama` asks for the replay depth only with `-np 1`. With more slots
+ngram v2 keeps the host checkpoint, which is the path ngram-mod has always used there: long drafts stay,
+the rollback costs a state save and restore instead of a device replay. The server now also checks the
+return value of the rollback and says so instead of failing silently. After the fix all four variants
+answer 8 of 8 in both modes.
+
+**Texts.** Two slots do not write the one-slot text: 5-6 of 8 tasks match, and the differences are the
+near ties of section 11. A batch that holds two sequences rounds differently, the same way one card
+differs from two (D166).
+
+**Speed** (Qwen4 Q4, edit tasks, t/s): two concurrent requests take 10.8-19 s of wall time for the eight
+tasks against 12.8-22 s one at a time, so the second slot buys about 15%. Per request the speed halves,
+as expected.
+
+### A second instance of the D167 run-to-run divergence
+
+One `v2both v2` run in this series wrote different text in 3 of 8 tasks and lost 14% of the mean speed
+(390.9 -> 336.5 t/s, ru_edit 255.8 -> 141.7 with acceptance 132/343 -> 70/378). The identical command
+immediately before and after it reproduced the committed numbers token for token. Re-anchoring was not
+the cause: `LLAMA_NGRAM_V2_TRACE=1` (new) counts how often it is armed and drafts, and the good runs show
+`armed 51, tried 447, drafted 40`.
+
+So a flipped near tie early in an answer can cost 14% on a copy-heavy task, because the answer then stops
+matching what the drafter can copy. D167 recorded one divergent run in four on two-card decode without
+finding the cause; this is the second instance and the first with a price attached.
+
+Artifacts: `np2.py` (the multi-slot harness), `np2*.log`, `np2_*.json`, `cmp2.py`, `trc_*`, `trcall_*`,
+`rep1_*` (the repeat that reproduced the reference), `np1chk_*` (the divergent run).
+
 Artifacts: `build_logs/d169-ngram/`:
 - tags `re2_` (S1 Qwen4) and `q38re2_` (Qwen3.8, edits only);
 - `ltest_v2*` and `ltest_mtpv2*` now hold the v2.3 runs;
