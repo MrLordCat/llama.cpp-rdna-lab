@@ -2127,6 +2127,7 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         int64_t best_e = -1;
         int32_t best_l = 0;
         int32_t n_cand = 0;
+        ties.clear(); // the other candidates as long as the best one
         for (uint32_t e = it->second; e != 0 && n_cand < MAX_CAND; e = s.prev[e], ++n_cand) {
             if ((int64_t) e > n) {
                 continue;
@@ -2145,6 +2146,9 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
             if (l > best_l) {
                 best_l = l;
                 best_e = e;
+                ties.clear();
+            } else if (l == best_l) {
+                ties.push_back(e);
             }
         }
         if (best_e < 0) {
@@ -2159,7 +2163,23 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
             }
             result.push_back(t);
         }
+
+        // D169 v2.4: equally long matches that continue differently (a numbered list, table rows, code with indices)
+        // make the history ambiguous from their first difference on. The draft stops there: past it, next to MTP,
+        // a 64-row verify bought the few tokens before it (Qwen4, ten numbered lines: 152 t/s, MTP alone 196).
+        // A candidate's continuation that runs into the draft reads the draft itself, as the target would
+        size_t n_keep = result.size();
+        for (const int64_t e : ties) {
+            size_t i = 0;
+            while (i < n_keep && tok(e + (int64_t) i) == result[i]) {
+                ++i;
+            }
+            n_keep = i;
+        }
+        result.resize(n_keep);
     }
+
+    std::vector<int64_t> ties;
 
     bool process(const llama_batch & /*batch*/) override {
         return true;
@@ -2573,6 +2593,7 @@ common_speculative_init_result::common_speculative_init_result(
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
+    cparams.n_rs_seq_replay = 0;
     cparams.ctx_other = ctx_tgt;
 
     std::string model_path;

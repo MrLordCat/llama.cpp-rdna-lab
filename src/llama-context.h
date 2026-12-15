@@ -412,6 +412,10 @@ private:
     std::vector<tg_graph_slot> tg_graph_slots;
     uint32_t tg_graph_slots_max      = 0;
     size_t   tg_graph_slot_max_nodes = 0;
+    // D169 v2.4: n_rs_seq raised for long drafts (ngram v2); the target alternates the decode width and the
+    // up to (n_rs_seq + 1)-row verify, each switch rebuilt and re-split the graph (5-7 ms on Qwen4). Two TG
+    // graph slots by default (LLAMA_TG_GRAPH_SLOTS_TARGET)
+    bool     tg_wide_verify          = false;
 
     bool tg_graph_slots_active(const llama_ubatch & ubatch) const;
     void tg_graph_slots_reset();

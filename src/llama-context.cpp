@@ -276,6 +276,7 @@ llama_context::llama_context(
     // D148 (upstream #31669): the delta-net rollback keeps one state and the inputs of the last ubatch; the
     // gdn op replays the kept tokens before the new ones. qwen4exp only; LLAMA_RS_REPLAY=0 keeps the
     // per-token snapshot planes. qwen35/qwen35moe stay on the snapshots (their graphs have no replay path)
+    bool rs_seq_replay_raised = false; // n_rs_seq raised by params.n_rs_seq_replay (the verify widths grow with it)
     {
         const char * env = getenv("LLAMA_RS_REPLAY");
         const bool   off = env != nullptr && atoi(env) == 0;
@@ -287,7 +288,9 @@ llama_context::llama_context(
         if (const char * e = getenv("LLAMA_RS_SEQ_REPLAY"); e != nullptr && atoi(e) > 0) {
             n_replay = std::max<uint32_t>(n_replay, (uint32_t) atoi(e));
         }
-        if (can_replay && n_replay > cparams.n_rs_seq) {
+        // the MTP draft context keeps no recurrent state of the target
+        if (can_replay && n_replay > cparams.n_rs_seq && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            rs_seq_replay_raised = params.n_rs_seq_replay > cparams.n_rs_seq;
             cparams.n_rs_seq = n_replay;
         }
         cparams.rs_replay = cparams.n_rs_seq > 0 && can_replay;
@@ -440,7 +443,17 @@ llama_context::llama_context(
     // Speculative MTP verification submits tiny multi-token batches (1 target token
     // plus a few drafts). Treat those as TG work so a high PP ubatch can speed up
     // prefill without forcing generation through the ubatch-sized PP scheduler.
-    const uint32_t tg_seq_tokens_default = hparams.nextn_predict_layers > 0 ? 16u : 1u;
+    const uint32_t tg_seq_tokens_default_base = hparams.nextn_predict_layers > 0 ? 16u : 1u;
+    uint32_t tg_seq_tokens_default = tg_seq_tokens_default_base;
+    // D169 v2.4: a rollback raised for long drafts (ngram v2 next to MTP) verifies up to n_rs_seq + 1 rows; wider
+    // than the decode scheduler, each verify re-reserved the prompt scheduler that LLAMA_TG_DROP_PP_SCHED frees.
+    // The MTP draft context catches up on the same batches, so it takes the limit of its target
+    if (rs_seq_replay_raised) {
+        tg_seq_tokens_default = std::max(tg_seq_tokens_default, cparams.n_rs_seq + 1);
+    }
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr) {
+        tg_seq_tokens_default = std::max(tg_seq_tokens_default, params.ctx_other->sched_tg_max_seq_tokens);
+    }
     sched_tg_max_seq_tokens = llama_env_u32_clamped(
             "LLAMA_TG_SCHED_MAX_SEQ_TOKENS",
             std::min(tg_seq_tokens_default, std::max(1u, cparams.n_ubatch)),
@@ -456,11 +469,15 @@ llama_context::llama_context(
     // target's TG compute buffers grow with the context: three extra target schedulers at 98K context
     // oversubscribed the VRAM and WDDM paging made prefill 10x slower, so the target opts in with
     // LLAMA_TG_GRAPH_SLOTS_TARGET=N. Other MTP models opt in with LLAMA_TG_GRAPH_SLOTS=N.
+    // D169 v2.4: a target verifying long drafts parks two graphs by default, so the verify-width graph, the decode
+    // graph and the decode graph that replays the kept tokens after a partial accept are all kept (a switch rebuilt
+    // and re-split the graph, 5-7 ms on Qwen4, twice per draft)
+    tg_wide_verify = rs_seq_replay_raised && sched_tg_max_seq_tokens > tg_seq_tokens_default_base;
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS",
                 model.arch == LLM_ARCH_QWEN4EXP ? 3u : 0u, 0u, 8u);
     } else {
-        tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS_TARGET", 0u, 0u, 8u);
+        tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS_TARGET", tg_wide_verify ? 2u : 0u, 0u, 8u);
     }
 
     cparams.op_offload = params.op_offload;
@@ -747,7 +764,7 @@ bool llama_context::tg_graph_slots_active(const llama_ubatch & ubatch) const {
     GGML_UNUSED(ubatch);
     // D148: only the decode-shaped TG scheduler of an MTP draft context or of a target that emits h_nextn
     return tg_graph_slots_max > 0 && tg_graph_slot_max_nodes > 0 && sched_is_tg && !graph_reuse_disable &&
-           (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.embeddings_nextn);
+           (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.embeddings_nextn || tg_wide_verify);
 }
 
 void llama_context::tg_graph_slots_reset() {
@@ -1628,8 +1645,16 @@ bool llama_context::ensure_nextn_device_output(ggml_backend_t backend, uint32_t 
     }
 
     synchronize();
-    state.buffer.reset();
-    state.ctx.reset();
+    // D169 v2.4: growing keeps the rows still valid. During a decode that is row zero, the pending MTP
+    // continuation: a verify wider than every batch seen so far (a 64-row ngram draft after a short prompt)
+    // used to drop it, and the draft context then cached a garbage hidden state at that position
+    std::vector<uint8_t>    old_meta   = std::move(state.meta);
+    ggml_context_ptr        old_ctx    = std::move(state.ctx);
+    ggml_backend_buffer_ptr old_buffer = std::move(state.buffer);
+    const ggml_tensor *     old_tensor = state.tensor;
+    const uint32_t          n_keep     = old_tensor && old_buffer && state.backend == backend ?
+            std::min(state.rows_valid, n_rows) : 0;
+    state.meta = {};
     state.tensor = nullptr;
     state.backend = nullptr;
     state.rows_capacity = 0;
@@ -1660,9 +1685,15 @@ bool llama_context::ensure_nextn_device_output(ggml_backend_t backend, uint32_t 
 
     state.backend = backend;
     state.rows_capacity = n_rows;
+    if (n_keep > 0) {
+        auto src = nextn_tensor_row_view(old_tensor, 0, n_keep);
+        auto dst = nextn_tensor_row_view(state.tensor, 0, n_keep);
+        ggml_backend_tensor_copy(&src, &dst);
+        state.rows_valid = n_keep;
+    }
     if (getenv("LLAMA_MTP_DEVICE_HANDOFF_TRACE")) {
-        LLAMA_LOG_INFO("%s: allocated %.2f MiB, rows=%u, backend=%s\n",
-                __func__, ggml_nbytes(state.tensor) / (1024.0 * 1024.0), n_rows, ggml_backend_name(backend));
+        LLAMA_LOG_INFO("%s: allocated %.2f MiB, rows=%u, kept=%u, backend=%s\n",
+                __func__, ggml_nbytes(state.tensor) / (1024.0 * 1024.0), n_rows, n_keep, ggml_backend_name(backend));
     }
     return true;
 }
@@ -2324,10 +2355,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const int64_t t_total_us = ggml_time_us() - t_total_start_us;
         const char * ctx_type_name = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "target";
         LLAMA_LOG_INFO(
-                "%s: ubatch timing ctx=%s n_tokens=%u n_seq_tokens=%u n_seqs=%u reused=%d tg=%d tg_limit=%u "
+                "%s: ubatch timing ctx=%s n_tokens=%u n_seq_tokens=%u n_seqs=%u reused=%d tg=%d tg_limit=%u splits=%d "
                 "apply=%.3f switch=%.3f build=%.3f alloc=%.3f inputs=%.3f compute_call=%.3f sync=%.3f total=%.3f ms\n",
                 __func__, ctx_type_name, ubatch.n_tokens, ubatch.n_seq_tokens, ubatch.n_seqs,
                 reused_graph ? 1 : 0, sched_is_tg ? 1 : 0, sched_tg_max_seq_tokens,
+                ggml_backend_sched_get_n_splits(sched.get()),
                 t_apply_us/1000.0, t_switch_us/1000.0, t_build_us/1000.0, t_alloc_us/1000.0,
                 t_inputs_us/1000.0, t_compute_us/1000.0, t_sync_us/1000.0, t_total_us/1000.0);
     }

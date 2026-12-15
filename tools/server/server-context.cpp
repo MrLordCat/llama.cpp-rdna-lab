@@ -1304,14 +1304,17 @@ private:
             if (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART_BOUNDED) {
                 n_warm = std::min<int32_t>(n_warm, (int32_t) llama_n_rs_seq(ctx));
             }
-            if (server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
-                    !server_warmup_vulkan_mtp_verify_shapes(ctx, model, n_warm, server_params_use_vulkan(params_base))) {
+            // D169 v2.4: next to MTP the warmed widths stay at the MTP depth; a longer ngram v2 draft (qwen4exp
+            // raises the rollback for it) gets the single verify width of its own warm-up instead of 64 widths
+            const bool has_mtp = server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+            const int32_t n_warm_mtp = has_mtp ? std::min<int32_t>(n_warm, std::max(0, params_base.speculative.draft.n_max)) : 0;
+            if (has_mtp &&
+                    !server_warmup_vulkan_mtp_verify_shapes(ctx, model, n_warm_mtp, server_params_use_vulkan(params_base))) {
                 return false;
             }
-            // D169 v2.2: next to MTP the drafts stay within the widths warmed above
-            if (server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_NGRAM_V2) &&
-                    !server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
-                    !server_warmup_vulkan_ngram_verify(ctx, model, n_warm + 1, server_params_use_vulkan(params_base))) {
+            const int32_t n_warm_v2 = std::min<int32_t>(n_warm, std::max(0, params_base.speculative.ngram_v2.n_max));
+            if (server_spec_has_type(params_base.speculative, COMMON_SPECULATIVE_TYPE_NGRAM_V2) && n_warm_v2 > n_warm_mtp &&
+                    !server_warmup_vulkan_ngram_verify(ctx, model, n_warm_v2 + 1, server_params_use_vulkan(params_base))) {
                 return false;
             }
         } else {

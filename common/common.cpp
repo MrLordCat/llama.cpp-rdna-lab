@@ -1575,15 +1575,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     } else if (const char * env_mtp = std::getenv("LLAMA_MTP_RS_SEQ_MAX")) {
         LOG_INF("%s: speculative n_rs_seq=%u (LLAMA_MTP_RS_SEQ_MAX=%s)\n", __func__, cparams.n_rs_seq, env_mtp);
     }
-    // D169 v2.2: ngram v2 without MTP asks for a rollback as deep as its drafts. A target that rolls back by replay
-    // (qwen4exp) then drops the rejected tokens on the device; any other keeps the host checkpoint of the recurrent
-    // state per draft. Next to MTP the drafts stay capped at the MTP depth. LLAMA_NGRAM_V2_REPLAY=0: checkpoint
+    // D169 v2.2: ngram v2 asks for a rollback as deep as its drafts. A target that rolls back by replay (qwen4exp)
+    // then drops the rejected tokens on the device; without MTP any other keeps the host checkpoint of the recurrent
+    // state per draft. v2.4: next to MTP too - qwen4exp verifies the long drafts, any other arch ignores the request
+    // and caps them at the MTP depth. LLAMA_NGRAM_V2_REPLAY=0: checkpoint without MTP, MTP depth next to it
     {
         const auto & types = params.speculative.types;
         const bool has_v2  = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_V2) != types.end();
         const char * env   = std::getenv("LLAMA_NGRAM_V2_REPLAY");
         const bool   off   = env != nullptr && std::atoi(env) == 0;
-        if (has_v2 && !off && cparams.n_rs_seq == 0 && params.speculative.ngram_v2.n_max > 0) {
+        if (has_v2 && !off && cparams.n_rs_seq < (uint32_t) std::max(0, params.speculative.ngram_v2.n_max)) {
             cparams.n_rs_seq_replay = (uint32_t) params.speculative.ngram_v2.n_max;
         }
     }
@@ -1669,8 +1670,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     // D169 ngram v2 without MTP: its drafts (up to n_max tokens) are verified on the decode (TG) scheduler. With the
     // default limit (16 rows with an MTP layer, else 1) every wider verify re-reserved the prompt scheduler that
-    // LLAMA_TG_DROP_PP_SCHED frees during decode, ~70 ms per draft on Qwen4. Next to MTP the drafts are capped at
-    // n_rs_seq anyway. An explicit LLAMA_TG_SCHED_MAX_SEQ_TOKENS always wins.
+    // LLAMA_TG_DROP_PP_SCHED frees during decode, ~70 ms per draft on Qwen4. Next to MTP the drafts stay within
+    // n_rs_seq, and llama-context raises the limit of the target and of the MTP context where the rollback was raised
+    // for them (v2.4, qwen4exp); the process-wide variable would widen every context. An explicit value always wins.
     {
         const auto & types = params.speculative.types;
         const bool has_v2  = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_V2) != types.end();
