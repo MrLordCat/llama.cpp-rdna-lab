@@ -2003,13 +2003,34 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
     static constexpr int32_t MAX_CAND  = 64;  // most recent candidates compared per lookup
     static constexpr int32_t MAX_MATCH = 256; // a match is measured up to this length
 
+    // D169 v2.3: re-anchoring. A copy of the input with local edits (fix the typos, rename, add comments) breaks
+    // at every edit, and the n_match-gram search finds the input again only n_match tokens after it: a Russian
+    // word is 3-5 tokens, so those were 3-5 words drafted by MTP or decoded one by one. After a draft rejected at
+    // a token copied from the input, the next RE_GIVE tokens look for their last RE_K tokens within RE_WIN input
+    // tokens after the rejected one and draft RE_LEN tokens from there (32 rows: with the 3-row MTP verify and the
+    // 64-row draft three graphs, the parked TG graphs of the target). Only the input: a list the model writes
+    // itself (weeks of a plan) repeats with other numbers, and re-anchoring there drafted the wrong ones.
+    // Simulated on S1 Qwen4 (sim24.py): ru_edit 191 -> 273 t/s next to MTP, 142 -> 251 alone, prose unchanged.
+    // LLAMA_NGRAM_V2_REANCHOR=0 disables it
+    static constexpr int32_t RE_K    = 2;
+    static constexpr int32_t RE_WIN  = 16;
+    static constexpr int32_t RE_LEN  = 31;
+    static constexpr int32_t RE_GIVE = 48;
+
     struct seq_info {
         llama_tokens h;                              // committed tokens of the sequence
         std::unordered_map<uint64_t, uint32_t> head; // hash of an n_match-gram -> its latest end position (exclusive)
         std::vector<uint32_t> prev;                  // prev[e]: previous end position with the same hash, 0 = none
+        int64_t n_prompt  = 0;  // tokens of the input (begin), the only source re-anchoring copies from
+        int64_t last_src  = -1; // source position of the last own draft, -1 = none pending
+        int64_t last_base = 0;  // committed tokens when it was drafted
+        int32_t last_n    = 0;  // its length
+        int64_t ptr       = -1; // input position of the first rejected draft token, -1 = not re-anchoring
+        int64_t rej_at    = 0;  // sequence position of the token the target emitted in its place
     };
 
     std::vector<seq_info> sinfos;
+    bool reanchor = true;
 
     common_speculative_impl_ngram_v2(
             const common_params_speculative & params,
@@ -2023,6 +2044,8 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         for (auto & s : sinfos) {
             reset(s);
         }
+        const char * env = std::getenv("LLAMA_NGRAM_V2_REANCHOR");
+        reanchor = env == nullptr || std::atoi(env) != 0;
     }
 
     static uint64_t hash(const llama_token * p, int32_t n) {
@@ -2038,6 +2061,9 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         s.h.clear();
         s.head.clear();
         s.prev.assign(1, 0);
+        s.n_prompt = 0;
+        s.last_src = -1;
+        s.ptr      = -1;
     }
 
     void push(seq_info & s, llama_token tok) const {
@@ -2091,7 +2117,11 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
-        sync(sinfos[seq_id], prompt, true);
+        auto & s = sinfos[seq_id];
+        sync(s, prompt, true);
+        s.n_prompt = (int64_t) prompt.size();
+        s.last_src = -1;
+        s.ptr      = -1;
     }
 
     void draft_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
@@ -2099,11 +2129,33 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         auto & result = *dp.result;
 
         sync(s, *dp.prompt, false);
+        s.last_src = -1;
+
+        if (params.n_max <= 0 || dp.id_last < 0) {
+            return;
+        }
+        const int32_t n_max = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+        const int64_t n     = (int64_t) s.h.size();
+
+        int64_t src = draft_match(s, dp, n_max);
+        if (result.empty() && reanchor) {
+            src = draft_reanchor(s, dp, n_max);
+        }
+        if (!result.empty() && src >= 0) {
+            s.last_src  = src;
+            s.last_n    = (int32_t) result.size();
+            s.last_base = n;
+        }
+    }
+
+    // continuation of the longest match of the last n_match tokens; returns its source position, -1 = none
+    int64_t draft_match(seq_info & s, common_speculative_draft_params & dp, int32_t n_max) {
+        auto & result = *dp.result;
 
         const int32_t m = params.n_match;
         const int64_t n = (int64_t) s.h.size();
-        if (n + 1 < m || params.n_max <= 0 || dp.id_last < 0) {
-            return;
+        if (n + 1 < m) {
+            return -1;
         }
 
         // the sequence as the target will see it: committed tokens, the sampled token, then the draft so far
@@ -2115,13 +2167,13 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         for (int32_t j = 0; j < m; ++j) {
             q[j] = tok(n + 1 - m + j);
             if (q[j] < 0) {
-                return;
+                return -1;
             }
         }
 
         auto it = s.head.find(hash(q.data(), m));
         if (it == s.head.end()) {
-            return;
+            return -1;
         }
 
         int64_t best_e = -1;
@@ -2152,11 +2204,11 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
             }
         }
         if (best_e < 0) {
-            return;
+            return -1;
         }
 
         result.clear();
-        for (int32_t i = 0; i < params.n_max; ++i) {
+        for (int32_t i = 0; i < n_max; ++i) {
             const llama_token t = tok(best_e + i);
             if (t < 0) {
                 break;
@@ -2177,6 +2229,43 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
             n_keep = i;
         }
         result.resize(n_keep);
+        return best_e;
+    }
+
+    // v2.3: the last RE_K tokens found again within RE_WIN input tokens after the rejected one; returns the source
+    // position of the draft, -1 = none
+    int64_t draft_reanchor(seq_info & s, common_speculative_draft_params & dp, int32_t n_max) {
+        auto & result = *dp.result;
+
+        const int64_t n = (int64_t) s.h.size();
+        if (s.ptr < 0 || n + 1 - s.rej_at > RE_GIVE || n + 1 < RE_K) {
+            return -1;
+        }
+        llama_token tail[RE_K];
+        for (int32_t j = 0; j < RE_K; ++j) {
+            const int64_t i = n + 1 - RE_K + j;
+            tail[j] = i < n ? s.h[i] : dp.id_last;
+            if (tail[j] < 0) {
+                return -1;
+            }
+        }
+        const int64_t hi = std::min<int64_t>(s.ptr + RE_WIN, std::min<int64_t>(s.n_prompt, n));
+        for (int64_t q = s.ptr + RE_K; q <= hi; ++q) {
+            bool same = true;
+            for (int32_t j = 0; j < RE_K && same; ++j) {
+                same = s.h[q - RE_K + j] == tail[j];
+            }
+            if (!same) {
+                continue;
+            }
+            result.clear();
+            const int64_t end = std::min<int64_t>(q + std::min(RE_LEN, n_max), n);
+            for (int64_t i = q; i < end && s.h[i] >= 0; ++i) {
+                result.push_back(s.h[i]);
+            }
+            return result.empty() ? -1 : q;
+        }
+        return -1;
     }
 
     std::vector<int64_t> ties;
@@ -2198,7 +2287,22 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+    // v2.3: a draft rejected at a token copied from the input starts re-anchoring at that token
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other || seq_id < 0 || (size_t) seq_id >= sinfos.size()) {
+            return;
+        }
+        auto & s = sinfos[seq_id];
+        if (s.last_src < 0) {
+            return;
+        }
+        if ((int32_t) n_accepted < s.last_n && s.last_src + n_accepted < s.n_prompt) {
+            s.ptr    = s.last_src + n_accepted;
+            s.rej_at = s.last_base + 1 + n_accepted;
+        } else {
+            s.ptr = -1;
+        }
+        s.last_src = -1;
     }
 
     bool need_embd() const override {
