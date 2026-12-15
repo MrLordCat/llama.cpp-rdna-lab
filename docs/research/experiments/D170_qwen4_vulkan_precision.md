@@ -219,11 +219,14 @@ Adjacent runs in one build, the old settings by environment:
 **Not measured:**
 - ROCm. The BF16 cast and the MUL_MAT_ID mark are in the graph; HIP supports the casts and does not read
   MUL_MAT_ID's `op_params`.
-- MTP speed and acceptance with the new defaults: MTP verify (2-4 rows) runs the same expert mat-vec that now
-  keeps f32 activations.
-- ngram verify speed.
 - One-card plans (experts in RAM).
-- KLD against upstream (the README table).
+
+Measured afterwards:
+- MTP and ngram verify speed with the new defaults: the README lanes of 2026-12-15 and
+  [D169](D169_ngram_v2.md) §12 were all taken on this build (Qwen4 Q4 + MTP 4709 / 129 at 8K and 4647 / 138
+  at 64K, ngram-v2 verify up to 64 rows).
+- KLD against upstream (the README table): [D171](D171_quality_recheck.md) re-ran it on this build and the
+  distance to upstream stayed inside upstream's own noise floor, so the f32 accumulators cost nothing there.
 
 ## Artifacts
 
