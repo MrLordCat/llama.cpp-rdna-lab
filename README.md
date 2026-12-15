@@ -289,6 +289,7 @@ disk, sizing to the machine, MTP and the disk prompt cache.
 - [docs/build.md](docs/build.md): every build option, ROCm
 - [MTP.md](MTP.md), [BENCHMARKS.md](BENCHMARKS.md), [FORK_DETAILS.md](FORK_DETAILS.md),
   [docs/research/](docs/research/): experiments, accepted and rejected
+- [DEFERRED.md](DEFERRED.md): what was measured and then put off, and what would close it
 
 Contributors: read [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) first.

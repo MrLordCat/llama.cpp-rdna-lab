@@ -176,7 +176,12 @@ Before new performance work, read:
 - `BENCHMARKS.md`;
 - `docs/research/major-topology/README.md`;
 - `docs/research/decode-hotspots/C01_RESUME_PLAYBOOK.md` when present;
+- `DEFERRED.md`, the single list of work that was measured and then put off;
 - the latest relevant D### design note.
+
+When a note's "Next" item is dropped rather than done, move it to `DEFERRED.md`
+with its note, its reason and what would close it; remove the entry when it lands
+or is rejected.
 
 ## MTP status
 
