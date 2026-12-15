@@ -163,9 +163,11 @@ Qwen3.8 Q4_K_M against its own reference (same settings):
   Not `op_params[0]`: HIP picks routes by it (cuBLAS f16, the D143 fp8 path).
 - **MUL_MAT mat-vec keeps MMVQ.** The f32 LM head of every model stays on it: Qwen3.8 decode is 18% slower
   without MMVQ (3531 -> 4157 ms per 128 tokens).
-- **Qwen3.8 keeps f16 accumulators.** Its prefill is only 0.00045 from its reference, and f32 accumulators
-  cost it 1.5% of 64K prompt reading (1484 against 1506-1509 t/s, twice in each order).
-  `GGML_VK_MM_F32ACC=1` turns them on for every model.
+- **Every model accumulates in f32 (follow-up, same day).** The commit kept dense models on f16: Qwen3.8's
+  prefill is only 0.00045 from its reference, and f32 accumulators cost it 1.5% of 64K prompt reading
+  (1484 against 1506-1509 t/s, twice in each order). The user accepted that price for the quality, so
+  `GGML_VK_MM_F32ACC` now defaults to f32 for every mat-mat matmul; `0` restores the f16 accumulators except
+  where a node asks for f32 (the state of the commit). The 1.5% can be revisited separately.
 
 **3. BF16 weights cast to f16** (`LLAMA_QWEN4_BF16_CAST`, qwen4exp, batches above 8 rows).
 - **CPU fallback found.** Vulkan did not list CPY bf16 -> f32 in `supports_op`, although `cpy_bf16_f32`
@@ -183,11 +185,15 @@ Qwen3.8 Q4_K_M against its own reference (same settings):
 | Qwen4 Q4, prefill ub512 | 0.0186 | 0.0099 | 94.3% / 97.0% |
 | Qwen4 Q4, prefill ub64 (ngram verify size) | 0.0154 | 0.0113 | 94.9% / 96.7% |
 | Qwen4 Q4, decode ub1 | 0.0082 | 0.0052 | 96.5% / 97.7% |
-| Qwen3.8 Q4_K_M, prefill ub512 | 0.00045 | 0.00045 (unchanged) | 99.3% |
-| Qwen3.8 Q4_K_M, decode ub1 | 0.00041 | 0.00041 (unchanged) | 99.0% |
+| Qwen3.8 Q4_K_M, prefill ub512 | 0.00045 | 0.000001 (f32 for every model) | 99.3% / 100% |
+| Qwen3.8 Q4_K_M, decode ub1 | 0.00041 | 0.00041 (unchanged, MMVQ) | 99.0% |
+
+With f32 for every model, Qwen4 Q4 prefill ub512 stays at 0.009919 (its matmuls were f32 already), and
+`test-backend-ops` MUL_MAT 944/944 and MUL_MAT_ID 771/771 pass on Vulkan1.
 
 The old settings come back bit for bit with `GGML_VK_MM_F32ACC=0 LLAMA_QWEN4_BF16_CAST=0
-GGML_VK_TOPK_MOE_STAGE=0 LLAMA_QWEN4_PREC_F32=0` (same PPL and KLD digits).
+GGML_VK_TOPK_MOE_STAGE=0 LLAMA_QWEN4_PREC_F32=0` (same PPL and KLD digits); `GGML_VK_MM_F32ACC=0` alone
+gives the state of the commit.
 
 **Determinism.** `repeat.py`, Qwen4 Q4: with TG limit 64, TG limit 1 and the default, the first request,
 the repeats, the request after a code prompt and the cached one all give the same first-token logprobs, '#'
@@ -202,9 +208,11 @@ Adjacent runs in one build, the old settings by environment:
 | Model | before | now |
 | --- | --- | --- |
 | Qwen4 Q4 | 4724, 4733 (4764, 4714) / 106.4-106.8 | 4699, 4688 (4714) / 106.3-107.3 |
-| Qwen3.8 Q4_K_M | 1509, 1506 / 30.6 | 1507 / 30.5 (nothing changes for it) |
+| Qwen3.8 Q4_K_M | 1509, 1506 / 30.6 | commit: 1507 / 30.5; f32 for every model: 1484, 1484 (env), 1500.8 / 30.58 (default) |
 
 - **Qwen4 prompt reading:** -0.7% at 64K; `llama-bench` pp2048 and pp8192 show no difference.
+- **Qwen3.8 prompt reading with f32 accumulators:** -0.5...-1.5% at 64K; `llama-bench` pp2048 1262.4 against
+  1263.3 ms.
 - **Decode:** the same.
 - **Answers:** all correct.
 

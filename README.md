@@ -113,9 +113,16 @@ that is how far correct kernels drift apart.
 - **Qwen3.8.** f8 costs a little (98.4% of tokens keep the same top-1, 98.8% with f16, 99.2% for
   upstream against itself), and q8_0 KV matches f16. Perplexity reads 0.3% above upstream.
   - It was 0.5% before D167, which gave the output layer f32 accumulators at no cost.
-  - The rest comes from the f16 accumulators of the other matmuls.
-  - `GGML_VK_MM_F32ACC=1` makes those f32 too: +0.2% above upstream, 1-3% more GPU time in prefill,
-    with no clear gain in KL divergence.
+  - The rest came from the f16 accumulators of the other matmuls. Since D170 they are f32 too
+    (+0.2% above upstream in D167's run; `GGML_VK_MM_F32ACC=0` brings f16 back).
+
+**Own reference** ([D170](docs/research/experiments/D170_qwen4_vulkan_precision.md)). Against the same
+weights computed all in f32 on the same cards, the Vulkan defaults since 2026-12-14 drift:
+- Qwen4 Q4: prefill 0.0186 -> 0.0099 (top-1 94.3% -> 97.0%), decode 0.0082 -> 0.0052;
+- Qwen3.8: prefill 0.00045 -> 0.000001, decode 0.00041 (unchanged, MMVQ).
+
+The price is prompt reading at 64K: -0.7% Qwen4, -0.5...-1.5% Qwen3.8; decode the same. The upstream
+table above predates D170 and was not measured again.
 
 **Writing** is as close to upstream as upstream's own decode: decode, MTP verify and ngram-mod verify
 (KLD with ubatch 1, 3-4 and 64).

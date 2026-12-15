@@ -1,18 +1,18 @@
 // Matmul/attention route selection and generic operation-to-pipeline dispatch.
 
-// D167/D170: accumulator precision of a mat-mat MUL_MAT / MUL_MAT_ID. The coopmat routes use f16 accumulators unless
-// the node asks for f32: op_params[0] = GGML_PREC_F32 (the D167 LM head, the qwen4exp expert matmuls), or the fork's
-// accumulator hint op_params[1] = GGML_PREC_F32 on a MUL_MAT. qwen4exp sets the hint on every MUL_MAT
-// (llama-model.cpp); unlike op_params[0] no other backend reads it (HIP picks routes by op_params[0]).
-// Against an all-f32 path (D170): Qwen4 Q4 prefill KLD 0.0186 -> 0.0099, -0.7% at 64K; Qwen3.8 0.00045 ->
-// 0.000001 but -1.5% prompt reading at 64K, so dense models keep f16 accumulators.
-// GGML_VK_MM_F32ACC=1: f32 for every matmul; =0: ignore the hint (op_params[0] still counts).
+// D167/D170: accumulator precision of a mat-mat MUL_MAT / MUL_MAT_ID (coopmat routes). Every matmul accumulates in
+// f32 by default. Against an all-f32 path (D170): Qwen4 Q4 prefill KLD 0.0186 -> 0.0099 (-0.7% prompt reading at 64K),
+// Qwen3.8 0.00045 -> 0.000001 (-1.5% at 64K, accepted for the quality).
+// GGML_VK_MM_F32ACC=0: f16 accumulators except where the node asks for f32: op_params[0] = GGML_PREC_F32 (the D167
+// LM head, the qwen4exp expert matmuls) or the fork's accumulator hint op_params[1] = GGML_PREC_F32 on a MUL_MAT
+// (every qwen4exp MUL_MAT, llama-model.cpp; no other backend reads it, HIP picks routes by op_params[0]).
+// That is the D170 commit: Qwen4 in f32, dense models in f16.
 static ggml_prec ggml_vk_mm_prec(const ggml_tensor * dst) {
-    static const int mode = [] { const char * e = ggml_vk_getenv("GGML_VK_MM_F32ACC"); return e == nullptr ? -1 : atoi(e) != 0 ? 1 : 0; }();
-    if (mode == 1 || (ggml_prec) dst->op_params[0] == GGML_PREC_F32) {
+    static const bool all = [] { const char * e = ggml_vk_getenv("GGML_VK_MM_F32ACC"); return e == nullptr || atoi(e) != 0; }();
+    if (all || (ggml_prec) dst->op_params[0] == GGML_PREC_F32) {
         return GGML_PREC_F32;
     }
-    if (mode == -1 && dst->op == GGML_OP_MUL_MAT && (ggml_prec) dst->op_params[1] == GGML_PREC_F32) {
+    if (dst->op == GGML_OP_MUL_MAT && (ggml_prec) dst->op_params[1] == GGML_PREC_F32) {
         return GGML_PREC_F32;
     }
     return GGML_PREC_DEFAULT;
