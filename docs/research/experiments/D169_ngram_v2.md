@@ -696,8 +696,57 @@ MTP, and 141.9 alone. The task: "Исправь в этом тексте тол�
 
 **Next:**
 - a replay path for qwen35 (Qwen3.8 v2.4 and v2.3 next to MTP);
-- the serve and GUI default (ngram-mod -> ngram-v2);
 - ROCm (keepalive window, verify costs).
+
+## 12. The default, the two-card plan and the README runs (2026-12-15)
+
+**Default.** `serve.ps1`, `serve.sh` and GUI 2.0 now start with `ngram-v2` where they started with
+`ngram-mod`; `--spec-type ngram-mod` still selects the old drafter. The GUI has both modes and both
+next to MTP (`ngram-v2`, `ngram-v2-mtp`, `ngram-mod`, `ngram-mtp`), and `ngram-v2` is its default.
+The exceptions are unchanged: with expert layers in RAM or on disk and no MTP the drafts are off, and
+next to MTP with experts in RAM they are capped at the MTP depth (`--spec-ngram-v2-n-max`).
+
+**Its memory in the plan.** ngram-v2 costs about 140 MiB per card on Qwen4 (the replay buffer at depth
+63, section 10) and about 100 MiB on a dense model without MTP. `Card-Need` and the dense budget now
+count it. If that is what moves layers or the KV cache to RAM, the scripts drop the drafts instead and
+say so.
+
+**The last card must stay inside the WDDM budget.** Q6 at 98K on two cards read an 8K prompt at
+1708-4805 t/s from run to run, with identical memory counters (15,344 / 15,724 MiB, 305 MiB past the
+15,419 MiB budget on the card that holds the output layer). The 12-14 plan did not have that problem:
+it left 21 layers on the first card and 19 + the output on the last (15,745 / 14,861), and the card
+326 MiB past the budget was the first one. The planner balanced both cards instead after D168 and put
+the overflow on the output card, where the logits and the output buffers come on top of what it counts.
+
+- `serve.ps1` now gives the last card `min(limit, free + 60)` and keeps `total - 350` for the first
+  one; equal cards keep the listed order, so a tie leaves the lighter part on the lower-numbered card
+  (D168 measured the same split 4x slower with the output layer on the card that also holds a desktop).
+- Q6 at 98K is planned as 21 / 19 + output again and reads 4771 / 4390 t/s (8K / 64K).
+- Q4 with MTP is planned as `-ts 23,19`, the split the L3 comparisons of sections 9-11 fixed by hand.
+- An A/B against `GGML_VK_MM_F32ACC=0` looked like a 26% prefill cost of the f32 accumulators at first;
+  it was this lottery. The variable is a no-op for Qwen4, whose nodes ask for f32 themselves
+  (`llama_qwen4_prec_f32`), and the same plan with a 64K context (peak 15,480) reads 4828 / 4708 t/s.
+
+**README runs** (`build_logs/d169-ngram/final_readme*.ps1`, one run per cell, the serve plans with
+their defaults, answers correct in every run):
+
+| Plan | 8K prompt | 64K prompt |
+| --- | ---: | ---: |
+| 2 cards, Q6 | 4771 / 106.6 | 4390 / 102.3 |
+| 2 cards, Q4 | 4889 / 109.5 | 4763 / 106.2 |
+| 2 cards, Q4 + MTP | 4709 / 128.6 | 4647 / 138.0 |
+| 2 cards, Qwen3.8 Q4_K_M | 1837 / 34.3 | 1478 / 30.4 |
+| 2 cards, Qwen3.8 + MTP | 1856 / 57.0 | 1549 / 62.3 |
+| 1 card, Q6 (34 expert layers in RAM) | 1807 / 56.9 | 1980 / 60.6 |
+| 1 card, Q4 (29 expert layers in RAM) | 2362 / 73.6 | 2582 / 71.0 |
+| 1 card, Qwen3.8 IQ4_XS, 48K context | 1207 / 33.3 | 31K: 1085 / 36.3 |
+| 1 card, Qwen3.8 + MTP, q4_0 KV | 1119 / 60.6 | 31K: 921 / 61.0 |
+
+- The one-card Qwen3.8 rows run at levels 1 and 2: their plan gives a 48K context, and level 3 needs 98K.
+- The synthetic prompts have nothing to copy, so the drafts change nothing in this table; the edit
+  tasks of section 11 are what ngram-v2 is for.
+- Logs: `final_readme.log`, `final_readme2.log`, `final_readme3.log`; `ctx64_q6.log` and `f32off_q6.log`
+  hold the two probes of the paragraph above.
 
 Artifacts: `build_logs/d169-ngram/`:
 - tags `re2_` (S1 Qwen4) and `q38re2_` (Qwen3.8, edits only);
