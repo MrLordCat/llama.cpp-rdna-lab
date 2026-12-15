@@ -1608,6 +1608,29 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     if (ggml_vk_device_size(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
+
+    // the MUL_MAT trace of this fork, for the expert matmuls (GGML_VK_MATMUL_ROUTE_TRACE)
+    static const bool id_route_trace = ggml_vk_getenv("GGML_VK_MATMUL_ROUTE_TRACE") != nullptr;
+    if (id_route_trace && pipeline) {
+        static std::mutex id_route_trace_mutex;
+        static std::set<std::string> id_route_trace_seen;
+
+        std::ostringstream key;
+        key << pipeline->name << "|src0=" << ggml_type_name(src0->type)
+            << "|src1=" << ggml_type_name(src1->type)
+            << "|m=" << ne01 << "|n=" << nei1 << "|k=" << ne10
+            << "|prec=" << (mm_prec == GGML_PREC_F32 ? "f32" : "default")
+            << "|aligned=" << aligned
+            << "|quantize_y=" << quantize_y
+            << "|qx_dequant=" << qx_needs_dequant
+            << "|qy_dequant=" << qy_needs_dequant;
+
+        std::lock_guard<std::mutex> guard(id_route_trace_mutex);
+        if (id_route_trace_seen.insert(key.str()).second) {
+            std::cerr << "ggml_vulkan: matmul_id route: " << key.str() << std::endl;
+        }
+    }
+
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
     uint32_t padded_n = qy_needs_dequant ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) :ne11;
     // D147 (upstream #29998): the prepass builds a compact (expert, row tile) list. Its size is
