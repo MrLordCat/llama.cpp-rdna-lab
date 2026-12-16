@@ -1472,6 +1472,27 @@ struct ggml_backend_cuda_context {
     // ggml_backend_cuda_cpy_tensor_async). Data is snapshotted into the ring,
     // then copied with cudaMemcpyAsync on the device stream; the ring wraps
     // only after a stream synchronize, so a slot is never reused while queued.
+    // R172 K8: the q8_1 copy of a decode matmul's src1, reused by later matmuls of the same graph evaluation that
+    // read the same activation tensor (Q/K/V, the GDN projections, gate/up...), so they skip the quantize dispatch
+    struct q8_reuse_entry {
+        const void * tensor = nullptr;
+        const void * data   = nullptr;
+        int64_t      ne[4]  = {};
+        size_t       nb[4]  = {};
+        uint64_t     epoch  = 0;
+        uint64_t     used   = 0;
+        char *       buf    = nullptr;
+    };
+    static constexpr int    Q8_REUSE_N     = 4;
+    static constexpr size_t Q8_REUSE_BYTES = 64 * 1024;
+    std::array<q8_reuse_entry, Q8_REUSE_N> q8_reuse;
+    uint64_t q8_epoch = 0;
+    uint64_t q8_tick  = 0;
+    // set by the graph loop for the node being launched: reuse applies only to a src1 that is src[1] of
+    // nodes[q8_node .. q8_node + 7] (the node and its fused group), never to temporaries built on the stack
+    const struct ggml_cgraph * q8_cgraph = nullptr;
+    int                        q8_node   = -1;
+
     char * h2d_ring     = nullptr;
     size_t h2d_ring_cap = 0;
     size_t h2d_ring_off = 0;

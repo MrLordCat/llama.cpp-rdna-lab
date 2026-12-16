@@ -96,6 +96,62 @@ void ggml_cuda_mmvq_switch_type(
     GGML_ABORT("fatal error");
 }
 
+// R172 K8: a persistent q8_1 buffer for src1. Returns nullptr when reuse does not apply (the caller then quantizes
+// into a pool buffer); hit = true when the buffer already holds this src1 quantized in this graph evaluation.
+// Only activations (compute buffers) qualify: between two readers of the same activation tensor in one evaluation
+// nothing writes it (the allocator reuses memory only after the last reader), while KV and weights can change.
+static char * ggml_cuda_q8_reuse_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, size_t bytes, bool & hit) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_Q8_REUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    hit = false;
+    if (!enabled || bytes > ggml_backend_cuda_context::Q8_REUSE_BYTES || src1->buffer == nullptr ||
+            ggml_backend_buffer_get_usage(src1->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            ctx.q8_cgraph == nullptr || ctx.q8_node < 0 || ctx.curr_stream_no != 0) {
+        return nullptr;
+    }
+    bool graph_src1 = false;
+    for (int k = ctx.q8_node; k < ctx.q8_cgraph->n_nodes && k < ctx.q8_node + 8; k++) {
+        if (ctx.q8_cgraph->nodes[k]->src[1] == src1) {
+            graph_src1 = true;
+            break;
+        }
+    }
+    if (!graph_src1) {
+        return nullptr;
+    }
+    ggml_backend_cuda_context::q8_reuse_entry * victim = nullptr;
+    for (auto & e : ctx.q8_reuse) {
+        if (e.buf != nullptr && e.epoch == ctx.q8_epoch && e.tensor == src1 && e.data == src1->data &&
+                memcmp(e.ne, src1->ne, sizeof(e.ne)) == 0 && memcmp(e.nb, src1->nb, sizeof(e.nb)) == 0) {
+            e.used = ++ctx.q8_tick;
+            hit = true;
+            return e.buf;
+        }
+        if (victim == nullptr || e.used < victim->used) {
+            victim = &e;
+        }
+    }
+    if (victim->buf == nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+        if (cap != cudaStreamCaptureStatusNone ||
+                cudaMalloc((void **) &victim->buf, ggml_backend_cuda_context::Q8_REUSE_BYTES) != cudaSuccess) {
+            (void) cudaGetLastError();
+            victim->buf = nullptr;
+            return nullptr;
+        }
+    }
+    victim->tensor = src1;
+    victim->data   = src1->data;
+    memcpy(victim->ne, src1->ne, sizeof(victim->ne));
+    memcpy(victim->nb, src1->nb, sizeof(victim->nb));
+    victim->epoch  = ctx.q8_epoch;
+    victim->used   = ++ctx.q8_tick;
+    return victim->buf;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -159,12 +215,47 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t  q8_bytes    = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    bool          q8_hit      = false;
+    char *        q8_reused   = ggml_cuda_q8_reuse_lookup(ctx, src1, q8_bytes, q8_hit);
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool;
+    char * src1_q8_1_ptr = q8_reused;
+    if (src1_q8_1_ptr == nullptr) {
+        src1_q8_1_pool.pool = &ctx.pool();
+        src1_q8_1_ptr = src1_q8_1_pool.alloc(q8_bytes);
+    }
+    // GGML_CUDA_Q8_REUSE_STATS=N (diagnostics; run with GGML_HIP_DISABLE_GRAPHS=1, replays skip the host): every N
+    // MMVQ calls per device, log how many quantized src1 (and how many were reusable), how many reused it
+    static const int q8_stats = [] {
+        const char * v = getenv("GGML_CUDA_Q8_REUSE_STATS");
+        return v ? atoi(v) : 0;
+    }();
+    if (q8_stats > 0) {
+        // per graph evaluation (q8_epoch); printed when the next evaluation starts, for every N-th evaluation
+        static int64_t calls[GGML_CUDA_MAX_DEVICES], hits[GGML_CUDA_MAX_DEVICES], persist[GGML_CUDA_MAX_DEVICES], ids_n[GGML_CUDA_MAX_DEVICES];
+        static int64_t n1[GGML_CUDA_MAX_DEVICES];
+        static uint64_t ep[GGML_CUDA_MAX_DEVICES];
+        const int d = ctx.device;
+        if (ep[d] != ctx.q8_epoch) {
+            if (calls[d] > 0 && ep[d] % q8_stats == 0) {
+                GGML_LOG_INFO("q8 stats: device %d eval %llu: %lld MMVQ calls (%lld MUL_MAT_ID, %lld single-column), %lld quantize launches (%lld into the reuse cache), %lld reused\n",
+                        d, (unsigned long long) ep[d], (long long) calls[d], (long long) ids_n[d], (long long) n1[d],
+                        (long long) (calls[d] - hits[d]), (long long) persist[d], (long long) hits[d]);
+            }
+            ep[d] = ctx.q8_epoch;
+            calls[d] = hits[d] = persist[d] = ids_n[d] = n1[d] = 0;
+        }
+        calls[d]++;
+        hits[d]    += q8_hit;
+        persist[d] += q8_reused != nullptr && !q8_hit;
+        ids_n[d]   += ids != nullptr;
+        n1[d]      += (ids ? ne12 : ne11) == 1;
+    }
+    if (!q8_hit) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1_ptr, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -194,7 +285,7 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     ggml_cuda_mmvq_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, q3k_padded_storage, stream);

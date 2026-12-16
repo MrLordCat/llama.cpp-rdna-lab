@@ -2130,6 +2130,11 @@ static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    cuda_ctx->q8_epoch++;  // R172 K8: q8_1 copies of src1 are reused only inside one evaluation
+    struct q8_scope_t {
+        ggml_backend_cuda_context * c;
+        ~q8_scope_t() { c->q8_cgraph = nullptr; c->q8_node = -1; }
+    } q8_scope { cuda_ctx };
     const bool trace_node_timing_requested = std::getenv("GGML_TRACE_CUDA_NODE_TIMING") != nullptr;
     static std::atomic<uint64_t> trace_node_timing_graph_counter{0};
     const uint64_t trace_node_timing_graph_idx =
@@ -2407,6 +2412,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // R173 P2b: a staged node runs alone, so no fusion reads the host copy behind its back
                 ggml_cuda_host_stage host_stage;
                 const bool host_staged = ggml_cuda_host_stage_begin(*cuda_ctx, node, host_stage, cgraph, i);
+                // R172 K8: matmuls of this node (or of its fused group) may reuse the q8_1 copy of a graph src1
+                cuda_ctx->q8_cgraph = host_staged ? nullptr : cgraph;
+                cuda_ctx->q8_node   = i;
                 int nodes_to_skip = host_staged ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                 // R173 P4: a disk-tier tensor has no readable address; a kernel reaching one would fault the GPU
                 for (int k = host_staged ? 1 : 0; k <= nodes_to_skip; k++) {

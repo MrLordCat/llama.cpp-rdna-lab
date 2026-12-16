@@ -142,6 +142,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    for (auto & e : q8_reuse) {
+        if (e.buf != nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaStreamSynchronize(stream()));
+            CUDA_CHECK(cudaFree(e.buf));
+            e.buf = nullptr;
+        }
+    }
     if (h2d_ring != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaStreamSynchronize(stream()));
@@ -1583,7 +1591,8 @@ struct ggml_cuda_disk_file {
     std::string path;
     int         refs = 0;
 #if defined(_WIN32)
-    HANDLE h = INVALID_HANDLE_VALUE;
+    HANDLE h  = INVALID_HANDLE_VALUE;
+    HANDLE hu = INVALID_HANDLE_VALUE;  // FILE_FLAG_NO_BUFFERING twin (GGML_CUDA_DISK_UNBUFFERED)
 #else
     int fd = -1;
 #endif
@@ -1608,8 +1617,53 @@ static std::map<uintptr_t, std::unique_ptr<ggml_cuda_disk_source>> ggml_cuda_dis
 static std::map<std::string, std::unique_ptr<ggml_cuda_disk_file>> ggml_cuda_disk_files;
 static ggml_cuda_disk_stage                                        ggml_cuda_disk_stages[GGML_CUDA_MAX_DEVICES];
 
+// GGML_CUDA_DISK_UNBUFFERED=1 (Windows): bypass the OS file cache (FILE_FLAG_NO_BUFFERING), every read goes to the
+// drive through a 4 KiB-aligned bounce buffer. For cold-disk measurements and to keep expert pages out of RAM.
+static bool ggml_cuda_disk_unbuffered() {
+    static const bool on = getenv("GGML_CUDA_DISK_UNBUFFERED") != nullptr && atoi(getenv("GGML_CUDA_DISK_UNBUFFERED")) != 0;
+    return on;
+}
+
+#if defined(_WIN32)
+static bool ggml_cuda_disk_read_unbuffered(HANDLE h, uint64_t off, char * p, size_t n) {
+    constexpr size_t   align  = 4096;
+    constexpr size_t   bounce = (size_t) 8 << 20;
+    struct buf_t { void * ptr = nullptr; ~buf_t() { if (ptr) { VirtualFree(ptr, 0, MEM_RELEASE); } } };
+    static thread_local buf_t b;
+    if (b.ptr == nullptr) {
+        b.ptr = VirtualAlloc(nullptr, bounce, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (b.ptr == nullptr) {
+            return false;
+        }
+    }
+    while (n > 0) {
+        const uint64_t a0   = off & ~(uint64_t) (align - 1);
+        const size_t   skip = (size_t) (off - a0);
+        const size_t   want = std::min(bounce, GGML_PAD(skip + n, align));
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) (a0 & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD) (a0 >> 32);
+        DWORD got = 0;
+        if (!ReadFile(h, b.ptr, (DWORD) want, &got, &ov) || got <= skip) {
+            return false;
+        }
+        const size_t take = std::min(n, (size_t) got - skip);
+        memcpy(p, (const char *) b.ptr + skip, take);
+        p   += take;
+        off += take;
+        n   -= take;
+    }
+    return true;
+}
+#endif
+
 static bool ggml_cuda_disk_read(const ggml_cuda_disk_file * f, uint64_t off, void * dst, size_t n) {
     char * p = (char *) dst;
+#if defined(_WIN32)
+    if (f->hu != INVALID_HANDLE_VALUE) {
+        return ggml_cuda_disk_read_unbuffered(f->hu, off, p, n);
+    }
+#endif
     while (n > 0) {
 #if defined(_WIN32)
         // a positioned read on a synchronous handle: no shared file pointer, safe from several threads
@@ -1654,6 +1708,13 @@ static ggml_cuda_disk_file * ggml_cuda_disk_open_locked(const std::string & path
     if (f->h == INVALID_HANDLE_VALUE) {
         return nullptr;
     }
+    if (ggml_cuda_disk_unbuffered()) {
+        f->hu = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+        if (f->hu == INVALID_HANDLE_VALUE) {
+            GGML_LOG_WARN("%s: cannot open '%s' unbuffered, using the file cache\n", __func__, path.c_str());
+        }
+    }
 #else
     f->fd = open(path.c_str(), O_RDONLY);
     if (f->fd < 0) {
@@ -1673,6 +1734,9 @@ static void ggml_cuda_disk_release_locked(ggml_cuda_disk_file * f) {
     }
 #if defined(_WIN32)
     CloseHandle(f->h);
+    if (f->hu != INVALID_HANDLE_VALUE) {
+        CloseHandle(f->hu);
+    }
 #else
     close(f->fd);
 #endif
