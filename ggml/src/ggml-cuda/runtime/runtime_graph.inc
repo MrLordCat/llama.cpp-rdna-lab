@@ -1214,6 +1214,88 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
+// R173 P2b: VRAM staging for the host-direct tier. A kernel reading a host-direct tensor goes over PCIe
+// every time it touches it; decode touches each row once per token, but a prompt ubatch makes flash
+// attention re-read the whole KV span once per query tile (and a batched expert matmul re-reads its
+// weights per tile), so prompt reading collapsed to link speed (R173 section 3a). For large batches the
+// span is copied into a pool scratch once, the node runs on the copy, and the source pointer is restored.
+// GGML_CUDA_HOST_STAGE_MIN_TOKENS (default 128, 0 = off) is the batch size from which a node stages.
+struct ggml_cuda_host_stage {
+    ggml_tensor *              node = nullptr;
+    ggml_tensor *              orig[GGML_MAX_SRC] = {};
+    ggml_tensor                copy[GGML_MAX_SRC];
+    ggml_cuda_pool_alloc<char> buf;
+    bool                       active = false;
+};
+
+static bool ggml_cuda_tensor_is_host_direct(const ggml_tensor * t) {
+    const ggml_backend_buffer_t b = t->buffer ? t->buffer : (t->view_src ? t->view_src->buffer : nullptr);
+    return b != nullptr && ggml_backend_buft_is_cuda_host_direct(b->buft);
+}
+
+static int64_t ggml_cuda_host_stage_tokens(const ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_FLASH_ATTN_EXT: return node->src[0]->ne[1] * node->src[0]->ne[3];   // query rows
+        case GGML_OP_MUL_MAT:        return node->src[1]->ne[1] * node->src[1]->ne[2] * node->src[1]->ne[3];
+        case GGML_OP_MUL_MAT_ID:     return node->src[1]->ne[2];                         // tokens
+        default:                     return 0;
+    }
+}
+
+static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st) {
+    static const int64_t min_tokens = [] {
+        const char * v = getenv("GGML_CUDA_HOST_STAGE_MIN_TOKENS");
+        return v ? (int64_t) atoll(v) : (int64_t) 128;
+    }();
+    if (min_tokens <= 0 || ggml_cuda_host_stage_tokens(node) < min_tokens) {
+        return false;
+    }
+
+    constexpr size_t align = 256;
+    size_t total = 0;
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        if (node->src[j] && ggml_cuda_tensor_is_host_direct(node->src[j])) {
+            total += GGML_PAD(ggml_nbytes(node->src[j]), align);
+        }
+    }
+    if (total == 0) {
+        return false;
+    }
+
+    st.buf.pool = &ctx.pool();
+    char * base = st.buf.alloc(total);
+    size_t off  = 0;
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        ggml_tensor * src = node->src[j];
+        if (!src || !ggml_cuda_tensor_is_host_direct(src)) {
+            continue;
+        }
+        // ggml_nbytes is the span of a strided view, so copying it keeps every stride valid
+        const size_t n = ggml_nbytes(src);
+        CUDA_CHECK(cudaMemcpyAsync(base + off, src->data, n, cudaMemcpyHostToDevice, ctx.stream()));
+        st.copy[j]      = *src;
+        st.copy[j].data = base + off;
+        st.orig[j]      = src;
+        node->src[j]    = &st.copy[j];
+        off += GGML_PAD(n, align);
+    }
+    st.node   = node;
+    st.active = true;
+    return true;
+}
+
+static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
+    if (!st.active) {
+        return;
+    }
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        if (st.orig[j]) {
+            st.node->src[j] = st.orig[j];
+        }
+    }
+    st.active = false;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
     const bool trace_node_timing_requested = std::getenv("GGML_TRACE_CUDA_NODE_TIMING") != nullptr;
@@ -1490,7 +1572,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     CUDA_CHECK(cudaEventRecord(trace_ev_start, cuda_ctx->stream()));
                 }
 
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // R173 P2b: a staged node runs alone, so no fusion reads the host copy behind its back
+                ggml_cuda_host_stage host_stage;
+                const bool host_staged = ggml_cuda_host_stage_begin(*cuda_ctx, node, host_stage);
+                int nodes_to_skip = host_staged ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0 && trace_node_events) {
                     cudaEvent_t ev_end = trace_event_get();
@@ -1570,6 +1655,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                ggml_cuda_host_stage_end(host_stage);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }

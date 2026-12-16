@@ -311,6 +311,37 @@ goes to the higher number on ROCm; the Vulkan plans are unchanged (checked with
 `-PlanOnly` for Qwen4 and Qwen3.8 on both builds). `serve.sh` gets the same rule
 in P6.
 
+## 3g. P2b done: VRAM staging for large batches
+
+`ggml_cuda_host_stage_begin/_end` in `runtime_graph.inc`, called around every
+node: when a `FLASH_ATTN_EXT`, `MUL_MAT` or `MUL_MAT_ID` reads a host-direct
+tensor and its batch has at least `GGML_CUDA_HOST_STAGE_MIN_TOKENS` tokens
+(default 128, `0` turns staging off), the span each such source covers
+(`ggml_nbytes`, so a strided KV view keeps its strides) is copied once into a
+pool scratch on the node's stream, the node runs on the copy and the source
+pointers are put back. A staged node runs alone - no fusion picks it up - so no
+fused kernel can read the host copy behind its back. Below the threshold
+(decode, MTP and ngram-v2 verify of up to 65 rows) the kernels keep reading RAM
+directly, where one pass is all they make. The same mechanism serves the expert
+tiers of P3/P4, since `MUL_MAT_ID` is in the list.
+
+Qwen4 Q4, two cards (`ROCm1,ROCm0`), `-NoNgram`, answers 2/2 in every run:
+
+| KV layers in RAM | L1 prompt | L1 decode | L3 prompt | L3 decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 4440.3 | 84.47 | 4255.1 | 79.48 |
+| 2, before P2b (3a) | 1307.3 | 82.92 | | |
+| 2 | 4515.2 | 80.46 | | |
+| 8, before P2b (3a) | 403.4 | 74.28 | | |
+| 8 | **4463.7** | 72.67 | **4123.5** | 69.17 |
+
+Prompt reading is back: eight of ten KV layers in RAM now cost nothing at 8K and
+3.1% at 64K, against -91% before. Decode still pays about 1.7% per layer at both
+lengths, which is the direct read over PCIe (one card is on x4). Vulkan avoids
+most of that with the D158 VRAM block cache for decode; the HIP twin of that
+cache is P2c, and it only matters for plans that actually put KV in RAM (long
+contexts, Q6, one card).
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -356,10 +387,16 @@ in the exe).
 
 - 2026-12-16, section 3e: P5 closed. The quality gate passes on ROCm (Qwen4
   f16 0.0197 against a 0.0159 noise floor, Qwen3.8 f16 equal to the Vulkan fork).
+- 2026-12-16, section 3f: `serve.ps1` plans ROCm as `ROCm1,ROCm0` (+1.4% / +1.0%).
+- 2026-12-16, section 3g: P2b done. Staging restores prompt reading with KV in
+  RAM (8 layers: 4463.7 at L1, -3.1% at L3); decode pays ~1.7% per layer.
 
 ## Next
 
-- P2b: VRAM staging for the host tiers - the mechanism P3 and P4 share.
+- P3: experts in RAM - the loader hook for ROCm devices; prefill staging is in
+  place (P2b), decode reads the routed experts directly; measure against D160.
+- P2c: VRAM cache of host KV blocks for decode (the D158 twin), worth up to
+  ~13% decode on an 8-layer plan.
 - Open question for P2b: whether the KV staging can reuse the pool the backend
   already allocates for FA, or needs its own scratch per layer.
 
