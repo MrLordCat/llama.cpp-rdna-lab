@@ -429,6 +429,62 @@ gather numbers from section 3h:
   the VRAM; the plan (P6) has to budget `slots/n_exp` of the RAM expert bytes on
   the card.
 
+## 3j. P4: experts on disk, read from the GGUF itself
+
+**Buffer** (`runtime_buffers.inc`): `ROCm<N>_Disk` holds no memory. Its tensors get addresses in a
+non-canonical range unique per buffer (a dereference faults at once), and the loader registers file and offset
+instead of loading (`ggml_backend_cuda_disk_tensor_set_source`). The file is the model shard itself: HIP reads
+the GGUF block layout, so there is no `.vkpad` sidecar and no first-start write. The loader takes a tensor
+only when its quantized rows need no trailing padding (`ne[0] % 512 == 0`, true for every Qwen4 expert
+tensor); `LLAMA_EXPERTS_DISK` (or `LLAMA_VK_EXPERTS_DISK`) selects the tensors, after the RAM regex.
+
+**Reads** (`runtime_graph.inc`) are host functions on the stream (`cudaLaunchHostFunc`), so they are
+ordered with the kernels and replay inside HIP graphs:
+
+- Decode: the cache step of section 3i runs on the GPU, a 528-byte copy brings its header and miss list to
+  pinned memory, a host function reads only the missed experts from the file into the device's staging
+  buffer (in miss order), and the fill kernel copies them into their slots.
+- Large batches: a host function reads the whole tensor into the staging buffer, then an async copy moves it
+  into the P2b scratch.
+- A node reading a disk tensor is always staged, whatever `GGML_CUDA_HOST_STAGE_MIN_TOKENS` says; a node
+  that would reach one unstaged aborts with its name instead of faulting the GPU.
+
+One staging buffer per device (the largest disk tensor, 176 MiB Q4 / 210 MiB Q6), pinned and **fine-grained**.
+The first version used the default coarse-grained allocation, and one run in four gave a near-tie flip on the
+long answer (still correct and coherent). A 5 ms delay injected into every read did not change the output, so
+the ordering held. The cause was the GPU's L2 keeping lines of the previous layer's experts, because the fill
+kernels read the same staging bytes for every layer. Vulkan's disk tier uses device-uncached memory for the
+same reason. With `hipHostMallocCoherent`, four runs in a row were identical to the RAM tier, at the same speed.
+
+Qwen4 Q4, two cards, L1, ten expert layers (0-9) on `ROCm1` (x8); answers 2/2 in every run:
+
+| experts 0-9 | prompt | decode | response hashes |
+| --- | ---: | ---: | --- |
+| RAM + cache (3i) | 1787.7 | 78.85 | reference |
+| disk + cache | 815.2 / 815.1 / 815.2 / 807.3 | 60.68 / 60.87 / 60.75 / 60.83 | 3/3 identical, 4 runs |
+
+The D160 single-card plans (`build_logs/r173-rocm/single_gpu.ps1`, one card x4, KV f8 with 10 layers in
+RAM, 98K, `-b 4096 -ub 4096`, 64 slots; Vulkan numbers from D160 on `Vulkan2`, the x4 card too). Answers
+4/4 (2 records x L1/L3) in both ROCm runs:
+
+| model | experts VRAM / RAM / disk | ROCm L1 pp / tg | ROCm L3 pp / tg | Vulkan (D160) L1 / L3 |
+| --- | --- | ---: | ---: | ---: |
+| Q4 | 12 / 28 / 0 | 1166.3 / 41.16 | 1140.3 / 40.26 | 2696 / 62.9, 2501 / 57.7 |
+| Q6 | 6 / 19 / 15 | 659.6 / 22.93 | 657.2 / 23.31 | 1714 / 41.9, 1695 / 41.0 |
+
+- The mechanisms exist and are exact: Q6 with 15 expert layers on disk loads (9450 MiB `ROCm0_Disk`,
+  11970 MiB `ROCm0_Host_Direct`, 6222 MiB on the card) and answers like the all-VRAM runs.
+- **Speed is not at parity, and the gap is not the disk's.** The Q4 plan has no disk at all, and it already
+  runs at 43% / 65% of Vulkan. On the two-card plan of section 3i the gap is small, because there the copies
+  are a small part of each ubatch. Here they are most of it. Two Vulkan mechanisms are missing on HIP:
+  1. Prefill copies are synchronous: P2b copies a tensor, then the node runs. Vulkan copies the next tensors
+     into a VRAM ring on the transfer queue while the current layer computes, and for disk tensors it reads
+     only the experts the decode cache does not hold. The Q6 numbers fit the serial sum: about 4 s of
+     PCIe copy, 1.35 s of file reads and about 1 s of compute per 4096-token ubatch, against Vulkan's overlap.
+  2. Decode starts cold: Vulkan warms the expert cache from the prefill copies (`GGML_VK_EXPERT_CACHE_WARM`),
+     so the 128 decoded tokens of a level start with the prompt's hot experts cached. HIP starts from the
+     previous request's state.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -483,11 +539,16 @@ in the exe).
 - 2026-12-16, section 3i: P3 step 2 done. The VRAM expert cache lifts decode
   with ten RAM expert layers to 78.85 t/s (x8) and 72.53 t/s (x4), bit-exact
   against the gather; 128 slots cost 2.2-2.7 GiB VRAM, 64 slots keep 94%.
+- 2026-12-16, section 3j: P4 mechanism done. Experts on disk work on ROCm straight from the GGUF (no
+  sidecar), exact against the RAM tier (4 runs), graph-safe; the D160 Q6 plan (6/19/15) answers 4/4. Speed is
+  below Vulkan on the single-card plans (Q6 660/22.9 against 1714/41.9) for reasons shared with the RAM tier:
+  synchronous prefill copies and a cold decode cache.
 
 ## Next
 
-- P4: experts on disk for HIP (disk buffer type, pinned read ring; the cache of
-  section 3i and the P2b staging read from it unchanged).
+- P3/P4 speed, single-card plans: (1) overlap the expert copies of large batches with compute (prefetch the
+  next tensors on a second stream into a VRAM ring), plus partial disk reads of the experts not in the cache;
+  (2) warm the decode cache from the prefill copy. Measure both against the section 3j table.
 - P6: `serve.ps1` / `serve.sh` emit the ROCm tier env with the cache budget,
   RAM expert layers on `ROCm1`.
 - P2c: VRAM cache of host KV blocks for decode (the D158 twin), worth up to
