@@ -10906,6 +10906,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // R172 K6: qwen4exp (Qwen4-35B-A3B) decode shapes, to price the custom ops against Vulkan per call
+    // QSA attention: 16 query heads of 256 over 2 KV heads, an 8K context (7936 cells), KV f8_e4m3 and f16
+    for (ggml_type t : { GGML_TYPE_F8_E4M3, GGML_TYPE_F16 }) {
+        for (int64_t kv : { 7936, 64256 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0.0f, 0.0f,
+                                                            GGML_PREC_F32, t, t));
+        }
+    }
+    // the GDN of a linear-attention layer: 16 key heads of 128, 32 value heads, one token
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1, 1, 2));
+    // the short convolution in front of it: 8192 channels, kernel 4, one token
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4, 8192, 1, 1}, {4, 8192, 1, 1}));
+
     return test_cases;
 }
 

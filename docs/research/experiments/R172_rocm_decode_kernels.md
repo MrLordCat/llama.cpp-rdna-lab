@@ -657,9 +657,32 @@ Qwen4 Q4, L1, two cards, A/B in one session, answers 2/2 and response hashes ide
 
 That is +1.3% on average, for 11 launches per token that now cost ~6.5 us instead of ~41 us.
 
-**Open from the same table.** Decode FlashAttention reads ~2x Vulkan's 11-13 us, and GDN and SSM_CONV show
-~14 us above the event floor against ~4-9 us on Vulkan. Their decode shapes need `test-backend-ops` perf
-cases on both backends before a kernel is touched.
+**The other three are level.** New `test-backend-ops` perf cases at the qwen4exp decode shapes, per call on
+ROCm0:
+
+| shape | ROCm | Vulkan (perf logger, real run) |
+| --- | ---: | ---: |
+| `FLASH_ATTN_EXT` q 256 x 16 heads, KV 7936 x 2 heads, f8_e4m3 | 15.3 us (82% of DRAM peak) | 11.1-12.8 us |
+| same at KV 64256 | 62.2 us | - |
+| same with f16 KV, 7936 / 64256 | 39.5 / 320 us | - |
+| `GATED_DELTA_NET` 16 x 128, v_repeat 2, one token | 6.25 us (632 GB/s) | 4-9 us |
+| `SSM_CONV` 4 x 8192, one token | 1.70 us | 4.3-5.5 us |
+
+Most of their event-trace excess was instrumentation. FlashAttention's ~3 us x 10 calls is ~0.3% of a token,
+so `TOP_K` was the one custom op far off its Vulkan twin.
+
+**Where a token goes.** The D149 cross-device spin handoff (`GGML_TRACE_ROCM_SPIN_HANDOFF=1`,
+`GGML_TRACE_ROCM_SPIN_STAMP=1`) splits the L1 token (91.3 t/s, 10.95 ms):
+
+- ROCm0, with the second half of the layers and the head, works 5.0-5.3 ms after the activations arrive.
+- It spins ~4.4 ms before that, which is ROCm1's share: the embeddings and layers 0-20, ~4.4-4.8 ms.
+- About 1 ms per token is outside both devices: logits readback, host sampling over the 248K vocabulary,
+  and the next enqueue.
+
+GPU work is therefore ~9.7-10 ms per token, against ~9.3 ms for the whole Vulkan token. Most of the gap is the
+per-node cost on the GPU, as section 4e said. The host millisecond is a separate, so far unmeasured lead:
+whether Vulkan pays it too. Graph device timing (`GGML_TRACE_CUDA_GRAPH_DEVICE_TIMING`) shows ~9.1 ms per
+decode graph on each card only because the spin handoff starts the destination graph early.
 
 ## 5. Guardrails
 
@@ -719,8 +742,8 @@ cases on both backends before a kernel is touched.
   matmul launches do. Kept off by default; chains with weight-streaming matmuls are not collapsed further.
 - 2026-12-17, section 4h: K6 started. The decode indexer `TOP_K` was 10 launches (~41 us) against Vulkan's
   single ~8 us dispatch. It is now the radix select in one workgroup and one launch (6.5 us), with the same
-  selected set and identical hashes, for +1.3% decode at L1. FlashAttention, GDN and SSM_CONV are next on
-  the same evidence.
+  selected set and identical hashes, for +1.3% decode at L1. FlashAttention, GDN and SSM_CONV are level with
+  Vulkan per call. The L1 token is ~9.7-10 ms of GPU work plus ~1 ms on the host.
 
 ## Next
 
@@ -731,12 +754,13 @@ cases on both backends before a kernel is touched.
 - K9 remainder: the `SWIGLU` quantize (79 per token) needs either an MMVQ that quantizes its small src1
   (ne10 512) itself or a gate/up MMVQ that keeps 32 output rows in one workgroup.
 
-- **K6, the lane's question now** (started in section 4h, `TOP_K` done): decode
-  `FLASH_ATTN_EXT` (q 256 x 16 heads, KV 7936 x 2 heads, f8_e4m3) reads ~2x
-  Vulkan's 11-13 us, and `GATED_DELTA_NET` and `SSM_CONV` show ~14 us above the
-  event floor against ~4-9 us on Vulkan. Add their decode shapes as
-  `test-backend-ops` perf cases and time both backends; then `DSV4_HC_PRE`,
-  `ROPE`+`SET_ROWS`, `FILL` and `LIGHTNING_INDEXER`.
+- **K6** (section 4h): `TOP_K` done. FlashAttention, GDN and SSM_CONV are
+  level with Vulkan per call. Still to price: `LIGHTNING_INDEXER`, `DSV4_HC_PRE`,
+  `ROPE`+`SET_ROWS`, `FILL`, and the `TOP_K` of contexts above 16K tokens
+  (rows of more than 4096 pools still take the 10-launch radix select).
+- **The host millisecond** (section 4h): ~1 ms of each L1 token is outside both
+  GPUs (logits readback, sampling over 248K logits, enqueue). Measure the same
+  split on Vulkan before treating it as a ROCm lever.
 - **K7:** collapse whole per-layer tails on HIP (the GDN chain, the norm/copy
   tails) into single kernels. Section 4e prices a fused pair at 1.5-2 us, so
   only tails of ten nodes and up are worth writing. Section 4g limits this to
