@@ -1798,6 +1798,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     buft = hd;
                 }
             }
+            // R173 P4: expert tensors matching LLAMA_EXPERTS_DISK (or LLAMA_VK_EXPERTS_DISK) stay in the model file;
+            // the backend reads the experts it needs (decode cache misses, whole tensors for large ubatches).
+            // HIP reads the GGUF layout, so no sidecar is written; a tensor whose rows would need padding stays.
+            if (dev && strstr(t_meta->name, "_exps") != nullptr &&
+                    std::regex_search(t_meta->name, vk_experts_disk_regex())) {
+                if (auto * db = ggml_backend_cuda_disk_buffer_type_for_device(dev)) {
+                    const auto * weight = get_weight(t_meta->name);
+                    const bool has_path = weight && weight->idx < file_paths.size() && !file_paths[weight->idx].empty();
+                    if (has_path && ggml_backend_cuda_disk_tensor_supported(t_meta)) {
+                        buft = db;
+                    } else {
+                        static std::once_flag once;
+                        std::call_once(once, [&] {
+                            LLAMA_LOG_WARN("llama_model_loader: %s matches LLAMA_EXPERTS_DISK, but %s; keeping it in %s\n",
+                                    t_meta->name, has_path ? "its rows need padding" : "the model has no file path",
+                                    ggml_backend_buft_name(buft));
+                        });
+                    }
+                }
+            }
         }
 #endif
 
@@ -2253,6 +2273,25 @@ bool llama_model_loader::load_all_data(
                 offs = VKPAD_HEADER_SIZE;
             }
             if (!ggml_backend_vk_disk_tensor_set_source(cur, path.c_str(), offs)) {
+                throw std::runtime_error(format("tensor '%s': cannot use the disk tier (file '%s')", ggml_get_name(cur), path.c_str()));
+            }
+            size_done += src_n_size;
+            continue;
+        }
+#endif
+
+#ifdef GGML_USE_CUDA
+        if (cur->buffer != nullptr && ggml_backend_cuda_buffer_is_disk(cur->buffer)) {
+            // R173 P4: disk tier, the backend reads the tensor from the model file on demand
+            const std::string path = weight->idx < file_paths.size() ? file_paths[weight->idx] : std::string();
+            if (check_tensors) {
+                static std::once_flag once;
+                std::call_once(once, [] {
+                    LLAMA_LOG_INFO("llama_model_loader: --check-tensors does not validate disk-tier tensors\n");
+                });
+            }
+            if (path.empty() || n_size != src_n_size ||
+                    !ggml_backend_cuda_disk_tensor_set_source(cur, path.c_str(), weight->offs)) {
                 throw std::runtime_error(format("tensor '%s': cannot use the disk tier (file '%s')", ggml_get_name(cur), path.c_str()));
             }
             size_done += src_n_size;

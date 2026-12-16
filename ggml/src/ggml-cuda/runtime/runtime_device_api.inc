@@ -192,6 +192,62 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_direct_buffer_type_for_device(
     return ggml_backend_cuda_host_direct_buffer_type(ctx->device);
 }
 
+// R173 P4: the disk tier (see runtime_buffers.inc). nullptr for a device of another backend.
+ggml_backend_buffer_type_t ggml_backend_cuda_disk_buffer_type_for_device(ggml_backend_dev_t dev) {
+    if (dev == nullptr || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+        return nullptr;
+    }
+
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
+
+    return ggml_backend_cuda_disk_buffer_type(ctx->device);
+}
+
+bool ggml_backend_cuda_buffer_is_disk(ggml_backend_buffer_t buffer) {
+    return buffer != nullptr && ggml_backend_buft_is_cuda_disk(buffer->buft);
+}
+
+// whether the disk tier can serve the tensor: the kernels must be able to read its file bytes as they are,
+// so no trailing row padding (a quantized row width a multiple of MATRIX_ROW_PADDING) and contiguous
+bool ggml_backend_cuda_disk_tensor_supported(const struct ggml_tensor * tensor) {
+    if (!ggml_is_contiguous(tensor)) {
+        return false;
+    }
+    return !ggml_is_quantized(tensor->type) || tensor->ne[0] % MATRIX_ROW_PADDING == 0;
+}
+
+bool ggml_backend_cuda_disk_tensor_set_source(const struct ggml_tensor * tensor, const char * path, uint64_t offset) {
+    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buft_is_cuda_disk(tensor->buffer->buft) ||
+            tensor->view_src != nullptr || path == nullptr) {
+        return false;
+    }
+    const int device = ((ggml_backend_cuda_disk_buffer_context *) tensor->buffer->context)->device;
+    const size_t size = ggml_nbytes(tensor);
+
+    std::lock_guard<std::mutex> lock(ggml_cuda_disk_mutex);
+    if (ggml_cuda_disk_stages[device].ptr != nullptr && size > ggml_cuda_disk_stages[device].size) {
+        GGML_LOG_ERROR("%s: %s is larger than the disk staging already in use on device %d\n", __func__, tensor->name, device);
+        return false;
+    }
+    ggml_cuda_disk_file * f = ggml_cuda_disk_open_locked(path);
+    if (f == nullptr) {
+        GGML_LOG_ERROR("%s: cannot open '%s'\n", __func__, path);
+        return false;
+    }
+    auto s    = std::make_unique<ggml_cuda_disk_source>();
+    s->file   = f;
+    s->off    = offset;
+    s->size   = size;
+    s->device = device;
+    auto & slot = ggml_cuda_disk_sources[(uintptr_t) tensor->data];
+    if (slot) {
+        ggml_cuda_disk_release_locked(slot->file);
+    }
+    slot = std::move(s);
+    ggml_cuda_disk_stages[device].need = std::max(ggml_cuda_disk_stages[device].need, size);
+    return true;
+}
+
 // TODO: move these functions here
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
@@ -633,7 +689,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
     // R173: the host-direct type names this device, and its kernels read it like device memory
     return (((ggml_backend_buft_is_cuda(buft) || ggml_backend_buft_is_cuda_split(buft) ||
-              ggml_backend_buft_is_cuda_host_direct(buft)) && buft->device == dev) ||
+              ggml_backend_buft_is_cuda_host_direct(buft) || ggml_backend_buft_is_cuda_disk(buft)) && buft->device == dev) ||
             (integrated && ggml_backend_buft_is_cuda_host(buft)));
 }
 

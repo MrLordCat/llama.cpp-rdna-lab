@@ -32,6 +32,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 #endif
         }
 
+        // R173 P4: GGML_CUDA_DISK_GRAPHS=0 keeps graphs that read the disk tier out of capture (diagnostics)
+        static const bool disk_graphs = [] {
+            const char * v = getenv("GGML_CUDA_DISK_GRAPHS");
+            return v == nullptr || atoi(v) != 0;
+        }();
+        if (!disk_graphs && node->src[0] && node->src[0]->buffer && ggml_backend_buft_is_cuda_disk(node->src[0]->buffer->buft)) {
+            use_cuda_graph = false;
+        }
+
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -1233,6 +1242,42 @@ static bool ggml_cuda_tensor_is_host_direct(const ggml_tensor * t) {
     return b != nullptr && ggml_backend_buft_is_cuda_host_direct(b->buft);
 }
 
+// R173 P4: a disk-tier tensor has no readable address at all, so every node reading one must be staged
+static bool ggml_cuda_tensor_is_disk(const ggml_tensor * t) {
+    const ggml_backend_buffer_t b = t->buffer ? t->buffer : (t->view_src ? t->view_src->buffer : nullptr);
+    return b != nullptr && ggml_backend_buft_is_cuda_disk(b->buft);
+}
+
+static bool ggml_cuda_node_reads_disk(const ggml_tensor * node) {
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        if (node->src[j] && ggml_cuda_tensor_is_disk(node->src[j])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// host function: the whole tensor from its file into the device's disk staging buffer
+static void ggml_cuda_disk_read_whole_cb(void * arg) {
+    const auto * s = (const ggml_cuda_disk_source *) arg;
+    if (!ggml_cuda_disk_read(s->file, s->off, s->dst, s->size)) {
+        GGML_ABORT("ggml_cuda: disk tier: cannot read %zu bytes at %llu of '%s'", s->size,
+                   (unsigned long long) s->off, s->file->path.c_str());
+    }
+}
+
+// host function: the missed experts of one cache step, in miss order, into the device's disk staging buffer
+static void ggml_cuda_disk_read_misses_cb(void * arg) {
+    const auto * c = (const ggml_cuda_expert_cache *) arg;
+    const int        n_miss = c->host_miss[2];
+    const int32_t *  miss_e = c->host_miss + 4;
+    for (int m = 0; m < n_miss; m++) {
+        if (!ggml_cuda_disk_read(c->file, c->file_off + (uint64_t) miss_e[m] * c->ebytes, c->stage + (size_t) m * c->ebytes, c->ebytes)) {
+            GGML_ABORT("ggml_cuda: disk tier: cannot read expert %d of '%s'", miss_e[m], c->file->path.c_str());
+        }
+    }
+}
+
 static int64_t ggml_cuda_host_stage_tokens(const ggml_tensor * node) {
     switch (node->op) {
         case GGML_OP_FLASH_ATTN_EXT: return node->src[0]->ne[1] * node->src[0]->ne[3];   // query rows
@@ -1326,9 +1371,10 @@ static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__
 }
 
 // copies the missed experts from host memory into their slots; launched for the worst case, block x
-// beyond the miss count of this call returns at once
+// beyond the miss count of this call returns at once. by_miss: src holds the misses in miss order (disk tier)
+// instead of the whole tensor.
 static __global__ void ggml_cuda_expert_cache_fill_kernel(const int32_t * __restrict__ meta, const char * __restrict__ src,
-        char * __restrict__ w, const size_t ebytes, const int n_exp, const int S) {
+        char * __restrict__ w, const size_t ebytes, const int n_exp, const int S, const int by_miss) {
     const int32_t * hdr    = meta + n_exp + 3 * S;
     const int32_t * miss_e = hdr + 4;
     const int32_t * miss_s = miss_e + GGML_CUDA_EXPERT_CACHE_MAX_IN;
@@ -1336,7 +1382,7 @@ static __global__ void ggml_cuda_expert_cache_fill_kernel(const int32_t * __rest
     if (m >= hdr[2]) {
         return;
     }
-    const int4 * s = (const int4 *) (src + (size_t) miss_e[m] * ebytes);
+    const int4 * s = (const int4 *) (src + (size_t) (by_miss ? m : miss_e[m]) * ebytes);
     int4 *       d = (int4 *) (w + (size_t) miss_s[m] * ebytes);
     const size_t n = ebytes / sizeof(int4);
     for (size_t i = (size_t) blockIdx.y * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.y * blockDim.x) {
@@ -1371,11 +1417,25 @@ static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_con
     c->n_exp  = (int) src0->ne[2];
     c->slots  = std::min(slots_env, c->n_exp);
     c->ebytes = src0->nb[2];
+    if (ggml_cuda_tensor_is_disk(src0)) {
+        ggml_cuda_disk_source * s = ggml_cuda_disk_source_get(src0->data);
+        if (s == nullptr) {
+            return nullptr;
+        }
+        c->file     = s->file;
+        c->file_off = s->off;
+        c->stage    = ggml_cuda_disk_stage_get(ctx.device);
+        CUDA_CHECK(cudaMallocHost((void **) &c->host_miss, (4 + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t)));
+    }
     if (cudaMalloc((void **) &c->w, (size_t) c->slots * c->ebytes) != cudaSuccess ||
             cudaMalloc((void **) &c->meta, c->meta_ints() * sizeof(int32_t)) != cudaSuccess) {
         (void) cudaGetLastError();
         if (c->w) {
             CUDA_CHECK(cudaFree(c->w));
+        }
+        if (c->host_miss) {
+            CUDA_CHECK(cudaFreeHost(c->host_miss));
+            c->host_miss = nullptr;
         }
         c->w    = nullptr;
         c->meta = nullptr;
@@ -1410,8 +1470,19 @@ static bool ggml_cuda_host_stage_cache_experts(ggml_backend_cuda_context & ctx, 
     ggml_cuda_expert_cache_step_kernel<<<1, 32, 0, ctx.stream()>>>(
         c->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, c->n_exp, c->slots);
     CUDA_CHECK(cudaGetLastError());
+    const char * fill_src = (const char *) src0->data;
+    int          by_miss  = 0;
+    if (c->file != nullptr) {
+        // R173 P4: hdr and miss list to the host, the misses from the file into the staging buffer, then the fill
+        const int32_t * hdr = c->meta + c->n_exp + 3 * c->slots;
+        CUDA_CHECK(cudaMemcpyAsync(c->host_miss, hdr, (4 + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(), ggml_cuda_disk_read_misses_cb, c));
+        fill_src = c->stage;
+        by_miss  = 1;
+    }
     ggml_cuda_expert_cache_fill_kernel<<<dim3((unsigned) n_in, 32), 256, 0, ctx.stream()>>>(
-        c->meta, (const char *) src0->data, c->w, c->ebytes, c->n_exp, c->slots);
+        c->meta, fill_src, c->w, c->ebytes, c->n_exp, c->slots, by_miss);
     CUDA_CHECK(cudaGetLastError());
 
     st.copy[0]       = *src0;
@@ -1442,18 +1513,23 @@ static bool ggml_cuda_host_stage_gather_experts(ggml_backend_cuda_context & ctx,
         const char * v = getenv("GGML_CUDA_EXPERT_GATHER");
         return v == nullptr || atoi(v) != 0;
     }();
-    if (!enabled || node->op != GGML_OP_MUL_MAT_ID) {
+    if (node->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
     ggml_tensor * src0 = node->src[0];
     ggml_tensor * ids  = node->src[2];
-    if (!ggml_cuda_tensor_is_host_direct(src0) || ids == nullptr || ids->type != GGML_TYPE_I32 ||
-            ggml_cuda_tensor_is_host_direct(ids) || !ggml_is_contiguous(src0) || src0->ne[3] != 1) {
+    const bool    disk = ggml_cuda_tensor_is_disk(src0);
+    if ((!enabled && !disk) || !(disk || ggml_cuda_tensor_is_host_direct(src0)) || ids == nullptr ||
+            ids->type != GGML_TYPE_I32 || ggml_cuda_tensor_is_host_direct(ids) || ggml_cuda_tensor_is_disk(ids) ||
+            !ggml_is_contiguous(src0) || src0->ne[3] != 1 || src0->view_src != nullptr) {
         return false;
     }
     if (src0->nb[2] % 16 == 0 && ((uintptr_t) src0->data) % 16 == 0 && ids->ne[2] == 1 &&
             ggml_cuda_host_stage_cache_experts(ctx, node, st)) {
         return true;
+    }
+    if (disk) {
+        return false;  // no cache: the caller reads the whole tensor
     }
 
     const int64_t n_used   = ids->ne[0];
@@ -1503,17 +1579,24 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
         const char * v = getenv("GGML_CUDA_HOST_STAGE_MIN_TOKENS");
         return v ? (int64_t) atoll(v) : (int64_t) 128;
     }();
-    if (min_tokens <= 0) {
+    // R173 P4: a node reading a disk-tier tensor is always staged, whatever the settings: its address is not readable
+    const bool disk = ggml_cuda_node_reads_disk(node);
+    if (min_tokens <= 0 && !disk) {
         return false;
     }
-    if (ggml_cuda_host_stage_tokens(node) < min_tokens) {
-        return ggml_cuda_host_stage_gather_experts(ctx, node, st);
+    if (min_tokens <= 0 || ggml_cuda_host_stage_tokens(node) < min_tokens) {
+        if (ggml_cuda_host_stage_gather_experts(ctx, node, st)) {
+            return true;
+        }
+        if (!disk) {
+            return false;
+        }
     }
 
     constexpr size_t align = 256;
     size_t total = 0;
     for (int j = 0; j < GGML_MAX_SRC; j++) {
-        if (node->src[j] && ggml_cuda_tensor_is_host_direct(node->src[j])) {
+        if (node->src[j] && (ggml_cuda_tensor_is_host_direct(node->src[j]) || ggml_cuda_tensor_is_disk(node->src[j]))) {
             total += GGML_PAD(ggml_nbytes(node->src[j]), align);
         }
     }
@@ -1526,12 +1609,26 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
     size_t off  = 0;
     for (int j = 0; j < GGML_MAX_SRC; j++) {
         ggml_tensor * src = node->src[j];
-        if (!src || !ggml_cuda_tensor_is_host_direct(src)) {
+        if (!src) {
             continue;
         }
         // ggml_nbytes is the span of a strided view, so copying it keeps every stride valid
         const size_t n = ggml_nbytes(src);
-        CUDA_CHECK(cudaMemcpyAsync(base + off, src->data, n, cudaMemcpyHostToDevice, ctx.stream()));
+        if (ggml_cuda_tensor_is_disk(src)) {
+            // the whole tensor from its file into the pinned staging buffer, then into the scratch; both steps are
+            // stream-ordered, so the next read into the same staging waits for this copy
+            ggml_cuda_disk_source * s = src->view_src == nullptr ? ggml_cuda_disk_source_get(src->data) : nullptr;
+            if (s == nullptr || s->size != n) {
+                GGML_ABORT("ggml_cuda: disk tier: %s is not a whole registered tensor", src->name);
+            }
+            s->dst = ggml_cuda_disk_stage_get(ctx.device);
+            CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(), ggml_cuda_disk_read_whole_cb, s));
+            CUDA_CHECK(cudaMemcpyAsync(base + off, s->dst, n, cudaMemcpyHostToDevice, ctx.stream()));
+        } else if (ggml_cuda_tensor_is_host_direct(src)) {
+            CUDA_CHECK(cudaMemcpyAsync(base + off, src->data, n, cudaMemcpyHostToDevice, ctx.stream()));
+        } else {
+            continue;
+        }
         st.copy[j]      = *src;
         st.copy[j].data = base + off;
         st.orig[j]      = src;
@@ -1835,6 +1932,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_host_stage host_stage;
                 const bool host_staged = ggml_cuda_host_stage_begin(*cuda_ctx, node, host_stage);
                 int nodes_to_skip = host_staged ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // R173 P4: a disk-tier tensor has no readable address; a kernel reaching one would fault the GPU
+                for (int k = host_staged ? 1 : 0; k <= nodes_to_skip; k++) {
+                    if (ggml_cuda_node_reads_disk(cgraph->nodes[i + k])) {
+                        GGML_ABORT("ggml_cuda: %s (%s) reads a disk-tier tensor without staging",
+                                   cgraph->nodes[i + k]->name, ggml_op_name(cgraph->nodes[i + k]->op));
+                    }
+                }
 
                 if (nodes_to_skip != 0 && trace_node_events) {
                     cudaEvent_t ev_end = trace_event_get();
@@ -1906,6 +2010,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
                                ggml_backend_buft_is_cuda_split(node->src[j]->buffer->buft) ||
                                ggml_backend_buft_is_cuda_host_direct(node->src[j]->buffer->buft) ||
+                               ggml_backend_buft_is_cuda_disk(node->src[j]->buffer->buft) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }

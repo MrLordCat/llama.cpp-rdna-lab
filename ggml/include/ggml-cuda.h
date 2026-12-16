@@ -32,6 +32,14 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(v
 // read it there. Returns NULL when dev is not a device of this backend.
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_direct_buffer_type_for_device(ggml_backend_dev_t dev);
 
+// R173 P4: disk tier of MoE expert tensors. A buffer of this type holds no memory; register the file and offset
+// of every tensor with ggml_backend_cuda_disk_tensor_set_source instead of loading it, and the backend reads
+// what it needs on demand. NULL when dev is not a device of this backend.
+GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_disk_buffer_type_for_device(ggml_backend_dev_t dev);
+GGML_BACKEND_API bool ggml_backend_cuda_buffer_is_disk(ggml_backend_buffer_t buffer);
+GGML_BACKEND_API bool ggml_backend_cuda_disk_tensor_supported(const struct ggml_tensor * tensor);
+GGML_BACKEND_API bool ggml_backend_cuda_disk_tensor_set_source(const struct ggml_tensor * tensor, const char * path, uint64_t offset);
+
 GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);

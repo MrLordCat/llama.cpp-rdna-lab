@@ -1413,6 +1413,14 @@ struct ggml_cuda_expert_cache {
     char *       w      = nullptr;  // slots * ebytes in VRAM; nullptr = allocation failed, do not retry
     int32_t *    meta   = nullptr;  // map[n_exp] owner[S] ref[S] use[S] hdr[4] miss_e[IN] miss_s[IN] ids_out[IN]
 
+    // R173 P4: a cache of a disk-tier tensor reads its misses from the file: the step's hdr and miss list are
+    // copied to host_miss, a host function reads those experts into the device's disk staging buffer (in miss
+    // order), and the fill kernel copies them into their slots. This struct is the host function's argument.
+    struct ggml_cuda_disk_file * file      = nullptr;
+    uint64_t                     file_off  = 0;        // offset of expert 0 in the file
+    int32_t *                    host_miss = nullptr;  // pinned: hdr[4] miss_e[IN]
+    char *                       stage     = nullptr;  // pinned, mapped: the device's disk staging buffer
+
     size_t meta_ints() const { return (size_t) n_exp + 3 * (size_t) slots + 4 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN; }
 };
 
@@ -1431,6 +1439,9 @@ static void ggml_cuda_expert_cache_drop_range(int device, const char * lo, const
             }
             if ((*it)->meta) {
                 CUDA_CHECK(cudaFree((*it)->meta));
+            }
+            if ((*it)->host_miss) {
+                CUDA_CHECK(cudaFreeHost((*it)->host_miss));
             }
             it = v.erase(it);
         } else {
@@ -1542,6 +1553,310 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_host_direct_buffer_type(int 
                     /* .get_max_size     = */ NULL,  // defaults to SIZE_MAX
                     /* .get_alloc_size   = */ ggml_backend_cuda_host_direct_get_alloc_size,
                     /* .is_host          = */ ggml_backend_cpu_buffer_type()->iface.is_host,
+                },
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context  = */ &ctxs[i],
+            };
+        }
+        initialized = true;
+    }
+
+    return &bufts[device];
+}
+
+// disk buffer type (R173 P4, the HIP twin of the Vulkan disk tier of D159/D160)
+//
+// A disk buffer holds no memory. Its tensors get addresses in a non-canonical range unique per buffer (a
+// dereference faults at once), and the model loader registers the file and offset of each tensor instead of
+// loading it (ggml_backend_cuda_disk_tensor_set_source). The graph code reads what a node needs before it runs
+// (runtime_graph.inc): the misses of the VRAM expert cache for decode, the whole tensor for large batches.
+// HIP reads the stock GGUF block layout, so the source is the model file itself - no padded sidecar.
+// Reads run in host functions on the stream, so they are ordered with the kernels and replay inside graphs.
+
+#include <map>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+struct ggml_cuda_disk_file {
+    std::string path;
+    int         refs = 0;
+#if defined(_WIN32)
+    HANDLE h = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
+};
+
+struct ggml_cuda_disk_source {
+    ggml_cuda_disk_file * file   = nullptr;
+    uint64_t              off    = 0;        // tensor offset in the file
+    size_t                size   = 0;        // ggml_nbytes of the tensor
+    int                   device = -1;
+    char *                dst    = nullptr;  // whole-tensor read target: the device's disk staging buffer
+};
+
+struct ggml_cuda_disk_stage {
+    char * ptr  = nullptr;  // pinned, mapped, portable
+    size_t size = 0;
+    size_t need = 0;        // largest disk tensor of the device, known once the model is loaded
+};
+
+static std::mutex                                                  ggml_cuda_disk_mutex;
+static std::map<uintptr_t, std::unique_ptr<ggml_cuda_disk_source>> ggml_cuda_disk_sources;  // by tensor data address
+static std::map<std::string, std::unique_ptr<ggml_cuda_disk_file>> ggml_cuda_disk_files;
+static ggml_cuda_disk_stage                                        ggml_cuda_disk_stages[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_cuda_disk_read(const ggml_cuda_disk_file * f, uint64_t off, void * dst, size_t n) {
+    char * p = (char *) dst;
+    while (n > 0) {
+#if defined(_WIN32)
+        // a positioned read on a synchronous handle: no shared file pointer, safe from several threads
+        const DWORD chunk = (DWORD) std::min<size_t>(n, (size_t) 1 << 30);
+        OVERLAPPED  ov    = {};
+        ov.Offset         = (DWORD) (off & 0xFFFFFFFFull);
+        ov.OffsetHigh     = (DWORD) (off >> 32);
+        DWORD got         = 0;
+        if (!ReadFile(f->h, p, chunk, &got, &ov) || got == 0) {
+            return false;
+        }
+#else
+        const ssize_t got = pread(f->fd, p, std::min<size_t>(n, (size_t) 1 << 30), (off_t) off);
+        if (got <= 0) {
+            return false;
+        }
+#endif
+        p   += got;
+        off += got;
+        n   -= got;
+    }
+    return true;
+}
+
+// under ggml_cuda_disk_mutex
+static ggml_cuda_disk_file * ggml_cuda_disk_open_locked(const std::string & path) {
+    auto it = ggml_cuda_disk_files.find(path);
+    if (it != ggml_cuda_disk_files.end()) {
+        it->second->refs++;
+        return it->second.get();
+    }
+    auto f  = std::make_unique<ggml_cuda_disk_file>();
+    f->path = path;
+#if defined(_WIN32)
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring wpath(wlen > 0 ? wlen : 0, L'\0');
+    if (wlen > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+    }
+    f->h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (f->h == INVALID_HANDLE_VALUE) {
+        return nullptr;
+    }
+#else
+    f->fd = open(path.c_str(), O_RDONLY);
+    if (f->fd < 0) {
+        return nullptr;
+    }
+#endif
+    f->refs = 1;
+    auto * raw = f.get();
+    ggml_cuda_disk_files[path] = std::move(f);
+    return raw;
+}
+
+// under ggml_cuda_disk_mutex
+static void ggml_cuda_disk_release_locked(ggml_cuda_disk_file * f) {
+    if (f == nullptr || --f->refs > 0) {
+        return;
+    }
+#if defined(_WIN32)
+    CloseHandle(f->h);
+#else
+    close(f->fd);
+#endif
+    ggml_cuda_disk_files.erase(f->path);
+}
+
+// the source registered for the tensor whose data starts at `data`, nullptr when there is none
+static ggml_cuda_disk_source * ggml_cuda_disk_source_get(const void * data) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_disk_mutex);
+    auto it = ggml_cuda_disk_sources.find((uintptr_t) data);
+    return it == ggml_cuda_disk_sources.end() ? nullptr : it->second.get();
+}
+
+// the device's disk staging buffer, allocated on first use with the size of its largest disk tensor
+static char * ggml_cuda_disk_stage_get(int device) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_disk_mutex);
+    ggml_cuda_disk_stage & s = ggml_cuda_disk_stages[device];
+    if (s.ptr != nullptr && s.size >= s.need) {
+        return s.ptr;
+    }
+    // growing would leave captured graphs with the old pointer; the loader registers every source before the
+    // first compute, so this only happens once per device
+    GGML_ASSERT(s.ptr == nullptr && "disk staging cannot grow after first use");
+    ggml_cuda_set_device(device);
+    void * ptr = nullptr;
+#if defined(GGML_USE_HIP)
+    // fine-grained (coherent): the fill kernels read the same staging bytes for every layer, and a coarse-grained
+    // allocation lets the GPU's L2 keep lines of the previous layer's experts across kernels (seen as a rare
+    // near-tie flip; the Vulkan tier uses device-uncached memory for the same reason)
+    cudaError_t err = hipHostMalloc(&ptr, s.need, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocCoherent);
+#else
+    cudaError_t err = cudaHostAlloc(&ptr, s.need, cudaHostAllocMapped | cudaHostAllocPortable);
+#endif
+    if (err != cudaSuccess || ptr == nullptr) {
+        GGML_ABORT("%s: device %d: cannot allocate %.1f MiB of pinned staging for the disk tier: %s",
+                   __func__, device, s.need / 1024.0 / 1024.0, cudaGetErrorString(err));
+    }
+    void * dev_ptr = nullptr;
+#if defined(GGML_USE_HIP)
+    err = hipHostGetDevicePointer(&dev_ptr, ptr, 0);
+#else
+    err = cudaHostGetDevicePointer(&dev_ptr, ptr, 0);
+#endif
+    if (err != cudaSuccess || dev_ptr != ptr) {
+        GGML_ABORT("%s: device %d does not map pinned host memory at its host address", __func__, device);
+    }
+    s.ptr  = (char *) ptr;
+    s.size = s.need;
+    GGML_LOG_INFO("%s: device %d: disk-tier staging %.1f MiB\n", __func__, device, s.size / 1024.0 / 1024.0);
+    return s.ptr;
+}
+
+struct ggml_backend_cuda_disk_buffer_type_context {
+    int         device;
+    std::string name;
+};
+
+struct ggml_backend_cuda_disk_buffer_context {
+    int       device;
+    uintptr_t base;
+};
+
+static const char * ggml_backend_cuda_disk_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    return ((ggml_backend_cuda_disk_buffer_type_context *) buft->context)->name.c_str();
+}
+
+static bool ggml_backend_buft_is_cuda_disk(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_disk_buffer_type_name;
+}
+
+static void ggml_backend_cuda_disk_free_buffer(ggml_backend_buffer_t buffer) {
+    auto * ctx = (ggml_backend_cuda_disk_buffer_context *) buffer->context;
+    // caches first: their host functions read the files that are released below
+    ggml_cuda_expert_cache_drop_range(ctx->device, (const char *) ctx->base, (const char *) ctx->base + buffer->size);
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_disk_mutex);
+        auto first = ggml_cuda_disk_sources.lower_bound(ctx->base);
+        auto last  = ggml_cuda_disk_sources.lower_bound(ctx->base + buffer->size);
+        for (auto it = first; it != last;) {
+            ggml_cuda_disk_release_locked(it->second->file);
+            it = ggml_cuda_disk_sources.erase(it);
+        }
+    }
+    delete ctx;
+}
+
+static void * ggml_backend_cuda_disk_get_base(ggml_backend_buffer_t buffer) {
+    return (void *) ((ggml_backend_cuda_disk_buffer_context *) buffer->context)->base;
+}
+
+static void ggml_backend_cuda_disk_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    GGML_UNUSED(buffer); GGML_UNUSED(value); GGML_UNUSED(offset); GGML_UNUSED(size);
+    GGML_ABORT("ggml_cuda: disk-tier buffers are read-only: %s", tensor->name);
+}
+
+static void ggml_backend_cuda_disk_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_UNUSED(buffer); GGML_UNUSED(data); GGML_UNUSED(offset); GGML_UNUSED(size);
+    GGML_ABORT("ggml_cuda: disk-tier buffers are read-only: %s", tensor->name);
+}
+
+static void ggml_backend_cuda_disk_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    GGML_UNUSED(buffer);
+    const ggml_tensor * owner = tensor->view_src ? tensor->view_src : tensor;
+    ggml_cuda_disk_source * s = ggml_cuda_disk_source_get(owner->data);
+    if (s == nullptr) {
+        GGML_ABORT("ggml_cuda: disk tier: cannot read %s (no file registered)", tensor->name);
+    }
+    const uint64_t delta = (uint64_t) ((const char *) tensor->data - (const char *) owner->data);
+    if (!ggml_cuda_disk_read(s->file, s->off + delta + offset, data, size)) {
+        GGML_ABORT("ggml_cuda: disk tier: cannot read %s", tensor->name);
+    }
+}
+
+static bool ggml_backend_cuda_disk_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    GGML_UNUSED(buffer); GGML_UNUSED(src); GGML_UNUSED(dst);
+    return false;
+}
+
+static void ggml_backend_cuda_disk_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    // nothing to clear: the tensors stay in their files and no caller writes a model buffer
+    GGML_UNUSED(buffer); GGML_UNUSED(value);
+}
+
+static const ggml_backend_buffer_i ggml_backend_cuda_disk_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_cuda_disk_free_buffer,
+    /* .get_base        = */ ggml_backend_cuda_disk_get_base,
+    /* .init_tensor     = */ NULL,
+    /* .memset_tensor   = */ ggml_backend_cuda_disk_memset_tensor,
+    /* .set_tensor      = */ ggml_backend_cuda_disk_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cuda_disk_get_tensor,
+    /* .set_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ NULL,
+    /* .cpy_tensor      = */ ggml_backend_cuda_disk_cpy_tensor,
+    /* .clear           = */ ggml_backend_cuda_disk_clear,
+    /* .reset           = */ NULL,
+};
+
+static ggml_backend_buffer_t ggml_backend_cuda_disk_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * tctx = (ggml_backend_cuda_disk_buffer_type_context *) buft->context;
+    static std::atomic<uint64_t> counter{0};
+    GGML_ASSERT(size < (1ull << 40));
+    auto * ctx   = new ggml_backend_cuda_disk_buffer_context;
+    ctx->device  = tctx->device;
+    ctx->base    = (uintptr_t) 0x4000000000000000ull + (uintptr_t) ((counter.fetch_add(1) + 1) << 40);
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_disk_buffer_interface, ctx, size);
+}
+
+static size_t ggml_backend_cuda_disk_get_alignment(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return 256;
+}
+
+static size_t ggml_backend_cuda_disk_get_max_size(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return (size_t) 1 << 39;
+}
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_disk_buffer_type(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+
+    static std::vector<ggml_backend_cuda_disk_buffer_type_context> ctxs;
+    static std::vector<ggml_backend_buffer_type>                  bufts;
+    static bool                                                   initialized = false;
+
+    if (!initialized) {
+        const int n_devices = ggml_backend_cuda_get_device_count();
+        ctxs.resize(n_devices);
+        bufts.resize(n_devices);
+        for (int i = 0; i < n_devices; i++) {
+            ctxs[i].device = i;
+            ctxs[i].name   = GGML_CUDA_NAME + std::to_string(i) + "_Disk";
+            bufts[i]       = {
+                /* .iface    = */ {
+                    /* .get_name         = */ ggml_backend_cuda_disk_buffer_type_name,
+                    /* .alloc_buffer     = */ ggml_backend_cuda_disk_alloc_buffer,
+                    /* .get_alignment    = */ ggml_backend_cuda_disk_get_alignment,
+                    /* .get_max_size     = */ ggml_backend_cuda_disk_get_max_size,
+                    /* .get_alloc_size   = */ NULL,  // ggml_nbytes: the file holds no row padding
+                    /* .is_host          = */ NULL,
                 },
                 /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
                 /* .context  = */ &ctxs[i],
