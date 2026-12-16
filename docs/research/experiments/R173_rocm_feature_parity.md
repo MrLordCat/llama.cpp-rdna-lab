@@ -168,6 +168,45 @@ how the ROCm SDK gets in front.
 Artifacts: `build_logs/d160-prefix-cache/r173_rocm_nocache/`,
 `r173_rocm_cache/` (`turns.json`, `cmd.json`, server logs).
 
+## 3c. P5, item 1: the D170 history dependence exists on HIP too, now fixed
+
+D170 found that Qwen4's logits on Vulkan depended on what ran before: the MoE
+router fusion was dropped whenever the allocator put the routing weights inside
+the router logits of other rows, and where it put them changed per request. HIP
+has the same guard (`ggml_cuda_check_fusion_memory_ranges(..., is_topk_moe)`,
+which only exempts batches of up to 4 rows), so the question was open.
+
+`build_logs/d169-ngram/repeat.py` (now with `D169_BIN` / `D169_DEV`) on
+`build-rocm102`, Qwen4 Q4, two cards: one Russian prose prompt with the prompt
+cache off, sent first, twice more, after a code prompt, and with the cache on.
+First-token logprobs of `#` / `TCP`:
+
+| scheduler | before | after |
+| --- | --- | --- |
+| default (TG limit 16) | -0.04755 / -4.07568, all 5 the same | -0.05794 / -3.81805, all 5 the same |
+| TG limit 64 | -0.04376 / -4.3646, all 5 the same | the same as default |
+| TG limit 1 (everything on PP) | first -0.04376 / -4.3646, later -0.04755 / -4.07568, the text splits at char 155 | the same as default |
+
+So the default path was already stable on HIP, but the answer depended on the
+scheduler limit and, with everything on the PP scheduler, on history.
+`GGML_CUDA_TOPK_MOE_TRACE=1` (new) shows why: in the 43-44-row batches of that
+run the fusion was dropped in 11 layers of 40 on the first request and in 6-7 on
+the later ones.
+
+Fix, the HIP twin of `GGML_VK_TOPK_MOE_STAGE`: when the ranges overlap, the
+logits are copied into a pool scratch and the same fused kernel reads the copy.
+The chain's only external sources are the logits and the bias (a model weight),
+so the copy removes every overlap. `GGML_CUDA_TOPK_MOE_STAGE=0` restores the
+drop. `test-backend-ops -o TOPK_MOE` 192/192 on `ROCm0` and `ROCm1`; afterwards
+all 15 requests of the three scheduler settings give the same logprobs. Cost,
+L3 adjacent pair, answers 2/2: 4264.6 / 78.80 with the staging against
+4252.8 / 78.75 without - none.
+
+Not done on HIP, on purpose: D170's f32 accumulator marks are read only by
+Vulkan. HIP's MMQ accumulates in int32/f32 already and has no f16-accumulator
+path to switch off; whether its q8_1 activations need the same treatment is the
+KLD gate's question (P5, last item).
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -202,10 +241,14 @@ in the exe).
   tiers, 12/12 answers, a returning turn 5.9x faster, and the disk tier
   survives a restart. No backend code was needed.
 
+- 2026-12-16, section 3c: P5 item 1 done. The D170 router-fusion history
+  dependence existed on HIP (TG limit 1) and is fixed by staging the logits;
+  logprobs identical across all scheduler settings, speed unchanged.
+
 ## Next
 
-- P5 next (checks: keepalive window, wide verify batches, the D170 precision
-  defaults, the D163 KLD gate on ROCm), then P2b.
+- P5 remainder: keepalive window, wide verify batches, the D163 KLD gate on
+  ROCm; then P2b.
 - Open question for P2b: whether the KV staging can reuse the pool the backend
   already allocates for FA, or needs its own scratch per layer.
 

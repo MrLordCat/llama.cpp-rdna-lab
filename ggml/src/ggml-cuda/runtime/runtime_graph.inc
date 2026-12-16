@@ -866,10 +866,38 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 out_nodes[1] = i + ops.size() - 1;
 
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
-                        ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, clamp, scale, bias, args);
-                    return ops.size() - 1;
+                        ggml_cuda_should_use_topk_moe(node, logits, weights, ids)) {
+                    const bool ranges_ok = ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true);
+                    // R173 P5: the D170 question on HIP - does an allocator overlap drop this fusion?
+                    static const bool trace_topk = getenv("GGML_CUDA_TOPK_MOE_TRACE") != nullptr;
+                    if (trace_topk) {
+                        GGML_LOG_INFO("GGML_CUDA_TOPK_MOE_TRACE: %s rows=%lld %s\n", node->name,
+                                (long long) ggml_nrows(node), ranges_ok ? "fused" : "dropped (overlap)");
+                    }
+                    if (ranges_ok) {
+                        ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, clamp, scale, bias, args);
+                        return ops.size() - 1;
+                    }
+                    // R173 P5 (the HIP twin of GGML_VK_TOPK_MOE_STAGE, D170): the overlap is the allocator
+                    // placing an output inside the logits of other rows, which it does differently from one
+                    // request to the next - so dropping the fusion made Qwen4's logits depend on what ran
+                    // before. The chain's only external sources are the logits and the bias (a weight), so
+                    // a copy of the logits removes every overlap and the same kernel always runs.
+                    // GGML_CUDA_TOPK_MOE_STAGE=0 restores the drop.
+                    static const bool topk_stage = [] {
+                        const char * v = getenv("GGML_CUDA_TOPK_MOE_STAGE");
+                        return v == nullptr || atoi(v) != 0;
+                    }();
+                    if (topk_stage) {
+                        const size_t nbytes = ggml_nbytes(logits);
+                        ggml_cuda_pool_alloc<char> staged(cuda_ctx->pool(), nbytes);
+                        CUDA_CHECK(cudaMemcpyAsync(staged.get(), logits->data, nbytes, cudaMemcpyDeviceToDevice,
+                                                   cuda_ctx->stream()));
+                        ggml_tensor logits_copy = *logits;
+                        logits_copy.data = staged.get();
+                        ggml_cuda_op_topk_moe(*cuda_ctx, &logits_copy, weights, ids, clamp, scale, bias, args);
+                        return ops.size() - 1;
+                    }
                 }
             } else if (!args.norm && !args.prob_bias) {
                 //special case gpt-oss, no norm, no bias.
