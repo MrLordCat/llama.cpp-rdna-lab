@@ -372,6 +372,71 @@ dispatch.**
 Artifacts: `build_logs/r172-rocm/kern_cmp_out.txt`, `kern/*.txt`,
 `k4gOn*.log`, `k4gOff*.log`, `census_k3chk.log`, `skipcensus.py`.
 
+## 4e. K5: what the dispatch price is made of (microbench)
+
+`build_logs/r172-rocm/dispatch_floor.cpp` launches empty and tiny kernels on one
+RX 9070 XT and times the launch itself. Build (the SDK `bin` on `PATH`):
+
+```
+clang++ --offload-arch=gfx1201 --rocm-path=<sdk> \
+        --rocm-device-lib-path=<sdk>/lib/llvm/amdgcn/bitcode \
+        -O3 -x hip dispatch_floor.cpp --hip-link -lamdhip64 -o dispatch_floor.exe
+```
+
+Two runs, N = 20000 each (the spread between them is the measurement's own
+noise, so read the range, not a single figure):
+
+| case | us per kernel |
+| --- | ---: |
+| A: empty kernels, one stream, dependent | 1.45 / 1.10 |
+| A2: the host enqueue loop of A alone | 0.89 / 0.55 |
+| B: the same 2000 kernels replayed from a HIP graph | 1.20 / 1.41 |
+| C: empty kernels spread over 8 streams | 2.80 / 2.86 |
+| D: a kernel that touches 4096 floats, one stream | 1.53 / 2.16 |
+| E: the same arithmetic done inside one kernel | **0.036** |
+| F: empty kernels with the barrier bit cleared (`hipExtAnyOrderLaunch`) | 1.10 / 1.11 |
+| G: the 4096-float kernel, barrier bit cleared | 1.90 / 1.87 |
+| H: empty kernels with one workgroup per CU (32 groups) | 1.45 / 1.44 |
+
+What each line rules out:
+
+- **E against D**: the arithmetic of a decode-sized elementwise node is 0.036 us.
+  A node of that size is ~98% dispatch and ~2% work. Nothing about the kernel
+  bodies is worth tuning at this size.
+- **A2 against A**: the host can enqueue faster than the device retires, so the
+  floor is on the device side. **B** agrees - replaying a graph removes the
+  enqueue and changes nothing, which is why `GGML_HIP_DISABLE_GRAPHS=1` was free
+  in section 4d.
+- **F and G against A and D**: clearing the barrier bit, i.e. letting the next
+  dispatch start before the previous one retires, does not move the floor. So it
+  is not the inter-kernel barrier or a cache flush between dependent kernels.
+- **H against A**: 1 workgroup or 32 behave the same, so it is not workgroup
+  launch.
+- **C**: spreading independent work over 8 streams is **twice as expensive**.
+  Hardware-queue concurrency is not a lever here; this closes sub-step (c) of
+  the K5 plan before it was opened.
+
+So the floor is the per-dispatch packet/submission path itself (~1.1-1.5 us for
+an empty kernel on this chip under WDDM), and it is not reachable from ggml.
+Scale: ggml's own `ADD f32 ne=[4096]` costs 2.34 us against the bare 1.5-1.9 of
+case D/G, so about 0.4-0.8 us per node is ggml-side (generic index arithmetic,
+kernarg size) - and Vulkan runs that whole node in 1.10 us, below HIP's empty
+kernel.
+
+**Consequence for the lane.** The price of a dispatch cannot be lowered from
+here, so the only lever left on the ROCm side is to issue fewer of them, and at
+a scale pairs cannot reach: 1870 dispatches per token at ~1.5-2 us each is
+3-3.7 ms of an 11.9 ms token. Fusing two nodes into one buys 1.5-2 us, which is
+0.015% of a token - exactly the order K3 step 1 measured. Closing the gap needs
+whole per-layer tails (the GDN chain, the hc chain, the norm/copy tails) collapsed
+into single kernels, or the custom ops measured against their Vulkan twins,
+which is where the remaining unexplained part of the gap sits: the census counts
+39 `DSV4_HC_PRE`, 15 `GATED_DELTA_NET`, 20 `ROPE` + 20 `SET_ROWS`, 15 `FILL` and
+5 `LIGHTNING_INDEXER` per token, and none of those has a `test-backend-ops`
+comparison yet.
+
+Artifacts: `build_logs/r172-rocm/dispatch_floor.cpp`, `dispatch_floor.exe`.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -414,25 +479,31 @@ Artifacts: `build_logs/r172-rocm/kern_cmp_out.txt`, `kern/*.txt`,
   0.0% so the floor is not the host enqueue, and 1870 dispatches per token times
   that difference is the whole 2.4 ms gap. The lane's question becomes K5: the
   price of a dispatch.
+- 2026-12-16, section 4e: K5 closed by microbench. A decode-sized elementwise
+  node is 98% dispatch and 2% arithmetic; the floor is the device-side packet
+  path (1.1-1.5 us empty), and it does not answer to the barrier bit, the grid
+  size, graph replay or extra streams (8 streams are twice as slow). The lane
+  continues as K6 (price the custom ops against Vulkan) and K7 (collapse whole
+  per-layer tails, since a fused pair is only worth 1.5-2 us).
 
 ## Next
 
-- **K5, the lane's real question now:** why a HIP dispatch costs ~1.5 us in situ
-  (2.3-2.7 us back to back) against Vulkan's ~1.1, when it is not the host
-  enqueue. Sub-steps, cheapest first: (a) read the HIP launch path in
-  `ggml/src/ggml-cuda/runtime/` for per-node extras (error checks, memsets,
-  pointer uploads) that Vulkan does not do; (b) a standalone HIP microbench of
-  N empty kernels - one stream, a captured graph, several streams - to separate
-  packet cost from the inter-kernel barrier; (c) if it is the barrier, check
-  whether independent branches of the ggml graph can share a token on separate
-  streams.
-- K1 and K2 are closed by section 4d: per-shape kernel time is level with
-  Vulkan, so neither MMVQ's inner loop nor the FA operand path is the lag.
+- **K6, the lane's question now:** the custom ops have no cross-backend
+  comparison. Add `test-backend-ops` cases (or a trace pair) for `DSV4_HC_PRE`
+  (39 per token), `GATED_DELTA_NET` (15), `ROPE`+`SET_ROWS` (20+20), `FILL` (15)
+  and `LIGHTNING_INDEXER` (5) and time them on both backends; section 4e leaves
+  about 1 ms of the 2.4 ms gap unaccounted for by the floor alone.
+- **K7:** collapse whole per-layer tails on HIP (the GDN chain, the hc chain,
+  the norm/copy tails) into single kernels. Section 4e prices a fused pair at
+  1.5-2 us, so only tails of ten nodes and up are worth writing.
+- K1, K2 and K5 are closed: per-shape kernel time is level with Vulkan (4d), and
+  the dispatch floor is the packet path itself - not the barrier, not the grid,
+  not the enqueue, and not fixable with more streams (4e).
 - K3 remainder, as small change and only when a lane pass is cheap:
   `SIGMOID_MUL`, `SSM_CONV_SILU`, `GDN_STATE_CPY`,
   `TOPK_MOE_EARLY_SOFTMAX_NORM`, `MUL_MAT_ID_MUL`.
 - New lead from the skip census: `ROPE + VIEW + SET_ROWS` does not fire on HIP
   (20 + 20 nodes with `skip=0` per token) - find out whether the guard rejects
-  it or the pattern never matches.
+  it or the pattern never matches. Worth 40 dispatches, so ~0.06 ms.
 - Keep the `-dev ROCm1,ROCm0` order control and the WDDM budget difference of
   section 4a as open items of the contract.
