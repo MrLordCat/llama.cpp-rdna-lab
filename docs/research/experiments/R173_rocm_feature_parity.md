@@ -485,6 +485,80 @@ RAM, 98K, `-b 4096 -ub 4096`, 64 slots; Vulkan numbers from D160 on `Vulkan2`, t
      so the 128 decoded tokens of a level start with the prompt's hot experts cached. HIP starts from the
      previous request's state.
 
+## 3k. Single-card speed: same-session Vulkan, the prefetch ring, and what the decode gap is
+
+**The D160 rows are not the reference.** The device list has changed since D160 (only `Vulkan0` and `Vulkan1`
+exist now; D160 ran on `Vulkan2`), and D159 timed `Vulkan2` misses at ~14.6 GB/s, which is the x8 card's
+speed. So the plans were rerun on Vulkan, on the same card as ROCm (`Vulkan1` = `ROCm0`, the x4 card, by its
+adapter LUID in the memory log), in the same session. The Vulkan build predates the neutral names, so it
+gets `LLAMA_VK_*`.
+
+**Link speed, measured** (`build_logs/r173-rocm/h2d_probe.cpp`, 256 MiB, best of 5):
+
+| card | `hipMemcpyAsync` H2D | kernel reading mapped host memory | 0.5 MiB chunks (cache-fill grid) |
+| --- | ---: | ---: | ---: |
+| `ROCm0` (x4) | 7.22 GB/s | 6.73 (non-coherent 7.24) | 6.64 |
+| `ROCm1` (x8) | 14.31 GB/s | 13.45 (non-coherent 14.46) | 13.30 |
+
+The allocation flags do not change the copy speed. Default and coherent memory read at the same speed on
+Windows, so the default is already fine-grained. That means the "coherent staging" change of section 3j
+changed nothing. The 5.3 / 11 GB/s of section 3h were end-to-end per-token figures, not the link.
+
+**What was added:**
+
+1. **Prefetch ring** (`GGML_CUDA_EXPERT_PREFETCH`, default on). A large-batch expert node whose tensor lives in
+   RAM or on disk takes its copy from a two-slot VRAM ring. When a node starts, the next such node of the
+   graph is found and its copy is queued on a second stream into the other slot, after an event that says the
+   slot's previous user has run. Disk reads (host functions) move to that stream as well. The ring is two
+   copies of the largest tensor (2 x 176 MiB Q4, 2 x 210 MiB Q6). It replaces the per-node pool scratch for
+   these nodes, and graph capture keeps the synchronous path.
+2. **Prefill warm-up of the decode cache** (`GGML_CUDA_EXPERT_CACHE_WARM`, default on, the D159
+   `GGML_VK_EXPERT_CACHE_FILL` twin). After the copy, one block counts the experts routed by the ubatch.
+   The S most frequent (ties: lower id) take slots 0..S-1, copied VRAM to VRAM.
+3. **CLOCK step in LDS.** The block stages map/owner/ref/use and the ids in LDS, so thread 0 walks shared
+   memory instead of making dependent global loads.
+4. **Parallel whole-tensor reads** (`GGML_CUDA_DISK_THREADS`, default 4), and a full fence after every read.
+   The file-cache copy may use non-temporal stores.
+5. Diagnostics: `GGML_CUDA_EXPERT_CACHE_STATS=N` (misses per call, needs `GGML_HIP_DISABLE_GRAPHS=1`) and
+   `GGML_CUDA_DISK_VERIFY=1`. The second copies every filled disk-cache slot back to pinned memory and
+   compares it with the file.
+
+Results: single card x4, KV f8 with 10 layers in RAM, 98K, `-b 4096 -ub 4096`, 64 slots. Answers 4/4 in
+every run. Each cell is L1 pp / tg, then L3 pp / tg:
+
+| plan (experts VRAM / RAM / disk) | ROCm, prefetch off | ROCm, all of the above | Vulkan, same card and session |
+| --- | --- | --- | --- |
+| Q4 12 / 28 / 0 | 1256.1 / 40.30, 1137.5 / 40.33 | **1626.6 / 40.32, 1452.1 / 40.34** | 1670.0 / 56.01, 1539.5 / 52.93 |
+| Q6 6 / 19 / 15 | 659.6 / 22.93, 657.2 / 23.31 (3j) | **840.6 / 21.65, 801.2 / 22.83**; 841.6 / 22.26, 801.6 / 23.13 | 1069.3 / 31.55, 1094.0 / 32.34 |
+
+- **Prefill:** +30% / +28% (Q4) and +27% / +22% (Q6) from the ring. Q4 reaches 97% / 94% of Vulkan.
+  Q6 reaches 79% / 73%; for its disk layers Vulkan reads only the experts the decode cache does not hold
+  (D159 partial reads), which HIP does not do yet.
+- **Decode** did not move with the warm-up (40.09 against 40.30) or with the LDS step (40.25). The stats
+  show why: after the first window, 0.7-1.9 misses per call (8.8-24% of the routed ids), about
+  62 MB per token through a 7 GB/s link. That is ~9 ms of the 24.8 ms token. The rest is the HIP
+  decode floor of R172, which is 21% on the all-VRAM two-card plan and is paid here on all 40 layers of one card.
+- Bit-exact: the Q4 response hashes (both bench texts and all four records) are identical with the ring on
+  and off, and across the warm-up and LDS builds (6 runs).
+
+**Open: rare near-tie flips with disk layers.** In 13 disk runs, two long answers flipped on a near-tie early
+in decode: the first Q4 two-card run (section 3j) and one Q6 run. Each was still correct and coherent. All
+other disk runs matched the RAM tier byte for byte. Facts so far:
+
+- `build_logs/r173-rocm/hostfn_probe.cpp` finds no ordering fault in HIP. It tried copy, then a host
+  function overwriting the source; D2H, then a host function reading; a host function writing, then H2D;
+  and a host function writing memory that a kernel then reads. It ran in streams and in captured graphs,
+  on both cards, 800 iterations each: 0 faults.
+- `GGML_CUDA_DISK_VERIFY=1` compared 80,071 cache fills (decode misses and prefill warm-ups) with the
+  file, without the fence: 0 differences.
+- The all-VRAM base is deterministic (6 of 6 identical), and so are the RAM-tier runs (8 of 8). The
+  all-VRAM text differs from the tier text (`1e1829de` against `8524ae57`), because staged nodes run
+  unfused. That is a different kernel path, not run-to-run noise.
+
+The cause is not found. The data reaching the kernels was verified exact in the run that was checked; the
+next step is the verify mode on the Q6 plan and more repetitions, to tell a disk-path race from a rare
+timing-dependent path elsewhere.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -544,11 +618,16 @@ in the exe).
   below Vulkan on the single-card plans (Q6 660/22.9 against 1714/41.9) for reasons shared with the RAM tier:
   synchronous prefill copies and a cold decode cache.
 
+- 2026-12-16, section 3k: single-card plans against Vulkan measured on the same card and session. The
+  prefetch ring brings prefill to 97% / 94% (Q4) and 79% / 73% (Q6) of Vulkan, exact. Decode stays at
+  72% / 70%: ~9 ms of misses per token plus the R172 floor. Open: two near-tie flips in 13 disk runs, with
+  verified-exact data.
+
 ## Next
 
-- P3/P4 speed, single-card plans: (1) overlap the expert copies of large batches with compute (prefetch the
-  next tensors on a second stream into a VRAM ring), plus partial disk reads of the experts not in the cache;
-  (2) warm the decode cache from the prefill copy. Measure both against the section 3j table.
+- The disk flips of section 3k: verify mode on the Q6 plan, more repetitions.
+- Q6 prefill: partial disk reads (only the experts not in the decode cache, holes from VRAM).
+- Decode on host tiers: fewer bytes per miss, or misses overlapped with the cached experts' matmuls.
 - P6: `serve.ps1` / `serve.sh` emit the ROCm tier env with the cache budget,
   RAM expert layers on `ROCm1`.
 - P2c: VRAM cache of host KV blocks for decode (the D158 twin), worth up to
