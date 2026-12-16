@@ -121,7 +121,11 @@ if ($Devices) {
     # the two cards with the most room; a two-card Qwen4 plan then tries both orders. Equal cards keep the
     # listed order, and a tie in Find-Split then leaves the lighter part on the lower-numbered card: that is
     # where a desktop usually sits, and D168 measured the same split 4x slower with the output layer there.
-    $gpus = @($gpus | Sort-Object @{ Expression = 'limit'; Descending = $true }, @{ Expression = 'dev' } | Select-Object -First 2)
+    # R173: ROCm numbers the same two cards the other way round. At equal limits ROCm1,ROCm0 read a 64K prompt
+    # 1.4% faster and decoded 1.0% faster than ROCm0,ROCm1 (Qwen4 Q4, two adjacent pairs in both orders), the
+    # order AGENTS.md uses for ROCm, so on ROCm the tie goes to the higher number.
+    $tie = @{ Expression = { $n = [int]($_.dev -replace '\D', ''); if ($_.dev -like 'ROCm*') { -$n } else { $n } } }
+    $gpus = @($gpus | Sort-Object @{ Expression = 'limit'; Descending = $true }, $tie | Select-Object -First 2)
 }
 if ($gpus.Count -eq 0) { throw 'no discrete GPU found (llama-server --list-devices)' }
 $ramMiB = [int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)

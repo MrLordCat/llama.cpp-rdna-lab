@@ -293,6 +293,24 @@ section 3d: a backend that sits this close to upstream still flips greedy near
 ties, the way upstream's own ub512 run disagrees on the top-1 of 5% of Qwen4
 tokens.
 
+## 3f. The ROCm device order in `serve.ps1`
+
+`serve.ps1` broke ties between equal cards by the lower device number, which on
+Vulkan keeps the output layer off the desktop card. ROCm numbers the same two
+cards the other way round, so its plans came out as `ROCm0,ROCm1`, the opposite
+of the order `AGENTS.md` and this lane use. Qwen4 Q4, L3, `-NoNgram`, same plan
+(`-ts 21,21`), two adjacent pairs in both orders, answers 2/2 in every run:
+
+| order | prompt t/s | decode t/s |
+| --- | ---: | ---: |
+| `ROCm0,ROCm1` (old plan) | 4189.3 / 4219.0 | 79.12 / 78.51 |
+| `ROCm1,ROCm0` | **4268.7 / 4257.3** | **79.67 / 79.57** |
+
++1.4% prompt and +1.0% decode, with the same sign in both orders. The tie now
+goes to the higher number on ROCm; the Vulkan plans are unchanged (checked with
+`-PlanOnly` for Qwen4 and Qwen3.8 on both builds). `serve.sh` gets the same rule
+in P6.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -342,8 +360,6 @@ in the exe).
 ## Next
 
 - P2b: VRAM staging for the host tiers - the mechanism P3 and P4 share.
-- Reconcile the device order: `serve.ps1` plans ROCm as `ROCm0,ROCm1`, the lane
-  contract and this gate use `ROCm1,ROCm0`.
 - Open question for P2b: whether the KV staging can reuse the pool the backend
   already allocates for FA, or needs its own scratch per layer.
 
