@@ -207,6 +207,56 @@ Vulkan. HIP's MMQ accumulates in int32/f32 already and has no f16-accumulator
 path to switch off; whether its q8_1 activations need the same treatment is the
 KLD gate's question (P5, last item).
 
+## 3d. P5, items 2 and 3: the keepalive window and the wide verify batches
+
+**Keepalive window.** D169 §10 raised Vulkan's keepalive window from 50 to
+2000 ms because en_math, the only prose prompt that rebuilds the PP scheduler,
+decoded 25% slower in 3-5 of 20 requests when the window ran out during its
+~85 ms host gap. `build_logs/d169-ngram/enm_loop.py` (now with `ENM_BIN` /
+`ENM_DEV`) on `build-rocm102`, Qwen4 Q4, two cards, TG limit 64, 20 rounds; the
+server log confirms the keepalive is active in both runs:
+
+| `GGML_HIP_KEEPALIVE_WINDOW_MS` | ru_list median / min | en_math median / min | slow (<95%) |
+| --- | --- | --- | ---: |
+| 50 (default) | 90.1 / 89.3 | 89.8 / 89.1 | 0 of 40 |
+| 2000 | 90.0 / 89.2 | 89.6 / 89.2 | 0 of 40 |
+
+HIP does not have the effect, so the default stays at 50 ms - there is nothing
+for a longer window to buy, and it keeps a spinning kernel alive for longer
+after the last request.
+
+**Wide verify batches.** The D169 v2.4 mechanism (ngram-v2 verifying long
+drafts on the decode scheduler, with the parked graphs) lives in
+`src/llama-context.cpp` and is backend-neutral, but had never run on ROCm. The
+readme L1 lane cannot show it - the answer task drafts nothing (`acc=0/0`) - so
+the measurement uses the S1 edit tasks of D165/D169
+(`build_logs/d165-decode/s1_ngram.py`, now with `S1_BIN` / `S1_DEV` and a `v2`
+variant), Qwen4 Q4, two cards, decode t/s:
+
+| task | no drafts | ngram-v2 (default) | ngram-v2, TG limit 16 | accepted / drafted |
+| --- | ---: | ---: | ---: | --- |
+| py_hints | 87.6 | **368.0** | 334.7 | 511 / 659 |
+| py_rename | 87.0 | **369.3** | 326.4 | 594 / 815 |
+| c_comment | 88.2 | **388.3** | 378.3 | 524 / 660 |
+| json_add | 89.0 | **240.1** | 228.6 | 254 / 409 |
+| ps_param | 88.0 | **181.5** | 166.8 | 476 / 940 |
+| md_fix | 87.7 | 714.3 | **725.2** | 677 / 693 |
+| turn2_code | 88.3 | **141.9** | 134.6 | 291 / 501 |
+| ru_edit | 88.3 | **198.5** | 160.4 | 132 / 343 |
+
+ngram-v2 is worth 1.6x to 8.1x on ROCm, and the default (wide verify on the
+decode scheduler) beats sending the wide batches to the PP scheduler in 7 of 8
+tasks by 3-24% at identical acceptance. So the default is right on HIP as well.
+
+Texts: 6 of 8 byte-identical to the no-draft run in both ngram arms, and the two
+ngram arms are identical to each other in 8 of 8. `turn2_code` is the known
+near-tie of D169; `ps_param` splits at char 1634, inside the prose explanation
+after the script (`uniquely-named` against `uniquely named`), with the script
+itself unchanged. On Vulkan the same set was 14 of 14; the difference is that
+HIP verifies multi-row batches with MMQ (q8_1 activations, a different reduction
+than the one-row MMVQ), which is exactly what the KLD gate (the last P5 item)
+has to price.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -245,10 +295,15 @@ in the exe).
   dependence existed on HIP (TG limit 1) and is fixed by staging the logits;
   logprobs identical across all scheduler settings, speed unchanged.
 
+- 2026-12-16, section 3d: P5 items 2 and 3 closed without code. The keepalive
+  window has no effect on HIP (0 of 40 slow at 50 and 2000 ms, default kept);
+  ngram-v2 gives 1.6-8.1x on the S1 edits and the wide-verify default beats
+  TG limit 16 in 7 of 8 tasks.
+
 ## Next
 
-- P5 remainder: keepalive window, wide verify batches, the D163 KLD gate on
-  ROCm; then P2b.
+- P5 remainder: the D163 KLD gate on ROCm (also prices the 2 of 8 text splits
+  of section 3d); then P2b.
 - Open question for P2b: whether the KV staging can reuse the pool the backend
   already allocates for FA, or needs its own scratch per layer.
 

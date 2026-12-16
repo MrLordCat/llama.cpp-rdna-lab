@@ -8,7 +8,7 @@ Rules: add an entry when you defer something instead of leaving it in a note's "
 the entry when the work lands or is rejected, and say so in the note it points to. Keep the date of
 the last check.
 
-Last reviewed: 2026-12-15.
+Last reviewed: 2026-12-16.
 
 ## 1. Needs hardware that is not here
 
@@ -23,10 +23,11 @@ Last reviewed: 2026-12-15.
 
 | What | Why it waits | Read | Closes with |
 | --- | --- | --- | --- |
-| **Keepalive window 50 -> 2000 ms** (`GGML_HIP_KEEPALIVE_WINDOW_MS`) | the slow-request effect was found and fixed on Vulkan; nothing was measured on HIP | [D169](docs/research/experiments/D169_ngram_v2.md) §10 | the `enm_loop.py` 20-round loop on a ROCm build |
-| **Verify cost of wide batches** (ngram-v2 64 rows, MTP 2-4 rows) on HIP | the decode-scheduler and graph-slot work is Vulkan-only so far | [D169](docs/research/experiments/D169_ngram_v2.md) §3, §10 | an A/B of `LLAMA_TG_SCHED_MAX_SEQ_TOKENS` on ROCm |
-| **D170 precision defaults on HIP** - the BF16 cast and the `MUL_MAT_ID` precision mark are in the graph; HIP compiles the casts and ignores `op_params` | no ROCm run since | [D170](docs/research/experiments/D170_qwen4_vulkan_precision.md) | `test-backend-ops` plus one L3 answer check on `build-rocm72` |
-| **A ROCm quality gate** | the last one is D163 | [D163](docs/research/experiments/D163_quality_gate_and_fp8_review.md) | the D163 KLD gate on a ROCm build |
+| **A ROCm quality gate** | the last one is D163; R173 §3d found 2 of 8 S1 texts splitting under ngram-v2 on HIP (14 of 14 on Vulkan) | [D163](docs/research/experiments/D163_quality_gate_and_fp8_review.md), [R173](docs/research/experiments/R173_rocm_feature_parity.md) §3d | the D163 KLD gate on `build-rocm102` |
+
+Closed 2026-12-16 in [R173](docs/research/experiments/R173_rocm_feature_parity.md): the keepalive window
+(no effect on HIP, §3d), the wide verify batches (the default is right on HIP, §3d) and the D170 router-fusion
+history dependence (fixed by staging, §3c).
 
 ## 3. Vulkan, deferred on purpose
 
