@@ -79,7 +79,12 @@ if (Get-Process llama-server -ErrorAction SilentlyContinue) {
 }
 function Read-Devices {
     $r = @{}
-    foreach ($line in (& $Bin --list-devices 2>&1 | ForEach-Object { "$_" })) {
+    # A ROCm build prints its device discovery on stderr, which with ErrorActionPreference=Stop
+    # would abort the script as a NativeCommandError (R172, 2026-12-16).
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $lines = & $Bin --list-devices 2>&1 | ForEach-Object { "$_" } } finally { $ErrorActionPreference = $eap }
+    foreach ($line in $lines) {
         if ($line -match '^\s*(\w+\d+): (.+) \((\d+) MiB, (\d+) MiB free\)') {
             $r[$Matches[1]] = [pscustomobject]@{ dev = $Matches[1]; name = $Matches[2]; total = [int]$Matches[3]; free = [int]$Matches[4] }
         }
