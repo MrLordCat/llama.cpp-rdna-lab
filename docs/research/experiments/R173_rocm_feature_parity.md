@@ -257,6 +257,42 @@ HIP verifies multi-row batches with MMQ (q8_1 activations, a different reduction
 than the one-row MMVQ), which is exactly what the KLD gate (the last P5 item)
 has to price.
 
+## 3e. P5, item 4: the ROCm quality gate
+
+The D163/D171 gate unchanged (wikitext-2 test, 3 x 16384, 24573 scored tokens;
+upstream `59b716523` on Vulkan writes the base and reads it back at ub512 for the
+noise floor), with the ROCm build added: `build_logs/d171-quality/ppl.ps1
+-Impl rocm` and `rocm_matrix.ps1`. Everything in one session, on the build with
+the R172 fusion and the router staging of section 3c; `build-rocm102` at
+`-dev ROCm1,ROCm0 -ts 1,1`, ub 1024.
+
+| Model | run | mean KLD | 99% KLD | top-1 | mean ln(PPL ratio) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen4 Q4 (PPL 5.8425) | upstream ub512 (noise floor) | 0.015889 | 0.171 | 94.93% | +0.075% |
+| | fork Vulkan, f16 (control) | 0.018286 | 0.196 | 94.62% | +0.073% |
+| | **fork ROCm, f16** | 0.019713 | 0.209 | 94.41% | -0.141% |
+| | **fork ROCm, f8** | 0.020474 | 0.220 | 94.32% | +0.052% |
+| Qwen3.8 Q4_K_M (PPL 5.4191) | upstream ub512 (noise floor) | 0.000671 | 0.0036 | 99.16% | +0.039% |
+| | fork Vulkan, f16 (control) | 0.001228 | 0.0052 | 99.14% | +0.299% |
+| | **fork ROCm, f16** | 0.001397 | 0.0050 | 99.13% | +0.289% |
+| | **fork ROCm, f8** | 0.003300 | 0.0146 | 98.65% | +0.489% |
+
+The upstream rows and the Vulkan control reproduce D171 digit for digit, so the
+session is comparable with it.
+
+- **Qwen4:** ROCm sits 0.0038 above upstream against a noise floor of 0.0159,
+  0.0014 above the Vulkan fork, and its perplexity is inside the error bar
+  (+-0.0016) with the opposite sign to Vulkan's. D163's ROCm f16 row was 0.0197
+  too, so the R172/R173 changes moved nothing.
+- **Qwen3.8:** ROCm f16 equals the Vulkan fork (0.0014 against 0.0012, top-1
+  99.13% against 99.14%, perplexity +0.29% against +0.30%); f8 has the same small
+  known cost as on Vulkan (D171: 0.0030 / 98.67%).
+
+**The gate passes on ROCm.** It also prices the 2 of 8 S1 text splits of
+section 3d: a backend that sits this close to upstream still flips greedy near
+ties, the way upstream's own ub512 run disagrees on the top-1 of 5% of Qwen4
+tokens.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -300,10 +336,14 @@ in the exe).
   ngram-v2 gives 1.6-8.1x on the S1 edits and the wide-verify default beats
   TG limit 16 in 7 of 8 tasks.
 
+- 2026-12-16, section 3e: P5 closed. The quality gate passes on ROCm (Qwen4
+  f16 0.0197 against a 0.0159 noise floor, Qwen3.8 f16 equal to the Vulkan fork).
+
 ## Next
 
-- P5 remainder: the D163 KLD gate on ROCm (also prices the 2 of 8 text splits
-  of section 3d); then P2b.
+- P2b: VRAM staging for the host tiers - the mechanism P3 and P4 share.
+- Reconcile the device order: `serve.ps1` plans ROCm as `ROCm0,ROCm1`, the lane
+  contract and this gate use `ROCm1,ROCm0`.
 - Open question for P2b: whether the KV staging can reuse the pool the backend
   already allocates for FA, or needs its own scratch per layer.
 

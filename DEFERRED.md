@@ -19,15 +19,12 @@ Last reviewed: 2026-12-16.
 | **Prefill without the x4 lane** | one card is stuck at PCIe 4.0 x4 until the CPU or the board is replaced; the README keeps the old x8 numbers in brackets | [README](README.md) machine section | re-run the README lanes after the swap |
 | **Undervolt A/B for Qwen4** | only the Qwen3.8 pair exists (about +5%); resetting the curve needs a reboot, and Windows drops the setting there anyway | [D168](docs/research/experiments/D168_two_card_planner.md) | one L3 pair with the stock curve, then restore |
 
-## 2. ROCm got none of the 12-12...12-15 Vulkan work
+## 2. ROCm and the 12-12...12-15 Vulkan work
 
-| What | Why it waits | Read | Closes with |
-| --- | --- | --- | --- |
-| **A ROCm quality gate** | the last one is D163; R173 §3d found 2 of 8 S1 texts splitting under ngram-v2 on HIP (14 of 14 on Vulkan) | [D163](docs/research/experiments/D163_quality_gate_and_fp8_review.md), [R173](docs/research/experiments/R173_rocm_feature_parity.md) §3d | the D163 KLD gate on `build-rocm102` |
-
-Closed 2026-12-16 in [R173](docs/research/experiments/R173_rocm_feature_parity.md): the keepalive window
-(no effect on HIP, §3d), the wide verify batches (the default is right on HIP, §3d) and the D170 router-fusion
-history dependence (fixed by staging, §3c).
+Empty: every item was closed on 2026-12-16 in [R173](docs/research/experiments/R173_rocm_feature_parity.md) -
+the D170 router-fusion history dependence (fixed by staging, §3c), the keepalive window (no effect on HIP, §3d),
+the wide verify batches (the default is right on HIP, §3d) and the quality gate (passes, §3e). The ROCm memory
+tiers are active work of R173, not deferred.
 
 ## 3. Vulkan, deferred on purpose
 
