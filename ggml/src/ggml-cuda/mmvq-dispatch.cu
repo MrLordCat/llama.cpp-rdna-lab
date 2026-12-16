@@ -1,7 +1,11 @@
 #include "mmvq.cuh"
+#include "q8-reuse.cuh"
 #include "quantize.cuh"
 
+#include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <string>
 
 static bool ggml_cuda_trace_mmvq_path_enabled() {
     static const bool enabled = std::getenv("GGML_TRACE_MMVQ_PATH") != nullptr;
@@ -96,19 +100,97 @@ void ggml_cuda_mmvq_switch_type(
     GGML_ABORT("fatal error");
 }
 
-// R172 K8: a persistent q8_1 buffer for src1. Returns nullptr when reuse does not apply (the caller then quantizes
-// into a pool buffer); hit = true when the buffer already holds this src1 quantized in this graph evaluation.
-// Only activations (compute buffers) qualify: between two readers of the same activation tensor in one evaluation
-// nothing writes it (the allocator reuses memory only after the last reader), while KV and weights can change.
-static char * ggml_cuda_q8_reuse_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, size_t bytes, bool & hit) {
+// R172 K8/K9: the q8_1 reuse cache (q8-reuse.cuh). Only activations (compute buffers) qualify: between two readers
+// of the same activation in one evaluation nothing writes it (the allocator reuses memory only after the last
+// reader), while KV and weights can change.
+static bool ggml_cuda_q8_reuse_enabled() {
     static const bool enabled = [] {
         const char * v = getenv("GGML_CUDA_Q8_REUSE");
         return v == nullptr || atoi(v) != 0;
     }();
-    hit = false;
-    if (!enabled || bytes > ggml_backend_cuda_context::Q8_REUSE_BYTES || src1->buffer == nullptr ||
-            ggml_backend_buffer_get_usage(src1->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
-            ctx.q8_cgraph == nullptr || ctx.q8_node < 0 || ctx.curr_stream_no != 0) {
+    return enabled;
+}
+
+// GGML_CUDA_Q8_PRODUCE=0 keeps K8 and turns the producer kernels (K9) off
+static bool ggml_cuda_q8_produce_enabled() {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_Q8_PRODUCE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return enabled && ggml_cuda_q8_reuse_enabled();
+}
+
+// the tensor that computed t's data
+static const ggml_tensor * ggml_cuda_q8_producer_of(const ggml_tensor * t) {
+    while (t->src[0] != nullptr && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+                                    t->op == GGML_OP_TRANSPOSE)) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+static void ggml_cuda_q8_set_key(ggml_backend_cuda_context::q8_reuse_entry & e, const ggml_tensor * t) {
+    const ggml_tensor * p = ggml_cuda_q8_producer_of(t);
+    e.prod   = p;
+    e.offs   = (size_t) ((const char *) t->data - (const char *) p->data);
+    e.contig = ggml_is_contiguous(t);
+    memcpy(e.ne, t->ne, sizeof(e.ne));
+    memcpy(e.nb, t->nb, sizeof(e.nb));
+}
+
+// contiguous: the same element count per row and the same row count give the same q8_1 bytes
+static bool ggml_cuda_q8_key_matches(const ggml_backend_cuda_context::q8_reuse_entry & e, const ggml_tensor * t) {
+    const ggml_tensor * p = ggml_cuda_q8_producer_of(t);
+    if (e.prod != p || e.offs != (size_t) ((const char *) t->data - (const char *) p->data) ||
+            e.contig != ggml_is_contiguous(t)) {
+        return false;
+    }
+    if (e.contig) {
+        return e.ne[0] == t->ne[0] && e.ne[1]*e.ne[2]*e.ne[3] == t->ne[1]*t->ne[2]*t->ne[3];
+    }
+    return memcmp(e.ne, t->ne, sizeof(e.ne)) == 0 && memcmp(e.nb, t->nb, sizeof(e.nb)) == 0;
+}
+
+// the least recently used entry; all buffers are allocated together the first time, outside a graph capture
+static ggml_backend_cuda_context::q8_reuse_entry * ggml_cuda_q8_victim(ggml_backend_cuda_context & ctx) {
+    if (ctx.q8_reuse[0].buf == nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+        if (cap != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        for (auto & e : ctx.q8_reuse) {
+            if (cudaMalloc((void **) &e.buf, ggml_backend_cuda_context::Q8_REUSE_BYTES) != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (auto & f : ctx.q8_reuse) {
+                    if (f.buf != nullptr) {
+                        CUDA_CHECK(cudaFree(f.buf));
+                        f.buf = nullptr;
+                    }
+                }
+                return nullptr;
+            }
+        }
+    }
+    ggml_backend_cuda_context::q8_reuse_entry * victim = nullptr;
+    for (auto & e : ctx.q8_reuse) {
+        if (victim == nullptr || e.used < victim->used) {
+            victim = &e;
+        }
+    }
+    return victim;
+}
+
+static bool ggml_cuda_q8_eligible(const ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
+    return t->buffer != nullptr && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+           t->data != nullptr && ctx.q8_cgraph != nullptr && ctx.q8_node >= 0 && ctx.curr_stream_no == 0;
+}
+
+char * ggml_cuda_q8_reuse_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, size_t bytes,
+                                 bool & hit, bool & produced) {
+    hit      = false;
+    produced = false;
+    if (!ggml_cuda_q8_reuse_enabled() || bytes > ggml_backend_cuda_context::Q8_REUSE_BYTES || !ggml_cuda_q8_eligible(ctx, src1)) {
         return nullptr;
     }
     bool graph_src1 = false;
@@ -121,35 +203,99 @@ static char * ggml_cuda_q8_reuse_lookup(ggml_backend_cuda_context & ctx, const g
     if (!graph_src1) {
         return nullptr;
     }
-    ggml_backend_cuda_context::q8_reuse_entry * victim = nullptr;
     for (auto & e : ctx.q8_reuse) {
-        if (e.buf != nullptr && e.epoch == ctx.q8_epoch && e.tensor == src1 && e.data == src1->data &&
-                memcmp(e.ne, src1->ne, sizeof(e.ne)) == 0 && memcmp(e.nb, src1->nb, sizeof(e.nb)) == 0) {
-            e.used = ++ctx.q8_tick;
-            hit = true;
+        if (e.buf != nullptr && e.epoch == ctx.q8_epoch && ggml_cuda_q8_key_matches(e, src1)) {
+            e.used   = ++ctx.q8_tick;
+            hit      = true;
+            produced = e.produced;
             return e.buf;
         }
-        if (victim == nullptr || e.used < victim->used) {
-            victim = &e;
-        }
     }
-    if (victim->buf == nullptr) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
-        if (cap != cudaStreamCaptureStatusNone ||
-                cudaMalloc((void **) &victim->buf, ggml_backend_cuda_context::Q8_REUSE_BYTES) != cudaSuccess) {
-            (void) cudaGetLastError();
-            victim->buf = nullptr;
-            return nullptr;
-        }
+    ggml_backend_cuda_context::q8_reuse_entry * victim = ggml_cuda_q8_victim(ctx);
+    if (victim == nullptr) {
+        return nullptr;
     }
-    victim->tensor = src1;
-    victim->data   = src1->data;
-    memcpy(victim->ne, src1->ne, sizeof(victim->ne));
-    memcpy(victim->nb, src1->nb, sizeof(victim->nb));
-    victim->epoch  = ctx.q8_epoch;
-    victim->used   = ++ctx.q8_tick;
+    ggml_cuda_q8_set_key(*victim, src1);
+    victim->epoch    = ctx.q8_epoch;
+    victim->used     = ++ctx.q8_tick;
+    victim->produced = false;
     return victim->buf;
+}
+
+ggml_cuda_q8_out ggml_cuda_q8_produce(ggml_backend_cuda_context & ctx, const ggml_tensor * out) {
+    ggml_cuda_q8_out r;
+    if (!ggml_cuda_q8_produce_enabled() || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
+            !ggml_cuda_q8_eligible(ctx, out)) {
+        return r;
+    }
+    // the first quantized matmul within the next nodes that reads all of out as its src1
+    const ggml_cgraph * cg = ctx.q8_cgraph;
+    const ggml_tensor * s1 = nullptr;
+    for (int k = ctx.q8_node + 1; k < cg->n_nodes && k <= ctx.q8_node + 48 && s1 == nullptr; k++) {
+        const ggml_tensor * n = cg->nodes[k];
+        if ((n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) || n->src[0] == nullptr || n->src[1] == nullptr) {
+            continue;
+        }
+        const ggml_tensor * c = n->src[1];
+        if (ggml_cuda_q8_producer_of(c) == out && c->data == out->data && c->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(c) && ggml_nelements(c) == ggml_nelements(out) && ggml_is_quantized(n->src[0]->type)) {
+            s1 = c;
+        }
+    }
+    if (s1 == nullptr) {
+        return r;
+    }
+    const int64_t ne10        = s1->ne[0];
+    const int64_t nrows       = ggml_nrows(s1);
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t  bytes       = nrows*ne10_padded*sizeof(block_q8_1)/QK8_1;
+    if (ne10 % QK8_1 != 0 || nrows > MMVQ_MAX_BATCH_SIZE || bytes > ggml_backend_cuda_context::Q8_REUSE_BYTES) {
+        return r;
+    }
+    ggml_backend_cuda_context::q8_reuse_entry * e = nullptr;
+    for (auto & f : ctx.q8_reuse) {
+        if (f.buf != nullptr && f.epoch == ctx.q8_epoch && ggml_cuda_q8_key_matches(f, s1)) {
+            e = &f;  // out is computed again in this evaluation: overwrite
+        }
+    }
+    if (e == nullptr) {
+        e = ggml_cuda_q8_victim(ctx);
+        if (e == nullptr) {
+            return r;
+        }
+    }
+    ggml_cuda_q8_set_key(*e, s1);
+    e->epoch    = ctx.q8_epoch;
+    e->used     = ++ctx.q8_tick;
+    e->produced = true;
+    r.y           = (block_q8_1 *) e->buf;
+    r.ne10        = ne10;
+    r.ne10_padded = ne10_padded;
+    return r;
+}
+
+// GGML_CUDA_Q8_VERIFY=1 (diagnostics, graphs off): every MMVQ that reads a producer-written copy also quantizes its
+// f32 src1 as before and compares the q8_1 blocks byte for byte; counts in ggml_cuda_q8_verify_counts
+static unsigned int * ggml_cuda_q8_verify_counts[GGML_CUDA_MAX_DEVICES] = {};
+
+static __global__ void ggml_cuda_q8_compare(const block_q8_1 * a, const block_q8_1 * b, const int nb_row,
+        const int nb_row_padded, const int nrows, unsigned int * counts) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= nb_row*nrows) {
+        return;
+    }
+    const int ib = (i / nb_row)*nb_row_padded + i % nb_row;
+    const int * pa = (const int *) (a + ib);
+    const int * pb = (const int *) (b + ib);
+    bool same = true;
+#pragma unroll
+    for (int w = 0; w < (int) (sizeof(block_q8_1)/sizeof(int)); w++) {
+        same = same && pa[w] == pb[w];
+    }
+    atomicAdd(counts + 1, 1u);
+    if (!same) {
+        atomicAdd(counts, 1u);
+    }
 }
 
 void ggml_cuda_mul_mat_vec_q(
@@ -217,7 +363,8 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  q8_bytes    = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     bool          q8_hit      = false;
-    char *        q8_reused   = ggml_cuda_q8_reuse_lookup(ctx, src1, q8_bytes, q8_hit);
+    bool          q8_produced = false;
+    char *        q8_reused   = ggml_cuda_q8_reuse_lookup(ctx, src1, q8_bytes, q8_hit, q8_produced);
     ggml_cuda_pool_alloc<char> src1_q8_1_pool;
     char * src1_q8_1_ptr = q8_reused;
     if (src1_q8_1_ptr == nullptr) {
@@ -233,17 +380,47 @@ void ggml_cuda_mul_mat_vec_q(
     if (q8_stats > 0) {
         // per graph evaluation (q8_epoch); printed when the next evaluation starts, for every N-th evaluation
         static int64_t calls[GGML_CUDA_MAX_DEVICES], hits[GGML_CUDA_MAX_DEVICES], persist[GGML_CUDA_MAX_DEVICES], ids_n[GGML_CUDA_MAX_DEVICES];
-        static int64_t n1[GGML_CUDA_MAX_DEVICES];
+        static int64_t n1[GGML_CUDA_MAX_DEVICES], prod_n[GGML_CUDA_MAX_DEVICES];
         static uint64_t ep[GGML_CUDA_MAX_DEVICES];
         const int d = ctx.device;
+        // which op produced the src1 of each quantize launch (views followed), with the weight rows and ne10
+        static std::map<std::string, int> producers[GGML_CUDA_MAX_DEVICES];
         if (ep[d] != ctx.q8_epoch) {
             if (calls[d] > 0 && ep[d] % q8_stats == 0) {
-                GGML_LOG_INFO("q8 stats: device %d eval %llu: %lld MMVQ calls (%lld MUL_MAT_ID, %lld single-column), %lld quantize launches (%lld into the reuse cache), %lld reused\n",
+                GGML_LOG_INFO("q8 stats: device %d eval %llu: %lld MMVQ calls (%lld MUL_MAT_ID, %lld single-column), %lld quantize launches (%lld into the reuse cache), %lld reused (%lld written by the producer)\n",
                         d, (unsigned long long) ep[d], (long long) calls[d], (long long) ids_n[d], (long long) n1[d],
-                        (long long) (calls[d] - hits[d]), (long long) persist[d], (long long) hits[d]);
+                        (long long) (calls[d] - hits[d]), (long long) persist[d], (long long) hits[d], (long long) prod_n[d]);
+                if (ggml_cuda_q8_verify_counts[d] != nullptr) {
+                    unsigned int h[2] = {};
+                    CUDA_CHECK(cudaMemcpyAsync(h, ggml_cuda_q8_verify_counts[d], sizeof(h), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    GGML_LOG_INFO("q8 verify: device %d: %u produced q8_1 blocks checked, %u differ from quantize_q8_1\n", d, h[1], h[0]);
+                }
+                for (const auto & kv : producers[d]) {
+                    GGML_LOG_INFO("q8 stats: device %d   %3d x %s\n", d, kv.second, kv.first.c_str());
+                }
             }
             ep[d] = ctx.q8_epoch;
-            calls[d] = hits[d] = persist[d] = ids_n[d] = n1[d] = 0;
+            calls[d] = hits[d] = persist[d] = ids_n[d] = n1[d] = prod_n[d] = 0;
+            producers[d].clear();
+        }
+        prod_n[d] += q8_produced;
+        if (!q8_hit) {
+            const ggml_tensor * p = src1;
+            while (p->view_src != nullptr && (p->op == GGML_OP_VIEW || p->op == GGML_OP_RESHAPE || p->op == GGML_OP_PERMUTE ||
+                                              p->op == GGML_OP_TRANSPOSE)) {
+                p = p->src[0] != nullptr ? p->src[0] : p->view_src;
+            }
+            char key[160];
+            snprintf(key, sizeof(key), "%-14s ne10 %5lld  %s rows %6lld  (%s)", ggml_op_desc(p), (long long) ne10,
+                     ids ? "MUL_MAT_ID" : "MUL_MAT   ", (long long) ne01, p->name);
+            // drop the layer suffix so layers fold together
+            std::string k(key);
+            const size_t dash = k.rfind('-');
+            if (dash != std::string::npos && k.back() == ')') {
+                k = k.substr(0, dash) + ")";
+            }
+            producers[d][k]++;
         }
         calls[d]++;
         hits[d]    += q8_hit;
@@ -256,6 +433,32 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1_ptr, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+    }
+    static const bool q8_verify = [] {
+        const char * v = getenv("GGML_CUDA_Q8_VERIFY");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    if (q8_verify && q8_produced) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+        if (cap == cudaStreamCaptureStatusNone) {
+            unsigned int *& counts = ggml_cuda_q8_verify_counts[ctx.device];
+            if (counts == nullptr) {
+                CUDA_CHECK(cudaMalloc((void **) &counts, 2 * sizeof(unsigned int)));
+                CUDA_CHECK(cudaMemsetAsync(counts, 0, 2 * sizeof(unsigned int), stream));
+            }
+            ggml_cuda_pool_alloc<char> ref(ctx.pool(), q8_bytes);
+            const int64_t s11 = src1->nb[1] / ts_src1;
+            const int64_t s12 = src1->nb[2] / ts_src1;
+            const int64_t s13 = src1->nb[3] / ts_src1;
+            quantize_row_q8_1_cuda(src1_d, nullptr, ref.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            const int nb_row = (int) (ne10 / QK8_1);
+            const int nrows  = (int) (ne11*ne12*ne13);
+            const int n      = nb_row*nrows;
+            ggml_cuda_q8_compare<<<(n + 255) / 256, 256, 0, stream>>>((const block_q8_1 *) ref.get(),
+                    (const block_q8_1 *) src1_q8_1_ptr, nb_row, (int) (ne10_padded / QK8_1), nrows, counts);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;

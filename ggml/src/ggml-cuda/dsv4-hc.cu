@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+#include "q8-reuse.cuh"
 
 // Ported from upstream ggml-cuda/dsv4-hc.cu (0dc74e332, 37b53fd45, ff5a23376).
 // DSV4_HC_COMB is not part of the fork; the PDL hooks and the ggml_cuda_kernel_launch wrapper
@@ -7,7 +8,7 @@
 
 #define CUDA_DSV4_HC_BLOCK_SIZE 256
 
-template <bool gated>
+template <bool gated, bool do_q8 = false>
 static __global__ void dsv4_hc_pre_f32(
         const float * x,
         const float * weights,
@@ -23,7 +24,10 @@ static __global__ void dsv4_hc_pre_f32(
         int64_t sw2,
         int64_t sd0,
         int64_t sd1,
-        float   scale) {
+        float   scale,
+        block_q8_1 * q8y            = nullptr,
+        int64_t      q8_ne10        = 0,
+        int64_t      q8_ne10_padded = 0) {
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
 
@@ -46,7 +50,14 @@ static __global__ void dsv4_hc_pre_f32(
         sum += xv * wv;
     }
 
-    dst[i0*sd0 + it*sd1] = scale * sum;
+    if constexpr (do_q8) {
+        // R172 K9: dst is contiguous (ir is its flat index) and nr % 32 == 0, so each warp is one q8_1 block
+        const float v = scale * sum;
+        dst[i0*sd0 + it*sd1] = v;
+        ggml_cuda_q8_1_store_warp(v, ggml_cuda_q8_1_block(q8y, ir, q8_ne10, q8_ne10_padded), (int) (ir % QK8_1));
+    } else {
+        dst[i0*sd0 + it*sd1] = scale * sum;
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -126,14 +137,22 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const dim3 block_dims(CUDA_DSV4_HC_BLOCK_SIZE, 1, 1);
     const dim3 grid_dims((nr + CUDA_DSV4_HC_BLOCK_SIZE - 1) / CUDA_DSV4_HC_BLOCK_SIZE, 1, 1);
 
-    auto kernel = gated ? dsv4_hc_pre_f32<true> : dsv4_hc_pre_f32<false>;
+    // R172 K9: a quantized decode matmul reading this output gets its q8_1 copy from this kernel
+    ggml_cuda_q8_out q8;
+    if (nr % QK8_1 == 0 && ggml_is_contiguous(dst)) {
+        q8 = ggml_cuda_q8_produce(ctx, dst);
+    }
+    static_assert(CUDA_DSV4_HC_BLOCK_SIZE % QK8_1 == 0, "a warp must not straddle two blocks");
+
+    auto kernel = q8.y != nullptr ? (gated ? dsv4_hc_pre_f32<true, true>  : dsv4_hc_pre_f32<false, true>)
+                                  : (gated ? dsv4_hc_pre_f32<true, false> : dsv4_hc_pre_f32<false, false>);
     kernel<<<grid_dims, block_dims, 0, ctx.stream()>>>(
             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(float), nbx1 / sizeof(float), nbx2 / sizeof(float),
             nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float),
-            scale);
+            scale, q8.y, q8.ne10, q8.ne10_padded);
 }
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,

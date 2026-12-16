@@ -1,8 +1,10 @@
 #include "unary.cuh"
 #include "convert.cuh"
+#include "q8-reuse.cuh"
 
 #include <chrono>
 #include <cstdlib>
+#include <type_traits>
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -136,20 +138,38 @@ static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
 
 // R172: the SCALE -> UNARY pair. scale*x + bias is exactly what scale_f32 computes, so an f32
 // result is bit-identical to running the two kernels.
-template <float (*op)(float), typename T>
-static __global__ void unary_op_scaled_kernel(const T * x, T * dst, const int k, const float scale, const float bias) {
+template <float (*op)(float), typename T, bool do_q8 = false>
+static __global__ void unary_op_scaled_kernel(const T * x, T * dst, const int k, const float scale, const float bias,
+        block_q8_1 * q8y = nullptr, const int64_t q8_ne10 = 0, const int64_t q8_ne10_padded = 0) {
     const int i = blockDim.x*blockIdx.x + threadIdx.x;
 
     if (i >= k) {
         return;
     }
 
-    dst[i] = (T)op(scale * (float)x[i] + bias);
+    if constexpr (do_q8) {
+        // R172 K9: k % 32 == 0, so every warp is whole and holds one q8_1 block
+        const float v = op(scale * (float)x[i] + bias);
+        dst[i] = v;
+        ggml_cuda_q8_1_store_warp(v, ggml_cuda_q8_1_block(q8y, i, q8_ne10, q8_ne10_padded), i % QK8_1);
+    } else {
+        dst[i] = (T)op(scale * (float)x[i] + bias);
+    }
 }
 
 template <float (*op)(float), typename T>
-static void unary_scaled_cuda(const T * x, T * dst, const int k, const float scale, const float bias, cudaStream_t stream) {
+static void unary_scaled_cuda(const T * x, T * dst, const int k, const float scale, const float bias, cudaStream_t stream,
+        const ggml_cuda_q8_out & q8 = {}) {
     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    if constexpr (std::is_same_v<T, float>) {
+        if (q8.y != nullptr) {
+            static_assert(CUDA_NEG_BLOCK_SIZE % QK8_1 == 0, "a warp must not straddle two blocks");
+            GGML_ASSERT(k % QK8_1 == 0);
+            unary_op_scaled_kernel<op, T, true><<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>(
+                x, dst, k, scale, bias, q8.y, q8.ne10, q8.ne10_padded);
+            return;
+        }
+    }
     unary_op_scaled_kernel<op><<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>(x, dst, k, scale, bias);
 }
 
@@ -173,7 +193,12 @@ static void ggml_cuda_op_unary_scaled_impl(ggml_backend_cuda_context & ctx, cons
     if (src0->type == GGML_TYPE_F16) {
         unary_scaled_cuda<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), scale, bias, stream);
     } else {
-        unary_scaled_cuda<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), scale, bias, stream);
+        // R172 K9: a quantized decode matmul reading this output gets its q8_1 copy from this kernel
+        ggml_cuda_q8_out q8;
+        if (ggml_nelements(src0) % QK8_1 == 0 && dst->ne[0] % QK8_1 == 0) {
+            q8 = ggml_cuda_q8_produce(ctx, dst);
+        }
+        unary_scaled_cuda<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), scale, bias, stream, q8);
     }
 }
 

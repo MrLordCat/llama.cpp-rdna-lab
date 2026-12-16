@@ -1472,18 +1472,22 @@ struct ggml_backend_cuda_context {
     // ggml_backend_cuda_cpy_tensor_async). Data is snapshotted into the ring,
     // then copied with cudaMemcpyAsync on the device stream; the ring wraps
     // only after a stream synchronize, so a slot is never reused while queued.
-    // R172 K8: the q8_1 copy of a decode matmul's src1, reused by later matmuls of the same graph evaluation that
-    // read the same activation tensor (Q/K/V, the GDN projections, gate/up...), so they skip the quantize dispatch
+    // R172 K8/K9: the q8_1 copy of a decode matmul's src1, reused by later matmuls of the same graph evaluation that
+    // read the same activation (Q/K/V, the GDN projections, gate/up...) or written by the kernel that computed it,
+    // so the matmul skips the quantize dispatch (q8-reuse.cuh). Key: the computing tensor, the offset into it and
+    // the layout (ne10 and the row count when contiguous, all of ne/nb otherwise).
     struct q8_reuse_entry {
-        const void * tensor = nullptr;
-        const void * data   = nullptr;
-        int64_t      ne[4]  = {};
-        size_t       nb[4]  = {};
-        uint64_t     epoch  = 0;
-        uint64_t     used   = 0;
-        char *       buf    = nullptr;
+        const void * prod     = nullptr;
+        size_t       offs     = 0;
+        bool         contig   = false;
+        int64_t      ne[4]    = {};
+        size_t       nb[4]    = {};
+        uint64_t     epoch    = 0;
+        uint64_t     used     = 0;
+        bool         produced = false;  // written by a producer kernel (K9)
+        char *       buf      = nullptr;
     };
-    static constexpr int    Q8_REUSE_N     = 4;
+    static constexpr int    Q8_REUSE_N     = 6;
     static constexpr size_t Q8_REUSE_BYTES = 64 * 1024;
     std::array<q8_reuse_entry, Q8_REUSE_N> q8_reuse;
     uint64_t q8_epoch = 0;
