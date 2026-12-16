@@ -1242,13 +1242,94 @@ static int64_t ggml_cuda_host_stage_tokens(const ggml_tensor * node) {
     }
 }
 
+// R173 P3: decode-sized MUL_MAT_ID on host-direct experts. The mat-vec kernel reading the routed experts
+// straight out of RAM issues small scattered PCIe reads and reached ~3.6 GB/s. This kernel copies only the
+// routed experts, slot t*n_used+k <- expert ids[t,k], with 16-byte streaming loads into a compact VRAM tensor,
+// and writes the remapped ids (slot numbers), so the unchanged MMVQ then runs from VRAM.
+static __global__ void ggml_cuda_expert_gather_kernel(
+        const char * __restrict__ src, char * __restrict__ dst, const char * __restrict__ ids, int32_t * __restrict__ ids_out,
+        const size_t expert_bytes, const int n_used, const size_t ids_nb0, const size_t ids_nb1) {
+    const int slot = blockIdx.x;
+    const int t    = slot / n_used;
+    const int k    = slot % n_used;
+    const int32_t e = *(const int32_t *) (ids + t*ids_nb1 + k*ids_nb0);
+    if (blockIdx.y == 0 && threadIdx.x == 0) {
+        ids_out[slot] = slot;
+    }
+    const int4 * s = (const int4 *) (src + (size_t) e * expert_bytes);
+    int4 *       d = (int4 *) (dst + (size_t) slot * expert_bytes);
+    const size_t n = expert_bytes / sizeof(int4);
+    for (size_t i = (size_t) blockIdx.y * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.y * blockDim.x) {
+        d[i] = s[i];
+    }
+}
+
+static bool ggml_cuda_host_stage_gather_experts(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_EXPERT_GATHER");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (!enabled || node->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    ggml_tensor * src0 = node->src[0];
+    ggml_tensor * ids  = node->src[2];
+    if (!ggml_cuda_tensor_is_host_direct(src0) || ids == nullptr || ids->type != GGML_TYPE_I32 ||
+            ggml_cuda_tensor_is_host_direct(ids) || !ggml_is_contiguous(src0) || src0->ne[3] != 1) {
+        return false;
+    }
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    const int64_t n_slots  = n_used * n_tokens;
+    const size_t  ebytes   = src0->nb[2];
+    // copying more than half of the experts is no longer cheaper than reading them where they are
+    if (n_slots * 2 > src0->ne[2] || ebytes % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0) {
+        return false;
+    }
+
+    const size_t data_bytes = GGML_PAD((size_t) n_slots * ebytes, 256);
+    st.buf.pool = &ctx.pool();
+    char * base = st.buf.alloc(data_bytes + (size_t) n_slots * sizeof(int32_t));
+    int32_t * ids_out = (int32_t *) (base + data_bytes);
+
+    const dim3 grid((unsigned) n_slots, 32);
+    ggml_cuda_expert_gather_kernel<<<grid, 256, 0, ctx.stream()>>>(
+        (const char *) src0->data, base, (const char *) ids->data, ids_out, ebytes, (int) n_used, ids->nb[0], ids->nb[1]);
+    CUDA_CHECK(cudaGetLastError());
+
+    st.copy[0]        = *src0;
+    st.copy[0].data   = base;
+    st.copy[0].ne[2]  = n_slots;
+    st.copy[0].nb[3]  = st.copy[0].nb[2] * n_slots;
+    st.orig[0]        = src0;
+    node->src[0]      = &st.copy[0];
+
+    st.copy[2]        = *ids;
+    st.copy[2].data   = ids_out;
+    st.copy[2].nb[0]  = sizeof(int32_t);
+    st.copy[2].nb[1]  = sizeof(int32_t) * n_used;
+    st.copy[2].nb[2]  = st.copy[2].nb[1] * n_tokens;
+    st.copy[2].nb[3]  = st.copy[2].nb[2];
+    st.copy[2].view_src = nullptr;
+    st.copy[2].view_offs = 0;
+    st.orig[2]        = ids;
+    node->src[2]      = &st.copy[2];
+
+    st.node   = node;
+    st.active = true;
+    return true;
+}
+
 static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st) {
     static const int64_t min_tokens = [] {
         const char * v = getenv("GGML_CUDA_HOST_STAGE_MIN_TOKENS");
         return v ? (int64_t) atoll(v) : (int64_t) 128;
     }();
-    if (min_tokens <= 0 || ggml_cuda_host_stage_tokens(node) < min_tokens) {
+    if (min_tokens <= 0) {
         return false;
+    }
+    if (ggml_cuda_host_stage_tokens(node) < min_tokens) {
+        return ggml_cuda_host_stage_gather_experts(ctx, node, st);
     }
 
     constexpr size_t align = 256;

@@ -342,6 +342,47 @@ most of that with the D158 VRAM block cache for decode; the HIP twin of that
 cache is P2c, and it only matters for plans that actually put KV in RAM (long
 contexts, Q6, one card).
 
+## 3h. P3 step 1: experts in RAM on ROCm, and the gather that reaches link speed
+
+**Placement** (`src/llama-model-loader.cpp`): expert tensors (`*_exps`)
+matching `LLAMA_EXPERTS_HOST` - or the old `LLAMA_VK_EXPERTS_HOST`, which wins
+when both are set - go into the host-direct buffer of their ROCm device. No
+repadding (HIP reads the GGUF layout), no sidecar. The regex helpers left the
+`GGML_USE_VULKAN` block so both backends share them, with neutral
+`LLAMA_EXPERTS_HOST` / `LLAMA_EXPERTS_DISK` aliases.
+
+**Prompt** needs nothing new: `MUL_MAT_ID` is in the P2b staging list, so a
+large ubatch copies the whole expert tensor into VRAM once.
+
+**Decode** got a dedicated path. Read straight from RAM, MMVQ's small scattered
+PCIe reads reached about 3.6 GB/s. `ggml_cuda_expert_gather_kernel`
+(`runtime_graph.inc`) now copies only the routed experts - slot `t*n_used+k`
+takes expert `ids[t,k]` - with 16-byte streaming loads into a compact pool
+tensor, writes the remapped ids (the slot numbers), and the unchanged MMVQ runs
+from VRAM. It applies while the slots are fewer than half of the experts (with
+8 of 256 routed, up to 15 tokens); above that, reading in place is no worse.
+`GGML_CUDA_EXPERT_GATHER=0` turns it off.
+
+Qwen4 Q4, two cards (`ROCm1,ROCm0`), `-NoNgram`, L1, answers 2/2 in every run;
+the all-VRAM reference of the same session is 4440.3 / 84.47:
+
+| experts in RAM | card (link) | ubatch | prompt | decode |
+| --- | --- | ---: | ---: | ---: |
+| layers 30-39, 5424 MiB, read in place | `ROCm0` (x4) | 1024 | 1096.5 | 19.56 |
+| layers 30-39, gather | `ROCm0` (x4) | 1024 | 1097.8 | 26.08 |
+| layers 0-9, 4512 MiB, gather | `ROCm1` (x8) | 1024 | 1785.8 | 44.38 |
+| layers 0-9, gather | `ROCm1` (x8) | 4096 | **2673.4** | 44.42 |
+
+- The gather is worth +33% decode on the x4 card. Per token it adds 26.5 ms on
+  the x4 card for ~140 MB (5.3 GB/s) and 10.7 ms on the x8 card for ~117 MB
+  (11 GB/s): both are at their link's speed, so this path cannot get faster -
+  only fewer bytes can, which is what the Vulkan VRAM expert cache (D159) does
+  by keeping the experts that were routed recently. That cache is P3 step 2.
+- This also identifies the cards: `ROCm0` is the PCIe 4.0 x4 one, so an expert
+  plan should put its RAM layers on `ROCm1`.
+- Prompt reading follows the D160 recipe: ubatch 4096 copies each expert tensor
+  a quarter as often, +50%.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -390,11 +431,14 @@ in the exe).
 - 2026-12-16, section 3f: `serve.ps1` plans ROCm as `ROCm1,ROCm0` (+1.4% / +1.0%).
 - 2026-12-16, section 3g: P2b done. Staging restores prompt reading with KV in
   RAM (8 layers: 4463.7 at L1, -3.1% at L3); decode pays ~1.7% per layer.
+- 2026-12-16, section 3h: P3 step 1 done. Experts in RAM work on ROCm (answers
+  2/2); the routed-expert gather reaches link speed (decode 44.4 t/s with ten
+  expert layers in RAM on the x8 card), ubatch 4096 gives prompt 2673 t/s.
 
 ## Next
 
-- P3: experts in RAM - the loader hook for ROCm devices; prefill staging is in
-  place (P2b), decode reads the routed experts directly; measure against D160.
+- P3 step 2: a VRAM cache of routed experts for decode (the D159 twin): slots
+  per tensor, hits read from VRAM, misses go through the gather of section 3h.
 - P2c: VRAM cache of host KV blocks for decode (the D158 twin), worth up to
   ~13% decode on an 8-layer plan.
 - Open question for P2b: whether the KV staging can reuse the pool the backend

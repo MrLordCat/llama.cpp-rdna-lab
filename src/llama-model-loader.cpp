@@ -9,6 +9,10 @@
 #include "ggml-vulkan.h"
 #endif
 
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -216,25 +220,33 @@ static bool vkpad_write(const std::filesystem::path & side, const ggml_tensor * 
     return true;
 }
 
-static std::regex vk_compile_experts_regex(const char * env_name) {
+#endif // GGML_USE_VULKAN
+
+// R173: the expert tiers are no longer Vulkan-only, so each LLAMA_VK_EXPERTS_* regex has a backend-neutral
+// LLAMA_EXPERTS_* alias; the old name wins when both are set, because the measured plans emit it.
+static std::regex vk_compile_experts_regex(const char * env_name, const char * neutral_name) {
+    const char * name  = env_name;
     const char * value = getenv(env_name);
+    if (value == nullptr) {
+        name  = neutral_name;
+        value = getenv(neutral_name);
+    }
     try {
         return std::regex(value ? value : "$^");
     } catch (const std::regex_error & e) {
-        throw std::runtime_error(format("%s: invalid regex '%s': %s", env_name, value ? value : "", e.what()));
+        throw std::runtime_error(format("%s: invalid regex '%s': %s", name, value ? value : "", e.what()));
     }
 }
 
-static const std::regex & vk_experts_host_regex() {
-    static const std::regex re = vk_compile_experts_regex("LLAMA_VK_EXPERTS_HOST");
+[[maybe_unused]] static const std::regex & vk_experts_host_regex() {
+    static const std::regex re = vk_compile_experts_regex("LLAMA_VK_EXPERTS_HOST", "LLAMA_EXPERTS_HOST");
     return re;
 }
 
-static const std::regex & vk_experts_disk_regex() {
-    static const std::regex re = vk_compile_experts_regex("LLAMA_VK_EXPERTS_DISK");
+[[maybe_unused]] static const std::regex & vk_experts_disk_regex() {
+    static const std::regex re = vk_compile_experts_regex("LLAMA_VK_EXPERTS_DISK", "LLAMA_EXPERTS_DISK");
     return re;
 }
-#endif // GGML_USE_VULKAN
 
 static bool llama_env_flag_enabled(const char * name) {
     const char * value = getenv(name);
@@ -1769,6 +1781,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                                     "keeping it in %s\n", t_meta->name, why.c_str(), ggml_backend_buft_name(buft));
                         });
                     }
+                }
+            }
+        }
+#endif
+
+#ifdef GGML_USE_CUDA
+        // R173 P3: MoE expert tensors matching LLAMA_EXPERTS_HOST (or LLAMA_VK_EXPERTS_HOST) live in pinned host
+        // memory that belongs to their ROCm device. HIP reads the stock GGUF block layout, so nothing is repadded;
+        // large ubatches stage the tensor into VRAM (R173 P2b), decode reads the routed experts over PCIe.
+        {
+            auto * dev = ggml_backend_buft_get_device(buft);
+            if (dev && strstr(t_meta->name, "_exps") != nullptr &&
+                    std::regex_search(t_meta->name, vk_experts_host_regex())) {
+                if (auto * hd = ggml_backend_cuda_host_direct_buffer_type_for_device(dev)) {
+                    buft = hd;
                 }
             }
         }
