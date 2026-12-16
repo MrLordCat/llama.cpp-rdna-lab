@@ -340,8 +340,9 @@ void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 /* gated ops */
 
-template <float (*op)(float), typename T>
-static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+template <float (*op)(float), typename T, bool do_q8 = false>
+static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1,
+        block_q8_1 * q8y = nullptr, const int64_t q8_ne10 = 0, const int64_t q8_ne10_padded = 0) {
     const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
 
     if (i >= k) {
@@ -352,7 +353,14 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     const int64_t j0 = (i / n) * o0 + (i % n);
     const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
 
-    dst[i] = (T)(op((float)x[j0]) * (float)g[j1]);
+    if constexpr (do_q8) {
+        // R172 K9: k % 32 == 0, so every warp is whole and holds one q8_1 block of the contiguous dst
+        const float v = op((float)x[j0]) * (float)g[j1];
+        dst[i] = v;
+        ggml_cuda_q8_1_store_warp(v, ggml_cuda_q8_1_block(q8y, i, q8_ne10, q8_ne10_padded), (int) (i % QK8_1));
+    } else {
+        dst[i] = (T)(op((float)x[j0]) * (float)g[j1]);
+    }
 }
 
 static __global__ void unary_gated_debug_fill_f32(float * x, float * g, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
@@ -375,8 +383,18 @@ static void unary_gated_debug_fill_f32_cuda(float * x, float * g, const int64_t 
 }
 
 template <float (*op)(float), typename T>
-static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream,
+        const ggml_cuda_q8_out & q8 = {}) {
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    if constexpr (std::is_same_v<T, float>) {
+        if (q8.y != nullptr) {
+            static_assert(CUDA_GLU_BLOCK_SIZE % QK8_1 == 0, "a warp must not straddle two blocks");
+            GGML_ASSERT(k % QK8_1 == 0);
+            unary_gated_op_kernel<op, T, true><<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                x, g, dst, k, n, o0, o1, q8.y, q8.ne10, q8.ne10_padded);
+            return;
+        }
+    }
     unary_gated_op_kernel<op><<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(x, g, dst, k, n, o0, o1);
 }
 
@@ -741,9 +759,14 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (half *) mul_node->data, k, nc,
                              unary_stride / sizeof(half), other_stride / sizeof(half), stream);
     } else {
+        // R172 K9: a quantized decode matmul reading this output gets its q8_1 copy from this kernel
+        ggml_cuda_q8_out q8;
+        if (k % QK8_1 == 0 && ggml_is_contiguous(mul_node)) {
+            q8 = ggml_cuda_q8_produce(ctx, mul_node);
+        }
         unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
                              (float *) mul_node->data, k, nc,
-                             unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+                             unary_stride / sizeof(float), other_stride / sizeof(float), stream, q8);
     }
 }
 
