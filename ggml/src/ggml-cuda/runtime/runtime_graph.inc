@@ -596,6 +596,45 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return true;
     }
 
+    // R172 (D165 G1 on Vulkan): scale -> silu/sigmoid, the qwen4exp hc branches. The longer chains
+    // that start with a SCALE (the 4-node hc_post gate, softcap) are matched before this one in the
+    // dispatch, so this pair only takes what they leave. GGML_CUDA_G1_FUSION=0 turns it off.
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SCALE && ops.begin()[1] == GGML_OP_UNARY
+     && unary_ops.size() == 1 && (unary_ops.begin()[0] == GGML_UNARY_OP_SILU || unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID)) {
+        static const bool g1_fusion = [] {
+            const char * v = getenv("GGML_CUDA_G1_FUSION");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (!g1_fusion) {
+            return false;
+        }
+
+        const ggml_tensor * scale = cgraph->nodes[node_idx];
+        const ggml_tensor * unary = cgraph->nodes[node_idx + 1];
+
+        if (ggml_get_unary_op(unary) != unary_ops.begin()[0]) {
+            return false;
+        }
+        if (scale->type != GGML_TYPE_F32 || scale->src[0]->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32) {
+            return false;
+        }
+        // the unary kernel walks elements, so the source has to be fully contiguous
+        if (!ggml_is_contiguous(scale->src[0]) || !ggml_is_contiguous(unary)) {
+            return false;
+        }
+        if (unary->src[0] != scale) {
+            return false;
+        }
+        // Decode shapes only. What this fusion saves is one dispatch and one pass over a small
+        // tensor; on the prompt shapes (a thousand times larger, bandwidth-bound) it measured as a
+        // loss - 3.5% to 4% of a 64K prompt - for the same 1% of decode (R172 section 4c).
+        if (ggml_nelements(scale) > GGML_CUDA_SCALE_UNARY_FUSE_MAX_ELEMENTS) {
+            return false;
+        }
+
+        return true;
+    }
+
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SSM_CONV && ops.begin()[1] == GGML_OP_UNARY
      && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SILU) {
         const ggml_tensor * ssm_conv = cgraph->nodes[node_idx];
@@ -1127,6 +1166,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
+    }
+
+    // R172: what the longer SCALE chains above did not take (qwen4exp hc: 1/hc -> silu, 1/hc -> sigmoid).
+    // The unary may also be the head of UNARY -> MUL, which saves a pass over the larger product; leave
+    // the unary to that pair so each node ends up in its better fusion.
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU }) ||
+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SIGMOID })) {
+        const bool unary_mul_next =
+            ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
+            ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID });
+
+        if (!unary_mul_next) {
+            ggml_cuda_op_unary_scaled(*cuda_ctx, node, cgraph->nodes[i + 1]);
+            return 1;
+        }
     }
 
     return 0;

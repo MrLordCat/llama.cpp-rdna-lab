@@ -224,6 +224,82 @@ Artifacts: `build_logs/r172-rocm/census_q4ev.log` (ROCm, Qwen4),
 `census2.log` (ROCm, Qwen3.8), `census_q4_vk.log` (Vulkan, Qwen4),
 `census_q4r172.log` (ROCm host-side enqueue trace of the same graph).
 
+## 4c. K3 step 1: the `SCALE -> SILU/SIGMOID` pair, and what it was worth
+
+The census also prints, per node, whether the fusion check consumed the
+following nodes (`skip=N`). Read per op on one device, 917 records of one
+token, it says which of the D165 G1 chains HIP already covers and which it does
+not:
+
+| node, as the census saw it | count | reading |
+| --- | ---: | --- |
+| `RMS_NORM skip=1` | 72 | `RMS_NORM_MUL` already fuses on HIP |
+| `UNARY skip=1` | 32 | `UNARY_MUL` (the GLU tail) already fuses |
+| `SCALE skip=3` | 31 | the 4-node `hc` gate already fuses |
+| `SCALE skip=0` | 77 | **not fused** |
+| `UNARY skip=0` | 76 | **not fused** |
+| `ROPE skip=0` + `SET_ROWS skip=0` | 20 + 20 | `ROPE+VIEW+SET_ROWS` does not fire |
+
+The 77 unfused `SCALE` nodes are the pair D165 G1 created: `qwen4exp_hc_split_scale()`
+in `src/models/qwen4exp.cpp` moved the `1/hc` scale next to the activation so
+Vulkan could fold it into `silu.comp` and `sigmoid.comp` (`SCALE_SILU` 81 calls,
+`SCALE_SIGMOID` 80 per token). HIP never got the matching fusion, so on ROCm
+that refactor left two dispatches where Vulkan has one.
+
+Ported: `unary_op_scaled_kernel` in `ggml/src/ggml-cuda/unary.cu` applies
+`op(scale*x + bias)` in one pass, dispatched from `ggml_cuda_try_fuse` for
+`{SCALE, UNARY}` with `SILU` or `SIGMOID`. `GGML_CUDA_G1_FUSION=0` turns it off.
+Two orderings matter and are encoded in the code:
+
+- it is checked **after** the 4-node `hc` gate and the softcap chain, so it
+  cannot steal their nodes;
+- it stands down when the next pair would fuse as `UNARY -> MUL`, so it does not
+  break the longer GLU chain.
+
+Correctness: a new `test_scale_unary` case in `tests/test-backend-ops.cpp`
+(`SCALE_SILU`, `SCALE_SIGMOID`, whole-graph so the fusion actually runs) passes
+3/3 on `ROCm0`; `SCALE`, `SILU` and `SIGMOID` stay 4/4. F32 only, because
+`GGML_OP_SCALE` itself is F32-only on the GPU backends.
+
+**The first version cost more than it earned.** Without a size bound it also
+fired on prompt-shaped tensors, and a 64K prompt lost 3.5-4% for about 1% of
+decode (L3: prompt 4138.2 / 4123.8 on against 4296.3 / 4300.6 off, reproduced in
+both orders; decode 79.28 / 79.39 against 78.51 / 78.16). The `UNARY+MUL` guard
+did not change that (4153.5 against 4306.1): the fused kernel is a plain
+elementwise pass, so on large tensors it loses whatever the separate, better
+tuned `scale` and `unary` kernels do, and wins only where the launch is the cost.
+Gating it to decode-sized tensors (`GGML_CUDA_SCALE_UNARY_FUSE_MAX_ELEMENTS`,
+65536) restores prompt parity and keeps the decode side.
+
+Result with the gate, Qwen4 Q4, `-NoNgram`, two cards, answers 2/2 in all runs,
+each level measured as two adjacent on/off pairs in one session:
+
+| Qwen4 Q4, ROCm | prompt on | prompt off | decode on | decode off |
+| --- | ---: | ---: | ---: | ---: |
+| L1 | 4534.7 / 4563.3 | 4527.2 / 4525.3 | 84.07 / 83.74 | 83.46 / 83.53 |
+| L3 | 4312.6 / 4284.1 | 4286.9 / 4296.9 | 79.33 / 78.55 | 78.34 / 78.59 |
+
+So: **+0.5% of decode at L1** (both on-runs above both off-runs, so the sign is
+consistent, but the size is at the noise floor of ~0.5%), L3 inside noise,
+prompt unchanged, bit-exact, ~40 fewer dispatches per token per card. Qwen3.8
+L1 is unaffected (1746.4 / 31.07, answers 2/2; the dense model has no such pair).
+
+**What this says about K3 as a whole.** The 10.6% that `GGML_CUDA_DISABLE_FUSION=1`
+prices is mostly the fusions HIP already has - and those save memory passes, not
+only launches. The one chain that was missing, removing two of the three
+remaining unfused small-op classes, is worth half a percent. The remaining G1
+items (`SIGMOID_MUL`, `SSM_CONV_SILU`, `GDN_STATE_CPY`,
+`TOPK_MOE_EARLY_SOFTMAX_NORM`, `MUL_MAT_ID_MUL`) are of the same order each, so
+K3 cannot close a 20% gap; it is small change collected one chain at a time.
+The -20% must therefore sit mostly in the kernels themselves, which moves K4 and
+K1 to the front: the census gives ROCm 34.2% / 467 launches of dense `MUL_MAT`
+against Vulkan's 53.2% / 516 on a token that is itself longer, i.e. per-shape
+`MUL_MAT` time is the thing to compare next (`kern_cmp.ps1`).
+
+Artifacts: `build_logs/r172-rocm/k3_*.log` (the on/off pairs),
+`k3_q38_l1.log` (dense control), `pairs.py` (adjacent-launch pairs of the
+census).
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -256,11 +332,22 @@ Artifacts: `build_logs/r172-rocm/census_q4ev.log` (ROCm, Qwen4),
 
 - Dispatch priced without instrumentation (section 4b): HIP's existing fusions
   are worth 10.6% of decode and 1.5% of prompt, which promotes K3.
+- K3 step 1 done (section 4c): `SCALE -> SILU/SIGMOID` fused on HIP, bit-exact,
+  worth +0.5% of decode at L1 and nothing measurable at L3. That result
+  demotes K3 from first place: the missing small-op chains are each worth
+  fractions of a percent, so they cannot account for the -20%.
 
 ## Next
 
-- K3: port the D165 G1 fusions to HIP, in the order the census ranks them
-  (`RMS_NORM_MUL` and the `hc` scale/sigmoid chain first), each one bit-exact
-  against the unfused graph.
+- K4 / K1 first now: compare absolute per-shape `MUL_MAT` time between the two
+  backends with `build_logs/r172-rocm/kern_cmp.ps1` (the heavy decode shapes of
+  the census: q8_0 (8192,260), (256,8192), (2048,12288)), then the fixed cost
+  per MMVQ launch.
+- K3 remainder, as small change and only when a lane pass is cheap:
+  `SIGMOID_MUL`, `SSM_CONV_SILU`, `GDN_STATE_CPY`,
+  `TOPK_MOE_EARLY_SOFTMAX_NORM`, `MUL_MAT_ID_MUL`.
+- New lead from the skip census: `ROPE + VIEW + SET_ROWS` does not fire on HIP
+  (20 + 20 nodes with `skip=0` per token) - find out whether the guard rejects
+  it or the pattern never matches.
 - Keep the `-dev ROCm1,ROCm0` order control and the WDDM budget difference of
   section 4a as open items of the contract.

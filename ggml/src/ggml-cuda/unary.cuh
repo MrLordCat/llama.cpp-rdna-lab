@@ -93,6 +93,16 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
+// R172 (D165 G1 on Vulkan): SCALE -> SILU/SIGMOID in one kernel. The activation reads
+// scale*x + bias, the expression ggml_cuda_op_scale writes, so for f32 the result is the
+// same bits as the two-kernel path.
+// Only worth it on decode-sized tensors: it buys one dispatch, and on prompt shapes the
+// measurement showed a loss (R172 section 4c). qwen4exp's hc branches are 256 to 8192
+// elements per token, so the bound sits above them and far below any prompt shape.
+#define GGML_CUDA_SCALE_UNARY_FUSE_MAX_ELEMENTS 65536
+
+void ggml_cuda_op_unary_scaled(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * unary_node);
+
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
     return x / (1.0f + expf(-x));
 }

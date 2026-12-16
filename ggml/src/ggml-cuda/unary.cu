@@ -134,6 +134,62 @@ static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
     unary_op_kernel<op><<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>(x, dst, k);
 }
 
+// R172: the SCALE -> UNARY pair. scale*x + bias is exactly what scale_f32 computes, so an f32
+// result is bit-identical to running the two kernels.
+template <float (*op)(float), typename T>
+static __global__ void unary_op_scaled_kernel(const T * x, T * dst, const int k, const float scale, const float bias) {
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    dst[i] = (T)op(scale * (float)x[i] + bias);
+}
+
+template <float (*op)(float), typename T>
+static void unary_scaled_cuda(const T * x, T * dst, const int k, const float scale, const float bias, cudaStream_t stream) {
+    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    unary_op_scaled_kernel<op><<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>(x, dst, k, scale, bias);
+}
+
+template <float (*op)(float)>
+static void ggml_cuda_op_unary_scaled_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_node, ggml_tensor * dst) {
+    const ggml_tensor * src0   = scale_node->src[0];
+    const void *        src0_d = src0->data;
+    void *              dst_d  = dst->data;
+    cudaStream_t        stream = ctx.stream();
+
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_are_same_shape(src0, dst));
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == dst->type);
+
+    float scale;
+    float bias;
+    memcpy(&scale, (const float *) scale_node->op_params + 0, sizeof(float));
+    memcpy(&bias,  (const float *) scale_node->op_params + 1, sizeof(float));
+
+    if (src0->type == GGML_TYPE_F16) {
+        unary_scaled_cuda<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), scale, bias, stream);
+    } else {
+        unary_scaled_cuda<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), scale, bias, stream);
+    }
+}
+
+void ggml_cuda_op_unary_scaled(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * unary_node) {
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SILU:
+            ggml_cuda_op_unary_scaled_impl<op_silu>(ctx, scale_node, unary_node);
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            ggml_cuda_op_unary_scaled_impl<op_sigmoid>(ctx, scale_node, unary_node);
+            break;
+        default:
+            GGML_ABORT("%s: unsupported unary op for a fused scale", __func__);
+    }
+}
+
 template <float (*op)(float)>
 void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
