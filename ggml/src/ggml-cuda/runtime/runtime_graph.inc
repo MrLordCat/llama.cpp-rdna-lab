@@ -990,6 +990,463 @@ static void ggml_cuda_gdn_prologue_build(const ggml_cgraph * cg, ggml_cuda_gdn_p
     }
 }
 
+// R172 K10: the decode hc segment of qwen4exp as one persistent kernel (dsv4-hc.cuh). Matched at its first node
+// (the SCALE of the hc_post gate chain, or the RMS_NORM when no hc_post precedes it); the nodes up to its
+// DSV4_HC_PRE are then not launched. Off by default, GGML_CUDA_HC_SEG=1 enables it: bit-exact, but at 27-30 us
+// per segment against ~19-20 us for the six launches it replaces (R172 section 4g: the persistent grid streams
+// the q8_0 weights far slower than the matmul launches do). GGML_CUDA_HC_SEG_VERIFY=1 (with
+// GGML_HIP_DISABLE_GRAPHS=1) runs the kernel into scratch buffers first, lets the original nodes run, and compares
+// the hc_post output, xn, lo and mixed bit for bit after the DSV4_HC_PRE. GGML_CUDA_HC_SEG_PROF=1 accumulates
+// device stamps of the phase boundaries (2: also a cold launch into scratch before each real one).
+// GGML_CUDA_HC_SEG_TRACE=N explains the first N evaluations.
+struct ggml_cuda_hc_seg_state {
+    unsigned int * bar     = nullptr;  // device: {arrived, generation}
+    unsigned int * err     = nullptr;  // host-mapped: a barrier timed out
+    unsigned int * err_dev = nullptr;
+    block_q8_1 *   xn_q8   = nullptr;  // device workspace
+    bool           failed  = false;
+    // verify
+    float *        scratch = nullptr;  // res_out | xn | lo | mixed
+    unsigned int * counts  = nullptr;  // device: {checked, res, xn, lo, mixed}
+    const ggml_tensor * pend_pre = nullptr;
+    const float *  pend_a[4] = {};
+    const float *  pend_b[4] = {};
+    int            pend_n[4] = {};
+    unsigned int   n_verified = 0;
+    // profile (GGML_CUDA_HC_SEG_PROF=1)
+    unsigned long long * prof = nullptr;
+    unsigned int   n_launch   = 0;
+};
+static ggml_cuda_hc_seg_state ggml_cuda_hc_seg_states[GGML_CUDA_MAX_DEVICES];
+
+// 1: profile the launches; 2: launch every segment twice, first into scratch (the cold launch, profiled
+// separately) and then for real right after it (the warm launch: code and data caches filled)
+static int ggml_cuda_hc_seg_prof_enabled() {
+    static const int v = getenv("GGML_CUDA_HC_SEG_PROF") != nullptr ? atoi(getenv("GGML_CUDA_HC_SEG_PROF")) : 0;
+    return v;
+}
+
+static constexpr size_t GGML_CUDA_HC_SEG_XNQ8_BYTES   = 64*1024;
+static constexpr int    GGML_CUDA_HC_SEG_SCRATCH_F32  = 64*1024;
+static constexpr int    GGML_CUDA_HC_SEG_BAR_WORDS    = 64;  // the grid barrier {arrived, generation}
+
+static bool ggml_cuda_hc_seg_verify_enabled() {
+    static const bool v = getenv("GGML_CUDA_HC_SEG_VERIFY") != nullptr && atoi(getenv("GGML_CUDA_HC_SEG_VERIFY")) != 0;
+    return v;
+}
+
+static bool ggml_cuda_hc_seg_skippable(const ggml_tensor * n) {
+    return ggml_is_empty(n) || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_VIEW ||
+           n->op == GGML_OP_PERMUTE || n->op == GGML_OP_NONE || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+}
+
+static int ggml_cuda_hc_seg_next(const ggml_cgraph * cg, int j) {
+    while (j < cg->n_nodes && ggml_cuda_hc_seg_skippable(cg->nodes[j])) {
+        j++;
+    }
+    return j;
+}
+
+// t reads all of the contiguous f32 output of p (through views), from its start
+static bool ggml_cuda_hc_seg_reads(const ggml_tensor * t, const ggml_tensor * p, int64_t n) {
+    const ggml_tensor * q = t;
+    while (q->src[0] != nullptr && (q->op == GGML_OP_VIEW || q->op == GGML_OP_RESHAPE)) {
+        q = q->src[0];
+    }
+    return q == p && t->data == p->data && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n;
+}
+
+// a q8_0 weight matrix in this device's own VRAM (not split, host-direct or disk tier)
+static bool ggml_cuda_hc_seg_weight(const ggml_tensor * w, int device, int64_t ne0, int64_t ne1) {
+    const ggml_tensor * base = w->view_src ? w->view_src : w;
+    return w->type == GGML_TYPE_Q8_0 && w->data != nullptr && base->buffer != nullptr &&
+           base->buffer->buft == ggml_backend_cuda_buffer_type(device) && ggml_is_contiguous(w) &&
+           w->ne[0] == ne0 && w->ne[1] == ne1 && w->ne[2] == 1 && w->ne[3] == 1;
+}
+
+struct ggml_cuda_hc_seg_match_t {
+    int                   end  = -1;  // node index of the DSV4_HC_PRE
+    ggml_tensor *         post = nullptr;
+    ggml_tensor *         mul  = nullptr;
+    ggml_tensor *         mm1  = nullptr;
+    ggml_tensor *         pre  = nullptr;
+    ggml_cuda_hc_seg_args a;
+};
+
+static bool ggml_cuda_hc_seg_match(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i, ggml_cuda_hc_seg_match_t & m,
+        const char *& why) {
+    ggml_tensor * n = cg->nodes[i];
+    ggml_cuda_hc_seg_args & a = m.a;
+    int j = i;
+    const ggml_tensor * scale_in  = nullptr;
+    const ggml_tensor * scale_out = nullptr;
+    if (n->op == GGML_OP_SCALE) {
+        if (i + 3 >= cg->n_nodes || cg->nodes[i + 3]->op != GGML_OP_DSV4_HC_POST) {
+            return false;
+        }
+        if (!ggml_cuda_can_fuse(cg, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+            why = "the hc_post gate chain does not fuse";
+            return false;
+        }
+        scale_in  = n;
+        scale_out = cg->nodes[i + 2];
+        m.post    = cg->nodes[i + 3];
+        j = ggml_cuda_hc_seg_next(cg, i + 4);
+    } else if (n->op != GGML_OP_RMS_NORM) {
+        return false;
+    }
+
+    // [RMS_NORM -> MUL]
+    if (j + 1 >= cg->n_nodes || cg->nodes[j]->op != GGML_OP_RMS_NORM ||
+            !ggml_cuda_can_fuse(cg, j, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        why = "no fusable RMS_NORM -> MUL";
+        return false;
+    }
+    ggml_tensor * rms = cg->nodes[j];
+    m.mul = cg->nodes[j + 1];
+    const ggml_tensor * x  = rms->src[0];
+    const ggml_tensor * wn = m.mul->src[0] == rms ? m.mul->src[1] : m.mul->src[0];
+    const int64_t n_embd = x->ne[0];
+    const int64_t hc     = x->ne[1];
+    if ((m.post != nullptr && x != m.post) || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[2] != 1 ||
+            x->ne[3] != 1 || wn->type != GGML_TYPE_F32 || !ggml_is_contiguous(wn) || !ggml_are_same_shape(wn, rms) ||
+            m.mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(m.mul) || m.mul->data == nullptr) {
+        why = "the norm input or weight has another layout";
+        return false;
+    }
+    if (m.post != nullptr) {
+        const ggml_tensor * bo  = m.post->src[0];
+        const ggml_tensor * res = m.post->src[1];
+        const ggml_tensor * pw  = scale_in->src[0];
+        if (m.post->src[3] != nullptr || bo->type != GGML_TYPE_F32 || !ggml_is_contiguous(bo) || bo->ne[0] != n_embd ||
+                ggml_nelements(bo) != n_embd || res->type != GGML_TYPE_F32 || !ggml_is_contiguous(res) ||
+                !ggml_are_same_shape(res, x) || pw->type != GGML_TYPE_F32 || pw->nb[0] != sizeof(float) ||
+                pw->ne[0] != hc || ggml_nelements(pw) != hc || m.post->data == nullptr) {
+            why = "hc_post has another layout";
+            return false;
+        }
+        a.block_out = (const float *) bo->data;
+        a.res       = (const float *) res->data;
+        a.post      = (const float *) pw->data;
+        a.post_in   = ggml_get_op_params_f32(scale_in, 0);
+        a.post_out  = ggml_get_op_params_f32(scale_out, 0);
+        a.res_out   = (float *) m.post->data;
+    } else {
+        a.res = (const float *) x->data;
+    }
+    a.w_norm = (const float *) wn->data;
+    memcpy(&a.eps, rms->op_params, sizeof(float));
+    a.xn = (float *) m.mul->data;
+
+    // lo = W_down . xn
+    j = ggml_cuda_hc_seg_next(cg, j + 2);
+    if (j >= cg->n_nodes || cg->nodes[j]->op != GGML_OP_MUL_MAT) {
+        why = "no matmul after the norm";
+        return false;
+    }
+    m.mm1 = cg->nodes[j];
+    if (!ggml_cuda_hc_seg_reads(m.mm1->src[1], m.mul, n_embd*hc) ||
+            !ggml_cuda_hc_seg_weight(m.mm1->src[0], ctx->device, n_embd*hc, m.mm1->src[0]->ne[1]) ||
+            m.mm1->type != GGML_TYPE_F32 || !ggml_is_contiguous(m.mm1) || ggml_nelements(m.mm1) != m.mm1->src[0]->ne[1]) {
+        why = "the down/inject matmul has another layout or weight";
+        return false;
+    }
+    a.w_down          = m.mm1->src[0]->data;
+    a.down_rows       = (int) m.mm1->ne[0];
+    a.down_stride_row = (int) (m.mm1->src[0]->nb[1] / ggml_type_size(GGML_TYPE_Q8_0));
+    a.lo              = (float *) m.mm1->data;
+
+    // [SCALE -> SILU] of lo[0:n_lo]
+    j = ggml_cuda_hc_seg_next(cg, j + 1);
+    if (j + 1 >= cg->n_nodes || cg->nodes[j]->op != GGML_OP_SCALE ||
+            !ggml_cuda_can_fuse(cg, j, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        why = "no SCALE -> SILU after the down matmul";
+        return false;
+    }
+    const ggml_tensor * sc   = cg->nodes[j];
+    const ggml_tensor * silu = cg->nodes[j + 1];
+    a.n_lo = (int) ggml_nelements(sc);
+    if (!ggml_cuda_hc_seg_reads(sc->src[0], m.mm1, a.n_lo) || a.n_lo > a.down_rows || !ggml_cuda_gdn_single_use(cg, silu)) {
+        why = "the SCALE -> SILU input or output is shared";
+        return false;
+    }
+    a.lo_scale = ggml_get_op_params_f32(sc, 0);
+    a.lo_bias  = ggml_get_op_params_f32(sc, 1);
+
+    // gate = W_up . silu
+    j = ggml_cuda_hc_seg_next(cg, j + 2);
+    if (j >= cg->n_nodes || cg->nodes[j]->op != GGML_OP_MUL_MAT) {
+        why = "no gate matmul";
+        return false;
+    }
+    const ggml_tensor * mm2 = cg->nodes[j];
+    if (!ggml_cuda_hc_seg_reads(mm2->src[1], silu, a.n_lo) ||
+            !ggml_cuda_hc_seg_weight(mm2->src[0], ctx->device, a.n_lo, n_embd*hc) ||
+            mm2->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm2) || ggml_nelements(mm2) != n_embd*hc ||
+            !ggml_cuda_gdn_single_use(cg, mm2)) {
+        why = "the gate matmul has another layout, weight or reader";
+        return false;
+    }
+    a.w_up          = mm2->src[0]->data;
+    a.up_stride_row = (int) (mm2->src[0]->nb[1] / ggml_type_size(GGML_TYPE_Q8_0));
+
+    // DSV4_HC_PRE (gated) of xn and gate
+    j = ggml_cuda_hc_seg_next(cg, j + 1);
+    if (j >= cg->n_nodes || cg->nodes[j]->op != GGML_OP_DSV4_HC_PRE) {
+        why = "no DSV4_HC_PRE after the gate matmul";
+        return false;
+    }
+    m.pre = cg->nodes[j];
+    const ggml_tensor * px = m.pre->src[0];
+    const ggml_tensor * pg = m.pre->src[1];
+    if (ggml_get_op_params_i32(m.pre, 1) == 0 || !ggml_cuda_hc_seg_reads(px, m.mul, n_embd*hc) ||
+            !ggml_cuda_hc_seg_reads(pg, mm2, n_embd*hc) || px->ne[0] != n_embd || px->ne[1] != hc ||
+            pg->ne[0] != n_embd || pg->ne[1] != hc || m.pre->type != GGML_TYPE_F32 || !ggml_is_contiguous(m.pre) ||
+            ggml_nelements(m.pre) != n_embd || m.pre->data == nullptr) {
+        why = "DSV4_HC_PRE has another layout";
+        return false;
+    }
+    a.pre_scale = ggml_get_op_params_f32(m.pre, 0);
+    a.mixed     = (float *) m.pre->data;
+    a.n_embd    = (int) n_embd;
+    a.hc        = (int) hc;
+    if (!ggml_cuda_hc_seg_shape_ok(a.n_embd, a.hc, a.n_lo)) {
+        why = "shape not handled by the kernel";
+        return false;
+    }
+    m.end = j;
+    return true;
+}
+
+static __global__ void ggml_cuda_hc_seg_compare(const float * a, const float * b, const int n, unsigned int * counts,
+        const int slot) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    atomicAdd(counts, 1u);
+    if (__float_as_uint(a[i]) != __float_as_uint(b[i])) {
+        atomicAdd(counts + slot, 1u);
+    }
+}
+
+// the workspace of a device, allocated once outside a graph capture; false: not available now
+static bool ggml_cuda_hc_seg_alloc(ggml_backend_cuda_context * ctx, ggml_cuda_hc_seg_state & st) {
+    if (st.bar != nullptr) {
+        return true;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx->stream(), &cap));
+    if (cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+#if defined(GGML_USE_HIP)
+    // the timeout flag lives in coherent host memory, so the host can read it without a synchronisation
+    void * host = nullptr;
+    if (hipHostMalloc(&host, 64, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
+        (void) hipGetLastError();
+        st.failed = true;
+        return false;
+    }
+    st.err     = (unsigned int *) host;
+    st.err_dev = (unsigned int *) host;
+    *(volatile unsigned int *) st.err = 0;
+#else
+    st.failed = true;
+    return false;
+#endif // defined(GGML_USE_HIP)
+    CUDA_CHECK(cudaMalloc((void **) &st.bar, GGML_CUDA_HC_SEG_BAR_WORDS*sizeof(unsigned int)));
+    CUDA_CHECK(cudaMemsetAsync(st.bar, 0, GGML_CUDA_HC_SEG_BAR_WORDS*sizeof(unsigned int), ctx->stream()));
+    CUDA_CHECK(cudaMalloc((void **) &st.xn_q8, GGML_CUDA_HC_SEG_XNQ8_BYTES));
+    if (ggml_cuda_hc_seg_prof_enabled()) {
+        unsigned long long init[2*HC_SEG_PROF_WORDS] = {};
+        for (int k = 0; k < HC_SEG_PROF_STAMPS; k += 2) {
+            init[k] = ~0ull;
+            init[HC_SEG_PROF_WORDS + k] = ~0ull;
+        }
+        CUDA_CHECK(cudaMalloc((void **) &st.prof, sizeof(init)));
+        CUDA_CHECK(cudaMemcpy(st.prof, init, sizeof(init), cudaMemcpyHostToDevice));
+    }
+    if (ggml_cuda_hc_seg_verify_enabled() || ggml_cuda_hc_seg_prof_enabled() == 2) {
+        CUDA_CHECK(cudaMalloc((void **) &st.scratch, GGML_CUDA_HC_SEG_SCRATCH_F32*sizeof(float)));
+        CUDA_CHECK(cudaMalloc((void **) &st.counts, 8*sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemsetAsync(st.counts, 0, 8*sizeof(unsigned int), ctx->stream()));
+    }
+    return true;
+}
+
+// at node i: launch the segment if it starts here; returns the nodes to skip (0: not matched, or verify mode)
+static int ggml_cuda_hc_seg_try(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_HC_SEG");
+        return v != nullptr && atoi(v) != 0;  // off by default: slower than the launches it replaces (R172 4g)
+    }();
+    static int trace_left = [] {
+        const char * v = getenv("GGML_CUDA_HC_SEG_TRACE");
+        return v ? atoi(v) : 0;
+    }();
+    const ggml_tensor * n = cg->nodes[i];
+    if (!enabled || (n->op != GGML_OP_SCALE && n->op != GGML_OP_RMS_NORM) || ctx->curr_stream_no != 0) {
+        return 0;
+    }
+    ggml_cuda_hc_seg_state & st = ggml_cuda_hc_seg_states[ctx->device];
+    if (st.failed) {
+        return 0;
+    }
+    if (st.err != nullptr && *(volatile unsigned int *) st.err != 0) {
+        st.failed = true;
+        GGML_LOG_ERROR("%s: device %d: a grid barrier of the hc segment timed out; the segment kernel is off from now on\n",
+                       __func__, ctx->device);
+        return 0;
+    }
+    ggml_cuda_hc_seg_match_t m;
+    const char * why = nullptr;
+    if (!ggml_cuda_hc_seg_match(ctx, cg, i, m, why)) {
+        if (why != nullptr && trace_left > 0) {
+            trace_left--;
+            GGML_LOG_INFO("%s: %s at node %d: %s\n", __func__, n->name, i, why);
+        }
+        return 0;
+    }
+    // The original nodes run one after another, so the allocator may give an output the bytes of an input that
+    // is dead by then. The kernel writes res_out and xn after barrier 1, when block_out, post and res are no
+    // longer read. What it does not order are the writes between barriers 1 and 2 (res_out, xn, lo[0:n_lo])
+    // and after barrier 2 (mixed and lo[n_lo:] while phase C reads lo and DSV4_HC_PRE reads xn): any overlap
+    // there sends the segment to the original nodes.
+    {
+        const size_t nres = (size_t) m.a.n_embd*m.a.hc*sizeof(float);
+        auto overlap = [](const void * p, size_t n, const void * q, size_t k) {
+            return p != nullptr && q != nullptr && (const char *) p < (const char *) q + k && (const char *) q < (const char *) p + n;
+        };
+        const ggml_cuda_hc_seg_args & c = m.a;
+        const size_t nlo = (size_t) c.down_rows*sizeof(float);
+        const size_t nmx = (size_t) c.n_embd*sizeof(float);
+        bool bad = overlap(c.xn, nres, c.lo, nlo) || overlap(c.xn, nres, c.mixed, nmx) || overlap(c.mixed, nmx, c.lo, nlo);
+        if (c.block_out != nullptr) {
+            bad = bad || overlap(c.res_out, nres, c.xn, nres) || overlap(c.res_out, nres, c.lo, nlo);
+        }
+        if (bad) {
+            static bool logged[GGML_CUDA_MAX_DEVICES] = {};
+            if (!logged[ctx->device] || trace_left > 0) {
+                logged[ctx->device] = true;
+                trace_left = std::max(0, trace_left - 1);
+                GGML_LOG_INFO("%s: device %d: %s at node %d: two outputs (or an output and a later input) share bytes; "
+                              "the segment runs as the original nodes\n", __func__, ctx->device, n->name, i);
+            }
+            return 0;
+        }
+    }
+    const int grid = ggml_cuda_hc_seg_grid(ctx->device, m.a.n_embd);
+    if (grid < m.a.hc || !ggml_cuda_hc_seg_alloc(ctx, st)) {
+        return 0;
+    }
+    ggml_cuda_hc_seg_args & a = m.a;
+    a.bar   = st.bar;
+    a.err   = st.err_dev;
+    a.xn_q8 = st.xn_q8;
+    if ((size_t) a.n_embd*a.hc/QK8_1*sizeof(block_q8_1) > GGML_CUDA_HC_SEG_XNQ8_BYTES) {
+        return 0;
+    }
+
+    if (ggml_cuda_hc_seg_verify_enabled()) {
+        // the kernel writes into scratch; the original nodes run as usual and are compared after the DSV4_HC_PRE
+        const int nres = a.n_embd*a.hc;
+        if (st.scratch == nullptr || st.pend_pre != nullptr || 2*nres + a.down_rows + a.n_embd > GGML_CUDA_HC_SEG_SCRATCH_F32) {
+            return 0;
+        }
+        float * s_res = st.scratch;
+        float * s_xn  = s_res + nres;
+        float * s_lo  = s_xn + nres;
+        float * s_mix = s_lo + a.down_rows;
+        st.pend_pre = m.pre;
+        st.pend_n[0] = m.post ? nres : 0;  st.pend_a[0] = s_res; st.pend_b[0] = (const float *) a.res_out;
+        st.pend_n[1] = nres;               st.pend_a[1] = s_xn;  st.pend_b[1] = a.xn;
+        st.pend_n[2] = a.down_rows;        st.pend_a[2] = s_lo;  st.pend_b[2] = a.lo;
+        st.pend_n[3] = a.n_embd;           st.pend_a[3] = s_mix; st.pend_b[3] = a.mixed;
+        if (m.post) {
+            a.res_out = s_res;
+        }
+        a.xn       = s_xn;
+        a.lo       = s_lo;
+        a.mixed    = s_mix;
+        a.mixed_q8 = nullptr;
+        ggml_cuda_hc_seg_launch(a, grid, ctx->stream());
+        CUDA_CHECK(cudaGetLastError());
+        return 0;
+    }
+
+    // the q8_1 copy of mixed for the matmul that reads it (K9), searched from the DSV4_HC_PRE on
+    const int q8_node = ctx->q8_node;
+    ctx->q8_node = m.end;
+    const ggml_cuda_q8_out q8 = ggml_cuda_q8_produce(*ctx, m.pre);
+    ctx->q8_node = q8_node;
+    a.mixed_q8             = q8.y;
+    a.mixed_q8_ne10        = q8.ne10;
+    a.mixed_q8_ne10_padded = q8.ne10_padded;
+    a.prof                 = st.prof;
+    const int prof_mode = st.prof != nullptr ? ggml_cuda_hc_seg_prof_enabled() : 0;
+    const int nres_seg  = a.n_embd*a.hc;
+    if (prof_mode == 2 && st.scratch != nullptr && 2*nres_seg + a.down_rows + a.n_embd <= GGML_CUDA_HC_SEG_SCRATCH_F32) {
+        ggml_cuda_hc_seg_args cold = a;
+        cold.res_out  = a.block_out != nullptr ? st.scratch : nullptr;
+        cold.xn       = st.scratch + nres_seg;
+        cold.lo       = st.scratch + 2*nres_seg;
+        cold.mixed    = st.scratch + 2*nres_seg + a.down_rows;
+        cold.mixed_q8 = nullptr;
+        cold.prof     = st.prof + HC_SEG_PROF_WORDS;
+        ggml_cuda_hc_seg_launch(cold, grid, ctx->stream());
+    }
+    ggml_cuda_hc_seg_launch(a, grid, ctx->stream());
+    CUDA_CHECK(cudaGetLastError());
+#if defined(GGML_USE_HIP)
+    if (prof_mode != 0 && ++st.n_launch % 1024 == 0) {
+        // the averages so far; read only outside a graph capture (a blocking copy)
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx->stream(), &cap));
+        if (cap == cudaStreamCaptureStatusNone) {
+            int khz = 0;
+            CUDA_CHECK(cudaDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ctx->device));
+            for (int which = 0; which < (prof_mode == 2 ? 2 : 1); ++which) {
+                unsigned long long sums[HC_SEG_PROF_NSUM + 1];
+                CUDA_CHECK(cudaMemcpy(sums, st.prof + which*HC_SEG_PROF_WORDS + HC_SEG_PROF_SUMS, sizeof(sums),
+                                      cudaMemcpyDeviceToHost));
+                const unsigned long long n = sums[HC_SEG_PROF_NSUM];
+                if (n == 0 || khz <= 0) {
+                    continue;
+                }
+                double us[HC_SEG_PROF_NSUM];
+                for (int k = 0; k < HC_SEG_PROF_NSUM; ++k) {
+                    us[k] = 1000.0 * (double) sums[k] / (double) n / khz;
+                }
+                GGML_LOG_INFO("hc segment prof%s: device %d, grid %d, %llu launches (clock %d kHz), mean us: phase A %.2f, "
+                              "barrier 1 last arrival %.2f, barrier 1 release %.2f, phase B %.2f, barrier 2 last arrival %.2f, "
+                              "barrier 2 release %.2f, phases C+D %.2f, kernel %.2f\n",
+                              prof_mode == 2 ? (which == 0 ? " (warm)" : " (cold)") : "", ctx->device, grid, n, khz,
+                              us[0], us[1], us[2], us[3], us[4], us[5], us[6], us[7]);
+            }
+        }
+    }
+#endif // defined(GGML_USE_HIP)
+    return m.end - i;
+}
+
+// verify mode: after the original DSV4_HC_PRE of a pending segment ran, compare
+static void ggml_cuda_hc_seg_after_node(ggml_backend_cuda_context * ctx, const ggml_tensor * node) {
+    ggml_cuda_hc_seg_state & st = ggml_cuda_hc_seg_states[ctx->device];
+    if (st.pend_pre == nullptr || node != st.pend_pre) {
+        return;
+    }
+    for (int k = 0; k < 4; k++) {
+        if (st.pend_n[k] > 0) {
+            ggml_cuda_hc_seg_compare<<<(st.pend_n[k] + 255)/256, 256, 0, ctx->stream()>>>(
+                st.pend_a[k], st.pend_b[k], st.pend_n[k], st.counts, k + 1);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    st.n_verified++;
+    st.pend_pre = nullptr;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static std::unordered_set<const void *> ggml_cuda_gdn_pair_skip_set;
 static bool ggml_cuda_gdn_pair_consume(const ggml_tensor * node) {
@@ -1021,6 +1478,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // the fused cost stays hidden in the "everything else" bucket.
     if (ggml_cuda_ablate_match(node)) {
         return 0;
+    }
+
+    // R172 K10: the whole decode hc segment as one persistent kernel
+    if (const int seg = ggml_cuda_hc_seg_try(cuda_ctx, cgraph, i); seg > 0) {
+        return seg;
     }
 
     // G10: paired GDN narrow f32 matvecs (ssm_alpha + ssm_beta share the
@@ -2770,6 +3232,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (ggml_cuda_hc_seg_verify_enabled()) {
+                    ggml_cuda_hc_seg_after_node(cuda_ctx, node);
+                }
 
                 if (trace_node_events) {
                     cudaEvent_t ev_end = trace_event_get();
@@ -2906,6 +3371,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
             GGML_LOG_INFO("gdn prologue verify: device %d: %u GDN kernels checked, %u mismatching values (q %u, k %u, g %u, beta %u)\n",
                     cuda_ctx->device, h[1], h[0], h[2], h[3], h[4], h[5]);
+        }
+    }
+
+    if (ggml_cuda_hc_seg_verify_enabled() && !use_cuda_graph && ggml_cuda_hc_seg_states[cuda_ctx->device].counts != nullptr) {
+        ggml_cuda_hc_seg_state & st = ggml_cuda_hc_seg_states[cuda_ctx->device];
+        static int64_t evals[GGML_CUDA_MAX_DEVICES];
+        if (++evals[cuda_ctx->device] % 64 == 0) {
+            unsigned int h[8] = {};
+            CUDA_CHECK(cudaMemcpyAsync(h, st.counts, sizeof(h), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            GGML_LOG_INFO("hc segment verify: device %d: %u segments, %u values checked, differ: hc_post %u, xn %u, lo %u, mixed %u%s\n",
+                    cuda_ctx->device, st.n_verified, h[0], h[1], h[2], h[3], h[4],
+                    (st.err != nullptr && *(volatile unsigned int *) st.err) ? " (A BARRIER TIMED OUT)" : "");
         }
     }
 

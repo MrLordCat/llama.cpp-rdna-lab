@@ -484,6 +484,122 @@ two cards, answers 2/2 in every run:
 +1.1% decode, 8 x 29 = 232 fewer dispatches per token (~0.13 ms measured, against 0.35 ms at the full
 floor price of 1.5 us: part of the saving is spent inside the GDN kernel, which now reads raw inputs).
 
+The `ADD UNARY UNARY` run (30 per token) of the census above was this same GDN input chain
+(`ADD(alpha, dt)`, `SOFTPLUS`, `SIGMOID(beta)`), so the prologue has already absorbed it.
+
+**K8 keyed by the producer.** The first K8 key was the src1 tensor itself, so a view or reshape of an
+activation (for example the `MUL_MAT_ID` input reshaped from `hc_pre`) missed the copy the plain `MUL_MAT`
+had made. The key is now the tensor that computed the data (src[0] followed back through
+VIEW/RESHAPE/PERMUTE/TRANSPOSE), the byte offset into it and the layout (contiguous: row length and row
+count; otherwise every ne/nb), within one graph evaluation. Six 64 KiB buffers are allocated together
+outside graph capture and recycled least-recently-used.
+
+**K9: the producer writes the q8_1 copy** (`q8-reuse.cuh`, `GGML_CUDA_Q8_PRODUCE=0` disables it). A kernel
+whose output is next read by a quantized decode matmul (`MUL_MAT`/`MUL_MAT_ID` within the next 48 nodes,
+src1 = the whole output, f32, contiguous, row length % 32 == 0, at most `MMVQ_MAX_BATCH_SIZE` rows,
+at most 64 KiB of q8_1) quantizes it in the same pass. One warp of 32 consecutive elements is one q8_1
+block, and the warp runs the expressions of `quantize_q8_1` (`warp_reduce_max`/`warp_reduce_sum`,
+`d = amax/127`, `roundf(x/d)`, `ds = (d, sum)`), so the copy is bit-identical to quantizing the stored f32
+values afterwards. The MMVQ then finds the copy through K8 and launches no quantize. Producers:
+`RMS_NORM·MUL` (fused norm), the scaled unary (`SCALE->SILU`), `DSV4_HC_PRE`, and the fused `UNARY->MUL`
+(GDN gated norm, attention gate). `GGML_CUDA_Q8_VERIFY=1` (graphs off) re-quantizes every produced copy
+and compares: 2,198,176 + 2,412,928 blocks in the first pass and 1,982,736 + 2,567,104 after the
+`UNARY->MUL` producer, 0 differ.
+
+Quantize launches per token: 395 before K9 (`DSV4_HC_PRE` 79 + 39 through the reshape, `SILU` 79,
+`RMS_NORM·MUL` 78, `SWIGLU` 79, gated `MUL` 39), 121 after the first producers, ~82 after the `UNARY->MUL`
+one. What is left is `SWIGLU` (79): its producer is the fused gate/up MMVQ, which computes each output row
+in a different workgroup, so no warp holds a whole q8_1 block. Qwen4 Q4, L1, two cards, answers 2/2 and
+the same response hashes (`1e1829de,e8f95fda,745da65c`) in every run:
+
+| | decode |
+| --- | ---: |
+| K7 step 1 + K8 producer key, `GGML_CUDA_Q8_PRODUCE=0` | 87.45 / 88.09 |
+| K9 (norm, scaled unary, `DSV4_HC_PRE`) | 89.28 / 89.39 |
+| K9 + `UNARY->MUL`, A/B in one session: `PRODUCE=0` | 87.73 / 87.65 |
+| K9 + `UNARY->MUL`, A/B in one session: `PRODUCE=1` | **89.61 / 89.16** |
+
++1.9% decode for ~310 fewer dispatches per token. Prompt reading stays at ~4580-4600 t/s. Vulkan runs the
+same token at ~105-110 t/s, so the gap is down from -20% to about -17%.
+
+## 4g. K10: the hc segment as one persistent kernel (negative, kept off)
+
+**What it replaces.** Each `qwen4exp` layer has two hc segments (79 per token on the two cards). Each is six
+launches after K9: the fused `SCALE->SIGMOID->SCALE->DSV4_HC_POST`, the fused `RMS_NORM·MUL` (+q8_1), the q8_0
+down/inject `MUL_MAT` (8192 -> 260), the scaled `SILU` (+q8_1), the q8_0 gate `MUL_MAT` (256 -> 8192), and the
+gated `DSV4_HC_PRE` (+q8_1). `hc_seg_kernel` (`dsv4-hc.cu`, matched in `runtime_graph.inc`) runs them as the
+phases of one persistent grid with two grid-wide barriers.
+
+- Phase A: hc_post and `rms_norm_f32<1024>`, run by 4 workgroups that emulate the 1024-thread block.
+- Barrier 1.
+- Phase B: the down rows, as `mul_mat_vec_q<q8_0, 1>`.
+- Barrier 2.
+- Phase C: the SILU, kept as q8_1 in LDS.
+- Phase D: the gate rows, as `mul_mat_vec_q_warp_row`, and `DSV4_HC_PRE` per column group.
+
+The gridbar microbench measures a barrier at 0.49 us against 1.1-1.5 us for a dependent launch, so on paper
+the segment should save about 5 launches.
+
+**Bit-exactness.** Every phase runs the loop of the kernel it replaces unchanged. Under `-ffast-math`, a
+hand-written dot product on prefetched registers contracts differently (v2: 0.6M of 110M values off by an
+ulp). Prefetched weights are therefore laid out in LDS as `block_q8_0`, and the original `vec_dot_q8_0_q8_1`
+loop reads them from there. `GGML_CUDA_HC_SEG_VERIFY=1` compares hc_post, xn, lo and mixed with the original
+nodes: 6048 segments and 109.5M values, 0 differ.
+
+**Two aliasing hazards that verify mode cannot see.** The graph allocator may give a segment output the bytes
+of an input that is dead in the original order. `xn` and `res_out` often share bytes with `block_out`/`post`,
+which every phase A workgroup reads. `mixed` may share bytes with `lo`.
+
+Verify mode writes into scratch, so it stayed clean, while real runs changed the first response hash from run
+to run (`71190509`, `ef3ab6ea`). The fixes:
+
+- phase A keeps its outputs in registers until barrier 1;
+- the runtime sends a segment back to the original nodes when outputs written between the same barriers
+  share bytes.
+
+After that, the hashes are identical to the base.
+
+**Speed.** Qwen4 Q4, L1, two cards, A/B in one session, answers 2/2:
+
+| version | grid | decode `HC_SEG=0` | decode `HC_SEG=1` |
+| --- | ---: | ---: | ---: |
+| v1, no prefetch | 64 | 89.83 / 89.70 | 86.41 / 86.49 (-3.7%) |
+| v3, first row/item prefetched into LDS | 192 | 89.93 / 90.12 | 85.02 / 84.91 (hash unstable) |
+| v3 + ordering fixes | 256 | 89.58 / 89.22 | 83.46 / 82.83 (-7%) |
+
+**Where the time goes.** `GGML_CUDA_HC_SEG_PROF=1` stamps the phase boundaries with `wall_clock64` (earliest
+start, last arrival and first release of each barrier, last end); means in us over ~5000 segments per card:
+
+| | phase A | barrier 1 | phase B | barrier 2 | phases C+D | kernel |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v3, grid 256 | 13.5 / 14.5 | 0.60 / 0.68 | 5.9 / 6.7 | 0.60 / 0.68 | 6.3 / 7.2 | **27.9 / 30.8** |
+| v3, grid 64 | 6.9 / 7.7 | 0.37 / 0.43 | 7.6 / 8.3 | 0.37 / 0.42 | 11.4 / 12.6 | 27.7 / 30.7 |
+| v4, grid 224 | 8.8 / 9.7 | 0.54 / 0.61 | 7.4 / 8.1 | 0.53 / 0.60 | 9.4 / 10.6 | 27.6 / 30.5 |
+| v4, warm (`PROF=2`) | 5.8 / 6.7 | 0.55 / 0.63 | 4.3 / 4.9 | 0.53 / 0.60 | 14.9 / 16.4 | 26.5 / 29.8 |
+
+v4 changes three things:
+
+- the gate weights load after barrier 1;
+- the 4 inject rows move behind barrier 2;
+- one workgroup per column group runs all four streams and `DSV4_HC_PRE` from LDS, with no atomics.
+
+`PROF=2` launches the kernel into scratch right before the real launch, so the profiled launch finds the code
+and the data in the caches.
+
+The A/B prices the six launches at ~19-20 us per segment (+0.78 ms per token for 79 segments), against 27-30
+us for the kernel. The barriers cost what the microbench said, and neither instruction fetch nor cold caches
+explains the rest. A warm launch only moves time from phases A and B into phase D. Whichever phase comes
+first waits for the weights: 4.4 MB of q8_0 rows per segment, at an effective ~150 GB/s.
+
+The weight streams cause this. q8_0 rows are read as 2-byte gathers (`get_int_b2`). The matmul launches put
+260 and 1024 workgroups on them, while a persistent grid stays at the resident 224-256. The same bytes then
+stream several times slower than the dispatches the barriers save.
+
+**Consequence.** Collapsing a chain that contains weight-streaming matmuls into one persistent kernel does not
+pay on this GPU. The "collapse whole tails" strategy of section 4e applies only to the small-data ops between
+the matmuls. K10 stays in the tree off by default (`GGML_CUDA_HC_SEG=1`, with `_VERIFY`, `_PROF` and `_TRACE`),
+as the measured record and a harness for a future attempt (for example 16-byte weight loads).
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -535,21 +651,31 @@ floor price of 1.5 us: part of the saving is spent inside the GDN kernel, which 
 
 - 2026-12-16, section 4f: the kernarg placement is ruled out as the floor. K8 (q8_1 reuse) +0.7% and K7
   step 1 (the GDN prologue) +1.1% decode, both bit-exact; decode 84.98-85.59 -> 87.33 t/s at L1.
+- 2026-12-16, section 4f: K8 keyed by the producer and K9 (producers write the q8_1 copy) +1.9%,
+  bit-exact; decode ~89.4 t/s at L1, quantize launches 395 -> ~82 per token.
+- 2026-12-17, section 4g: K10 (the hc segment as one persistent kernel with grid barriers) is bit-exact but
+  -4 to -7% decode. A phase profile shows the persistent grid streams the q8_0 weights far slower than the
+  matmul launches do. Kept off by default; chains with weight-streaming matmuls are not collapsed further.
 
 ## Next
 
-- K7 next steps by the run census: the `UNARY MUL ADD SCALE RMS_NORM` tail (36 per token) and
-  `ADD UNARY UNARY` (30). The `SSM_CONV RMS_NORM SCALE RMS_NORM SCALE` run (27) is now just `SSM_CONV`: its
-  norms are the q/k l2 norms the GDN prologue absorbed.
+- K7 next steps by the run census: the `UNARY MUL ADD SCALE RMS_NORM` layer tail (35 per token: the
+  `shared_expert_gate` sigmoid, shexp x gate, the `ffn_out` ADD, the fused `SCALE->SIGMOID->SCALE->
+  DSV4_HC_POST` group and the next fused `RMS_NORM·MUL`). `ADD UNARY UNARY` is gone (the GDN prologue
+  absorbed it), and the `SSM_CONV RMS_NORM SCALE RMS_NORM SCALE` run (27) is now just `SSM_CONV`.
+- K9 remainder: the `SWIGLU` quantize (79 per token) needs either an MMVQ that quantizes its small src1
+  (ne10 512) itself or a gate/up MMVQ that keeps 32 output rows in one workgroup.
 
 - **K6, the lane's question now:** the custom ops have no cross-backend
   comparison. Add `test-backend-ops` cases (or a trace pair) for `DSV4_HC_PRE`
   (39 per token), `GATED_DELTA_NET` (15), `ROPE`+`SET_ROWS` (20+20), `FILL` (15)
   and `LIGHTNING_INDEXER` (5) and time them on both backends; section 4e leaves
   about 1 ms of the 2.4 ms gap unaccounted for by the floor alone.
-- **K7:** collapse whole per-layer tails on HIP (the GDN chain, the hc chain,
-  the norm/copy tails) into single kernels. Section 4e prices a fused pair at
-  1.5-2 us, so only tails of ten nodes and up are worth writing.
+- **K7:** collapse whole per-layer tails on HIP (the GDN chain, the norm/copy
+  tails) into single kernels. Section 4e prices a fused pair at 1.5-2 us, so
+  only tails of ten nodes and up are worth writing. Section 4g limits this to
+  the small-data ops between matmuls: a persistent kernel that also streams the
+  matmul weights loses more bandwidth than it saves in dispatches.
 - K1, K2 and K5 are closed: per-shape kernel time is level with Vulkan (4d), and
   the dispatch floor is the packet path itself - not the barrier, not the grid,
   not the enqueue, and not fixable with more streams (4e).
