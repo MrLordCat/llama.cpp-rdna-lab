@@ -59,7 +59,10 @@ Primary lane (project policy):
 - BENCH_HISTORY_POLICY.md: canonical benchmark history file contract
 - EXPERIMENT_TEMPLATE.md: standard template for each experiment
 - RESULTS_LOG.md: compact ledger of executed experiments
-- experiments/: legacy/per-note archive (E001, E002, ...) and narrow historical references
+- experiments/: per-note archive. Names: `R###` for a ROCm/HIP lane, `V###` for a
+  Vulkan lane, `C###` for a CPU lane, one shared counter continuing the old `D###`
+  series (rule of 2026-12-16, see `AGENTS.md`); `D001-D171` and `E###` are earlier
+  notes and keep their names
 - archive/: historical plans and audits no longer used as active entry points
 
 ## Related Tooling

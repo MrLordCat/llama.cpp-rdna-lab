@@ -57,7 +57,12 @@ NaN+
 
 - Windows 11, AMD Ryzen 7 5800X3D, 64 GB RAM.
 - Two AMD Radeon RX 9070 XT 16 GB, target `gfx1201`.
-- ROCm/HIP SDK 7.2 in the active Windows `build-rocm72` profile.
+- ROCm 10.2 Python SDK (`rocm[libraries,devel,device-gfx1201]==10.2.0`) in the
+  active Windows `build-rocm102` profile. User rule of 2026-12-16: this fork
+  works only with the newest TheRock ROCm, so do not open a 7.x profile again;
+  the `build-rocm72` numbers in older notes stay historical and are not
+  comparable with 10.2 (clang 24 reads prompts 18-26% slower there).
+  Build recipe and its three easy-to-miss steps: `docs/build.md`.
 - Vulkan normally uses `Vulkan1,Vulkan0`, with GPU1 first because GPU0 handles
   display/system load.
 - ROCm production and long-context benchmarks use both GPUs as
@@ -177,11 +182,30 @@ Before new performance work, read:
 - `docs/research/major-topology/README.md`;
 - `docs/research/decode-hotspots/C01_RESUME_PLAYBOOK.md` when present;
 - `DEFERRED.md`, the single list of work that was measured and then put off;
-- the latest relevant D### design note.
+- the latest relevant research note (`R###`/`V###`, earlier `D###`).
 
 When a note's "Next" item is dropped rather than done, move it to `DEFERRED.md`
 with its note, its reason and what would close it; remove the entry when it lands
 or is rejected.
+
+### Research note names (rule of 2026-12-16)
+
+A research note under `docs/research/experiments/` begins with the letter of the
+backend it studies, then the number, then the subject:
+
+- `R` - ROCm/HIP, for example `R172_rocm_decode_kernels.md`;
+- `V` - Vulkan, for example `V173_<subject>.md`;
+- `C` - CPU, when a lane is about the CPU backend itself.
+
+The number is one counter shared by all letters and continues the old `D###`
+series: after `D171` comes `R172`, then `V173`, and so on, so the file name still
+says in which order the notes were written. One note studies one backend; work
+that spans two backends gets one note per backend, and each names the other.
+A change that is not backend-specific (sampling, server, scripts, model loading,
+documentation) keeps the letter of the backend it was measured on.
+
+Notes up to `D171` keep their names. `D` means "written before this rule, mixed
+backends"; do not rename them and do not reuse the letter for new notes.
 
 ## MTP status
 
@@ -219,9 +243,13 @@ cmake --build build-vulkan-gcc16 -j 4 --target llama-server llama-bench rpc-serv
 
 ROCm changes:
 
+ROCm needs the SDK environment of `docs/build.md` in the same shell (`HIP_PATH`,
+`ROCM_PATH`, the SDK `bin` on `PATH`, `CMAKE_RC_COMPILER`, and
+`--rocm-device-lib-path`); the short form of the build itself is:
+
 ```powershell
-cmake -S . -B build-rocm72 -G Ninja -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 -DGGML_HIP_NO_VMM=ON -DGGML_OPENMP=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build-rocm72 -j 4 --target llama-server llama-bench
+cmake -S . -B build-rocm102 -G Ninja -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 -DGGML_HIP_ROCWMMA_FATTN=ON -DGGML_HIP_NO_VMM=ON -DGGML_OPENMP=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-rocm102 -j 4 --target llama-server llama-bench
 ```
 
 Always finish with `git diff --check`. Do not run GPU server probes merely to
