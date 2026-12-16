@@ -301,6 +301,157 @@ static void top_k_radix_cuda(
     }
 }
 
+// R172 (K6): the radix select of a row in one workgroup and one launch. top_k_radix_cuda needs 10 launches
+// (init, 4 x histogram + select, gather), which costs ~41 us for the qwen4exp decode indexer row (1984 pools,
+// k 512) against ~8 us on Vulkan. Here the 4 passes of 8 bits run in one workgroup per row: an LDS histogram
+// of the keys that match the prefix so far, then the bin of the rank-th largest found by a suffix scan over
+// the 256 bins. The gather writes the keys above the k-th one and then its ties in column order (block scans
+// per tile), so the set is the radix select's: every key above the k-th and the lowest columns among its ties.
+// The order of the k indices is not part of the contract (ggml_top_k: unordered).
+#define TOP_K_ROW_BLOCK 1024
+
+static __device__ __forceinline__ int top_k_row_warp_scan(int v, const int lane) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+#pragma unroll
+    for (int o = 1; o < warp_size; o <<= 1) {
+        const int t = __shfl_up_sync(0xffffffff, v, o, warp_size);
+        if (lane >= o) {
+            v += t;
+        }
+    }
+    return v;
+}
+
+static __global__ void __launch_bounds__(TOP_K_ROW_BLOCK) top_k_radix_row(
+        const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
+    constexpr int NBINS     = 256;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = TOP_K_ROW_BLOCK / warp_size;
+    static_assert(NBINS % warp_size == 0 && NBINS <= TOP_K_ROW_BLOCK, "one bin per thread of the first warps");
+    __shared__ int      hist[NBINS];
+    __shared__ int      wsum[nwarps];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rank;
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+    const float * row_src = src + (int64_t) blockIdx.x*ncols;
+    int *         row_dst = dst + (int64_t) blockIdx.x*k;
+
+    uint32_t prefix = 0;
+    uint32_t mask   = 0;
+    int      rank   = k;  // the rank of the k-th largest key among the keys that match the prefix
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < NBINS) {
+            hist[tid] = 0;
+        }
+        __syncthreads();
+        for (int col = tid; col < ncols; col += TOP_K_ROW_BLOCK) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+        // thread t holds bin 255 - t, so its inclusive prefix sum over t counts the keys in that bin and above
+        const int bin = NBINS - 1 - tid;
+        int c = 0;
+        int s = 0;
+        if (tid < NBINS) {
+            c = hist[bin];
+            s = top_k_row_warp_scan(c, lane);
+            if (lane == warp_size - 1) {
+                wsum[warp] = s;
+            }
+        }
+        __syncthreads();
+        if (tid < NBINS) {
+            for (int w = 0; w < warp; ++w) {
+                s += wsum[w];
+            }
+            if (s >= rank && s - c < rank) {
+                s_prefix = prefix | ((uint32_t) bin << shift);
+                s_rank   = rank - (s - c);
+            }
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        rank   = s_rank;
+        mask  |= (uint32_t) (NBINS - 1) << shift;
+        // s_prefix, s_rank, hist and wsum are written again only after two more barriers
+    }
+
+    // prefix is now the k-th largest key; rank of its ties are taken, after the k - rank greater keys
+    const int n_greater = k - rank;
+    int g_base = 0;
+    int t_base = 0;
+    for (int tile = 0; tile < ncols; tile += TOP_K_ROW_BLOCK) {
+        const int col = tile + tid;
+        uint32_t key = 0;
+        const bool valid = col < ncols;
+        if (valid) {
+            key = top_k_float_to_ordered(row_src[col]);
+        }
+        const int g = valid && key >  prefix;
+        const int t = valid && key == prefix;
+        // both exclusive scans at once: greater keys in the low 16 bits, ties in the high 16 (<= 1024 per tile)
+        const int v = g | (t << 16);
+        int s = top_k_row_warp_scan(v, lane);
+        if (lane == warp_size - 1) {
+            wsum[warp] = s;
+        }
+        __syncthreads();
+        int total = 0;
+        for (int w = 0; w < nwarps; ++w) {
+            const int x = wsum[w];
+            s     += w < warp ? x : 0;
+            total += x;
+        }
+        s -= v;
+        if (g) {
+            row_dst[g_base + (s & 0xFFFF)] = col;
+        }
+        if (t) {
+            const int p = t_base + (s >> 16);
+            if (p < rank) {
+                row_dst[n_greater + p] = col;
+            }
+        }
+        g_base += total & 0xFFFF;
+        t_base += total >> 16;
+        __syncthreads();  // wsum of the next tile
+    }
+}
+
+static bool top_k_row_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_ROW");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return v;
+}
+
+// Where one workgroup per row beats the multi-launch radix select on an RX 9070 XT (test-backend-ops perf,
+// build_logs/r172-rocm/topk_perf.ps1): 2.9-6.5x faster up to 4096 columns and 128 rows (1984 x 1, k 512:
+// 40.7 -> 6.5 us), level at 8192 columns, and 2-5x slower from 32768 columns on, where one workgroup streams
+// the row five times. GGML_CUDA_TOP_K_ROW_MAX_ROWS / _MAX_COLS move the bounds.
+static int64_t top_k_row_max_rows() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_ROW_MAX_ROWS");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) 128;
+    }();
+    return v;
+}
+
+static int64_t top_k_row_max_cols() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_ROW_MAX_COLS");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) 4096;
+    }();
+    return v;
+}
+
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
@@ -490,6 +641,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // the rest of the small-k long rows
     if (ggml_cuda_top_k_chunked_supported(ncols, k) && k <= GGML_CUDA_TOP_K_CHUNKED_PREFERRED_MAX_K) {
         top_k_chunked_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
+        return;
+    }
+    // R172: the radix select in one launch for few rows (GGML_CUDA_TOP_K_ROW=0 restores the ten launches)
+    if (ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && ncols <= std::min<int64_t>(top_k_row_max_cols(), INT_MAX) &&
+            nrows <= top_k_row_max_rows() && top_k_row_enabled()) {
+        top_k_radix_row<<<(int) nrows, TOP_K_ROW_BLOCK, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
         return;
     }
 #endif // GGML_CUDA_USE_CUB

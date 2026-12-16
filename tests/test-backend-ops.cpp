@@ -9962,6 +9962,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 8192,  2, 1, 1 }, 2051, true));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051, true));
+    // R172: the qwen4exp indexer row at an 8K context (1984 pools, k 512), decode and prefill, and ties
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1984,  1,   1, 1 }, 512));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1984,  37,  1, 1 }, 512));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1984,  3,   1, 1 }, 512, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 3001,  2,   1, 1 }, 1500));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 3001,  2,   1, 1 }, 3001, true));
 
     // D147: rows that CUDA processes in several chunks (bitonic, radix). Upstream #28713.
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
@@ -10797,6 +10803,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048));
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
         }
+    }
+    // R172: the qwen4exp indexer row (1984 pools at an 8K context, k 512): decode and prefill slices
+    for (auto nrows : {1, 743, 1024}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1984, nrows, 1, 1}, 512));
     }
     // D147: bitonic vs radix crossover. Upstream #28713.
     for (auto cols : {520, 1000, 2048, 3000, 4096}) {

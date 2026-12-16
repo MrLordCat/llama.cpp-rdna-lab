@@ -600,6 +600,67 @@ pay on this GPU. The "collapse whole tails" strategy of section 4e applies only 
 the matmuls. K10 stays in the tree off by default (`GGML_CUDA_HC_SEG=1`, with `_VERIFY`, `_PROF` and `_TRACE`),
 as the measured record and a harness for a future attempt (for example 16-byte weight loads).
 
+## 4h. K6 started: custom ops against Vulkan, and the decode TOP_K in one launch
+
+**Ranking the ops.** The node-event trace (`GGML_TRACE_CUDA_NODE_TIMING_EVENTS=1`, graphs off) adds ~18-20 us to
+every node, because an empty `FILL` or `SET_ROWS` reads 18-23 us. So only the part above that floor says
+anything about a kernel. `build_logs/r172-rocm/op_excess.py` ranks the op classes of the decode graphs by
+that excess. Apart from the matmuls, four classes stand out (per decode graph, dev 0 / dev 1):
+
+| op | per graph | event mean | excess per graph | Vulkan, same L1 decode (`GGML_VK_PERF_LOGGER`) |
+| --- | ---: | ---: | ---: | ---: |
+| `TOP_K` (QSA indexer, 1984 pools -> 512) | 6 / 5 | 64 us | ~275 / 235 us | **7.4-8.0 us** per call |
+| `GATED_DELTA_NET` | 14 / 15 | 31-32 us | ~200 us | 4-9 us (`GDN_STATE_CPY`, short-context census) |
+| `SSM_CONV` (+fused) | 14 / 15 | 28-32 us | ~200 us | 4.3-5.5 us (`SSM_CONV_SILU`, same census) |
+| `FLASH_ATTN_EXT` (KV 7936, f8_e4m3) | 5 / 5 | 48-51 us | ~150 us | **11.1-12.8 us** per call |
+
+The Vulkan figures come from an L1 run with the perf logger (`build_logs/d147-iq4xs/d162_vkperf_*`), except
+GDN and SSM_CONV. The perf logger mixes their decode calls with prefill chunks at L1, so those two come
+from the short-context census of section 4b.
+
+**TOP_K.** HIP has no CUB, so a row of more than 1024 columns took `top_k_radix_cuda`: init, 4 x (histogram +
+select) and gather, 10 launches for a decode row of 1984 columns. `top_k_radix_row` (`top-k.cu`) runs the
+same radix select in one workgroup per row:
+
+- the 4 passes of 8 bits use an LDS histogram, and a suffix scan over the 256 bins finds the bin of the
+  rank-th key;
+- the gather writes the keys above the k-th one and then its ties, both in column order (block scans per
+  tile).
+
+The selected set is the radix select's: every key above the k-th, then the lowest columns among its ties.
+The order of the k indices is not part of the contract (`ggml_top_k` is unordered, and the consumer is
+`ggml_top_k_mask`). `test-backend-ops -o TOP_K` passes 474/474 on both cards, including new cases at
+1984 x {1, 37, 3 with ties}, k 512, and 3001 columns.
+
+Perf on ROCm0 (`build_logs/r172-rocm/topk_perf.ps1`), radix against one launch:
+
+| shape | radix (10 launches) | one launch |
+| --- | ---: | ---: |
+| 1984 x 1, k 512 (decode) | 40.7 us | **6.5 us** |
+| 2048-4096 x 2..128, k 16 | 41-65 us | 6.6-22.6 us |
+| 1984 x 743 / 1024, k 512 (prefill) | 127 / 195 us | 81 / 110 us |
+| 2048-4096 x 256, k 16 | 64-76 us | 113-126 us |
+| 8192 x 1..32, k 2048 | 43-54 us | 37-55 us |
+| 32768-248320 x 1..32 | 53-180 us | 137-416 us |
+
+The kernel is therefore used only up to 4096 columns and 128 rows (`GGML_CUDA_TOP_K_ROW_MAX_COLS`/`_MAX_ROWS`;
+`GGML_CUDA_TOP_K_ROW=0` restores the radix select). That covers decode at contexts up to ~16K tokens (4096
+pools of 4). Longer contexts and prefill keep the radix select.
+
+Qwen4 Q4, L1, two cards, A/B in one session, answers 2/2 and response hashes identical to the base
+(`1e1829de,e8f95fda,745da65c`) in all four runs:
+
+| | decode |
+| --- | ---: |
+| `GGML_CUDA_TOP_K_ROW=0` | 89.11 / 89.19 |
+| `GGML_CUDA_TOP_K_ROW=1` (default) | **89.41 / 91.20** |
+
+That is +1.3% on average, for 11 launches per token that now cost ~6.5 us instead of ~41 us.
+
+**Open from the same table.** Decode FlashAttention reads ~2x Vulkan's 11-13 us, and GDN and SSM_CONV show
+~14 us above the event floor against ~4-9 us on Vulkan. Their decode shapes need `test-backend-ops` perf
+cases on both backends before a kernel is touched.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -656,6 +717,10 @@ as the measured record and a harness for a future attempt (for example 16-byte w
 - 2026-12-17, section 4g: K10 (the hc segment as one persistent kernel with grid barriers) is bit-exact but
   -4 to -7% decode. A phase profile shows the persistent grid streams the q8_0 weights far slower than the
   matmul launches do. Kept off by default; chains with weight-streaming matmuls are not collapsed further.
+- 2026-12-17, section 4h: K6 started. The decode indexer `TOP_K` was 10 launches (~41 us) against Vulkan's
+  single ~8 us dispatch. It is now the radix select in one workgroup and one launch (6.5 us), with the same
+  selected set and identical hashes, for +1.3% decode at L1. FlashAttention, GDN and SSM_CONV are next on
+  the same evidence.
 
 ## Next
 
@@ -666,11 +731,12 @@ as the measured record and a harness for a future attempt (for example 16-byte w
 - K9 remainder: the `SWIGLU` quantize (79 per token) needs either an MMVQ that quantizes its small src1
   (ne10 512) itself or a gate/up MMVQ that keeps 32 output rows in one workgroup.
 
-- **K6, the lane's question now:** the custom ops have no cross-backend
-  comparison. Add `test-backend-ops` cases (or a trace pair) for `DSV4_HC_PRE`
-  (39 per token), `GATED_DELTA_NET` (15), `ROPE`+`SET_ROWS` (20+20), `FILL` (15)
-  and `LIGHTNING_INDEXER` (5) and time them on both backends; section 4e leaves
-  about 1 ms of the 2.4 ms gap unaccounted for by the floor alone.
+- **K6, the lane's question now** (started in section 4h, `TOP_K` done): decode
+  `FLASH_ATTN_EXT` (q 256 x 16 heads, KV 7936 x 2 heads, f8_e4m3) reads ~2x
+  Vulkan's 11-13 us, and `GATED_DELTA_NET` and `SSM_CONV` show ~14 us above the
+  event floor against ~4-9 us on Vulkan. Add their decode shapes as
+  `test-backend-ops` perf cases and time both backends; then `DSV4_HC_PRE`,
+  `ROPE`+`SET_ROWS`, `FILL` and `LIGHTNING_INDEXER`.
 - **K7:** collapse whole per-layer tails on HIP (the GDN chain, the norm/copy
   tails) into single kernels. Section 4e prices a fused pair at 1.5-2 us, so
   only tails of ten nodes and up are worth writing. Section 4g limits this to
