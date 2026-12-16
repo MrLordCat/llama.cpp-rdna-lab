@@ -760,6 +760,236 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// R172 K7: nodes the decode GDN kernel computes itself (ggml_cuda_gdn_prologue_host). The chain is not contiguous
+// (the beta/alpha matmul sits between its nodes), so ggml_cuda_try_fuse cannot see it; a plan is built for each
+// evaluation instead. GGML_CUDA_GDN_PROLOGUE=0 disables it; GGML_CUDA_GDN_PROLOGUE_VERIFY=1 still launches the
+// replaced nodes and has the kernel compare its values with theirs bit for bit (logged, needs
+// GGML_HIP_DISABLE_GRAPHS=1 to see the counts).
+struct ggml_cuda_gdn_prologue_plan {
+    bool                                     any = false;
+    std::vector<uint8_t>                     absorbed;  // by node index: computed by a GDN kernel, not launched
+    std::vector<int>                         gdn;       // by node index: entry of `pro`, -1 for none
+    std::vector<ggml_cuda_gdn_prologue_host> pro;
+};
+
+static int ggml_cuda_gdn_use_count(const ggml_cgraph * cg, const ggml_tensor * t) {
+    if (cg->visited_hash_set.size == 0 || cg->use_counts == nullptr) {
+        return -1;
+    }
+    const size_t h = ggml_hash_find(&cg->visited_hash_set, t);
+    if (h == GGML_HASHSET_FULL || !ggml_bitset_get(cg->visited_hash_set.used, h)) {
+        return -1;
+    }
+    return cg->use_counts[h];
+}
+
+// an f32 intermediate with exactly one consumer in the whole graph and not a graph output
+static bool ggml_cuda_gdn_single_use(const ggml_cgraph * cg, const ggml_tensor * t) {
+    return t != nullptr && t->type == GGML_TYPE_F32 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+           ggml_cuda_gdn_use_count(cg, t) == 1;
+}
+
+static bool ggml_cuda_gdn_f32_vec(const ggml_tensor * t, int64_t n) {
+    return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n && t->data != nullptr;
+}
+
+static bool ggml_cuda_gdn_view_op(const ggml_tensor * t) {
+    return t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_NONE || ggml_is_empty(t);
+}
+
+static bool ggml_cuda_gdn_prologue_match(const ggml_cgraph * cg, int gi, ggml_cuda_gdn_prologue_host & p,
+        const ggml_tensor * (&abs)[8], int & n_abs) {
+    const ggml_tensor * G = cg->nodes[gi];
+    if (!ggml_cuda_gdn_prologue_supported(G)) {
+        return false;
+    }
+    const int64_t H = G->src[2]->ne[1];
+    n_abs = 0;
+
+    // q, k: SCALE(RMS_NORM(raw))
+    auto l2 = [&](const ggml_tensor * s, const ggml_tensor *& raw, float & eps, float & sc, float & b) {
+        if (s == nullptr || s->op != GGML_OP_SCALE || !ggml_cuda_gdn_single_use(cg, s) || !ggml_is_contiguous(s)) {
+            return false;
+        }
+        const ggml_tensor * r = s->src[0];
+        if (r == nullptr || r->op != GGML_OP_RMS_NORM || !ggml_cuda_gdn_single_use(cg, r) || !ggml_is_contiguous(r)) {
+            return false;
+        }
+        raw = r->src[0];
+        if (raw == nullptr || raw->type != GGML_TYPE_F32 || raw->nb[0] != sizeof(float) || raw->ne[0] != 128 ||
+                !ggml_are_same_shape(raw, r) || raw->data == nullptr) {
+            return false;
+        }
+        memcpy(&eps, (const float *) r->op_params + 0, sizeof(float));
+        memcpy(&sc,  (const float *) s->op_params + 0, sizeof(float));
+        memcpy(&b,   (const float *) s->op_params + 1, sizeof(float));
+        abs[n_abs++] = s;
+        abs[n_abs++] = r;
+        return true;
+    };
+    if (!l2(G->src[0], p.q_raw, p.eps_q, p.scale_q, p.bias_q) || !l2(G->src[1], p.k_raw, p.eps_k, p.scale_k, p.bias_k) ||
+            !ggml_are_same_shape(p.q_raw, p.k_raw) || !ggml_are_same_stride(p.q_raw, p.k_raw)) {
+        return false;
+    }
+
+    // g: [RESHAPE] MUL(SOFTPLUS(ADD(alpha, dt)), a)
+    const ggml_tensor * g = G->src[3];
+    while (g != nullptr && g->op == GGML_OP_RESHAPE && ggml_cuda_gdn_single_use(cg, g)) {
+        g = g->src[0];
+    }
+    if (g == nullptr || g->op != GGML_OP_MUL || !ggml_cuda_gdn_single_use(cg, g) || !ggml_cuda_gdn_f32_vec(g, H)) {
+        return false;
+    }
+    const ggml_tensor * u = g->src[0];
+    const ggml_tensor * a = g->src[1];
+    if (u == nullptr || u->op != GGML_OP_UNARY) {
+        std::swap(u, a);
+    }
+    if (u == nullptr || u->op != GGML_OP_UNARY || ggml_get_unary_op(u) != GGML_UNARY_OP_SOFTPLUS ||
+            !ggml_cuda_gdn_single_use(cg, u) || !ggml_cuda_gdn_f32_vec(u, H) || !ggml_cuda_gdn_f32_vec(a, H) ||
+            !ggml_are_same_shape(u, a)) {
+        return false;
+    }
+    const ggml_tensor * ad = u->src[0];
+    if (ad == nullptr || ad->op != GGML_OP_ADD || !ggml_cuda_gdn_single_use(cg, ad) || !ggml_cuda_gdn_f32_vec(ad, H) ||
+            !ggml_cuda_gdn_f32_vec(ad->src[0], H) || !ggml_cuda_gdn_f32_vec(ad->src[1], H) ||
+            !ggml_are_same_shape(ad->src[0], ad) || !ggml_are_same_shape(ad->src[1], ad)) {
+        return false;
+    }
+    p.alpha = ad->src[0];
+    p.dt    = ad->src[1];
+    p.a     = a;
+    p.g_ref = g;
+    abs[n_abs++] = g;
+    abs[n_abs++] = u;
+    abs[n_abs++] = ad;
+
+    // beta: SIGMOID(raw)
+    const ggml_tensor * b = G->src[4];
+    if (b == nullptr || b->op != GGML_OP_UNARY || ggml_get_unary_op(b) != GGML_UNARY_OP_SIGMOID ||
+            !ggml_cuda_gdn_single_use(cg, b) || !ggml_cuda_gdn_f32_vec(b, H) || !ggml_cuda_gdn_f32_vec(b->src[0], H)) {
+        return false;
+    }
+    p.beta  = b->src[0];
+    p.b_ref = b;
+    p.q_ref = G->src[0];
+    p.k_ref = G->src[1];
+    abs[n_abs++] = b;
+    return true;
+}
+
+static void ggml_cuda_gdn_prologue_build(const ggml_cgraph * cg, ggml_cuda_gdn_prologue_plan & plan, bool verify,
+        unsigned int * bad) {
+    plan.any = false;
+    plan.pro.clear();
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_GDN_PROLOGUE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+    if (!enabled || disable_fusion) {
+        return;
+    }
+    // GGML_CUDA_GDN_PROLOGUE_TRACE=N: explain the first N evaluations (why a GDN got no prologue, how many did)
+    static int trace_left = [] {
+        const char * v = getenv("GGML_CUDA_GDN_PROLOGUE_TRACE");
+        return v ? atoi(v) : 0;
+    }();
+    const bool trace = trace_left > 0;
+    if (trace) {
+        trace_left--;
+    }
+    constexpr int window = 96;  // the chain sits within a few dozen nodes before its GDN
+    for (int gi = 0; gi < cg->n_nodes; gi++) {
+        if (cg->nodes[gi]->op != GGML_OP_GATED_DELTA_NET) {
+            continue;
+        }
+        ggml_cuda_gdn_prologue_host p;
+        const ggml_tensor * abs[8];
+        int n_abs = 0;
+        if (!ggml_cuda_gdn_prologue_match(cg, gi, p, abs, n_abs)) {
+            if (trace && ggml_cuda_gdn_prologue_supported(cg->nodes[gi])) {
+                GGML_LOG_INFO("%s: %s: the input chain does not match (q %s, k %s, g %s, beta %s)\n", __func__,
+                        cg->nodes[gi]->name, ggml_op_desc(cg->nodes[gi]->src[0]), ggml_op_desc(cg->nodes[gi]->src[1]),
+                        ggml_op_desc(cg->nodes[gi]->src[3]), ggml_op_desc(cg->nodes[gi]->src[4]));
+            }
+            continue;
+        }
+        // every replaced node must be in this graph, before the GDN
+        int idx[8];
+        bool found = true;
+        for (int k = 0; k < n_abs && found; k++) {
+            idx[k] = -1;
+            for (int j = gi - 1; j >= 0 && j >= gi - window; j--) {
+                if (cg->nodes[j] == abs[k]) {
+                    idx[k] = j;
+                    break;
+                }
+            }
+            found = idx[k] >= 0;
+        }
+        if (!found) {
+            if (trace) {
+                GGML_LOG_INFO("%s: %s: a replaced node is not within %d nodes before it\n", __func__, cg->nodes[gi]->name, window);
+            }
+            continue;
+        }
+        // the raw inputs are now read by the GDN, later than by the node that read them before: no node launched
+        // between that reader and the GDN may write them (abs order: SCALE q, RMS_NORM q, SCALE k, RMS_NORM k, MUL,
+        // SOFTPLUS, ADD, SIGMOID; the readers are RMS_NORM q, RMS_NORM k, ADD and SIGMOID)
+        const ggml_tensor * raws[4]   = { p.q_raw, p.k_raw, p.alpha, p.beta };
+        const int           reader[4] = { idx[1], idx[3], idx[6], idx[7] };
+        bool clobbered = false;
+        for (int q = 0; q < 4 && !clobbered; q++) {
+            const char * r0 = (const char *) raws[q]->data;
+            const char * r1 = r0 + ggml_nbytes(raws[q]);
+            for (int j = reader[q] + 1; j < gi && !clobbered; j++) {
+                const ggml_tensor * n = cg->nodes[j];
+                bool replaced = false;
+                for (int k = 0; k < n_abs; k++) {
+                    replaced = replaced || idx[k] == j;
+                }
+                if (replaced || ggml_cuda_gdn_view_op(n) || n->data == nullptr) {
+                    continue;
+                }
+                const char * n0 = (const char *) n->data;
+                const char * n1 = n0 + ggml_nbytes(n);
+                clobbered = n0 < r1 && r0 < n1;
+            }
+        }
+        if (clobbered) {
+            if (trace) {
+                GGML_LOG_INFO("%s: %s: a raw input is written before the GDN reads it\n", __func__, cg->nodes[gi]->name);
+            }
+            continue;
+        }
+        if (!plan.any) {
+            plan.any = true;
+            plan.absorbed.assign(cg->n_nodes, 0);
+            plan.gdn.assign(cg->n_nodes, -1);
+        }
+        if (verify) {
+            p.bad = bad;
+        } else {
+            for (int k = 0; k < n_abs; k++) {
+                plan.absorbed[idx[k]] = 1;
+            }
+            p.q_ref = p.k_ref = p.g_ref = p.b_ref = nullptr;
+        }
+        plan.gdn[gi] = (int) plan.pro.size();
+        plan.pro.push_back(p);
+    }
+    if (trace) {
+        int n_gdn = 0;
+        for (int gi = 0; gi < cg->n_nodes; gi++) {
+            n_gdn += cg->nodes[gi]->op == GGML_OP_GATED_DELTA_NET;
+        }
+        GGML_LOG_INFO("%s: %d nodes, %d GDN, %zu with a prologue%s\n", __func__, cg->n_nodes, n_gdn, plan.pro.size(),
+                verify ? " (verify)" : "");
+    }
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static std::unordered_set<const void *> ggml_cuda_gdn_pair_skip_set;
 static bool ggml_cuda_gdn_pair_consume(const ggml_tensor * node) {
@@ -2246,11 +2476,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     std::vector<cudaGraph_t> captured_chunks;
 #endif
 
+    // R172 K7: GDN prologue plan of this evaluation (verify mode: counters per device, read when graphs are off)
+    ggml_cuda_gdn_prologue_plan gdn_plan;
+    static const bool gdn_verify = getenv("GGML_CUDA_GDN_PROLOGUE_VERIFY") != nullptr && atoi(getenv("GGML_CUDA_GDN_PROLOGUE_VERIFY")) != 0;
+    static unsigned int * gdn_bad[GGML_CUDA_MAX_DEVICES] = {};
+
     while (!graph_evaluated_or_captured) {
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
+
+            if (gdn_verify && gdn_bad[cuda_ctx->device] == nullptr && !use_cuda_graph) {
+                CUDA_CHECK(cudaMalloc((void **) &gdn_bad[cuda_ctx->device], 8 * sizeof(unsigned int)));
+                CUDA_CHECK(cudaMemsetAsync(gdn_bad[cuda_ctx->device], 0, 8 * sizeof(unsigned int), cuda_ctx->stream()));
+            }
+            ggml_cuda_gdn_prologue_build(cgraph, gdn_plan, gdn_verify && gdn_bad[cuda_ctx->device] != nullptr,
+                                         gdn_bad[cuda_ctx->device]);
 
 #if defined(GGML_USE_HIP) && defined(_WIN32)
             // D149: cross-device handoff waits run first inside this graph
@@ -2377,6 +2619,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                // R172 K7: computed inside its GDN kernel
+                if (gdn_plan.any && gdn_plan.absorbed[i]) {
+                    continue;
+                }
+
 #ifdef USE_CUDA_GRAPH
                 // D149: cut the capture into chunks at clean node boundaries (no fused GDN
                 // pair pending, no forked streams).
@@ -2415,7 +2662,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // R172 K8: matmuls of this node (or of its fused group) may reuse the q8_1 copy of a graph src1
                 cuda_ctx->q8_cgraph = host_staged ? nullptr : cgraph;
                 cuda_ctx->q8_node   = i;
-                int nodes_to_skip = host_staged ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                const int gdn_pro = gdn_plan.any ? gdn_plan.gdn[i] : -1;
+                if (gdn_pro >= 0 && host_staged) {
+                    GGML_ABORT("ggml_cuda: %s: a GDN with a prologue cannot be host-staged", node->name);
+                }
+                int nodes_to_skip = (host_staged || gdn_pro >= 0) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // R172 K7: a fusion must never compute a GDN whose inputs were left to its kernel
+                for (int k = 1; gdn_plan.any && k <= nodes_to_skip; k++) {
+                    if (gdn_plan.gdn[i + k] >= 0) {
+                        GGML_ABORT("ggml_cuda: fusion at %s swallowed the prologue GDN %s", node->name, cgraph->nodes[i + k]->name);
+                    }
+                }
                 // R173 P4: a disk-tier tensor has no readable address; a kernel reaching one would fault the GPU
                 for (int k = host_staged ? 1 : 0; k <= nodes_to_skip; k++) {
                     if (ggml_cuda_node_reads_disk(cgraph->nodes[i + k])) {
@@ -2502,7 +2759,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                bool ok = true;
+                if (gdn_pro >= 0) {
+                    ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, node, gdn_plan.pro[gdn_pro]);
+                } else {
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                }
                 ggml_cuda_host_stage_end(host_stage);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -2633,6 +2895,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
+        }
+    }
+
+    if (gdn_verify && gdn_plan.any && !use_cuda_graph && gdn_bad[cuda_ctx->device] != nullptr) {
+        static int64_t evals[GGML_CUDA_MAX_DEVICES];
+        if (++evals[cuda_ctx->device] % 64 == 0) {
+            unsigned int h[6] = {};
+            CUDA_CHECK(cudaMemcpyAsync(h, gdn_bad[cuda_ctx->device], sizeof(h), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            GGML_LOG_INFO("gdn prologue verify: device %d: %u GDN kernels checked, %u mismatching values (q %u, k %u, g %u, beta %u)\n",
+                    cuda_ctx->device, h[1], h[0], h[2], h[3], h[4], h[5]);
         }
     }
 

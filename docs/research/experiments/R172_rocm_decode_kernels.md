@@ -437,6 +437,53 @@ comparison yet.
 
 Artifacts: `build_logs/r172-rocm/dispatch_floor.cpp`, `dispatch_floor.exe`.
 
+## 4f. Fewer dispatches: K8 (q8_1 reuse) and K7 step 1 (the GDN prologue)
+
+**The kernarg placement is not the floor.** `HIP_FORCE_DEV_KERNARG=1` (kernel arguments in device memory
+instead of system memory) leaves `dispatch_floor.exe` where it was: empty dependent kernels 1.05 against
+1.23 us, the 4096-float kernel 1.69 against 1.48, graph replay 1.04 against 1.06.
+
+**Where the dispatches are** (`build_logs/r172-rocm/runs.py` on the K3 census, one decode token, both cards).
+Of the 1870 launched nodes, 1025 are small ops (at most 16384 elements). They form 411 runs between larger
+nodes. Executing each run as one kernel would save 614 dispatches (~0.9 ms, ~8% of the token). The common
+runs are `UNARY MUL ADD SCALE RMS_NORM` (36 per token), `ADD UNARY UNARY` (30), and
+`SSM_CONV RMS_NORM SCALE RMS_NORM SCALE` (27). Generic run collapsing alone would not close the 2.4 ms gap.
+The matmuls are the other half: every quantized decode `MUL_MAT`/`MUL_MAT_ID` is two dispatches,
+`quantize_q8_1` of src1 and then MMVQ, and several of them read the same activation.
+
+**K8: reuse of the q8_1 copy** (`mmvq-dispatch.cu`, `GGML_CUDA_Q8_REUSE=0` disables it). Each device
+context keeps four persistent 64 KiB q8_1 buffers keyed by (src1 tensor, address, shape, strides, graph
+evaluation). A later matmul of the same evaluation that reads the same activation skips the quantize. Only
+compute buffers qualify: inside one evaluation nothing writes an activation between two of its readers,
+while KV and weights can change. The q8_1 layout does not depend on the weight type
+(`quantize_row_q8_1_cuda` ignores `type_src0`). Qwen4 Q4, L1, two cards: decode 85.89 / 86.23 against
+84.98-85.59 for the base runs of the same day (+0.7%). The response hashes are identical (`1e1829de`).
+
+**K7 step 1: the GDN computes its own inputs** (`gated_delta_net.cu`, `ggml_cuda_gdn_prologue_*` in
+`runtime_graph.inc`, `GGML_CUDA_GDN_PROLOGUE=0` disables it). In decode, the eight nodes that feed each
+GDN are no longer launched: q and k as `SCALE(RMS_NORM(raw))` (the l2 norm of `qwen4exp`), the gate
+`MUL(SOFTPLUS(ADD(alpha, dt)), a)`, and `SIGMOID(beta)`. The kernel computes them with the same formulas
+and reduction order. The chain is not contiguous (the beta/alpha matmul sits inside it), so `try_fuse`
+cannot see it. A plan is built per evaluation instead:
+
+- every replaced node must have one consumer, not be a graph output, and lie within 96 nodes before its
+  GDN;
+- no node launched between the original reader of a raw input and the GDN may write that input;
+- a fusion may never swallow a GDN with a prologue, and such a GDN can never be host-staged (both abort);
+- `GGML_CUDA_GDN_PROLOGUE_VERIFY=1` (with `GGML_HIP_DISABLE_GRAPHS=1`) still launches the replaced nodes,
+  and the kernel compares its q, k, g and beta with theirs bit for bit.
+
+Verify run: 2048 GDN kernels on device 1 and 1792 on device 0 checked, 0 mismatching values. Qwen4 Q4, L1,
+two cards, answers 2/2 in every run:
+
+| | prompt | decode | response hashes |
+| --- | ---: | ---: | --- |
+| prologue (default) | 4598.3 / 4571.5 | **87.33 / 87.33** | identical to the base |
+| `GGML_CUDA_GDN_PROLOGUE=0` | 4597.8 / 4593.2 | 86.24 / 86.46 | |
+
++1.1% decode, 8 x 29 = 232 fewer dispatches per token (~0.13 ms measured, against 0.35 ms at the full
+floor price of 1.5 us: part of the saving is spent inside the GDN kernel, which now reads raw inputs).
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -486,7 +533,14 @@ Artifacts: `build_logs/r172-rocm/dispatch_floor.cpp`, `dispatch_floor.exe`.
   continues as K6 (price the custom ops against Vulkan) and K7 (collapse whole
   per-layer tails, since a fused pair is only worth 1.5-2 us).
 
+- 2026-12-16, section 4f: the kernarg placement is ruled out as the floor. K8 (q8_1 reuse) +0.7% and K7
+  step 1 (the GDN prologue) +1.1% decode, both bit-exact; decode 84.98-85.59 -> 87.33 t/s at L1.
+
 ## Next
+
+- K7 next steps by the run census: the `UNARY MUL ADD SCALE RMS_NORM` tail (36 per token) and
+  `ADD UNARY UNARY` (30). The `SSM_CONV RMS_NORM SCALE RMS_NORM SCALE` run (27) is now just `SSM_CONV`: its
+  norms are the q/k l2 norms the GDN prologue absorbed.
 
 - **K6, the lane's question now:** the custom ops have no cross-backend
   comparison. Add `test-backend-ops` cases (or a trace pair) for `DSV4_HC_PRE`

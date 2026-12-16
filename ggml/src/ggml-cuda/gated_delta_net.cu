@@ -74,7 +74,71 @@ struct gdn_replay_args {
     bool            keep;  // write the state after the replay, not the final one
 };
 
-template <int S_v, bool KDA, bool keep_intermediates_t, bool fast_exp_t>
+// R172 K7: the inputs the decode kernel computes itself (see ggml_cuda_gdn_prologue_host)
+struct gdn_prologue_args {
+    const float *  alpha   = nullptr;  // [H] g = softplus(alpha + dt) * a
+    const float *  dt      = nullptr;
+    const float *  a       = nullptr;
+    const float *  beta    = nullptr;  // [H] beta = sigmoid(beta)
+    float          eps_q   = 0.0f, scale_q = 1.0f, bias_q = 0.0f;
+    float          eps_k   = 0.0f, scale_k = 1.0f, bias_k = 0.0f;
+    int            ncols   = 0;        // RMS_NORM row length, a runtime value as in rms_norm_f32
+    const float *  q_ref   = nullptr;  // verify: outputs of the replaced nodes
+    const float *  k_ref   = nullptr;
+    const float *  g_ref   = nullptr;
+    const float *  b_ref   = nullptr;
+    int64_t        sr1     = 0;        // head stride of q_ref/k_ref in floats
+    unsigned int * bad     = nullptr;  // [0] mismatching values, [1] kernels checked, [2..5] of q, k, g, beta
+};
+
+// -ffast-math may reassociate across expressions; the replaced nodes stored each of these values to memory, so
+// the value is pinned in a register here and the next operation starts from exactly those bits
+static __device__ __forceinline__ float gdn_opaque(float x) {
+#if defined(GGML_USE_HIP)
+    asm volatile("" : "+v"(x));
+#else
+    asm volatile("" : "+f"(x));
+#endif
+    return x;
+}
+
+// the same expressions as op_softplus / op_sigmoid of unary.cu
+static __device__ __forceinline__ float gdn_op_softplus(float x) {
+    return (x > 20.0f) ? x : logf(1.0f + expf(x));
+}
+
+static __device__ __forceinline__ float gdn_op_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+// SCALE(RMS_NORM(x)) of one 128-float head, as rms_norm_f32<256> computes it for ncols = 128: thread r*32 + lane
+// holds x[r*32 + lane], each of the 8 warps reduces its lanes (warps 4..7 hold zeros), lane w of the second stage
+// reads warp w's sum (sentinel 0 above 8), then scale = rsqrtf(tmp/ncols + eps), dst = scale * x; SCALE: s*y + b.
+// rms_norm_f32 rounds each square before the first butterfly add (its loop accumulates into 0); without the opaque
+// square the compiler contracts x*x + partner into one fma here and the sum, so the factor, can move by an ulp
+template <int rows_per_lane, int warp_size>
+static __device__ __forceinline__ void gdn_prologue_l2(float (&x)[rows_per_lane], const int lane, const float eps,
+        const float sc, const float bias, const int ncols) {
+    static_assert(warp_size == WARP_SIZE && rows_per_lane * warp_size == 128 && rows_per_lane <= 256 / WARP_SIZE,
+                  "the prologue reproduces rms_norm_f32<256> for 128 columns");
+    float sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        const float tmp = warp_reduce_sum(gdn_opaque(x[r] * x[r]));
+        if (lane == r) {
+            sum = tmp;
+        }
+    }
+    sum = warp_reduce_sum(sum);
+    const float scale = rsqrtf(sum / ncols + eps);
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        const float y = gdn_opaque(scale * x[r]);
+        x[r] = gdn_opaque(sc * y + bias);
+    }
+}
+
+template <int S_v, bool KDA, bool keep_intermediates_t, bool fast_exp_t, bool prologue_t = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * __restrict__ q,
                                      const float * __restrict__ k,
@@ -100,7 +164,9 @@ gated_delta_net_cuda(const float * __restrict__ q,
                                      const uint3   neqk1_magic,
                                      const uint3   rq3_magic,
                                      float         scale,
-                                     const gdn_replay_args rep) {
+                                     const gdn_replay_args rep,
+                                     const gdn_prologue_args pro = {}) {
+    static_assert(!prologue_t || (!KDA && !keep_intermediates_t), "the prologue is a decode path");
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
     // each warp owns one column, using warp-level primitives to reduce across rows
@@ -202,7 +268,18 @@ gated_delta_net_cuda(const float * __restrict__ q,
     const float * g_t    = g + gb_base * (KDA ? S_v : 1);
 
     for (int t = 0; t < n_tokens_chunk; t++) {
-        float beta_val = lane == 0 ? *beta_t : 0.0f;
+        float beta_val = 0.0f;
+        float g_pre    = 0.0f;  // prologue: g before exp
+        if constexpr (prologue_t) {
+            if (lane == 0) {
+                // ADD (alpha + dt), then SOFTPLUS * a (unary_gated: op(x) * g), then SIGMOID of beta
+                const float a_dt = gdn_opaque(pro.alpha[h_idx] + pro.dt[h_idx]);
+                g_pre    = gdn_opaque(gdn_op_softplus(a_dt) * pro.a[h_idx]);
+                beta_val = gdn_opaque(gdn_op_sigmoid(pro.beta[h_idx]));
+            }
+        } else {
+            beta_val = lane == 0 ? *beta_t : 0.0f;
+        }
         beta_val = __shfl_sync(0xffffffff, beta_val, 0, warp_size);
 
         // Cache k and q in registers
@@ -215,9 +292,46 @@ gated_delta_net_cuda(const float * __restrict__ q,
             q_reg[r] = q_t[i];
         }
 
+        if constexpr (prologue_t) {
+            gdn_prologue_l2<rows_per_lane, warp_size>(q_reg, lane, pro.eps_q, pro.scale_q, pro.bias_q, pro.ncols);
+            gdn_prologue_l2<rows_per_lane, warp_size>(k_reg, lane, pro.eps_k, pro.scale_k, pro.bias_k, pro.ncols);
+            if (pro.bad != nullptr && blockIdx.z == 0 && threadIdx.y == 0) {
+                // verify: one warp per head compares q, k, g and beta bit for bit with the outputs of the replaced nodes
+                int bq = 0;
+                int bk = 0;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int64_t i = iq1 * pro.sr1 + r * warp_size + lane;
+                    bq += __float_as_uint(q_reg[r]) != __float_as_uint(pro.q_ref[i]);
+                    bk += __float_as_uint(k_reg[r]) != __float_as_uint(pro.k_ref[i]);
+                }
+                bq = warp_reduce_sum(bq);
+                bk = warp_reduce_sum(bk);
+                if (lane == 0) {
+                    const unsigned int bg = __float_as_uint(g_pre)    != __float_as_uint(pro.g_ref[h_idx]);
+                    const unsigned int bb = __float_as_uint(beta_val) != __float_as_uint(pro.b_ref[h_idx]);
+                    if (h_idx == 0 && sequence == 0) {
+                        atomicAdd(pro.bad + 1, 1u);
+                    }
+                    if (bq + bk + bg + bb != 0) {
+                        atomicAdd(pro.bad, bq + bk + bg + bb);
+                        atomicAdd(pro.bad + 2, (unsigned int) bq);
+                        atomicAdd(pro.bad + 3, (unsigned int) bk);
+                        atomicAdd(pro.bad + 4, bg);
+                        atomicAdd(pro.bad + 5, bb);
+                    }
+                }
+            }
+        }
+
         if constexpr (!KDA) {
             // g is scalar per token for non-KDA; compute once per warp instead of per lane.
-            float g_val = lane == 0 ? ggml_gdn_exp<fast_exp_t>(*g_t) : 0.0f;
+            float g_val;
+            if constexpr (prologue_t) {
+                g_val = lane == 0 ? ggml_gdn_exp<fast_exp_t>(g_pre) : 0.0f;
+            } else {
+                g_val = lane == 0 ? ggml_gdn_exp<fast_exp_t>(*g_t) : 0.0f;
+            }
             g_val = __shfl_sync(0xffffffff, g_val, 0, warp_size);
 
             // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
@@ -743,4 +857,92 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
                 sb1, sb2, sb3, neqk1, rq3, scale, rep, stream);
         }
     }
+}
+
+bool ggml_cuda_gdn_prologue_supported(const ggml_tensor * gdn) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->src[6] != nullptr || ((const int32_t *) gdn->op_params)[0] != 0) {
+        return false;
+    }
+    const ggml_tensor * v = gdn->src[2];
+    const ggml_tensor * g = gdn->src[3];
+    const ggml_tensor * s = gdn->src[5];
+    return ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == WARP_SIZE && WARP_SIZE == 32 &&
+           v->type == GGML_TYPE_F32 && v->ne[0] == 128 && v->ne[2] == 1 && v->ne[3] == 1 &&
+           ggml_is_contiguous_rows(v) && g->ne[0] == 1 && ggml_is_contiguous(s);
+}
+
+void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_cuda_gdn_prologue_host & p) {
+    GGML_ASSERT(ggml_cuda_gdn_prologue_supported(dst));
+    const ggml_tensor * src_q     = p.q_raw;
+    const ggml_tensor * src_k     = p.k_raw;
+    const ggml_tensor * src_v     = dst->src[2];
+    const ggml_tensor * src_state = dst->src[5];
+
+    GGML_ASSERT(src_q->type == GGML_TYPE_F32 && src_q->nb[0] == sizeof(float) && src_q->ne[0] == 128);
+    GGML_ASSERT(ggml_are_same_shape(src_q, src_k) && ggml_are_same_stride(src_q, src_k));
+
+    const int64_t S_v    = src_v->ne[0];
+    const int64_t H      = src_v->ne[1];
+    const int64_t n_seqs = src_v->ne[3];
+    const int64_t neqk1  = src_q->ne[1];
+    const int64_t rq3    = n_seqs / src_q->ne[3];
+
+    const int64_t sq1 = src_q->nb[1] / sizeof(float);
+    const int64_t sq2 = src_q->nb[2] / sizeof(float);
+    const int64_t sq3 = src_q->nb[3] / sizeof(float);
+    const int64_t sv1 = src_v->nb[1] / sizeof(float);
+    const int64_t sv2 = src_v->nb[2] / sizeof(float);
+    const int64_t sv3 = src_v->nb[3] / sizeof(float);
+
+    const float scale = 1.0f / sqrtf((float) S_v);
+
+    gdn_prologue_args pro;
+    pro.alpha   = (const float *) p.alpha->data;
+    pro.dt      = (const float *) p.dt->data;
+    pro.a       = (const float *) p.a->data;
+    pro.beta    = (const float *) p.beta->data;
+    pro.eps_q   = p.eps_q;
+    pro.scale_q = p.scale_q;
+    pro.bias_q  = p.bias_q;
+    pro.eps_k   = p.eps_k;
+    pro.scale_k = p.scale_k;
+    pro.bias_k  = p.bias_k;
+    pro.ncols   = (int) src_q->ne[0];
+    if (p.bad != nullptr) {
+        GGML_ASSERT(ggml_are_same_stride(p.q_ref, p.k_ref));
+        pro.q_ref = (const float *) p.q_ref->data;
+        pro.k_ref = (const float *) p.k_ref->data;
+        pro.g_ref = (const float *) p.g_ref->data;
+        pro.b_ref = (const float *) p.b_ref->data;
+        pro.sr1   = p.q_ref->nb[1] / sizeof(float);
+        pro.bad   = p.bad;
+    }
+
+    const int  warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const int  num_warps = 4;
+    const dim3 grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
+    const dim3 block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
+
+    const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+    const uint3 rq3_magic   = init_fastdiv_values(rq3);
+
+    const float * q_d   = (const float *) src_q->data;
+    const float * k_d   = (const float *) src_k->data;
+    const float * v_d   = (const float *) src_v->data;
+    const float * s_d   = (const float *) src_state->data;
+    float *       dst_d = (float *) dst->data;
+
+    const gdn_replay_args rep = {};
+    cudaStream_t stream = ctx.stream();
+    if (ggml_env_i64("GGML_GDN_FAST_EXP", 0, 0, 1) == 1) {
+        gated_delta_net_cuda<128, false, false, true, true><<<grid_dims, block_dims, 0, stream>>>(
+            q_d, k_d, v_d, nullptr, nullptr, s_d, dst_d, H, 1, 1, 0, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+            0, 0, 0, neqk1_magic, rq3_magic, scale, rep, pro);
+    } else {
+        gated_delta_net_cuda<128, false, false, false, true><<<grid_dims, block_dims, 0, stream>>>(
+            q_d, k_d, v_d, nullptr, nullptr, s_d, dst_d, H, 1, 1, 0, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+            0, 0, 0, neqk1_magic, rq3_magic, scale, rep, pro);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
