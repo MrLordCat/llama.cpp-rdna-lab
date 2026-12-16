@@ -1377,3 +1377,136 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
+
+// host-direct buffer type (R173, the HIP twin of the Vulkan tier of D158/D159)
+//
+// Pinned host memory whose buffer type names a GPU as its device: the scheduler keeps the tensor on
+// that GPU and its kernels read the rows straight out of RAM over PCIe, instead of the backend
+// staging them into VRAM. Two differences from the Vulkan tier make this the short version:
+// the allocation is portable and mapped, so one buffer serves both cards without the per-device
+// import that can fail on Vulkan, and HIP reads the stock GGUF block layout, so nothing is repadded.
+
+struct ggml_backend_cuda_host_direct_buffer_type_context {
+    int         device;
+    std::string name;
+};
+
+static const char * ggml_backend_cuda_host_direct_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    return ((ggml_backend_cuda_host_direct_buffer_type_context *) buft->context)->name.c_str();
+}
+
+static bool ggml_backend_buft_is_cuda_host_direct(ggml_backend_buffer_type_t buft) {
+    return buft->iface.get_name == ggml_backend_cuda_host_direct_buffer_type_name;
+}
+
+static void ggml_backend_cuda_host_direct_free_buffer(ggml_backend_buffer_t buffer) {
+    CUDA_CHECK(cudaFreeHost(buffer->context));
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_host_direct_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * buft_ctx = (ggml_backend_cuda_host_direct_buffer_type_context *) buft->context;
+
+    ggml_cuda_set_device(buft_ctx->device);
+
+    size += 32;  // behave like the CPU buffer type
+
+    void *      ptr = nullptr;
+    cudaError_t err = cudaSuccess;
+#if defined(GGML_USE_HIP)
+    err = hipHostMalloc(&ptr, size, hipHostMallocMapped | hipHostMallocPortable);
+#else
+    err = cudaHostAlloc(&ptr, size, cudaHostAllocMapped | cudaHostAllocPortable);
+#endif
+    if (err != cudaSuccess || ptr == nullptr) {
+        (void) cudaGetLastError();
+        GGML_LOG_ERROR("%s: allocating %.2f MiB of mapped pinned memory for device %d failed: %s\n",
+                __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
+        return nullptr;
+    }
+
+    // A tensor carries one pointer, so the device has to see this memory at its host address.
+    // Unified addressing gives that on every ROCm device this fork supports; check it rather than
+    // assume it, because the alternative is a kernel reading a wild pointer.
+    void * dev_ptr = nullptr;
+#if defined(GGML_USE_HIP)
+    err = hipHostGetDevicePointer(&dev_ptr, ptr, 0);
+#else
+    err = cudaHostGetDevicePointer(&dev_ptr, ptr, 0);
+#endif
+    if (err != cudaSuccess || dev_ptr != ptr) {
+        (void) cudaGetLastError();
+        GGML_LOG_ERROR("%s: device %d does not map pinned host memory at its host address; "
+                "the host-direct tier is unavailable\n", __func__, buft_ctx->device);
+        CUDA_CHECK(cudaFreeHost(ptr));
+        return nullptr;
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    buffer->buft              = buft;
+    buffer->iface.free_buffer = ggml_backend_cuda_host_direct_free_buffer;
+
+    return buffer;
+}
+
+static size_t ggml_backend_cuda_host_direct_get_alignment(ggml_backend_buffer_type_t buft) {
+    return 128;  // as the device buffer type, so a tensor keeps the alignment its kernels assume
+
+    GGML_UNUSED(buft);
+}
+
+static size_t ggml_backend_cuda_host_direct_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    if (ggml_cuda_q3k_padded_storage_tensor(tensor)) {
+        return ggml_cuda_q3k_padded_storage_alloc_size(tensor);
+    }
+
+    size_t size = ggml_nbytes(tensor);
+
+    // the same trailing row padding the device buffer type gives, so a quantized tensor can be read
+    // by the same kernels wherever it lives
+    if (ggml_is_quantized(tensor->type) && tensor->ne[0] % MATRIX_ROW_PADDING != 0) {
+        GGML_ASSERT(tensor->nb[0] == ggml_element_size(tensor));
+        size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - tensor->ne[0] % MATRIX_ROW_PADDING);
+    }
+
+    return size;
+
+    GGML_UNUSED(buft);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_host_direct_buffer_type(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+
+    static std::vector<ggml_backend_cuda_host_direct_buffer_type_context> ctxs;
+    static std::vector<ggml_backend_buffer_type>                         bufts;
+    static bool                                                          initialized = false;
+
+    if (!initialized) {
+        const int n_devices = ggml_backend_cuda_get_device_count();
+        ctxs.resize(n_devices);
+        bufts.resize(n_devices);
+        for (int i = 0; i < n_devices; i++) {
+            ctxs[i].device = i;
+            ctxs[i].name   = GGML_CUDA_NAME + std::to_string(i) + "_Host_Direct";
+            bufts[i]       = {
+                /* .iface    = */ {
+                    /* .get_name         = */ ggml_backend_cuda_host_direct_buffer_type_name,
+                    /* .alloc_buffer     = */ ggml_backend_cuda_host_direct_alloc_buffer,
+                    /* .get_alignment    = */ ggml_backend_cuda_host_direct_get_alignment,
+                    /* .get_max_size     = */ NULL,  // defaults to SIZE_MAX
+                    /* .get_alloc_size   = */ ggml_backend_cuda_host_direct_get_alloc_size,
+                    /* .is_host          = */ ggml_backend_cpu_buffer_type()->iface.is_host,
+                },
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context  = */ &ctxs[i],
+            };
+        }
+        initialized = true;
+    }
+
+    return &bufts[device];
+}

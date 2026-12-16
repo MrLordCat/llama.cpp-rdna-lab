@@ -1,0 +1,186 @@
+# R173: ROCm feature parity - the memory tiers Vulkan already has
+
+Backend: ROCm/HIP. Opened 2026-12-16, after [R172](R172_rocm_decode_kernels.md)
+explained the decode gap and closed its kernel hypotheses.
+
+**User decision of 2026-12-16 that frames this lane:** nothing is pushed until
+ROCm is closed, i.e. until the mechanisms the fork built for Vulkan exist on
+HIP - weights in RAM, weights on disk, and the prompt cache in RAM or on disk
+for Qwen4. The commits of R172 wait on `master` until then.
+
+## 1. What Vulkan has and HIP does not
+
+The fork's Vulkan-only surface in `src/` is exactly two files - everything else
+(MTP, ngram-v2, the prompt cache, the PP/TG scheduler, QSA, the two-card
+planner) is backend-agnostic and already runs on ROCm:
+
+| Mechanism | Vulkan side | HIP side today | Note |
+| --- | --- | --- | --- |
+| **KV in RAM, per device** (`LLAMA_VK_KV_HOST_LAYERS`, `_DIRECT`, `_MODE`, `_POSITION`, `_AUTO_Q8`, `_INDEXER`, `_MTP`) | `ggml_backend_vk_host_direct_buffer_type_for_device`, hook in `src/llama-kv-cache.cpp:420` | nothing; `ggml_backend_cuda_host_buffer_type` is plain pinned staging memory, its device is the CPU | [D158] |
+| **Experts in RAM** (`LLAMA_VK_EXPERTS_HOST` regex) | loader hook `src/llama-model-loader.cpp:1706`, VRAM expert cache with `expert_cache_step.comp` (`GGML_VK_EXPERT_CACHE_SLOTS`, `_WARM`) | nothing | [D159], [D160] |
+| **Experts on disk** (`LLAMA_VK_EXPERTS_DISK`) | `ggml_backend_vk_disk_buffer_type_for_device`, `vk_disk.inc` (817 lines), pinned ring `GGML_VK_EXPERTS_DISK_RING`, partial reads `_PARTIAL`, `expert_disk_request` shader, padded `.vkpad` sidecar | nothing | [D159], [D160] |
+| **Memory plans that use those tiers** | `serve.ps1` / `serve.sh` emit `LLAMA_VK_*`; GUI 2.0 knows `Vulkan_Host_Direct` | a ROCm device gets a VRAM-only plan | |
+| **Keepalive window 50 -> 2000 ms** | measured and raised on Vulkan | `GGML_HIP_KEEPALIVE_WINDOW_MS` exists, default 50, never measured | [D169] §10 |
+| **D170 precision defaults** | deterministic `TOPK_MOE`, f32 marks | HIP compiles the casts and ignores the `op_params` mark | [D170] |
+| **Quality gate** | D171 table | the last ROCm gate is D163 | [D163] |
+
+The prompt cache itself (`--cache-ram`, `--cache-disk`, the LCP lookup, the disk
+spill thread) is server-side and backend-agnostic: it needs a ROCm verification
+run, not a port.
+
+## 2. What HIP makes easier than Vulkan
+
+The Vulkan tiers carry machinery HIP does not need:
+
+- **No padded layout.** Vulkan repads Q3_K/Q6_K blocks into a device layout
+  (D153), which is why the disk tier needs a `<model>.vkpad` sidecar copy of
+  every tensor. HIP pads only the trailing part of a row, and only when
+  `ne[0] % 512 != 0`; Qwen4's expert tensors are 2048 and 512 wide, so their
+  bytes on disk are exactly the bytes the kernel wants. A HIP disk tier can read
+  from the GGUF itself - no sidecar, no first-start write of ~10 GB.
+- **Host memory is dereferenceable without an import.** Vulkan has to import the
+  host allocation into the device (`VK_EXT_external_memory_host`) and keeps a
+  per-device buffer type because an import belongs to one device. `hipHostMalloc`
+  with `hipHostMallocMapped | hipHostMallocPortable` gives one allocation that
+  every device can read, and kernels take raw pointers, so the same memory can
+  serve both cards. The per-device buffer type is still the right shape (the
+  scheduler must see the GPU as the tensor's device), but there is no import
+  that can fail at 14.4 GB the way D160 saw on Vulkan.
+
+## 3. Phases
+
+Each phase closes with a measurement in the same session as its control, both
+cards, answers checked, and a line in section 6.
+
+- **P1. Host-direct buffer type on HIP.** `ggml_backend_cuda_host_direct_buffer_type_for_device(dev)`:
+  pinned, mapped, portable host memory whose buffer type reports the GPU as its
+  device; `set_tensor`/`get_tensor` are plain memcpy. Closes with
+  `test-backend-ops` unchanged on `ROCm0` and a `ROCm0_Host_Direct` line in the
+  memory log of a server that allocates one.
+- **P2. KV in RAM.** Generalise the `GGML_USE_VULKAN` block of
+  `src/llama-kv-cache.cpp`: accept ROCm devices, add backend-neutral
+  `LLAMA_KV_HOST_*` names and keep `LLAMA_VK_KV_HOST_*` as aliases. Closes with
+  one 98K plan that puts N attention layers in RAM against the all-VRAM plan,
+  answers correct in both.
+- **P3. Experts in RAM.** Loader hook plus whatever `MUL_MAT_ID` needs. Step 1 is
+  the naive version - the expert kernels read straight from mapped host memory -
+  measured on prefill and decode; step 2, only if step 1 is too slow on decode,
+  is a VRAM expert cache (the HIP twin of `expert_cache_step.comp` plus the id
+  rewrite). Closes against D160's Vulkan numbers for the same plan.
+- **P4. Experts on disk.** A disk buffer type for HIP, a pinned read ring and
+  on-demand reads at dispatch, without the `.vkpad` sidecar (section 2). Closes
+  with a Q6 plan whose expert layers live on disk, answers correct, decode
+  measured against D160's Vulkan Q6 numbers.
+- **P5. The 12-12...12-15 backlog** (DEFERRED section 2): the keepalive window,
+  the verify cost of wide batches, the D170 precision defaults, and a ROCm
+  quality gate on the D163 KLD set.
+- **P6. Plans and GUI.** `serve.ps1` / `serve.sh` emit the ROCm tier
+  environment, GUI 2.0 learns the ROCm host-direct buffer, and the README gets
+  its ROCm column back.
+- **P7. Prompt cache on ROCm.** Verification only: the D160 cold-turn harness
+  (`build_logs/d160-prefix-cache/cold_turns.py`) on a ROCm build, RAM and disk
+  tiers, three sessions, answers checked.
+
+- **P2b. VRAM staging for the host tiers.** One mechanism, shared by P2, P3 and
+  P4: when a dispatch reads host-resident rows with more than a few tokens,
+  copy them into a VRAM scratch first and run the kernel there. Section 3a shows
+  why it is not optional - without it, prompt reading runs at link speed.
+
+Order: P1 -> P2 -> P7 -> P5 -> P2b -> P3 -> P4 -> P6. P1 and P2 unlock
+long-context plans on ROCm for little code; P7 and P5 are checks that may need
+none; P2b is the mechanism the heavy ports share, and P3/P4 are what the user's
+"weights in RAM and on disk" means.
+
+## 3a. P1 and P2 done: KV in RAM works on HIP, and prefill pays for it
+
+**P1, the buffer type** (`ggml/src/ggml-cuda/runtime/runtime_buffers.inc`):
+`ROCm<N>_Host_Direct` allocates `hipHostMalloc` memory with
+`hipHostMallocMapped | hipHostMallocPortable`, checks once with
+`hipHostGetDevicePointer` that the device sees it at its host address (a tensor
+carries one pointer, so an address that differs would hand a kernel a wild
+pointer), and wraps it in a CPU buffer whose `buft->device` is the GPU. 128-byte
+alignment and the trailing quantized-row padding match the device buffer type,
+so a tensor is laid out the same wherever it lives. The scheduler needed one
+line: `ggml_backend_cuda_device_supports_buft` now accepts the type when it
+names that device.
+
+**P2, the placement** (`src/llama-kv-cache.cpp`): the tier is no longer
+Vulkan-only. Every `LLAMA_VK_KV_HOST_*` name gained a backend-neutral
+`LLAMA_KV_HOST_*` alias (the old names still win when both are set, because the
+measured plans emit them), and the per-layer hook picks the host-direct type of
+whichever backend owns the layer. On HIP the tier is always direct: this
+backend's plain pinned buffer type belongs to the CPU, so using it would move
+attention off the GPU instead of moving only its KV. The two automatic rules
+(the qwen35 130K lanes) stay Vulkan-only - they were measured there.
+
+Measured, Qwen4 Q4, L1, two cards, `-NoNgram`, answers 2/2 in every run, three
+adjacent runs in one session:
+
+| KV layers in RAM | prompt t/s | decode t/s | KV moved |
+| ---: | ---: | ---: | --- |
+| 0 (baseline) | 4542.2 | 84.37 | - |
+| 2 | 1307.3 | 82.92 | 192 MiB on `ROCm1` |
+| 8 | 403.4 | 74.28 | 288 MiB `ROCm0` + 480 MiB `ROCm1` |
+
+Decode costs about **0.9% per layer** and prompt reading collapses: two layers
+of ten already cut it by 71%, eight by 91%. That is the expected shape and it
+names the next piece of work. Decode reads a layer's K/V once per token, so PCIe
+latency hides behind the rest of the graph; prefill re-reads the whole cache for
+every ubatch, so it runs at the speed of the link - and one of these cards sits
+on PCIe 4.0 x4.
+
+Vulkan does not have that cliff because its tier is not only a buffer: D158
+stages blocks into a VRAM pool and caches them (`pipeline_kv_pool_cache_update`,
+`_copy`, `_inval`). The same is true of the expert tiers - the Vulkan backend
+stages whole tensors into VRAM for large ubatches and keeps a VRAM cache of the
+routed experts for decode. So the HIP port of P3/P4 is not "allocate it in RAM";
+the tiers are 90% staging and 10% allocation, and the staging has to be written
+for HIP once and shared by KV, experts in RAM and experts on disk.
+
+**P2b, added to the plan:** stage the host-resident K/V into a VRAM scratch for
+large ubatches, so prefill reads RAM once per ubatch instead of once per
+attention. Until P2b lands, the tier is for decode-bound long-context plans, not
+for prompt-heavy ones.
+
+## 4. Lane contract
+
+- Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
+  KV f8, `serve.ps1` plans, answers checked with
+  `build_logs/d147-iq4xs/answers_generic.py`.
+- A tier is only accepted when the answers match and the speed is recorded next
+  to the Vulkan number for the same plan, measured in one session.
+- No mode changes to make a number look better: the plan that is compared must
+  be the plan that is claimed.
+- `build-rocm102` only (ROCm 10.2 SDK in `../rocm102-venv`); the three SDK DLLs
+  stay beside the binaries.
+
+## 5. Guardrails
+
+Same as [R172](R172_rocm_decode_kernels.md) section 5: one sequential owner for
+the GPUs, the SDK `bin` on `PATH`, no full `test-backend-ops` run, and the
+shared-build reminder (new strings live in `ggml-hip.dll` and `llama.dll`, not
+in the exe).
+
+## 6. Status
+
+- 2026-12-16: lane opened, inventory of section 1 read off the code
+  (`GGML_USE_VULKAN` appears in `src/` only in `llama-kv-cache.cpp` and
+  `llama-model-loader.cpp`), and the two HIP simplifications of section 2
+  verified in `runtime_buffers.inc` (`MATRIX_ROW_PADDING`, trailing only).
+- 2026-12-16, section 3a: P1 and P2 done. `ROCm<N>_Host_Direct` exists, the KV
+  tier places layers in it on either backend, answers 2/2 at 2 and 8 layers.
+  Decode costs ~0.9% per layer, prompt reading collapses without staging, so
+  P2b was added and the heavy ports were re-read as "staging first".
+
+## Next
+
+- P7 and P5 next (checks, cheap), then P2b.
+- Open question for P2b: whether the KV staging can reuse the pool the backend
+  already allocates for FA, or needs its own scratch per layer.
+
+[D158]: D158_kv_cache_in_host_ram.md
+[D159]: D159_vram_offload_beyond_kv.md
+[D160]: D160_prompt_cache_disk_and_single_gpu.md
+[D163]: D163_quality_gate_and_fp8_review.md
+[D169]: D169_ngram_v2.md
+[D170]: D170_qwen4_vulkan_precision.md

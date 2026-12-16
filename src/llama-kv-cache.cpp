@@ -9,6 +9,10 @@
 #include "ggml-vulkan.h"
 #endif
 
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -129,8 +133,20 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // R173: the host-KV tier is no longer Vulkan-only, so every LLAMA_VK_KV_HOST_* name has a
+    // backend-neutral LLAMA_KV_HOST_* alias. The old names keep working and win when both are set,
+    // because the measured plans of D158/D160 and serve.ps1 still emit them.
+    auto kv_host_env = [](const char * suffix) -> const char * {
+        const std::string vk  = std::string("LLAMA_VK_KV_HOST_") + suffix;
+        if (const char * v = getenv(vk.c_str())) {
+            return v;
+        }
+        const std::string neutral = std::string("LLAMA_KV_HOST_") + suffix;
+        return getenv(neutral.c_str());
+    };
+
     int vk_host_kv_layers = -1;
-    if (const char * env = getenv("LLAMA_VK_KV_HOST_LAYERS")) {
+    if (const char * env = kv_host_env("LAYERS")) {
         vk_host_kv_layers = atoi(env);
     }
     // D131 R9: opt-in per-block K scale for f8 KV (1 f16 per 256 values).
@@ -143,16 +159,16 @@ llama_kv_cache::llama_kv_cache(
     }
     bool vk_host_kv_direct = false;
     bool vk_host_kv_direct_set = false;
-    if (const char * env = getenv("LLAMA_VK_KV_HOST_DIRECT")) {
+    if (const char * env = kv_host_env("DIRECT")) {
         vk_host_kv_direct = atoi(env) != 0;
         vk_host_kv_direct_set = true;
     }
     bool vk_host_kv_from_first = false;
-    if (const char * env = getenv("LLAMA_VK_KV_HOST_POSITION")) {
+    if (const char * env = kv_host_env("POSITION")) {
         vk_host_kv_from_first = strcmp(env, "first") == 0;
     }
     int vk_host_kv_mask = 3;
-    if (const char * env = getenv("LLAMA_VK_KV_HOST_MODE")) {
+    if (const char * env = kv_host_env("MODE")) {
         if (strcmp(env, "k") == 0) {
             vk_host_kv_mask = 1;
         } else if (strcmp(env, "v") == 0) {
@@ -252,10 +268,10 @@ llama_kv_cache::llama_kv_cache(
     // D158: caches with their own hparams (the QSA indexer cache) and the MTP draft cache stay in VRAM: the
     // indexer scores every pool on every token, so reading it over PCIe would cost far more than it saves.
     // LLAMA_VK_KV_HOST_INDEXER=1 / LLAMA_VK_KV_HOST_MTP=1 move them too.
-    if (vk_host_kv_layers > 0 && hparams_override != nullptr && getenv("LLAMA_VK_KV_HOST_INDEXER") == nullptr) {
+    if (vk_host_kv_layers > 0 && hparams_override != nullptr && kv_host_env("INDEXER") == nullptr) {
         vk_host_kv_layers = 0;
     }
-    if (vk_host_kv_layers > 0 && is_mtp_context && getenv("LLAMA_VK_KV_HOST_MTP") == nullptr) {
+    if (vk_host_kv_layers > 0 && is_mtp_context && kv_host_env("MTP") == nullptr) {
         vk_host_kv_layers = 0;
     }
     if (vk_host_kv_layers > 0 && (uint32_t) vk_host_kv_layers > n_layer_kv_filtered) {
@@ -266,7 +282,7 @@ llama_kv_cache::llama_kv_cache(
     uint32_t kv_layer_idx = 0;
 
     if (vk_host_kv_layers > 0 && vk_host_kv_mask != 0) {
-        LLAMA_LOG_INFO("%s: Vulkan host-KV residency guard enabled for %s %d/%u KV layers, mode=%s%s%s%s\n", __func__,
+        LLAMA_LOG_INFO("%s: host-KV residency guard enabled for %s %d/%u KV layers, mode=%s%s%s%s\n", __func__,
                 vk_host_kv_from_first ? "first" : "last", vk_host_kv_layers, n_layer_kv_filtered,
             vk_host_kv_mask == 1 ? "k" : vk_host_kv_mask == 2 ? "v" : "kv", vk_host_kv_direct ? ", direct" : "",
             auto_vk_host_kv ? " (auto)" : "", opt_in_q8_vk_host_kv ? " (q8 opt-in)" : "");
@@ -409,21 +425,34 @@ llama_kv_cache::llama_kv_cache(
                 vk_mixed_kv_warned = true;
             }
 
-            const bool use_vk_host_buft =
+            const bool use_host_buft =
                 vk_host_kv_layers > 0 &&
                 vk_host_kv_mask != 0 &&
                 kv_layer_idx >= vk_host_kv_first &&
-                kv_layer_idx < vk_host_kv_last &&
-                strncmp(dev_name_k, "Vulkan", 6) == 0;
-            if (use_vk_host_buft) {
-                auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+                kv_layer_idx < vk_host_kv_last;
+            if (use_host_buft) {
+                ggml_backend_buffer_type_t host_buft = nullptr;
+                const bool dev_is_vk = strncmp(dev_name_k, "Vulkan", 6) == 0;
 #ifdef GGML_USE_VULKAN
-                if (vk_host_kv_direct) {
+                if (dev_is_vk) {
                     // D158: one host-direct buffer type per GPU (imported into that GPU only), so a layer
                     // split keeps every layer's KV reads and writes on its own device.
-                    host_buft = ggml_backend_vk_host_direct_buffer_type_for_device(dev);
+                    host_buft = vk_host_kv_direct
+                        ? ggml_backend_vk_host_direct_buffer_type_for_device(dev)
+                        : ggml_backend_dev_host_buffer_type(dev);
                 }
 #endif
+#ifdef GGML_USE_CUDA
+                // R173: the HIP tier is always direct. The plain pinned buffer type of this backend belongs
+                // to the CPU, so using it would move attention off the GPU instead of moving only its KV;
+                // the host-direct type names the GPU and its kernels read the rows over PCIe.
+                // The two automatic rules above (the qwen35 130K lanes) were measured on Vulkan only, so on
+                // this backend the tier needs an explicit LLAMA_KV_HOST_LAYERS.
+                if (!dev_is_vk && !auto_vk_host_kv && !opt_in_q8_vk_host_kv) {
+                    host_buft = ggml_backend_cuda_host_direct_buffer_type_for_device(dev);
+                }
+#endif
+                (void) dev_is_vk;
                 if (host_buft) {
                     if (vk_host_kv_mask & 1) {
                         buft_k = host_buft;
