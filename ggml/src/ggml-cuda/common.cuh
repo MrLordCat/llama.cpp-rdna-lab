@@ -1502,6 +1502,12 @@ struct ggml_backend_cuda_context {
         if (time_now - last_graph_eviction_sweep >= 5'000'000) {
             last_graph_eviction_sweep = time_now;
             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+                // D149: the last computed graph is still owned by the context until
+                // ggml_cuda_d149_finalize_last_graph() drains its predicted puts.
+                if (it->second.get() == d149_last_graph) {
+                    ++it;
+                    continue;
+                }
                 if (time_now - it->second->last_used_time >= 10'000'000) {
                     it = cuda_graphs.erase(it);
                 } else {
