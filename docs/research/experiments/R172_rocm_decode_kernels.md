@@ -300,6 +300,78 @@ Artifacts: `build_logs/r172-rocm/k3_*.log` (the on/off pairs),
 `k3_q38_l1.log` (dense control), `pairs.py` (adjacent-launch pairs of the
 census).
 
+## 4d. K4/K1: the kernels are not slower, the dispatch is
+
+`test-backend-ops perf` on the decode shapes the census ranked, same shapes on
+both backends, one card each (`build_logs/r172-rocm/kern_cmp.ps1`):
+
+| case, us/run | rocm0 | rocm1 | vulkan0 | vulkan1 |
+| --- | ---: | ---: | ---: | ---: |
+| `MUL_MAT f32 m=1 k=2048` | 2.69 | 2.68 | 1.25 | 1.24 |
+| `MUL_MAT f32 m=256 k=2048` | 4.64 | 4.62 | 1.40 | 1.40 |
+| `MUL_MAT q8_0 m=64 k=2048` | 4.82 | 4.84 | 1.50 | 1.52 |
+| `MUL_MAT q8_0 m=260 k=8192` | 6.52 | 6.28 | 3.40 | 3.35 |
+| `MUL_MAT q8_0 m=1024 k=2048` | 6.67 | 6.71 | 2.69 | 2.67 |
+| `MUL_MAT q8_0 m=2048 k=512` | 5.38 | 5.36 | 3.99 | 4.04 |
+| `MUL_MAT q8_0 m=8192 k=256` | 7.36 | 7.35 | 9.50 | 17.76 |
+| `MUL_MAT q8_0 m=2048 k=4096` | 11.26 | 11.35 | 11.08 | 10.22 |
+| `MUL_MAT q8_0 m=12288 k=2048` | 30.13 | 30.27 | 29.51 | 27.17 |
+| `MUL_MAT q8_0 m=248320 k=2048` | 859.47 | 859.98 | 862.63 | 861.56 |
+
+The large shapes are level (the output head, 859 against 862, is the clearest
+case) and one is ROCm's win; everything small carries a roughly constant penalty
+of 1.4 to 4 us. The same split holds outside matmul - `ADD f32 ne=[4096,1,1,1]`
+costs 2.34 us on ROCm against 1.10 on Vulkan, while the same ADD repeated 512
+times (24 MB) costs 17.80 against 18.83, i.e. ROCm is **faster** once the kernel
+has work to do. So K4 answers itself: the HIP kernels are not slower. There is a
+floor of about 2.3-2.7 us per dispatch on ROCm against about 1.1-1.25 us on
+Vulkan, and Qwen4's decode token is made almost entirely of dispatches that sit
+on that floor.
+
+**The floor is not the CPU enqueue.** HIP graphs are worth nothing here - Qwen4
+Q4, L1, two cards, answers 2/2 in each run:
+
+| Qwen4 Q4, L1, ROCm | prompt | decode |
+| --- | ---: | ---: |
+| HIP graphs on (default) | 4566.9 / 4522.3 | 83.35 / 83.26 |
+| `GGML_HIP_DISABLE_GRAPHS=1` | 4545.6 / 4517.8 | 83.41 / 83.41 |
+
+Replaying a captured graph instead of enqueuing every node by hand changes
+nothing, so what the floor buys is paid on the device side (or in the packet
+each dispatch still costs), not in the host loop. That also retires the idea
+that the census needed graphs off to be fair.
+
+**The arithmetic closes the gap.** `skipcensus.py` counts the launched nodes of
+one decode token (three graphs: a 35-node head and a 945-node body on device 0,
+890 nodes on device 1 - in a layer split the two cards run one after the other
+inside a token, so their nodes add):
+
+| | launched nodes per token | token | per-token delta |
+| --- | ---: | ---: | ---: |
+| ROCm, before K3 step 1 | 1950 | 11.9 ms (84.1 t/s) | |
+| ROCm, after K3 step 1 | 1870 | 11.9 ms | |
+| Vulkan | 2081 | 9.5 ms (104.8 t/s) | 2.4 ms |
+
+1870 dispatches times the measured floor difference of ~1.3 us is 2.4 ms - the
+entire Qwen4 gap. The in-situ price of one dispatch can also be read off the
+fusion control of section 4b: `GGML_CUDA_DISABLE_FUSION=1` adds about 846
+launches per token (3 per `SCALE skip=3`, 9 per `SOFT_MAX skip=9`, 6 per
+`ADD skip=6`, 1 per `RMS_NORM skip=1` and so on, counted over the same token)
+and costs 1.26 ms, i.e. **~1.5 us per launch**, memory traffic included. Both
+readings agree, and they agree with K3 step 1: the census confirms the new
+fusion fires 86 times per token (`SCALE skip=1` 86, and the node count drops
+1950 -> 1870), which at 1.5 us predicts 0.11 ms = 0.9% of decode, against the
++0.5% that was measured.
+
+The dense control falls out of the same arithmetic: Qwen3.8 issues 653 launches
+for a 32 ms token, so the same floor is ~3% there - inside noise, which is
+exactly why section 4a found parity. **The Qwen4 lag is not a kernel problem and
+not a model problem: it is the number of dispatches times the price of a
+dispatch.**
+
+Artifacts: `build_logs/r172-rocm/kern_cmp_out.txt`, `kern/*.txt`,
+`k4gOn*.log`, `k4gOff*.log`, `census_k3chk.log`, `skipcensus.py`.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -336,13 +408,26 @@ census).
   worth +0.5% of decode at L1 and nothing measurable at L3. That result
   demotes K3 from first place: the missing small-op chains are each worth
   fractions of a percent, so they cannot account for the -20%.
+- 2026-12-16, section 4d: K4 and K1 answered and closed. Per-shape kernel time
+  is level with Vulkan (the output head 859 us against 862); small dispatches
+  carry a floor of ~2.3-2.7 us against Vulkan's ~1.1-1.25, HIP graphs are worth
+  0.0% so the floor is not the host enqueue, and 1870 dispatches per token times
+  that difference is the whole 2.4 ms gap. The lane's question becomes K5: the
+  price of a dispatch.
 
 ## Next
 
-- K4 / K1 first now: compare absolute per-shape `MUL_MAT` time between the two
-  backends with `build_logs/r172-rocm/kern_cmp.ps1` (the heavy decode shapes of
-  the census: q8_0 (8192,260), (256,8192), (2048,12288)), then the fixed cost
-  per MMVQ launch.
+- **K5, the lane's real question now:** why a HIP dispatch costs ~1.5 us in situ
+  (2.3-2.7 us back to back) against Vulkan's ~1.1, when it is not the host
+  enqueue. Sub-steps, cheapest first: (a) read the HIP launch path in
+  `ggml/src/ggml-cuda/runtime/` for per-node extras (error checks, memsets,
+  pointer uploads) that Vulkan does not do; (b) a standalone HIP microbench of
+  N empty kernels - one stream, a captured graph, several streams - to separate
+  packet cost from the inter-kernel barrier; (c) if it is the barrier, check
+  whether independent branches of the ggml graph can share a token on separate
+  streams.
+- K1 and K2 are closed by section 4d: per-shape kernel time is level with
+  Vulkan, so neither MMVQ's inner loop nor the FA operand path is the lag.
 - K3 remainder, as small change and only when a lane pass is cheap:
   `SIGMOID_MUL`, `SSM_CONV_SILU`, `GDN_STATE_CPY`,
   `TOPK_MOE_EARLY_SOFTMAX_NORM`, `MUL_MAT_ID_MUL`.
