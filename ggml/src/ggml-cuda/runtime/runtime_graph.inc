@@ -1264,6 +1264,179 @@ static __global__ void ggml_cuda_expert_gather_kernel(
     }
 }
 
+// R173 P3 step 2: CLOCK step of a routed-expert cache. One thread walks the n_in routed ids in order:
+// a cached expert marks its slot referenced; a missing one takes the next slot the clock hand finds
+// unreferenced and unused by this call, evicting its owner, and goes on the miss list. All state stays
+// in VRAM, so the step replays inside a captured graph. n_in < slots guarantees a victim exists.
+static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__ meta, const char * __restrict__ ids,
+        const size_t ids_nb0, const size_t ids_nb1, const int n_used, const int n_in, const int n_exp, const int S) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    int32_t * map     = meta;
+    int32_t * owner   = map + n_exp;
+    int32_t * ref     = owner + S;
+    int32_t * use     = ref + S;
+    int32_t * hdr     = use + S;            // hand, call, n_miss
+    int32_t * miss_e  = hdr + 4;
+    int32_t * miss_s  = miss_e + GGML_CUDA_EXPERT_CACHE_MAX_IN;
+    int32_t * ids_out = miss_s + GGML_CUDA_EXPERT_CACHE_MAX_IN;
+
+    int call = hdr[1] + 1;
+    if (call <= 0) {                        // wrapped: no slot may carry a stale stamp
+        for (int s = 0; s < S; s++) {
+            use[s] = 0;
+        }
+        call = 1;
+    }
+    hdr[1] = call;
+
+    int hand   = hdr[0];
+    int n_miss = 0;
+    for (int i = 0; i < n_in; i++) {
+        const int e = *(const int32_t *) (ids + (i / n_used) * ids_nb1 + (i % n_used) * ids_nb0);
+        int s = map[e];
+        if (s < 0) {
+            for (;;) {
+                if (use[hand] != call) {
+                    if (ref[hand] == 0) {
+                        break;
+                    }
+                    ref[hand] = 0;
+                }
+                hand = hand + 1 == S ? 0 : hand + 1;
+            }
+            s = hand;
+            hand = hand + 1 == S ? 0 : hand + 1;
+            if (owner[s] >= 0) {
+                map[owner[s]] = -1;
+            }
+            owner[s] = e;
+            map[e]   = s;
+            miss_e[n_miss] = e;
+            miss_s[n_miss] = s;
+            n_miss++;
+        }
+        ref[s] = 1;
+        use[s] = call;
+        ids_out[i] = s;
+    }
+    hdr[0] = hand;
+    hdr[2] = n_miss;
+}
+
+// copies the missed experts from host memory into their slots; launched for the worst case, block x
+// beyond the miss count of this call returns at once
+static __global__ void ggml_cuda_expert_cache_fill_kernel(const int32_t * __restrict__ meta, const char * __restrict__ src,
+        char * __restrict__ w, const size_t ebytes, const int n_exp, const int S) {
+    const int32_t * hdr    = meta + n_exp + 3 * S;
+    const int32_t * miss_e = hdr + 4;
+    const int32_t * miss_s = miss_e + GGML_CUDA_EXPERT_CACHE_MAX_IN;
+    const int m = blockIdx.x;
+    if (m >= hdr[2]) {
+        return;
+    }
+    const int4 * s = (const int4 *) (src + (size_t) miss_e[m] * ebytes);
+    int4 *       d = (int4 *) (w + (size_t) miss_s[m] * ebytes);
+    const size_t n = ebytes / sizeof(int4);
+    for (size_t i = (size_t) blockIdx.y * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.y * blockDim.x) {
+        d[i] = s[i];
+    }
+}
+
+static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) {
+    static const int slots_env = [] {
+        const char * v = getenv("GGML_CUDA_EXPERT_CACHE_SLOTS");
+        return v ? atoi(v) : 128;
+    }();
+    if (slots_env <= 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_expert_cache_mutex);
+    for (auto & c : ggml_cuda_expert_caches) {
+        if (c->device == ctx.device && c->key == src0->data) {
+            return c->w ? c.get() : nullptr;
+        }
+    }
+    // no allocation while a graph is being captured: that token takes the gather, the next one creates the cache
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+    if (cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+
+    auto c    = std::make_unique<ggml_cuda_expert_cache>();
+    c->device = ctx.device;
+    c->key    = src0->data;
+    c->n_exp  = (int) src0->ne[2];
+    c->slots  = std::min(slots_env, c->n_exp);
+    c->ebytes = src0->nb[2];
+    if (cudaMalloc((void **) &c->w, (size_t) c->slots * c->ebytes) != cudaSuccess ||
+            cudaMalloc((void **) &c->meta, c->meta_ints() * sizeof(int32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (c->w) {
+            CUDA_CHECK(cudaFree(c->w));
+        }
+        c->w    = nullptr;
+        c->meta = nullptr;
+        GGML_LOG_WARN("%s: device %d: no VRAM for the expert cache of %s, it keeps the gather\n", __func__, ctx.device, src0->name);
+        ggml_cuda_expert_caches.push_back(std::move(c));
+        return nullptr;
+    }
+    // map and owner -1, ref/use/hdr/lists 0
+    CUDA_CHECK(cudaMemsetAsync(c->meta, 0xFF, ((size_t) c->n_exp + c->slots) * sizeof(int32_t), ctx.stream()));
+    CUDA_CHECK(cudaMemsetAsync(c->meta + c->n_exp + c->slots, 0,
+                               (c->meta_ints() - c->n_exp - c->slots) * sizeof(int32_t), ctx.stream()));
+    GGML_LOG_INFO("%s: device %d: expert cache for %s: %d of %d experts, %.1f MiB\n", __func__, ctx.device, src0->name,
+                  c->slots, c->n_exp, (double) c->slots * c->ebytes / (1024.0 * 1024.0));
+    ggml_cuda_expert_caches.push_back(std::move(c));
+    return ggml_cuda_expert_caches.back().get();
+}
+
+static bool ggml_cuda_host_stage_cache_experts(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st) {
+    ggml_tensor * src0 = node->src[0];
+    ggml_tensor * ids  = node->src[2];
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_in   = ids->ne[0] * ids->ne[1];
+    if (n_in > GGML_CUDA_EXPERT_CACHE_MAX_IN) {
+        return false;
+    }
+    ggml_cuda_expert_cache * c = ggml_cuda_expert_cache_get(ctx, src0);
+    if (c == nullptr || n_in >= c->slots) {
+        return false;
+    }
+    int32_t * ids_out = c->meta + c->n_exp + 3 * c->slots + 4 + 2 * GGML_CUDA_EXPERT_CACHE_MAX_IN;
+
+    ggml_cuda_expert_cache_step_kernel<<<1, 32, 0, ctx.stream()>>>(
+        c->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, c->n_exp, c->slots);
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_expert_cache_fill_kernel<<<dim3((unsigned) n_in, 32), 256, 0, ctx.stream()>>>(
+        c->meta, (const char *) src0->data, c->w, c->ebytes, c->n_exp, c->slots);
+    CUDA_CHECK(cudaGetLastError());
+
+    st.copy[0]       = *src0;
+    st.copy[0].data  = c->w;
+    st.copy[0].ne[2] = c->slots;
+    st.copy[0].nb[3] = st.copy[0].nb[2] * c->slots;
+    st.orig[0]       = src0;
+    node->src[0]     = &st.copy[0];
+
+    st.copy[2]           = *ids;
+    st.copy[2].data      = ids_out;
+    st.copy[2].nb[0]     = sizeof(int32_t);
+    st.copy[2].nb[1]     = sizeof(int32_t) * n_used;
+    st.copy[2].nb[2]     = st.copy[2].nb[1] * ids->ne[1];
+    st.copy[2].nb[3]     = st.copy[2].nb[2];
+    st.copy[2].view_src  = nullptr;
+    st.copy[2].view_offs = 0;
+    st.orig[2]           = ids;
+    node->src[2]         = &st.copy[2];
+
+    st.node   = node;
+    st.active = true;
+    return true;
+}
+
 static bool ggml_cuda_host_stage_gather_experts(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st) {
     static const bool enabled = [] {
         const char * v = getenv("GGML_CUDA_EXPERT_GATHER");
@@ -1278,6 +1451,11 @@ static bool ggml_cuda_host_stage_gather_experts(ggml_backend_cuda_context & ctx,
             ggml_cuda_tensor_is_host_direct(ids) || !ggml_is_contiguous(src0) || src0->ne[3] != 1) {
         return false;
     }
+    if (src0->nb[2] % 16 == 0 && ((uintptr_t) src0->data) % 16 == 0 && ids->ne[2] == 1 &&
+            ggml_cuda_host_stage_cache_experts(ctx, node, st)) {
+        return true;
+    }
+
     const int64_t n_used   = ids->ne[0];
     const int64_t n_tokens = ids->ne[1];
     const int64_t n_slots  = n_used * n_tokens;

@@ -383,6 +383,52 @@ the all-VRAM reference of the same session is 4440.3 / 84.47:
 - Prompt reading follows the D160 recipe: ubatch 4096 copies each expert tensor
   a quarter as often, +50%.
 
+## 3i. P3 step 2: the VRAM expert cache (the D159 twin)
+
+**Mechanism** (`runtime_graph.inc`, registry in `runtime_buffers.inc`): each
+host-resident expert tensor gets, on first small-batch use, a VRAM cache of
+`GGML_CUDA_EXPERT_CACHE_SLOTS` experts (default 128, `<= 0` turns it off) plus
+an int32 metadata block (`map[n_exp]`, `owner/ref/use[slots]`, a header and
+the miss lists). Per `MUL_MAT_ID` two kernels run:
+
+- `ggml_cuda_expert_cache_step_kernel` (one thread, CLOCK like D159): a hit
+  sets the reference bit; a miss takes the first slot that is neither used by
+  this call nor recently referenced, evicts its owner and records
+  `(expert, slot)`; the remapped ids are the slot numbers.
+- `ggml_cuda_expert_cache_fill_kernel` copies only the misses from RAM with
+  16-byte loads; blocks past the miss count return at once.
+
+The node then runs the unchanged MMVQ on the cache tensor (`ne[2] = slots`).
+All state lives in device memory, so the path replays inside HIP graphs; no
+host sync, no readback. The cache is not allocated while a stream is being
+captured (that token takes the gather of section 3h). It is freed together
+with the host-direct buffer it shadows. When the cache does not apply (more than
+128 routed ids, ids not contiguous, misaligned tensor), the gather stays the
+fallback.
+
+Qwen4 Q4, two cards (`ROCm1,ROCm0`), `-NoNgram`, L1, answers 2/2 in every run;
+gather numbers from section 3h:
+
+| experts in RAM | card (link) | cache | VRAM for cache | decode |
+| --- | --- | --- | ---: | ---: |
+| layers 0-9 | `ROCm1` (x8) | off (`SLOTS=0`, = gather) | 0 | 44.40 |
+| layers 0-9 | `ROCm1` (x8) | 64 slots | 1120 MiB | 74.08 |
+| layers 0-9 | `ROCm1` (x8) | 128 slots (default) | 2240 MiB | **78.85** |
+| layers 30-39 | `ROCm0` (x4) | off (gather, 3h) | 0 | 26.08 |
+| layers 30-39 | `ROCm0` (x4) | 128 slots (default) | 2712 MiB | **72.53** |
+
+- +78% decode on the x8 card and 2.8x on the x4 card; with the cache, decode is
+  93% (x8) and 86% (x4) of the all-VRAM 84.47.
+- Prompt reading is unchanged (1787.7 / 1783.3 / 1096.7): large batches still
+  use the P2b staging.
+- Bit-exact: the three response hashes (`bench-l1`, `early-record`,
+  `middle-record`) are identical with the cache and with `SLOTS=0`. The cache
+  changes where MMVQ reads the weights, not the math.
+- Cost: the default keeps half of each tensor's experts in VRAM, so it gives
+  back half of the VRAM the tier frees. 64 slots keep 94% of the gain for half
+  the VRAM; the plan (P6) has to budget `slots/n_exp` of the RAM expert bytes on
+  the card.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -434,11 +480,16 @@ in the exe).
 - 2026-12-16, section 3h: P3 step 1 done. Experts in RAM work on ROCm (answers
   2/2); the routed-expert gather reaches link speed (decode 44.4 t/s with ten
   expert layers in RAM on the x8 card), ubatch 4096 gives prompt 2673 t/s.
+- 2026-12-16, section 3i: P3 step 2 done. The VRAM expert cache lifts decode
+  with ten RAM expert layers to 78.85 t/s (x8) and 72.53 t/s (x4), bit-exact
+  against the gather; 128 slots cost 2.2-2.7 GiB VRAM, 64 slots keep 94%.
 
 ## Next
 
-- P3 step 2: a VRAM cache of routed experts for decode (the D159 twin): slots
-  per tensor, hits read from VRAM, misses go through the gather of section 3h.
+- P4: experts on disk for HIP (disk buffer type, pinned read ring; the cache of
+  section 3i and the P2b staging read from it unchanged).
+- P6: `serve.ps1` / `serve.sh` emit the ROCm tier env with the cache budget,
+  RAM expert layers on `ROCm1`.
 - P2c: VRAM cache of host KV blocks for decode (the D158 twin), worth up to
   ~13% decode on an 8-layer plan.
 - Open question for P2b: whether the KV staging can reuse the pool the backend

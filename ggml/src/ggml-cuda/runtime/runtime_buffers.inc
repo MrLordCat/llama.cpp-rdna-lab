@@ -1399,7 +1399,49 @@ static bool ggml_backend_buft_is_cuda_host_direct(ggml_backend_buffer_type_t buf
     return buft->iface.get_name == ggml_backend_cuda_host_direct_buffer_type_name;
 }
 
+// R173 P3 step 2: VRAM caches of routed experts, one per host-direct expert tensor (see runtime_graph.inc).
+// The registry lives here so that freeing a host-direct buffer drops the caches of its tensors: a later
+// model could get the same host addresses, and a stale cache would then serve the wrong weights.
+#define GGML_CUDA_EXPERT_CACHE_MAX_IN 128
+
+struct ggml_cuda_expert_cache {
+    int          device = -1;
+    const void * key    = nullptr;  // src0->data of the expert tensor in host memory
+    int          n_exp  = 0;
+    int          slots  = 0;
+    size_t       ebytes = 0;
+    char *       w      = nullptr;  // slots * ebytes in VRAM; nullptr = allocation failed, do not retry
+    int32_t *    meta   = nullptr;  // map[n_exp] owner[S] ref[S] use[S] hdr[4] miss_e[IN] miss_s[IN] ids_out[IN]
+
+    size_t meta_ints() const { return (size_t) n_exp + 3 * (size_t) slots + 4 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN; }
+};
+
+static std::mutex                                           ggml_cuda_expert_cache_mutex;
+static std::vector<std::unique_ptr<ggml_cuda_expert_cache>> ggml_cuda_expert_caches;
+
+static void ggml_cuda_expert_cache_drop_range(int device, const char * lo, const char * hi) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_expert_cache_mutex);
+    auto & v = ggml_cuda_expert_caches;
+    for (auto it = v.begin(); it != v.end();) {
+        const char * k = (const char *) (*it)->key;
+        if ((*it)->device == device && k >= lo && k < hi) {
+            ggml_cuda_set_device(device);
+            if ((*it)->w) {
+                CUDA_CHECK(cudaFree((*it)->w));
+            }
+            if ((*it)->meta) {
+                CUDA_CHECK(cudaFree((*it)->meta));
+            }
+            it = v.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 static void ggml_backend_cuda_host_direct_free_buffer(ggml_backend_buffer_t buffer) {
+    const auto * ctx = (const struct ggml_backend_cuda_host_direct_buffer_type_context *) buffer->buft->context;
+    ggml_cuda_expert_cache_drop_range(ctx->device, (const char *) buffer->context, (const char *) buffer->context + buffer->size);
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
