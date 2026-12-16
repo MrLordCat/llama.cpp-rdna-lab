@@ -142,6 +142,32 @@ large ubatches, so prefill reads RAM once per ubatch instead of once per
 attention. Until P2b lands, the tier is for decode-bound long-context plans, not
 for prompt-heavy ones.
 
+## 3b. P7 done: the prompt cache needs no port, only this proof
+
+The prompt cache (`--cache-ram`, `--cache-disk`, the LCP lookup and the disk
+spill thread of D160) is server-side and never touched a backend, so the lane
+owed it a run, not a port. `build_logs/d160-prefix-cache/cold_turns.py` on
+`build-rocm102`, three agent sessions of ~22K interleaved through one slot,
+`-dev ROCm1,ROCm0`, KV f8, ctx 65536, ub 4096. Every turn asks for a register
+at a different depth, so a wrong restore of the KV, the indexer cache or the
+recurrent state shows up as a wrong answer:
+
+| arm | first turn | returning turn | answers |
+| --- | ---: | ---: | ---: |
+| `--cache-ram 0` | 7.32 s | 7.47 s | 9/9 |
+| `--cache-ram 700 --cache-disk` | 7.50 s | **1.27 s** | 12/12 |
+| the same, after a server restart | - | 1.10 / 1.41 / 1.45 s | included above |
+
+A returning turn evaluates 451 to 481 tokens instead of 22 000: **5.9x** off the
+time to first token, and the restart arm restores from the 3.3 GB the spill
+thread wrote, so the disk tier survives a restart on this backend too. The
+harness itself needed one fix - it prepended a `D:` toolchain path from the old
+machine; the directory on `PATH` is now an argument (`--path-prepend`), which is
+how the ROCm SDK gets in front.
+
+Artifacts: `build_logs/d160-prefix-cache/r173_rocm_nocache/`,
+`r173_rocm_cache/` (`turns.json`, `cmd.json`, server logs).
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -172,9 +198,14 @@ in the exe).
   Decode costs ~0.9% per layer, prompt reading collapses without staging, so
   P2b was added and the heavy ports were re-read as "staging first".
 
+- 2026-12-16, section 3b: P7 done. The prompt cache works on ROCm in both
+  tiers, 12/12 answers, a returning turn 5.9x faster, and the disk tier
+  survives a restart. No backend code was needed.
+
 ## Next
 
-- P7 and P5 next (checks, cheap), then P2b.
+- P5 next (checks: keepalive window, wide verify batches, the D170 precision
+  defaults, the D163 KLD gate on ROCm), then P2b.
 - Open question for P2b: whether the KV staging can reuse the pool the backend
   already allocates for FA, or needs its own scratch per layer.
 
