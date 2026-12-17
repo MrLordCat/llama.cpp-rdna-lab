@@ -1010,6 +1010,51 @@ ROCm decode is -5.5% against Vulkan, down from -15 to -17% at the start of the d
   faster per call or neutral in `test-backend-ops`, but -0.2 to -0.8% and 0% in the model. Both were
   reverted. ROCm 99.4 t/s against Vulkan 105.2 in the same session (-5.5%).
 
+## 7. Paused 2026-12-17: resume playbook
+
+The lane is paused to work on the external one-card report (V174). Nothing is pushed: the R173 rule holds,
+so there is no push until ROCm parity is closed.
+
+**Lane contract.**
+
+- Model: Qwen4-35B-A3B UD-Q4_K_M, level L1 (prompt 7876 tokens), KV f8, ngram off.
+- Cards: both, `-dev ROCm1,ROCm0`, through `build_logs/d165-decode/readme_run.ps1 -Preset q4 -NoNgram`.
+- Every run checks the answers (2/2) and the three response hashes.
+- A/B: at most two interleaved pairs per configuration.
+- Vulkan control: `build-vulkan-gcc16`, in the same session.
+- The -90 mV undervolt must be active. It is lost after a reboot, so check it before a baseline.
+
+**Baseline at pause** (code of `8a8e456a3`, K13; one run each, same session):
+
+| | prompt | decode | hashes |
+| --- | ---: | ---: | --- |
+| ROCm | 4554 | 99.40 | `81a1d561,e8f95fda,745da65c` |
+| Vulkan | 4739 | 105.18 | `53f05479,e8f95fda,745da65c` |
+
+**Open hypothesis.** The remaining -5.5% is mostly the MoE expert matvecs, ~1.6-2x their Vulkan time per call
+(section 4k). Rows per warp and inline quantization do not help in the model (section 4l). The next step is
+to read how Vulkan's `mul_mat_vec` shader loads the streamed weights, port that load pattern, and judge it only
+by an in-model A/B. A side item is the flaky `MUL_MAT iq3_s m=16 k=256` test.
+
+**Artifacts.** They are in `build_logs/r172-rocm/`, which is untracked and exists only on this machine:
+
+- builds and tests: `build.ps1` (ROCm build with the toolchain PATH), `ops_test.ps1` (eval on both cards per
+  env config), `perf_mmid.ps1` (expert perf shapes), `mm_flaky.ps1`;
+- model A/B: `ab_produce.ps1` (ROCm), `ab_vk.ps1` (Vulkan);
+- trace readers: `timeline.py`, `ubtiming.py`, `op_excess.py`, `mm_insitu.py`;
+- `k14_k15_negative.patch`.
+
+**Resume commands.** Repeat the adjacent baseline before drawing any new speed conclusion:
+
+```powershell
+.\build_logs\r172-rocm\build.ps1
+cmake --build build-vulkan-gcc16 --target llama-server test-backend-ops -j 16
+.\build_logs\r172-rocm\ab_produce.ps1 -Tag resume -Pairs 1 -Var GGML_R172_NOOP -Values 1
+.\build_logs\r172-rocm\ab_vk.ps1 -Tag vkresume -Pairs 1 -Var GGML_R172_NOOP -Values 1
+.\build_logs\r172-rocm\perf_mmid.ps1 -Configs '-'
+.\build-vulkan-gcc16\bin\test-backend-ops.exe perf -o MUL_MAT_ID -b Vulkan0
+```
+
 ## Next
 
 - K7 next steps by the run census: the `UNARY MUL ADD SCALE RMS_NORM` layer tail (35 per token: the

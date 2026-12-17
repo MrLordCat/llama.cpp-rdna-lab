@@ -622,6 +622,11 @@ in the exe).
   prefetch ring brings prefill to 97% / 94% (Q4) and 79% / 73% (Q6) of Vulkan, exact. Decode stays at
   72% / 70%: ~9 ms of misses per token plus the R172 floor. Open: two near-tie flips in 13 disk runs, with
   verified-exact data.
+- 2026-12-17: paused together with R172 to work on the external one-card report (V174). The two-card decode
+  floor of R172 is now at -5.5% against Vulkan (99.40 against 105.18 t/s, Qwen4 Q4 L1; was -20%). The
+  single-card numbers of section 3k predate that work and need a fresh same-session run on resume. The
+  baseline and resume commands are in R172 section 7. The items below stay open, and there is no push until
+  they are closed.
 
 ## Next
 
