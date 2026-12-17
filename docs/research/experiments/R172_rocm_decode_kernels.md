@@ -723,6 +723,83 @@ interleaved A/B. Answers were 2/2 and the hashes `1e1829de,e8f95fda,745da65c` in
 
 That is +1.5%, about 0.16 ms per token or ~5.6 us per removed copy: a dispatch plus 4 MiB at DRAM speed.
 
+## 4j. The host millisecond is not on the host; K12: the small H2D inputs copied by a kernel
+
+**Same split on both backends.** These are backend-independent stamps in `llama_context`:
+
+- `LLAMA_DECODE_TIMELINE=1`: the period, the call and the time between calls;
+- `LLAMA_UBATCH_TIMING=1`: the host phases of `process_ubatch`.
+
+One L1 run each, medians per decode token, in ms (`build_logs/r172-rocm/timeline.py`, `ubtiming.py`):
+
+| | ROCm | Vulkan |
+| --- | ---: | ---: |
+| period | 10.61 | 9.29 |
+| between calls: sampling and server loop, plus sync wait | 0.014 + 0.004 | 0.013 + 0.090 |
+| `process_ubatch` on the host | 1.06 | 0.21 |
+| of which the graph enqueue (`compute_call`) | 1.02 | 0.185 |
+| rest of `llama_decode` (waiting for the GPUs) | 9.57 | 8.97 |
+
+Sampling runs on the GPU, so the host spends about 0.1 ms outside `llama_decode` on both backends. The "~1 ms
+outside both devices" of section 4h is the time between ROCm0's end and its next start, not host work. ROCm
+runs five splits per token:
+
+1. CPU: the embeddings;
+2. a 140-node graph on ROCm1;
+3. CPU: `GET_ROWS` of `ple_embd`;
+4. a 2801-node graph on ROCm1;
+5. a 2646-node graph on ROCm0.
+
+The graph launches take 0.02, 0.38 and 0.44 ms on the host.
+
+**GPU timeline.** `GGML_TRACE_CUDA_TIMELINE=1` (D149) maps graph start and end events to host time. It costs
+~6% by itself. One traced token of 11.3 ms:
+
+- ROCm1's 140-node graph runs 0.3 ms. It starts 0.19 ms after its launch.
+- ROCm1's 2801-node graph starts 1.24-1.44 ms after its host launch has returned, and 1.6 ms after the small
+  graph ended. It then runs 3.96 ms.
+- ROCm0 ends 5.1 ms after ROCm1.
+- The next token's first launch starts 0.19 ms after ROCm0's end.
+
+The start delay grows with the graph: 56-120 us for 140 nodes, 1.2-1.4 ms for 2801, ~1.0 ms for ROCm0's 2646.
+ROCm0's delay is hidden behind its spin. D149's leading chunks (`GGML_HIP_GRAPH_CHUNK_NODES`/`_FIRST`) do
+start the GPU early, but the chunked graph then runs longer by about the same amount:
+
+| ROCm1's big graph (traced) | gap after the small graph | run | token |
+| --- | ---: | ---: | ---: |
+| one graph (default) | 1.34 ms | 3.85 ms | 10.95 ms (89.2 t/s) |
+| chunks of 100, then 300 | 0.21 ms | 5.5 ms | 12.4 ms (79.7 t/s) |
+| 250, then the rest | 0.44 ms | 4.8-4.9 ms | 11.4 ms (85.7 t/s) |
+
+The delay is the per-dispatch submission cost of section 4e, paid up front: ~1.5 us for each of ROCm1's ~850
+launched nodes. It is serialized with execution, so no layout of the submissions hides it. Chunking stays off,
+and the lever is still the number of dispatches.
+
+**K12.** Small CPU-to-GPU split inputs are masks, positions, k-pool indices and `ple_embd`: one before the small
+graph, 12 before ROCm1's big graph and 13 before ROCm0's. They went through the D147 pinned staging ring, and
+each was a `hipMemcpyAsync`: a DMA command the compute queue has to wait for. They are now copied by
+`k_h2d_stage_copy`, one launch per input:
+
+- The kernel reads the ring directly.
+- The ring is coherent mapped host memory, like D149's handoff buffer.
+- `GGML_CUDA_H2D_KERNEL=0` restores the memcpy.
+
+In the trace, the small graph now starts 0.06-0.12 ms after its launch instead of 0.19 ms. Qwen4 Q4, L1, two
+cards, interleaved A/B. Answers were 2/2 and the hashes `1e1829de,e8f95fda,745da65c` in all four runs:
+
+| | prompt | decode |
+| --- | ---: | ---: |
+| `GGML_CUDA_H2D_KERNEL=0` | 4556 / 4518 | 92.52 / 91.63 |
+| `GGML_CUDA_H2D_KERNEL=1` (default) | 4569 / 4499 | **95.11 / 94.57** |
+
+That is +3.0% decode with prompt unchanged. The DMA copies cost more than their visible critical-path share:
+they also had to sync with the compute queues of both cards.
+
+**Where the remaining gap is.** A token is 10.5 ms on ROCm and 9.3 ms on Vulkan. ROCm1's share is ~5.5 ms:
+the small graph, then the delay, then the big graph. The CPU `GET_ROWS` of `ple_embd` (the per-layer
+embedding table lives in host RAM) sits between ROCm1's two graphs. If the model graph issued it first, ROCm1
+would run one graph per token, saving one submission. That would help Vulkan too.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -786,6 +863,10 @@ That is +1.5%, about 0.16 ms per token or ~5.6 us per removed copy: a dispatch p
 - 2026-12-17, section 4i: K11 writes the GDN state straight into the recurrent cache (Vulkan's
   `GDN_STATE_CPY`). It removes 29 copies per token, is bit-exact, and adds +1.5% decode at L1
   (91.3 -> 92.65 t/s).
+- 2026-12-17, section 4j: the host millisecond is not host work. ROCm and Vulkan both spend ~0.1 ms
+  outside `llama_decode`. On ROCm1 the per-dispatch cost shows up as a 1.2-1.4 ms start delay of the big
+  graph, and chunking cannot hide it. K12 copies the small CPU-to-GPU split inputs with a kernel instead of
+  a DMA: +3.0% decode (92.1 -> 94.8 t/s), bit-exact, prompt unchanged.
 
 ## Next
 
@@ -800,9 +881,9 @@ That is +1.5%, about 0.16 ms per token or ~5.6 us per removed copy: a dispatch p
   level with Vulkan per call. Still to price: `LIGHTNING_INDEXER`, `DSV4_HC_PRE`,
   `ROPE`+`SET_ROWS`, `FILL`, and the `TOP_K` of contexts above 16K tokens
   (rows of more than 4096 pools still take the 10-launch radix select).
-- **The host millisecond** (section 4h): ~1 ms of each L1 token is outside both
-  GPUs (logits readback, sampling over 248K logits, enqueue). Measure the same
-  split on Vulkan before treating it as a ROCm lever.
+- **The host millisecond** (section 4h) is answered in section 4j: it was not host work. The token is
+  10.5 ms on ROCm and 9.3 ms on Vulkan, almost all of it GPU time. Open from there: issue the CPU
+  `GET_ROWS` of `ple_embd` before ROCm1's first graph, so that ROCm1 runs one graph per token.
 - **K7:** collapse whole per-layer tails on HIP (the GDN chain, the norm/copy
   tails) into single kernels. Section 4e prices a fused pair at 1.5-2 us, so
   only tails of ten nodes and up are worth writing. Section 4g limits this to

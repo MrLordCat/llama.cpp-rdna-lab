@@ -452,6 +452,32 @@ static void ggml_cuda_d149_launch_predicted_puts(ggml_backend_cuda_context * ctx
 #endif
 #endif
 
+#if defined(GGML_USE_HIP)
+// R172 K12: the D147 stage copied by a kernel that reads the pinned ring itself. A hipMemcpyAsync from host
+// memory is a DMA command whose completion the compute queue has to wait for: ~100+ us of stream time each on
+// Windows, and a decode split takes up to 12 of them right before its graph (on ROCm1 that wait sat on the
+// critical path of every token). A kernel launch costs ~1.5 us; the ring is coherent mapped memory, as for
+// the D149 handoff, so the kernel sees what the host wrote before the launch.
+static __global__ void k_h2d_stage_copy(const uint4 * __restrict__ src, uint4 * __restrict__ dst, const int n16,
+        const char * __restrict__ src_tail, char * __restrict__ dst_tail, const int n_tail) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n16) {
+        dst[i] = src[i];
+    }
+    if (i < n_tail) {
+        dst_tail[i] = src_tail[i];
+    }
+}
+
+static bool ggml_cuda_h2d_kernel_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_H2D_KERNEL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+#endif
+
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
@@ -488,6 +514,17 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 
         ggml_cuda_set_device(ctx->device);
         if (ctx->h2d_ring == nullptr) {
+#if defined(GGML_USE_HIP)
+            if (ggml_cuda_h2d_kernel_enabled()) {
+                // R172 K12: read by k_h2d_stage_copy, so coherent and mapped (freed with cudaFreeHost as before)
+                void * p = nullptr;
+                if (hipHostMalloc(&p, H2D_RING_CAP, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
+                    (void) hipGetLastError();
+                    p = nullptr;
+                }
+                ctx->h2d_ring = (char *) p;
+            } else
+#endif
             ctx->h2d_ring = (char *) ggml_cuda_host_malloc(H2D_RING_CAP);
             if (ctx->h2d_ring == nullptr) {
                 return false;
@@ -504,6 +541,19 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         ctx->h2d_ring_off += (nbytes + H2D_RING_ALIGN - 1) & ~(H2D_RING_ALIGN - 1);
 
         memcpy(stage, src->data, nbytes);
+#if defined(GGML_USE_HIP)
+        if (ggml_cuda_h2d_kernel_enabled()) {
+            // the stage is 256-aligned; the 16-byte part needs dst aligned too, otherwise copy bytes
+            const bool  a16    = ((uintptr_t) dst->data % 16) == 0;
+            const int   n16    = a16 ? (int) (nbytes / 16) : 0;
+            const int   n_tail = (int) (nbytes - (size_t) n16 * 16);
+            const int   n_thr  = std::max(n16, n_tail);
+            k_h2d_stage_copy<<<(n_thr + 255) / 256, 256, 0, ctx->stream()>>>((const uint4 *) stage, (uint4 *) dst->data, n16,
+                stage + (size_t) n16 * 16, (char *) dst->data + (size_t) n16 * 16, n_tail);
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+#endif
         CUDA_CHECK(cudaMemcpyAsync(dst->data, stage, nbytes, cudaMemcpyHostToDevice, ctx->stream()));
         return true;
     }
