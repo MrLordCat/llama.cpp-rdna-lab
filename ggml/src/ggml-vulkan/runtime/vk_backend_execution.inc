@@ -2498,7 +2498,7 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
     return true;
 }
 
-static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     static const bool trace_dense_ffn = getenv("GGML_VK_FFN_ROUTE_TRACE") != nullptr;
@@ -3257,6 +3257,32 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     return GGML_STATUS_SUCCESS;
 
     UNUSED(backend);
+}
+
+// V174: running out of device or host memory while recording the graph (a lazy scratch buffer that has to grow,
+// ggml_vk_prealloc_create) fails this graph with GGML_STATUS_ALLOC_FAILED rather than an exception. llama_decode
+// then removes the ubatch's positions from the memory module and returns -2; the exception skipped that cleanup
+// and came out as -3. Other errors (a lost device) still throw.
+static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    try {
+        return ggml_backend_vk_graph_compute_impl(backend, cgraph);
+    } catch (const vk::SystemError & e) {
+        if (e.code() != vk::make_error_code(vk::Result::eErrorOutOfDeviceMemory) &&
+            e.code() != vk::make_error_code(vk::Result::eErrorOutOfHostMemory)) {
+            throw;
+        }
+        GGML_LOG_ERROR("ggml_vulkan: %s: out of memory while recording a graph of %d nodes: %s\n", ctx->name.c_str(),
+                       cgraph->n_nodes, e.what());
+        // a capture cut short can't be replayed; the next computation records normally
+        if (ctx->active_capture_graph) {
+            vk_cached_graph * cap = ctx->active_capture_graph;
+            ctx->active_capture_graph = nullptr;
+            cap->capture_aborted = true;
+            ggml_vk_graph_retire(ctx, cap);
+        }
+        return GGML_STATUS_ALLOC_FAILED;
+    }
 }
 
 // Sort the graph for improved parallelism.

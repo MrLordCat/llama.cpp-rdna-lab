@@ -4,7 +4,8 @@ Backend: Vulkan. Opened 2026-12-17 from
 [Discussion #2](https://github.com/MrLordCat/llama.cpp-rdna-lab/discussions/2)
 (`guilhermeotb`, "Field report: RX 9070 XT Vulkan benchmarks with Nail-Qwen4-35B-A3B").
 
-Status: **§3 and §5 confirmed on the GPU, three fixes in the Vulkan backend (§7).**
+Status: **§3 and §5 confirmed on the GPU; six fixes (§7.3, §7.6): Vulkan backend,
+ggml-alloc, server error, one-card plan.**
 §1-§6 are the first analysis (no GPU, no code), kept as written. On 2026-12-17 the
 user asked the main agent to work the report: §7 has the runs and the fixes. The
 reporter got a short thank-you reply; the reply with results is still to be sent.
@@ -288,24 +289,91 @@ log..." against "The context consists of..."). The indexer score is a sum of
 ReLUs, so many pools score exactly 0, and the two algorithms break those ties
 differently. Both pick a correct top-k set.
 
-### 7.5 What is left
+### 7.5 What was left after 7.3 (closed in 7.6 unless noted)
 
-- **The plan margin.** With the fixes, the peaks match the plan within 25-80 MiB at
-  98K and 131K, so the 400 MiB that `serve.ps1` keeps is again a margin. About 200
-  MiB of it is driver memory (dedicated counter against our peak). The `fixed`
-  term is unchanged. With the old binary at 131K the peak would overrun the plan by
-  ~0.6 GB.
+- **The plan margin.** With fixes 1-3 the peaks matched the plan within 25-80 MiB
+  at 98K and 131K. About 200 MiB of the 400 that `serve.ps1` keeps is driver memory
+  (dedicated counter against our peak). With the old binary at 131K the peak would
+  overrun the plan by ~0.6 GB.
 - **The re-reserve on odd ubatches.** At 98K the last ubatches (2652 and 4092
   tokens) made the allocator reserve the compute buffer again, in ~1 GiB pieces:
-  1514 MiB → 2034 MiB. That is the peak of the 98K row. The compute buffer also
-  grows ~16 MiB per 1K of context at ub 4096 (1675 MiB at 98K, 2205 at 131K before
-  fix 3). Neither is in the plan's context term (2.66 MiB per 1K). Not yet
-  investigated.
-- **The error the client sees** is still HTTP 500 "Compute error.", which clients
-  retry. Mapping a device OOM to a clearer, non-retried error needs a code path
-  from the backend to `llama_decode` (-3 today).
-- **ROCm** has its own TOP_K. Not checked for the same scratch.
-- **Reply to the reporter:** the cause (the indexer TOP_K scratch, 2 KiB per KV
-  cell, outside the plan), the fix, and the stuck server. Ask him to update and
-  rerun f8 b/ub 4096 at 131K. Add the §6.4 points: decode vs link speed, ub 512,
-  and q4_0 KV quality not measured.
+  1514 MiB → 2034 MiB. That was the peak of the 98K row. The compute buffer also
+  grew ~16 MiB per 1K of context at ub 4096.
+- **The error the client sees** was HTTP 500 "Compute error.".
+- **ROCm** has its own TOP_K.
+- **Reply to the reporter** (still open): the cause (the indexer TOP_K scratch,
+  2 KiB per KV cell, outside the plan), the fix, and the stuck server. Ask him to
+  update and rerun f8 b/ub 4096 at 131K. Add the §6.4 points: decode vs link speed,
+  ub 512, and q4_0 KV quality not measured.
+
+### 7.6 Second round (same day)
+
+`GGML_ALLOC_TRACE_MIB=<n>` (new, `ggml-alloc.c`) logs each graph reserve and each
+allocation and free of a tensor of n MiB or more. `build_logs/nail-report/alloc_trace.py`
+prints the large tensors alive at the peak of every reserve.
+
+What the compute buffer holds at its peak (one card, ub 4096, tensors >= 16 MiB):
+
+- **98K:** the GDN activations of the ubatch (a CONCAT of 128 MiB and MULs of
+  [4096, 8192] f32), plus the pool mask `[n_pool, 4096]` f16 of 192 MiB. That is
+  993 MiB of large tensors in 1514 MiB. Apart from the pool mask, none of it
+  depends on the context.
+- **131K:** the QSA slice: pool mask 256, slice mask `[n_kv, 1024]` f16 256, scores
+  128 MiB. That is 977 MiB of large tensors in 1914 MiB.
+- **The 4092-token re-reserve at 98K:** only 509 MiB of large tensors were alive at
+  its peak, yet the two 1 GiB chunks held 1010 + 1024 MiB. Fragmentation across
+  chunks.
+
+Fixes:
+
+4. **One chunk for Vulkan compute buffers.** Vulkan reports its 1 GiB weight
+   batching (`suballocation_block_size`) as `get_max_size`, and ggml-alloc used it
+   as the chunk limit. The backend now answers the new proc
+   `ggml_backend_buft_compute_max_chunk` with the device limit,
+   min(maxBufferSize, maxMemoryAllocationSize). ggml-alloc takes it for compute
+   buffers. Weights are still loaded in 1 GiB buffers.
+   `GGML_VK_COMPUTE_SINGLE_CHUNK=0` restores the old chunks.
+   - At 98K the 4092 graph fits in 1490 MiB and the prompt runs on one 1514 MiB
+     buffer. The peak went from 14,878 to **14,441 MiB**.
+   - At 131K the buffer went from 1948 to 1914 MiB.
+   - At 160K (2332 MiB) the buffer is split again: this driver allows ~2 GiB per
+     allocation.
+   - Two cards, L1, 2 pairs (chunks of 1 GiB / one chunk): prompt 4837, 4825 /
+     4830, 4818 t/s; decode 105.15, 104.77 / 104.60, 104.92 t/s. Answers 2/2 and the
+     same hashes `84148edf,e8f95fda,745da65c`.
+5. **An OOM in a graph is GGML_STATUS_ALLOC_FAILED, not an exception.** The fix is
+   in `ggml_backend_vk_graph_compute`. `llama_decode` then removes the ubatch's
+   positions from the memory module and returns -2. The exception had skipped that
+   cleanup and returned -3. A capture cut short is retired. Other errors (a lost
+   device) still throw. The server answers -2 with "Out of device memory while
+   processing this batch... Free GPU memory, or restart with a smaller context
+   (-c) or ubatch (-ub); shorter requests can still run." (HTTP 500).
+   `inject_status`: both long requests get that message
+   (`removing memory module entries ... pos = [49152, +inf)`), and both short ones
+   answer "OK".
+6. **The one-card plan gets a context term above 128K** (`serve.ps1`, `serve.sh`):
+   `+ 14 * max(0, ctxK - 128)` MiB. Measured peak minus the old plan (Q4, Vulkan0):
+   98K −412, 131K −39..+45, 160K +448 MiB. The compute buffer and the lazy KV stages
+   grow ~14 MiB per 1K of context beyond the indexer cache, and up to 128K the 2950
+   constant covers that.
+   - The plans: 64K, 98K and 131K keep 11 VRAM layers, 160K goes 10 → 9, 200K 10 → 7
+     (`build_logs/nail-report/test_serve_awk.sh` checks that `serve.sh` gives the
+     same).
+   - A first try started the term at 96K, which gave 9 layers at 131K: prompt
+     2316 / 2318 against 2345 / 2346 t/s with 11, decode 63.4 / 64.7 against
+     66.2 / 66.1. Not kept.
+
+**ROCm TOP_K** has no such scratch. The indexer slices take `top_k_radix_row`
+(one launch per row, no pool memory). The multi-row radix bounds its histograms
+at 64 MB.
+
+After all six fixes: one card, plan at 98K: L1 2804 / 73.2, L3 2602 / 69.7, answers
+4/4. TOP_K 474/474, TOP_K_MASK 38/38, LIGHTNING_INDEXER 300/300, FLASH_ATTN_EXT
+4333/4333.
+
+Still open:
+
+- **The pool mask.** It is `[n_pool, n_ubatch]` f16, built on the host and alive for
+  the whole graph: 256 MiB at 131K, 320 at 160K. A per-token visible-pool count in
+  the indexer would remove it. That needs an op change on every backend.
+- **Past ~2 GiB** (160K at ub 4096) the compute buffer is two chunks again.
