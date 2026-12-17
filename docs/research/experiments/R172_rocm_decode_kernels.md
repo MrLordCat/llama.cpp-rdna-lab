@@ -775,6 +775,9 @@ The delay is the per-dispatch submission cost of section 4e, paid up front: ~1.5
 launched nodes. It is serialized with execution, so no layout of the submissions hides it. Chunking stays off,
 and the lever is still the number of dispatches.
 
+(Corrected in section 4m: these start delays are the HIP events lagging. Stamp kernels put ROCm1's real GPU
+start 0.27 ms after its launch began, once the first command buffer of 256 dispatches is submitted.)
+
 **K12.** Small CPU-to-GPU split inputs are masks, positions, k-pool indices and `ple_embd`: one before the small
 graph, 12 before ROCm1's big graph and 13 before ROCm0's. They went through the D147 pinned staging ring, and
 each was a `hipMemcpyAsync`: a DMA command the compute queue has to wait for. They are now copied by
@@ -829,7 +832,8 @@ to fuse anyway, both with the same hashes:
 | 32 workgroups; the overlapping elements written last by the last one to arrive | 95.79 / 95.68 | 95.99 / 95.46 (0%) |
 
 The second variant removes ~80 tiny launches per token for nothing measurable, so neither was kept. A tiny
-dependent kernel replayed from a graph costs well under the 1.1-1.5 us of the section 4e microbench. The
+dependent kernel replayed from a graph costs well under the 1.1-1.5 us of the section 4e microbench. (Corrected
+in section 4m: an empty dependent dispatch costs ~1.0 us in the model; the fused variants added work.) The
 gains so far came from removing work: 2 MiB copies (K11), DMA waits (K12), a graph submission (PLE first) and
 the 10-launch `TOP_K` (K6).
 
@@ -868,7 +872,8 @@ reference set for ROCm runs.
 
 The experts are still ~1.6-2x their Vulkan time per call. The down projection is one-warp-per-row already,
 and its q8_1 input is still a separate quantize launch: the SWIGLU output has no producer. These are the next
-kernels to work on.
+kernels to work on. (Section 4m: in the model, the expert matvecs take the same time per token as on Vulkan;
+the per-call ratio holds only with cache-resident weights.)
 
 ## 4l. K14 and K15: faster in isolation, nothing in the model (negative, not kept)
 
@@ -932,6 +937,118 @@ also fails with the one-warp-per-row path fully off (`GGML_MMVQ_RDNA4_SHORT_ROWS
 | Vulkan | 4739 | 105.18 | `53f05479,e8f95fda,745da65c` |
 
 ROCm decode is -5.5% against Vulkan, down from -15 to -17% at the start of the day.
+
+## 4m. Resumed: the experts are level with Vulkan; a dispatch costs ~1 us in the model
+
+Resumed 2026-12-17 after V174, on master with the three V174 commits merged. The temporary switches of this
+section (`GGML_R172_KO`, `GGML_R172_PAD`) were measured and then removed. They are kept as
+`build_logs/r172-rocm/r172_resume_ko_pad_probe.patch`, which applies to the commit after this section.
+
+**Baseline, same session.** Qwen4 Q4, L1, two cards, one run each: ROCm 4585 / **99.15**, Vulkan 4784 /
+**104.72**, so ROCm decode is -5.3%. The ROCm hashes are `81a1d561,e8f95fda,745da65c` in every run of the
+session. The Vulkan control is within 0.5% of the pause baseline (105.18), so the machine and the undervolt are
+in the same state.
+
+**The experts, priced in the model.** The knockout skips the single-token expert matvecs on both backends,
+inside the real decode graph. `1` = gate/up (K 2048, 512 rows), `2` = down (K 512, 2048 rows). The output is
+garbage; only the time counts.
+
+| | ROCm decode | ms per token | Vulkan decode | ms per token |
+| --- | ---: | ---: | ---: | ---: |
+| all experts | 99.15 | 10.09 | 104.72 | 9.55 |
+| no gate/up (`KO=1`) | 107.62 | 9.29 (-0.79) | 114.51 | 8.73 (-0.82) |
+| no down (`KO=2`) | 104.33 | 9.59 (-0.50) | 110.91 | 9.02 (-0.53) |
+
+The expert matvecs take the same time per token on both backends. ROCm's knockout even keeps the q8_1 quantize
+of the activation, which Vulkan's skips. The 1.6-2x per call of section 4k came from `test-backend-ops` with the
+weights resident in cache, the same trap as K14/K15. So the playbook's plan, to port the load pattern of
+Vulkan's `mul_mat_vec`, is dropped: the knockout shows nothing to win there.
+
+**HIP runtime switches.** The names come from `amdhip64_7.dll`, the meanings from clr `rocclr/utils/flags.hpp`.
+One run each, against 99.24 t/s; the hashes are unchanged in all of them:
+
+| switch | decode |
+| --- | ---: |
+| `GPU_FLUSH_ON_EXECUTION=1` (submit after every command) | 10.62 |
+| `DEBUG_HIP_FORCE_GRAPH_QUEUES=1` | 99.09 |
+| `DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=0` | 98.70 |
+| `DEBUG_HIP_GRAPH_BATCH_SIZE=64` / `1024` | 99.34 / 98.72 |
+| `DEBUG_HIP_GRAPH_CLASSIC_PATH=1` | 98.86 |
+| `AMD_DIRECT_DISPATCH=1` | the server never became ready |
+
+None of them is a lever. Direct dispatch is Linux-only (`docs/research/rocm72/01_RUNTIME_WINDOWS.md`).
+
+**Where the token goes, corrected.** D149's timeline (`GGML_TRACE_CUDA_TIMELINE=1`) placed the graph start by a
+HIP event. It now also launches a one-thread stamp kernel at the start and at the end of each graph compute.
+The kernel writes the GPU wall clock into coherent host memory, and an anchor that the host polls maps it to
+host time. `build_logs/r172-rocm/gtl.py` reads both. Traced L1 (the trace costs ~5%), ROCm1's graph of 2941
+nodes, 856 of them launched:
+
+| | events | stamp kernels |
+| --- | ---: | ---: |
+| GPU start after the host launch began | 1.44 ms (0.45 launch + 0.99) | **0.27 ms** |
+| run | 3.73 ms | **4.89 ms** |
+
+The token period is 10.41 ms either way. A stamp cannot be early: the kernel writes the clock when it runs, and
+0.27 ms is even before the host launch returns (0.45 ms). So the 1.2-1.4 ms start delay of section 4j was the
+event lagging, not the GPU waiting. ROCm1 starts once the runtime has submitted its first command buffer of 256
+dispatches (`MaxCommands`, clr `palvirtual.hpp`). By the stamps a ROCm token is:
+
+- 0.59 ms with neither GPU busy: ROCm0 ends, then the host sync, sampling, the CPU embedding split and ROCm1's
+  first command buffer (the 0.27 ms);
+- 4.89 ms on ROCm1;
+- 4.98 ms on ROCm0 after ROCm1's handoff.
+
+**The price of one dispatch, in the model.** The PAD switch launches N empty kernels before every launched node,
+inside the captured graph. A token launches 784-804 nodes on ROCm0 and 856 on ROCm1. Traced L1:
+
+| empty kernels per node | decode (traced) | period | ROCm1 run | ROCm0 after ROCm1 |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 93.1 | 10.41 ms | 4.89 ms | 4.98 ms |
+| 1 | 77.6 | 12.55 ms | 6.18 ms | 5.80 ms |
+| 2 | 68.7 | 14.15 ms | 7.02 ms | 6.59 ms |
+
+An empty dependent dispatch costs 1.0 us on ROCm0 and 1.2-1.5 us on ROCm1. ROCm0's command buffers are all built
+while it spins on the handoff, so its 1.0 us is the GPU's own price. The ~1650 launched nodes of a token
+therefore carry ~1.7-2 ms of dispatch price in a 10.1 ms token. Section 4k's "well under 1.1-1.5 us" was wrong.
+Removing a dispatch saves ~1 us, but only when the replacement adds no work, which the hc_post variants and K15
+did add.
+
+**What the runtime does per dispatch.** `build_logs/r172-rocm/worker_cost.cpp` replays a graph of 900 kernels
+on ROCm1 (medians of 50 launches):
+
+| kernel | host launch per kernel | GPU span per kernel |
+| --- | ---: | ---: |
+| empty, no arguments | 0.27 us | 0.85 us |
+| 4 pointer arguments | 0.37 us | 1.23 us |
+| 10 pointer arguments | 0.56 us | 1.65 us |
+| 10 pointers in one by-value struct | 0.27 us | 1.33 us |
+| 4 pointers + a 256 B struct | 0.42 us | 1.17 us |
+| 32 different kernels, 4 pointers | 0.38 us | 1.25 us |
+
+On Windows the HIP runtime has no direct dispatch. A queue worker thread turns every graph node into a
+`KernelExecution` command: with `AMD_LOG_LEVEL=5` the two workers process 917 and 865 per token. For each
+command, `processMemObjectsHSA` looks up and validates every pointer argument before the packet is written. The
+GPU never reads those pointers, yet its span grows with them, so in this microbench the GPU waits for the
+worker. In the model the worker is exposed only for ROCm1's first command buffer (the 0.27 ms). ROCm1's 856
+commands take ~1.0-1.4 ms to build, against a 4.9 ms run, and ROCm0's are built while it spins.
+`PAL_ALWAYS_RESIDENT=1` changes nothing. Passing pointers in structs could therefore win only part of 0.27 ms
+per token.
+
+**Not a cold L2.** Every PAL dispatch carries the AQL header "acquire system, release agent"
+(`palkernel.cpp`). `build_logs/r172-rocm/l2_probe.cpp` walks a 4 MiB pointer ring with agent-scope loads in a
+kernel that follows one which read or wrote the ring. The walk takes 93-98 ns per load, the same as a second
+pass inside the same kernel (92-97 ns), and the same after 8 empty kernels in between. A walk right after the
+ring was written is slower (169-175 ns), but inside one kernel just as much as across a boundary. So a kernel
+boundary neither invalidates nor writes back L2.
+
+**Rechecked with the trace on:** leading graph chunks (first 300 nodes, then 2000) give a token of 11.00 ms
+against 10.42 (-5%). Graphs off give 11.29 ms (-8%), so graphs are now worth ~8%, against 0.0% in section 4d.
+
+**Consequence.** The gap to Vulkan (0.54 ms per token in this session) is not in a kernel that the knockout can
+find. On ROCm a token is ~1650 dependent dispatches at ~1-1.3 us each, plus 0.59 ms between tokens. What Vulkan
+pays for the same is not measured yet: it records barriers only between dependent dispatches, and its
+between-token gap has no stamp. The next step prices Vulkan the same way, before any more kernels are written.
 
 ## 5. Guardrails
 
@@ -1009,11 +1126,20 @@ ROCm decode is -5.5% against Vulkan, down from -15 to -17% at the start of the d
 - 2026-12-17, section 4l: K14 (rows per warp) and K15 (the down projection quantizes its own input) were
   faster per call or neutral in `test-backend-ops`, but -0.2 to -0.8% and 0% in the model. Both were
   reverted. ROCm 99.4 t/s against Vulkan 105.2 in the same session (-5.5%).
+- 2026-12-17, section 4m: resumed after V174, ROCm 99.15 against Vulkan 104.72 (-5.3%). A knockout of the
+  expert matvecs in the model costs the same on both backends (gate/up 0.79 against 0.82 ms per token, down
+  0.50 against 0.53), so the planned port of Vulkan's weight loading is dropped. No HIP runtime switch helps.
+  Stamp kernels correct section 4j: ROCm1 starts 0.27 ms after its launch, not 1.2-1.4 ms. An empty dependent
+  dispatch costs ~1.0-1.3 us in the model, so ~1650 launched nodes carry ~1.7-2 ms of a 10.1 ms token, and
+  0.59 ms per token pass with neither GPU busy. A kernel boundary does not flush L2.
 
 ## 7. Paused 2026-12-17: resume playbook
 
 The lane is paused to work on the external one-card report (V174). Nothing is pushed: the R173 rule holds,
 so there is no push until ROCm parity is closed.
+
+**Resumed 2026-12-17, section 4m.** The baseline was repeated (ROCm 99.15, Vulkan 104.72). The open hypothesis
+below was tested and rejected; the current one is at the end of this section.
 
 **Lane contract.**
 
@@ -1031,18 +1157,27 @@ so there is no push until ROCm parity is closed.
 | ROCm | 4554 | 99.40 | `81a1d561,e8f95fda,745da65c` |
 | Vulkan | 4739 | 105.18 | `53f05479,e8f95fda,745da65c` |
 
-**Open hypothesis.** The remaining -5.5% is mostly the MoE expert matvecs, ~1.6-2x their Vulkan time per call
-(section 4k). Rows per warp and inline quantization do not help in the model (section 4l). The next step is
-to read how Vulkan's `mul_mat_vec` shader loads the streamed weights, port that load pattern, and judge it only
-by an in-model A/B. A side item is the flaky `MUL_MAT iq3_s m=16 k=256` test.
+**Open hypothesis at pause (rejected in section 4m).** The remaining -5.5% is mostly the MoE expert matvecs,
+~1.6-2x their Vulkan time per call (section 4k). Rows per warp and inline quantization do not help in the model
+(section 4l). The next step is to read how Vulkan's `mul_mat_vec` shader loads the streamed weights, port that
+load pattern, and judge it only by an in-model A/B. A side item is the flaky `MUL_MAT iq3_s m=16 k=256` test.
 
 **Artifacts.** They are in `build_logs/r172-rocm/`, which is untracked and exists only on this machine:
 
 - builds and tests: `build.ps1` (ROCm build with the toolchain PATH), `ops_test.ps1` (eval on both cards per
   env config), `perf_mmid.ps1` (expert perf shapes), `mm_flaky.ps1`;
 - model A/B: `ab_produce.ps1` (ROCm), `ab_vk.ps1` (Vulkan);
-- trace readers: `timeline.py`, `ubtiming.py`, `op_excess.py`, `mm_insitu.py`;
-- `k14_k15_negative.patch`.
+- trace readers: `timeline.py`, `ubtiming.py`, `op_excess.py`, `mm_insitu.py`, `gtl.py` (graph timeline with
+  the stamp kernels), `amdlog_bursts.py` (clr worker log);
+- one L1 run with extra env and the trace readers: `run1.ps1 -Tag t -EnvExtra 'A=1;B=2' [-Vk] [-Answers all]`;
+- microbenches: `dispatch_floor.cpp`, `worker_cost.cpp`, `l2_probe.cpp`;
+- `k14_k15_negative.patch`, `r172_resume_ko_pad_probe.patch` (the knockout and the PAD of section 4m).
+
+**Open hypothesis after the resume (section 4m).** The expert kernels are level with Vulkan in the model. What is
+left is ~1650 dependent dispatches per token at ~1-1.3 us each and 0.59 ms per token with neither GPU busy. It
+is unknown how much less Vulkan pays for either, so the next step prices Vulkan the same way: empty dispatches
+per node (with the barrier ggml-vulkan would record), counts of dispatches and barriers per token, and the
+between-token gap. The answer decides whether K7 (fewer dispatches) can close the gap and how many it needs.
 
 **Resume commands.** Repeat the adjacent baseline before drawing any new speed conclusion:
 
@@ -1063,9 +1198,13 @@ cmake --build build-vulkan-gcc16 --target llama-server test-backend-ops -j 16
   absorbed it), and the `SSM_CONV RMS_NORM SCALE RMS_NORM SCALE` run (27) is now just `SSM_CONV`.
 - K9 remainder: the `SWIGLU` quantize (79 per token). Section 4l showed that letting the down MMVQ quantize
   its own src1 removes the launches for 0%, so this item is closed.
-- The expert matvecs are still ~1.6-2x their Vulkan time per call (section 4k). Section 4l showed that only
-  in-model A/B decides here. The next step is to read how Vulkan's `mul_mat_vec` shader loads the streamed
-  weights (load width per lane, split of K) and try that pattern, not more rows per workgroup.
+- Closed (section 4m): the expert matvecs are not slower than Vulkan's in the model. A knockout costs the same
+  time per token on both backends, so porting Vulkan's weight loading is dropped.
+- **The Vulkan twin of section 4m's pricing:** N empty dispatches per node on Vulkan, the number of dispatches
+  and barriers per token, and Vulkan's between-token gap. ROCm pays ~1.0-1.3 us per dependent dispatch
+  (~1650 per token) and 0.59 ms between tokens.
+- The 0.59 ms between tokens on ROCm: split it into the host sync wake, sampling, the CPU embedding split and
+  ROCm1's first command buffer (0.27 ms, built by the clr worker at ~1.2-1.6 us per command).
 - The flaky `MUL_MAT iq3_s m=16 k=256` test (section 4l): find out whether the generic MMVQ or the test
   data produces the NaN.
 
@@ -1076,8 +1215,8 @@ cmake --build build-vulkan-gcc16 --target llama-server test-backend-ops -j 16
 - **The host millisecond** (section 4h) is answered in section 4j: it was not host work, and ROCm1 now runs
   one graph per token. What remains of the gap is GPU time per dispatch.
 - **K7:** collapse whole per-layer tails on HIP (the GDN chain, the norm/copy
-  tails) into single kernels. Section 4e prices a fused pair at 1.5-2 us, so
-  only tails of ten nodes and up are worth writing. Section 4g limits this to
+  tails) into single kernels. Section 4m prices a removed dispatch at ~1.0-1.3 us
+  in the model, if the fused kernel adds no work, so only long tails are worth writing. Section 4g limits this to
   the small-data ops between matmuls: a persistent kernel that also streams the
   matmul weights loses more bandwidth than it saves in dispatches.
 - K1, K2 and K5 are closed: per-shape kernel time is level with Vulkan (4d), and

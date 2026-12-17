@@ -3656,7 +3656,36 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 // since the first anchor, resolved lazily (no sync on the hot path except anchoring).
 struct ggml_cuda_timeline_rec {
     int dev; int nodes; int64_t h_begin; int64_t h_end; hipEvent_t s; hipEvent_t e;
+    int ks; int ke; // R172: slots of the stamp kernels (GPU wall clock at the start and the end)
 };
+// R172: a 1-thread kernel writes the GPU wall clock to coherent host memory. Unlike the events, its time is
+// when the GPU actually reached that point of the stream; the anchor maps it to host time (polled, ~1-2 us).
+__global__ static void k_timeline_stamp(unsigned long long * out) {
+    if (threadIdx.x == 0) {
+        __atomic_store_n(out, (unsigned long long) wall_clock64(), __ATOMIC_RELAXED);
+    }
+}
+static constexpr int ggml_cuda_timeline_n_stamps = 1 << 14;
+static unsigned long long * ggml_cuda_timeline_stamps_h[GGML_CUDA_MAX_DEVICES] = {};
+static unsigned long long * ggml_cuda_timeline_stamps_d[GGML_CUDA_MAX_DEVICES] = {};
+static int ggml_cuda_timeline_stamp_next[GGML_CUDA_MAX_DEVICES] = {};
+static unsigned long long ggml_cuda_timeline_anchor_stamp[GGML_CUDA_MAX_DEVICES] = {};
+static int64_t ggml_cuda_timeline_anchor_stamp_host[GGML_CUDA_MAX_DEVICES] = {};
+static double ggml_cuda_timeline_ticks_per_us[GGML_CUDA_MAX_DEVICES] = {};
+static int ggml_cuda_timeline_stamp(int dev, hipStream_t stream) {
+    const int slot = 1 + ggml_cuda_timeline_stamp_next[dev]++ % (ggml_cuda_timeline_n_stamps - 1);
+    ggml_cuda_timeline_stamps_h[dev][slot] = 0;
+    k_timeline_stamp<<<1, 32, 0, stream>>>(ggml_cuda_timeline_stamps_d[dev] + slot);
+    return slot;
+}
+static int64_t ggml_cuda_timeline_stamp_us(int dev, int slot) {
+    const unsigned long long v = ((volatile unsigned long long *) ggml_cuda_timeline_stamps_h[dev])[slot];
+    if (v == 0 || ggml_cuda_timeline_ticks_per_us[dev] <= 0.0) {
+        return 0;
+    }
+    return ggml_cuda_timeline_anchor_stamp_host[dev] +
+        (int64_t) ((double) ((long long) (v - ggml_cuda_timeline_anchor_stamp[dev])) / ggml_cuda_timeline_ticks_per_us[dev]);
+}
 static bool ggml_cuda_timeline_enabled() {
     static const bool enabled = getenv("GGML_TRACE_CUDA_TIMELINE") != nullptr;
     return enabled;
@@ -3693,9 +3722,10 @@ static void ggml_cuda_timeline_resolve(bool all) {
         CUDA_CHECK(hipEventElapsedTime(&e_ms, ggml_cuda_timeline_anchor[r.dev], r.e));
         // absolute ggml_time_us() values, comparable with host-side logs
         const int64_t base = ggml_cuda_timeline_anchor_host[r.dev];
-        GGML_LOG_INFO("GGML_TIMELINE graph dev=%d nodes=%d h_begin=%lld h_end=%lld g_start=%lld g_end=%lld\n",
+        GGML_LOG_INFO("GGML_TIMELINE graph dev=%d nodes=%d h_begin=%lld h_end=%lld g_start=%lld g_end=%lld k_start=%lld k_end=%lld\n",
             r.dev, r.nodes, (long long) r.h_begin, (long long) r.h_end,
-            (long long) (base + (int64_t) (s_ms * 1000.0f)), (long long) (base + (int64_t) (e_ms * 1000.0f)));
+            (long long) (base + (int64_t) (s_ms * 1000.0f)), (long long) (base + (int64_t) (e_ms * 1000.0f)),
+            (long long) ggml_cuda_timeline_stamp_us(r.dev, r.ks), (long long) ggml_cuda_timeline_stamp_us(r.dev, r.ke));
         ggml_cuda_timeline_pool[r.dev].push_back(r.s);
         ggml_cuda_timeline_pool[r.dev].push_back(r.e);
         ggml_cuda_timeline_pending.pop_front();
@@ -3719,6 +3749,26 @@ static void ggml_cuda_timeline_begin(ggml_backend_cuda_context * ctx, ggml_cuda_
         CUDA_CHECK(hipEventRecord(ggml_cuda_timeline_anchor[dev], anchor_stream[dev]));
         while (hipEventQuery(ggml_cuda_timeline_anchor[dev]) == hipErrorNotReady) {}
         ggml_cuda_timeline_anchor_host[dev] = ggml_time_us();
+        // R172: stamp anchor - the host polls the stamp itself, so the pair is ~1-2 us apart
+        if (ggml_cuda_timeline_stamps_h[dev] == nullptr) {
+            CUDA_CHECK(hipHostMalloc((void **) &ggml_cuda_timeline_stamps_h[dev],
+                ggml_cuda_timeline_n_stamps * sizeof(unsigned long long), hipHostMallocMapped | hipHostMallocCoherent));
+            CUDA_CHECK(hipHostGetDevicePointer((void **) &ggml_cuda_timeline_stamps_d[dev], ggml_cuda_timeline_stamps_h[dev], 0));
+            int khz = 0;
+            CUDA_CHECK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev));
+            ggml_cuda_timeline_ticks_per_us[dev] = khz / 1000.0;
+        }
+        {
+            volatile unsigned long long * a = ggml_cuda_timeline_stamps_h[dev];
+            a[0] = 0;
+            k_timeline_stamp<<<1, 32, 0, anchor_stream[dev]>>>(ggml_cuda_timeline_stamps_d[dev]);
+            (void) hipStreamQuery(anchor_stream[dev]);
+            unsigned long long v = 0;
+            while ((v = a[0]) == 0) {}
+            ggml_cuda_timeline_anchor_stamp_host[dev] = ggml_time_us();
+            ggml_cuda_timeline_anchor_stamp[dev] = v;
+            CUDA_CHECK(hipStreamSynchronize(anchor_stream[dev]));
+        }
         if (ggml_cuda_timeline_epoch == 0) {
             ggml_cuda_timeline_epoch = ggml_cuda_timeline_anchor_host[dev];
         }
@@ -3730,10 +3780,12 @@ static void ggml_cuda_timeline_begin(ggml_backend_cuda_context * ctx, ggml_cuda_
     rec.e = ggml_cuda_timeline_event(dev);
     rec.h_begin = ggml_time_us();
     CUDA_CHECK(hipEventRecord(rec.s, ctx->stream()));
+    rec.ks = ggml_cuda_timeline_stamps_h[dev] ? ggml_cuda_timeline_stamp(dev, ctx->stream()) : 0;
 }
 
 static void ggml_cuda_timeline_end(ggml_backend_cuda_context * ctx, ggml_cuda_timeline_rec & rec) {
     std::lock_guard<std::mutex> lock(ggml_cuda_timeline_mtx);
+    rec.ke = ggml_cuda_timeline_stamps_h[rec.dev] ? ggml_cuda_timeline_stamp(rec.dev, ctx->stream()) : 0;
     CUDA_CHECK(hipEventRecord(rec.e, ctx->stream()));
     rec.h_end = ggml_time_us();
     if (ggml_cuda_timeline_anchor[rec.dev] == nullptr) {
