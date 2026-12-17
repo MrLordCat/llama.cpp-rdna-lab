@@ -1048,7 +1048,71 @@ against 10.42 (-5%). Graphs off give 11.29 ms (-8%), so graphs are now worth ~8%
 **Consequence.** The gap to Vulkan (0.54 ms per token in this session) is not in a kernel that the knockout can
 find. On ROCm a token is ~1650 dependent dispatches at ~1-1.3 us each, plus 0.59 ms between tokens. What Vulkan
 pays for the same is not measured yet: it records barriers only between dependent dispatches, and its
-between-token gap has no stamp. The next step prices Vulkan the same way, before any more kernels are written.
+between-token gap has no stamp. The next step prices Vulkan the same way, before any more kernels are written
+(section 4n).
+
+## 4n. The Vulkan twin: fewer serialization points, and a cheaper dependent dispatch
+
+Same session as section 4m, Qwen4 Q4, L1, two cards, one run each. The temporary Vulkan switches were measured
+and then removed. They are kept in `build_logs/r172-rocm/r172_vk_twin_count_sync_pad.patch`:
+
+- `GGML_R172_VK_COUNT=1` logs the dispatches and the `ggml_vk_sync_buffers` barriers that one graph compute
+  records;
+- `GGML_R172_VK_SYNC_ALL=1` puts a barrier before every node, the D157 experiment;
+- `GGML_R172_PAD=N` puts N empty dependent dispatches before every node: a barrier, then `fill_f32` with
+  `KX=0`, then a barrier. That is the twin of the ROCm PAD of section 4m.
+
+**What a token records.** A Vulkan decode token is a 142-node graph and a 2938-node graph on Vulkan1, then a
+2509-node graph on Vulkan0. The ROCm count comes from the clr worker log of section 4m (`KernelExecution`
+commands per token on the two workers).
+
+| | ROCm | Vulkan |
+| --- | ---: | ---: |
+| dispatches per token | ~1780 | 2056 (39 + 1084 + 933) |
+| serialization points per token | ~1780: every dispatch waits for the previous one | 1440 barriers (30 + ~745 + 665) |
+| an empty dependent dispatch, in the model | 1.0-1.3 us | **0.43 us** |
+
+Vulkan issues more dispatches than ROCm, but ~340 fewer of them wait for their predecessor.
+
+**Pricing the Vulkan side.**
+
+| Vulkan | decode | ms per token | per token |
+| --- | ---: | ---: | --- |
+| default | 104.80 | 9.54 | 2056 dispatches, 1440 barriers |
+| a barrier before every node (`SYNC_ALL`) | **96.60** | 10.35 (+0.81) | 2062 barriers: +622, so 1.30 us each |
+| `SYNC_ALL` plus an empty dependent dispatch per node (`PAD=1`) | 89.14 | 11.22 (+0.87 more) | +2033 empty dispatches, 0.43 us each |
+
+Forcing Vulkan to serialize every dispatch, as HIP does, takes it to 96.6 t/s, below ROCm's 99.15. Vulkan does
+not run the work faster. Its lead comes from letting ~620 independent dispatches overlap, each barrier between two
+real nodes being worth ~1.3 us. On top of that, its front-end price for a dependent dispatch is about a third of
+HIP's: 0.43 us against 1.0-1.3 us.
+
+**Where the time goes on each card.** Both traces are on: the stamp kernels on ROCm (~6% cost) and
+`GGML_VK_TIMELINE=1` on Vulkan. The Vulkan trace takes timestamps at the top and the bottom of the pipe, turns
+the H4 replay off and costs ~4% (100.87 t/s). `build_logs/r172-rocm/vtl.py` reads it.
+
+| | ROCm | Vulkan |
+| --- | ---: | ---: |
+| first card (embeddings, layers 0-20) | 4.89 ms | 4.16 ms |
+| second card, after the handoff | 4.98 ms | 4.64 ms |
+| between tokens, second card's end to the first card's next big graph | 0.59 ms | 0.90 ms (of which 0.20 ms is Vulkan1's 142-node graph) |
+| period | 10.41 ms | 9.70 ms |
+
+ROCm loses 0.73 ms on the first card and 0.34 ms on the second, and wins back 0.31 ms between tokens (PLE first,
+section 4j, and K12). The first card's larger loss matches its larger count: 1084 Vulkan dispatches with ~745
+barriers, against 933 with 665 on the second.
+
+**What ROCm can do about it.**
+
+- It cannot clear the barrier. The PAL runtime writes the barrier bit into every AQL header (`palkernel.cpp`,
+  a constant), and `hipExtAnyOrderLaunch` does not change it (section 4e, case F).
+- Overlap needs several streams inside the graph. ggml-cuda has that (`GGML_CUDA_GRAPH_OPT=1`, concurrent
+  events), but it is off on RDNA4 by default, because of request-start hangs
+  (`GGML_CUDA_ALLOW_RDNA4_GRAPH_OPT`), and it only runs with one device. Section 4e also measured independent
+  empty kernels over 8 streams as twice as slow. This is a lever with a known risk, not a free one.
+- Fewer dispatches remain the safe lever (K7). Each one removed saves the ~1.0-1.3 us front-end price, plus the
+  drain when it waited on real work. At ~1.1 us, closing the 0.54 ms gap takes ~500 fewer dispatches, about 28%
+  of the ~1780 per token.
 
 ## 5. Guardrails
 
@@ -1132,6 +1196,11 @@ between-token gap has no stamp. The next step prices Vulkan the same way, before
   Stamp kernels correct section 4j: ROCm1 starts 0.27 ms after its launch, not 1.2-1.4 ms. An empty dependent
   dispatch costs ~1.0-1.3 us in the model, so ~1650 launched nodes carry ~1.7-2 ms of a 10.1 ms token, and
   0.59 ms per token pass with neither GPU busy. A kernel boundary does not flush L2.
+- 2026-12-17, section 4n: the Vulkan twin. Vulkan records 2056 dispatches but only 1440 barriers per token,
+  while every one of ROCm's ~1780 dispatches waits for the previous one. With a barrier before every node,
+  Vulkan drops to 96.6 t/s, below ROCm's 99.15. An empty dependent dispatch costs 0.43 us on Vulkan against
+  1.0-1.3 us on ROCm. ROCm loses 0.73 / 0.34 ms on the two cards and wins 0.31 ms between tokens. The safe lever
+  is fewer dispatches (~500 to close the gap); overlap via streams in the graph is a risky one.
 
 ## 7. Paused 2026-12-17: resume playbook
 
@@ -1171,13 +1240,16 @@ load pattern, and judge it only by an in-model A/B. A side item is the flaky `MU
   the stamp kernels), `amdlog_bursts.py` (clr worker log);
 - one L1 run with extra env and the trace readers: `run1.ps1 -Tag t -EnvExtra 'A=1;B=2' [-Vk] [-Answers all]`;
 - microbenches: `dispatch_floor.cpp`, `worker_cost.cpp`, `l2_probe.cpp`;
-- `k14_k15_negative.patch`, `r172_resume_ko_pad_probe.patch` (the knockout and the PAD of section 4m).
+- `k14_k15_negative.patch`, `r172_resume_ko_pad_probe.patch` (the knockout and the PAD of section 4m),
+  `r172_vk_twin_count_sync_pad.patch` (the Vulkan counters, `SYNC_ALL` and PAD of section 4n); `vtl.py` reads
+  `GGML_VK_TIMELINE=1`.
 
-**Open hypothesis after the resume (section 4m).** The expert kernels are level with Vulkan in the model. What is
-left is ~1650 dependent dispatches per token at ~1-1.3 us each and 0.59 ms per token with neither GPU busy. It
-is unknown how much less Vulkan pays for either, so the next step prices Vulkan the same way: empty dispatches
-per node (with the barrier ggml-vulkan would record), counts of dispatches and barriers per token, and the
-between-token gap. The answer decides whether K7 (fewer dispatches) can close the gap and how many it needs.
+**Open hypothesis after the resume (sections 4m, 4n).** The expert kernels are level with Vulkan in the model,
+and ROCm's between-token gap is shorter than Vulkan's. The gap is serialization: ROCm serializes all of its
+~1780 dispatches per token at 1.0-1.3 us of front-end each, while Vulkan serializes 1440 of its 2056 at 0.43 us.
+The barrier bit cannot be cleared on PAL. So the plan is K7 (whole tails in one kernel): ~500 fewer dispatches
+close the 0.54 ms gap. Concurrent streams inside the graph (`GGML_CUDA_GRAPH_OPT`) are the alternative, but they
+are off on RDNA4 because of start hangs, single-device only, and slow in the section 4e microbench.
 
 **Resume commands.** Repeat the adjacent baseline before drawing any new speed conclusion:
 
@@ -1200,9 +1272,12 @@ cmake --build build-vulkan-gcc16 --target llama-server test-backend-ops -j 16
   its own src1 removes the launches for 0%, so this item is closed.
 - Closed (section 4m): the expert matvecs are not slower than Vulkan's in the model. A knockout costs the same
   time per token on both backends, so porting Vulkan's weight loading is dropped.
-- **The Vulkan twin of section 4m's pricing:** N empty dispatches per node on Vulkan, the number of dispatches
-  and barriers per token, and Vulkan's between-token gap. ROCm pays ~1.0-1.3 us per dependent dispatch
-  (~1650 per token) and 0.59 ms between tokens.
+- Done (section 4n): the Vulkan twin. Vulkan pays 0.43 us per empty dependent dispatch and serializes 1440 of
+  2056 dispatches; ROCm pays 1.0-1.3 us and serializes all ~1780. Next is a census of which ROCm dispatches
+  per layer can be merged, ranked by count. The target is ~500 fewer per token.
+- Optional, risky: two-device concurrent streams in the HIP graph (`GGML_CUDA_GRAPH_OPT` is single-device and
+  off on RDNA4). Only worth a try if a microbench of fork/join across two streams inside one graph beats the
+  serialized chain.
 - The 0.59 ms between tokens on ROCm: split it into the host sync wake, sampling, the CPU embedding split and
   ROCm1's first command buffer (0.27 ms, built by the clr worker at ~1.2-1.6 us per command).
 - The flaky `MUL_MAT iq3_s m=16 k=256` test (section 4l): find out whether the generic MMVQ or the test
