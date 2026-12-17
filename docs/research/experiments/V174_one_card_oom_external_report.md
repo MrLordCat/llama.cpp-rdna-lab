@@ -4,12 +4,13 @@ Backend: Vulkan. Opened 2026-12-17 from
 [Discussion #2](https://github.com/MrLordCat/llama.cpp-rdna-lab/discussions/2)
 (`guilhermeotb`, "Field report: RX 9070 XT Vulkan benchmarks with Nail-Qwen4-35B-A3B").
 
-Status: **§3 and §5 confirmed on the GPU; six fixes (§7.3, §7.6): Vulkan backend,
-ggml-alloc, server error, one-card plan.**
+Status: **closed 2026-12-17. §3 and §5 confirmed on the GPU; six fixes (§7.3, §7.6):
+Vulkan backend, ggml-alloc, server error, one-card plan. Pushed (§7.7); the two
+items left open are in [DEFERRED.md](../../../DEFERRED.md) §3.**
 §1-§6 are the first analysis (no GPU, no code), kept as written. On 2026-12-17 the
 user asked the main agent to work the report: §7 has the runs and the fixes. The
-reporter got a short thank-you reply; the reply with results is still to be sent.
-Not pushed.
+reporter got a short thank-you reply first; the reply with the results was written
+in the chat for the user to post (§7.7).
 
 ## 1. The report
 
@@ -371,9 +372,26 @@ After all six fixes: one card, plan at 98K: L1 2804 / 73.2, L3 2602 / 69.7, answ
 4/4. TOP_K 474/474, TOP_K_MASK 38/38, LIGHTNING_INDEXER 300/300, FLASH_ATTN_EXT
 4333/4333.
 
-Still open:
+Still open (moved to [DEFERRED.md](../../../DEFERRED.md) §3):
 
 - **The pool mask.** It is `[n_pool, n_ubatch]` f16, built on the host and alive for
   the whole graph: 256 MiB at 131K, 320 at 160K. A per-token visible-pool count in
   the indexer would remove it. That needs an op change on every backend.
 - **Past ~2 GiB** (160K at ub 4096) the compute buffer is two chunks again.
+
+### 7.7 Close-out
+
+- **Pushed on their own.** The local `master` carried the unpushed R172/R173 ROCm
+  commits (the rule is to push them only once ROCm parity is closed), so the V174
+  commits were cherry-picked onto `origin/master` (`876af67a0`), built there as a
+  Vulkan profile and pushed. None of the ROCm commits touch `ggml-vulkan`,
+  `ggml-alloc.c`, `tools/server` or `serve.sh`; the cherry-picks only met the R172
+  TOP_K perf cases in `test-backend-ops.cpp` (kept with them, they are test cases)
+  and the R173 ROCm device order in `serve.ps1` (another part of the file). Local
+  `master` then merged `origin/master`, so the later ROCm push stays a fast-forward.
+- **Reply to the reporter:** the cause (the indexer TOP_K scratch, 2 KiB per KV
+  cell, outside the plan; his 150,994,944 bytes are its 144 MiB at 71.5K), the stuck
+  server after the first failure, the six fixes, our numbers after them, a request
+  to update and rerun f8 b/ub 4096 at 131K, and the §6.4 points: decode against link
+  speed (a reading, not measured), ub 512 costing prefill, q4_0 KV quality not
+  measured for Qwen4.

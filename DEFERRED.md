@@ -39,6 +39,8 @@ Last reviewed: 2026-12-15.
 | **One-card plans with experts in RAM or on disk** | ngram-v2 and MTP were not measured there with the current defaults; the scripts turn the drafts off without MTP for a measured reason | [D169](docs/research/experiments/D169_ngram_v2.md) §12, [D160](docs/research/experiments/D160_prompt_cache_disk_and_single_gpu.md) | `serve.ps1 q6 -Devices Vulkan0` lanes with answers checked |
 | **Honest ubatch 4096 on Q6** | the old attempt predates the two-card planner of D168 | [D168](docs/research/experiments/D168_two_card_planner.md) | an L3 pair at ub 1024 and 4096 under the current plan |
 | **`-ts 22,20` at 4658 t/s** | an old number from before the planner; never reproduced on the current build | [D168](docs/research/experiments/D168_two_card_planner.md) | one L3 run with the fixed split |
+| **The QSA pool mask in the compute buffer** - `[n_pool, n_ubatch]` f16, alive for the whole graph: 256 MiB at 131K, 320 MiB at 160K (ub 4096) | the one-card plan now prices it (V174 fix 6); removing it needs a per-token visible-pool count in the indexer op on CPU, Vulkan and ROCm | [V174](docs/research/experiments/V174_one_card_oom_external_report.md) §7.6 | the op change plus `test-backend-ops` and the answers check, then drop the 128K term of the plan |
+| **Compute buffers past ~2 GiB split again** (160K at ub 4096: 1852 + 480 MiB) | this driver allows about 2 GiB per allocation; below that V174 fix 4 keeps one chunk | [V174](docs/research/experiments/V174_one_card_oom_external_report.md) §7.6 | measure the fragmentation at 160K-200K with `GGML_ALLOC_TRACE_MIB`; act only if it costs VRAM |
 
 ## 4. Quality questions left open
 
