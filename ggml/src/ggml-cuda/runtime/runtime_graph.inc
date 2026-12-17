@@ -1817,6 +1817,82 @@ static int ggml_cuda_try_hc_split_fuse(ggml_backend_cuda_context * ctx, ggml_cgr
     return m.end - i;
 }
 
+// R172 K19: the decode conv window of a GDN layer in one launch: CONCAT(conv state, new column), the CPY of its last
+// d_conv-1 columns into the conv-state cache, and SSM_CONV [+ ADD] + SILU (ggml_cuda_op_ssm_conv_state).
+// GGML_CUDA_CONV_STATE_FUSE=0 turns it off.
+static int ggml_cuda_try_conv_state_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_CONV_STATE_FUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    ggml_tensor * cat = cg->nodes[i];
+    if (!enabled || cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cat->type != GGML_TYPE_F32 ||
+            cat->ne[0] != 4 || cat->ne[2] != 1 || cat->ne[3] != 1 || !ggml_is_contiguous(cat)) {
+        return 0;
+    }
+    const int64_t       nch = cat->ne[1];
+    const ggml_tensor * st  = cat->src[0];
+    const ggml_tensor * xn  = cat->src[1];
+    if (st->type != GGML_TYPE_F32 || st->ne[0] != 3 || st->ne[1] != nch || ggml_nelements(st) != 3*nch ||
+            !ggml_is_contiguous(st) || xn->type != GGML_TYPE_F32 || xn->ne[0] != 1 || xn->ne[1] != nch ||
+            ggml_nelements(xn) != nch || xn->nb[1] % sizeof(float) != 0) {
+        return 0;
+    }
+    const int j = ggml_cuda_hc_seg_next(cg, i + 1);
+    if (j >= cg->n_nodes || cg->nodes[j]->op != GGML_OP_CPY) {
+        return 0;
+    }
+    const ggml_tensor * tail = cg->nodes[j]->src[0];
+    const ggml_tensor * sdst = cg->nodes[j]->src[1];
+    if (tail->op != GGML_OP_VIEW || tail->view_src != cat || tail->view_offs != sizeof(float) || tail->ne[0] != 3 ||
+            tail->ne[1] != nch || ggml_nelements(tail) != 3*nch || tail->nb[1] != cat->nb[1] ||
+            sdst->type != GGML_TYPE_F32 || !ggml_is_contiguous(sdst) || ggml_nelements(sdst) != 3*nch) {
+        return 0;
+    }
+    const int k = ggml_cuda_hc_seg_next(cg, j + 1);
+    if (k >= cg->n_nodes || cg->nodes[k]->op != GGML_OP_SSM_CONV || cg->nodes[k]->src[0] != cat) {
+        return 0;
+    }
+    ggml_tensor * conv     = cg->nodes[k];
+    ggml_tensor * bias_add = nullptr;
+    ggml_tensor * silu     = nullptr;
+    int end = k;
+    if (ggml_cuda_can_fuse(cg, k, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        bias_add = cg->nodes[k + 1];
+        silu     = cg->nodes[k + 2];
+        end      = k + 2;
+    } else if (ggml_cuda_can_fuse(cg, k, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        silu = cg->nodes[k + 1];
+        end  = k + 1;
+    }
+    // the window is not materialized: its only readers are the tail view and the SSM_CONV
+    if (ggml_node_get_use_count(cg, i) != 2 || (cat->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return ggml_cuda_moe_tail_trace("K19 refused (the window has another reader)", cat);
+    }
+    // thread c reads its state cells and x_new[c] before it writes its state cells and out[c]; anything else that
+    // overlaps would be read by one thread after another wrote it
+    const ggml_tensor * out = silu != nullptr ? silu : conv;
+    const size_t nst = 3*nch*sizeof(float);
+    const size_t nxn = (size_t) (nch - 1)*xn->nb[1] + sizeof(float);
+    const size_t nou = ggml_nbytes(out);
+    auto ov = [](const void * p, size_t np, const void * q, size_t nq) {
+        return (const char *) p < (const char *) q + nq && (const char *) q < (const char *) p + np;
+    };
+    const bool x_contig = xn->nb[1] == sizeof(float);
+    if ((ov(sdst->data, nst, st->data, nst) && sdst->data != st->data) || ov(sdst->data, nst, xn->data, nxn) ||
+            ov(out->data, nou, st->data, nst) || ov(out->data, nou, sdst->data, nst) ||
+            (ov(out->data, nou, xn->data, nxn) && !(out->data == xn->data && x_contig)) ||
+            !ggml_is_contiguous(out)) {
+        return ggml_cuda_moe_tail_trace("K19 refused (aliasing)", cat);
+    }
+    if (!ggml_cuda_op_ssm_conv_state(*ctx, conv, bias_add, silu, (const float *) st->data, (const float *) xn->data,
+                                     (int64_t) (xn->nb[1] / sizeof(float)), (float *) sdst->data)) {
+        return ggml_cuda_moe_tail_trace("K19 refused (shape)", cat);
+    }
+    ggml_cuda_moe_tail_trace("K19 fused", cat);
+    return end - i;
+}
+
 // F1: MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs -> n-1 ADDs (build_moe_ffn, one token) in one launch.
 // Returns the number of extra nodes consumed, 0 if the chain does not match.
 static int ggml_cuda_try_moe_sum_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -1981,6 +2057,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // R172 K18: the hc segment in three launches
     if (const int n = ggml_cuda_try_hc_split_fuse(cuda_ctx, cgraph, i); n > 0) {
+        return n;
+    }
+
+    // R172 K19: CONCAT + conv-state CPY + SSM_CONV (+ SILU) of a decode GDN layer
+    if (const int n = ggml_cuda_try_conv_state_fuse(cuda_ctx, cgraph, i); n > 0) {
         return n;
     }
 

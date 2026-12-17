@@ -1,12 +1,17 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
-template <bool apply_silu, size_t split_d_inner, size_t d_conv>
+// R172 K19 (fused_state, one token, one sequence): src0 is not read. The d_conv - 1 state columns of channel c come
+// from st_in[c*(d_conv-1) + j], the new column from x_new[c*x_new_stride], and the shifted state goes to st_out the
+// same way (the CONCAT and the CPY of the conv-state update). st_in and st_out may be the same cells: a thread
+// reads its channel before it writes it, so neither is __restrict__.
+template <bool apply_silu, size_t split_d_inner, size_t d_conv, bool fused_state = false>
 static __global__ void ssm_conv_f32(const float * __restrict__ src0, const float * __restrict__ src1,
                                     const float * __restrict__ bias,
                                     const int src0_nb0, const int src0_nb1, const int src0_nb2, const int src1_nb1,
                                     float * __restrict__ dst, const int dst_nb0, const int dst_nb1, const int dst_nb2,
-                                    const int64_t n_t) {
+                                    const int64_t n_t, const float * st_in = nullptr,
+                                    const float * x_new = nullptr, const int x_new_stride = 0, float * st_out = nullptr) {
     GGML_UNUSED(src0_nb0);
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
@@ -29,6 +34,31 @@ static __global__ void ssm_conv_f32(const float * __restrict__ src0, const float
     }
 
     float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
+
+    if constexpr (fused_state) {
+        static_assert(d_conv == 4, "K19 handles d_conv 4");
+        GGML_UNUSED(n_t);
+        const int   c  = bidy * split_d_inner + tid;
+        const float x0 = st_in[c * 3 + 0];
+        const float x1 = st_in[c * 3 + 1];
+        const float x2 = st_in[c * 3 + 2];
+        const float x3 = x_new[c * x_new_stride];
+        st_out[c * 3 + 0] = x1;
+        st_out[c * 3 + 1] = x2;
+        st_out[c * 3 + 2] = x3;
+        float sumf;
+        {
+            // the order the generic kernel compiles to for its first token under -ffast-math (gfx1201 ISA of
+            // ssm_conv_f32<*, 128, 4>: fma(x3, w3, b), then taps 1, 2, 0); any other order changes the result
+#pragma clang fp reassociate(off)
+            sumf = fmaf(x3, w[3], b);
+            sumf = fmaf(x1, w[1], sumf);
+            sumf = fmaf(x2, w[2], sumf);
+            sumf = fmaf(x0, w[0], sumf);
+        }
+        y_block[tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        return;
+    }
 
     for (int64_t i = 0; i < n_t; i++) {
         float sumf = 0.0f;
@@ -146,6 +176,36 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
         case 9: launch_kernel(std::integral_constant<int, 9>{}); break;
         default: GGML_ABORT("Only support kernel sizes 3, 4, 5, 9 right now.");
     }
+}
+
+bool ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node,
+        ggml_tensor * silu_dst, const float * st_in, const float * x_new, int64_t x_new_stride, float * st_out) {
+    const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
+    const struct ggml_tensor * out  = silu_dst != nullptr ? silu_dst : dst;
+    const struct ggml_tensor * bias = bias_add_node != nullptr ?
+        (bias_add_node->src[0] == dst ? bias_add_node->src[1] : bias_add_node->src[0]) : nullptr;
+    const int64_t nc = src1->ne[0];
+    const int64_t nr = dst->src[0]->ne[1];
+    const int     threads = 128;
+    if (nc != 4 || out->ne[1] != 1 || out->ne[2] != 1 || nr % threads != 0 || out->type != GGML_TYPE_F32 ||
+            src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) || out->ne[0] != nr ||
+            (bias_add_node != nullptr && silu_dst == nullptr) ||
+            (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != nr))) {
+        return false;
+    }
+    const dim3 blocks(1, nr / threads, 1);
+    const float * bias_d = bias != nullptr ? (const float *) bias->data : nullptr;
+    if (silu_dst != nullptr) {
+        ssm_conv_f32<true, threads, 4, true><<<blocks, threads, 0, ctx.stream()>>>(nullptr, (const float *) src1->data,
+            bias_d, 0, 0, 0, src1->nb[1], (float *) out->data, out->nb[0], out->nb[1], out->nb[2], 1,
+            st_in, x_new, (int) x_new_stride, st_out);
+    } else {
+        ssm_conv_f32<false, threads, 4, true><<<blocks, threads, 0, ctx.stream()>>>(nullptr, (const float *) src1->data,
+            bias_d, 0, 0, 0, src1->nb[1], (float *) out->data, out->nb[0], out->nb[1], out->nb[2], 1,
+            st_in, x_new, (int) x_new_stride, st_out);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {

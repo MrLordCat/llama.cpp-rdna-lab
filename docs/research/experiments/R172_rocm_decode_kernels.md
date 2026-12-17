@@ -1283,6 +1283,38 @@ census showed F1 (section 4p) refused on every layer of that card, because the s
 (`ggml_cuda_q8_side`, `quantize.cu`), and F1 reads that copy. Both are exact (verify 0 of 112M values, hashes
 unchanged). Decode is 102.58 / 102.92 against 102.28 / 102.59 before.
 
+## 4s. K19: the GDN conv window in one launch (+1.7%, bit-exact)
+
+In decode, every GDN layer launched three kernels for its short convolution (`build_conv_state_at`,
+`src/models/qwen4exp.cpp`):
+
+- `CONCAT` of the 3-column conv state and the new column into a [4, channels] window;
+- the `CPY` of the last 3 columns of that window back into the conv-state cache;
+- `SSM_CONV` + bias + `SILU` (already fused).
+
+K19 (`ggml_cuda_op_ssm_conv_state`, `ssm-conv.cu`; matcher `ggml_cuda_try_conv_state_fuse`, `runtime_graph.inc`)
+runs all three in one launch for one token and one sequence with d_conv 4. A thread reads its three state cells
+and its new value, writes the shifted state, and computes its output. The window is never materialized. The
+matcher requires that the window has no other reader. The state may be updated in place. Any other overlap
+between the state, the new column and the output is refused. `GGML_CUDA_CONV_STATE_FUSE=0` turns it off.
+
+**The sum order is pinned.** The first version changed the first hash (`445c9cd1`). The device ISA of the
+generic `ssm_conv_f32<*, 128, 4>` shows why. For its first token, the compiler builds the 4-tap sum as
+`fma(x3, w3, b)`, then taps 1, 2 and 0. The fused variant had compiled to taps 0, 1, 2, 3. The fused path now
+spells out that order with `fmaf` under `#pragma clang fp reassociate(off)`. The hashes are back to
+`81a1d561,e8f95fda,745da65c`.
+
+The device ISA was obtained with the ninja compile command of `ssm-conv.cu` plus `--cuda-device-only -S`.
+
+Qwen4 Q4, L1, two cards, interleaved, answers 2/2 (first pair) and the same first hash in every run:
+
+| | decode run 1 | decode run 2 | mean |
+| --- | ---: | ---: | ---: |
+| `GGML_CUDA_CONV_STATE_FUSE=0` | 102.39 | 103.01 | 102.70 |
+| K19 | 104.06 | 104.77 | **104.42 (+1.7%)** |
+
+This saves 60 launches per token (30 GDN layers × 2).
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1384,6 +1416,9 @@ unchanged). Decode is 102.58 / 102.92 against 102.28 / 102.59 before.
   (silu, up matvec, hc_pre): 3 launches instead of 6 (4 where the allocator aliases an input of A). +2.2% decode
   (100.27 -> 102.43), bit-exact by a value-by-value verify. Under -ffast-math the q8_0 dot is compiled as
   `(d8_0*sumi)*d8_1`, so a register copy of it must pin that order.
+- 2026-12-17, section 4s: K19 merges the decode GDN conv window (CONCAT + conv-state CPY + SSM_CONV/SILU) into one
+  launch: +1.7% decode (102.70 -> 104.42), bit-exact once the compiled 4-tap order (3, 1, 2, 0) is pinned. ROCm is
+  now level with the last Vulkan no-spec figure (104.6).
 
 ## 7. Paused 2026-12-17: resume playbook
 
