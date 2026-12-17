@@ -770,6 +770,9 @@ struct ggml_cuda_gdn_prologue_plan {
     std::vector<uint8_t>                     absorbed;  // by node index: computed by a GDN kernel, not launched
     std::vector<int>                         gdn;       // by node index: entry of `pro`, -1 for none
     std::vector<ggml_cuda_gdn_prologue_host> pro;
+    // R172 K11 (ggml_cuda_gdn_state_cpy_build): by node index, empty when nothing is fused
+    std::vector<float *>                     state_out;  // GDN: write the state here (its CPY's destination)
+    std::vector<uint8_t>                     state_cpy;  // CPY: written by its GDN, not launched
 };
 
 static int ggml_cuda_gdn_use_count(const ggml_cgraph * cg, const ggml_tensor * t) {
@@ -987,6 +990,155 @@ static void ggml_cuda_gdn_prologue_build(const ggml_cgraph * cg, ggml_cuda_gdn_p
         }
         GGML_LOG_INFO("%s: %d nodes, %d GDN, %zu with a prologue%s\n", __func__, cg->n_nodes, n_gdn, plan.pro.size(),
                 verify ? " (verify)" : "");
+    }
+}
+
+// R172 K11: GATED_DELTA_NET writes its final state straight into the destination of the CPY that copies it
+// into the recurrent cache (Vulkan's GDN_STATE_CPY, D165 G1 step 2). The copy is one more launch and 4 MiB of
+// traffic per decode GDN layer (2 MiB of state read and written). Every kernel thread reads its state elements
+// first and writes the same elements last, so the destination may be the state source itself (in-place).
+// Fused only when:
+//  - the CPY is the next launched node and copies exactly the state rows of the GDN result to contiguous f32
+//    memory of this device;
+//  - nothing else in the graph reads those rows, and the GDN is not a graph output;
+//  - no other input of the GDN (nor a raw input of its K7 prologue) overlaps the destination, and the state
+//    source is the destination or disjoint from it.
+// GGML_CUDA_GDN_STATE_FUSE=0 disables it; GGML_CUDA_GDN_STATE_TRACE=N explains the first N evaluations.
+static int ggml_cuda_gdn_state_cpy_match(const ggml_cgraph * cg, int gi, int device,
+        const ggml_cuda_gdn_prologue_host * pro, const char *& why) {
+    const ggml_tensor * gdn = cg->nodes[gi];
+    auto overlap = [](const void * p, size_t n, const void * q, size_t k) {
+        return p != nullptr && q != nullptr && (const char *) p < (const char *) q + k && (const char *) q < (const char *) p + n;
+    };
+    if (gdn->type != GGML_TYPE_F32 || ((const int32_t *) gdn->op_params)[0] != 0 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            gdn->data == nullptr || gdn->src[2] == nullptr || gdn->src[5] == nullptr) {
+        why = "keeps intermediate states, or is a graph output";
+        return -1;
+    }
+    const ggml_tensor * v = gdn->src[2];
+    const size_t state_offs  = (size_t) v->ne[0]*v->ne[1]*v->ne[2]*v->ne[3]*sizeof(float);
+    const size_t state_bytes = (size_t) v->ne[0]*v->ne[0]*v->ne[1]*v->ne[3]*sizeof(float);
+    if (ggml_nbytes(gdn) < state_offs + state_bytes) {
+        why = "the result holds no state rows";
+        return -1;
+    }
+    int ci = gi + 1;
+    while (ci < cg->n_nodes && (ggml_cuda_gdn_view_op(cg->nodes[ci]) || (cg->nodes[ci]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+        ci++;
+    }
+    if (ci >= cg->n_nodes || cg->nodes[ci]->op != GGML_OP_CPY) {
+        why = "the next launched node is not a CPY";
+        return -1;
+    }
+    const ggml_tensor * cpy = cg->nodes[ci];
+    const ggml_tensor * s   = cpy->src[0];
+    if (s == nullptr || s->view_src != gdn || s->view_offs != state_offs || s->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(s) || ggml_nbytes(s) != state_bytes || (s->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        why = "the CPY does not copy exactly the state rows";
+        return -1;
+    }
+    if (cpy->type != GGML_TYPE_F32 || !ggml_is_contiguous(cpy) || ggml_nbytes(cpy) != state_bytes || cpy->data == nullptr ||
+            cpy->buffer == nullptr || cpy->buffer->buft != ggml_backend_cuda_buffer_type(device)) {
+        why = "the CPY destination is not contiguous f32 memory of this device";
+        return -1;
+    }
+    // no other reader of the state rows (views do not read; their readers name the GDN as view_src)
+    for (int j = 0; j < cg->n_nodes; j++) {
+        const ggml_tensor * n = cg->nodes[j];
+        if (j == ci || n == gdn || ggml_cuda_gdn_view_op(n)) {
+            continue;
+        }
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            const ggml_tensor * t = n->src[k];
+            if (t == nullptr || (t != gdn && t->view_src != gdn)) {
+                continue;
+            }
+            const size_t t0 = t == gdn ? 0 : t->view_offs;
+            if (t0 < state_offs + state_bytes && state_offs < t0 + ggml_nbytes(t)) {
+                why = "another node reads the state rows";
+                return -1;
+            }
+        }
+    }
+    // the destination against the inputs
+    for (int k = 0; k < GGML_MAX_SRC; k++) {
+        const ggml_tensor * t = gdn->src[k];
+        if (k == 5 || t == nullptr) {
+            continue;
+        }
+        if (overlap(t->data, ggml_nbytes(t), cpy->data, state_bytes)) {
+            why = "an input overlaps the CPY destination";
+            return -1;
+        }
+    }
+    if (pro != nullptr) {
+        const ggml_tensor * raws[6] = { pro->q_raw, pro->k_raw, pro->alpha, pro->dt, pro->a, pro->beta };
+        for (const ggml_tensor * t : raws) {
+            if (t != nullptr && overlap(t->data, ggml_nbytes(t), cpy->data, state_bytes)) {
+                why = "a prologue input overlaps the CPY destination";
+                return -1;
+            }
+        }
+    }
+    const ggml_tensor * st = gdn->src[5];
+    if (!(st->data == cpy->data && ggml_nbytes(st) == state_bytes) && overlap(st->data, ggml_nbytes(st), cpy->data, state_bytes)) {
+        why = "the state source partly overlaps the CPY destination";
+        return -1;
+    }
+    return ci;
+}
+
+static void ggml_cuda_gdn_state_cpy_build(const ggml_cgraph * cg, ggml_cuda_gdn_prologue_plan & plan, int device,
+        bool concurrent) {
+    plan.state_out.clear();
+    plan.state_cpy.clear();
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_GDN_STATE_FUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+    static int trace_left = [] {
+        const char * v = getenv("GGML_CUDA_GDN_STATE_TRACE");
+        return v ? atoi(v) : 0;
+    }();
+    if (!enabled || disable_fusion || concurrent) {
+        return;
+    }
+    const bool trace = trace_left > 0;
+    if (trace) {
+        trace_left--;
+    }
+    int n_gdn = 0;
+    int n_fused = 0;
+    for (int gi = 0; gi < cg->n_nodes; gi++) {
+        if (cg->nodes[gi]->op != GGML_OP_GATED_DELTA_NET) {
+            continue;
+        }
+        n_gdn++;
+        const int pi = plan.any ? plan.gdn[gi] : -1;
+        const char * why = nullptr;
+        const int ci = ggml_cuda_gdn_state_cpy_match(cg, gi, device, pi >= 0 ? &plan.pro[pi] : nullptr, why);
+        if (ci < 0) {
+            if (trace) {
+                GGML_LOG_INFO("%s: %s: %s\n", __func__, cg->nodes[gi]->name, why);
+            }
+            continue;
+        }
+        if (!plan.any) {
+            plan.any = true;
+            plan.absorbed.assign(cg->n_nodes, 0);
+            plan.gdn.assign(cg->n_nodes, -1);
+        }
+        if (plan.state_out.empty()) {
+            plan.state_out.assign(cg->n_nodes, nullptr);
+            plan.state_cpy.assign(cg->n_nodes, 0);
+        }
+        plan.state_out[gi] = (float *) cg->nodes[ci]->data;
+        plan.state_cpy[ci] = 1;
+        n_fused++;
+    }
+    if (trace) {
+        GGML_LOG_INFO("%s: %d nodes, %d GDN, %d write their state into the cache\n", __func__, cg->n_nodes, n_gdn, n_fused);
     }
 }
 
@@ -2955,6 +3107,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             ggml_cuda_gdn_prologue_build(cgraph, gdn_plan, gdn_verify && gdn_bad[cuda_ctx->device] != nullptr,
                                          gdn_bad[cuda_ctx->device]);
+            ggml_cuda_gdn_state_cpy_build(cgraph, gdn_plan, cuda_ctx->device, stream_ctx.concurrent_events.size() > 0);
 
 #if defined(GGML_USE_HIP) && defined(_WIN32)
             // D149: cross-device handoff waits run first inside this graph
@@ -3081,8 +3234,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                // R172 K7: computed inside its GDN kernel
-                if (gdn_plan.any && gdn_plan.absorbed[i]) {
+                // R172 K7: computed inside its GDN kernel; K11: a state CPY its GDN has already written
+                if (gdn_plan.any && (gdn_plan.absorbed[i] || (!gdn_plan.state_cpy.empty() && gdn_plan.state_cpy[i]))) {
                     continue;
                 }
 
@@ -3125,14 +3278,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 cuda_ctx->q8_cgraph = host_staged ? nullptr : cgraph;
                 cuda_ctx->q8_node   = i;
                 const int gdn_pro = gdn_plan.any ? gdn_plan.gdn[i] : -1;
-                if (gdn_pro >= 0 && host_staged) {
-                    GGML_ABORT("ggml_cuda: %s: a GDN with a prologue cannot be host-staged", node->name);
+                float * gdn_state_out = gdn_plan.any && !gdn_plan.state_out.empty() ? gdn_plan.state_out[i] : nullptr;
+                if ((gdn_pro >= 0 || gdn_state_out != nullptr) && host_staged) {
+                    GGML_ABORT("ggml_cuda: %s: a GDN with a prologue or a fused state copy cannot be host-staged", node->name);
                 }
-                int nodes_to_skip = (host_staged || gdn_pro >= 0) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
-                // R172 K7: a fusion must never compute a GDN whose inputs were left to its kernel
+                int nodes_to_skip = (host_staged || gdn_pro >= 0 || gdn_state_out != nullptr) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // R172 K7/K11: a fusion must never compute a GDN whose inputs were left to its kernel, nor a GDN or
+                // a state CPY of a fused state copy
                 for (int k = 1; gdn_plan.any && k <= nodes_to_skip; k++) {
-                    if (gdn_plan.gdn[i + k] >= 0) {
-                        GGML_ABORT("ggml_cuda: fusion at %s swallowed the prologue GDN %s", node->name, cgraph->nodes[i + k]->name);
+                    if (gdn_plan.gdn[i + k] >= 0 ||
+                            (!gdn_plan.state_out.empty() && (gdn_plan.state_out[i + k] != nullptr || gdn_plan.state_cpy[i + k]))) {
+                        GGML_ABORT("ggml_cuda: fusion at %s swallowed the planned GDN node %s", node->name, cgraph->nodes[i + k]->name);
                     }
                 }
                 // R173 P4: a disk-tier tensor has no readable address; a kernel reaching one would fault the GPU
@@ -3222,11 +3378,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = true;
+                cuda_ctx->gdn_state_out = gdn_state_out;  // R172 K11, consumed by the GDN op
                 if (gdn_pro >= 0) {
                     ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, node, gdn_plan.pro[gdn_pro]);
                 } else {
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 }
+                GGML_ASSERT(cuda_ctx->gdn_state_out == nullptr && "a fused GDN state copy was not consumed");
                 ggml_cuda_host_stage_end(host_stage);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));

@@ -1496,6 +1496,9 @@ struct ggml_backend_cuda_context {
     // nodes[q8_node .. q8_node + 7] (the node and its fused group), never to temporaries built on the stack
     const struct ggml_cgraph * q8_cgraph = nullptr;
     int                        q8_node   = -1;
+    // R172 K11: set by the graph loop for a GATED_DELTA_NET whose state CPY is fused: the kernel writes the
+    // final state here (the CPY destination) instead of into its result; consumed (reset) by the op
+    float * gdn_state_out = nullptr;
 
     char * h2d_ring     = nullptr;
     size_t h2d_ring_cap = 0;

@@ -72,6 +72,10 @@ struct gdn_replay_args {
     int64_t         sg1, sg2, sg3;
     int             n_pend;
     bool            keep;  // write the state after the replay, not the final one
+    // R172 K11 (not part of the replay): where the state goes, nullptr for the result after the attention
+    // output. Set when the CPY of the state into the recurrent cache is fused: every thread reads its state
+    // elements first and writes the same elements last, so the destination may be the state source itself.
+    float *         state_out;
 };
 
 // R172 K7: the inputs the decode kernel computes itself (see ggml_cuda_gdn_prologue_host)
@@ -145,7 +149,7 @@ gated_delta_net_cuda(const float * __restrict__ q,
                                      const float * __restrict__ v,
                                      const float * __restrict__ g,
                                      const float * __restrict__ beta,
-                                     const float * __restrict__ curr_state,
+                                     const float *              curr_state,  // may be rep.state_out (K11)
                                      float *       __restrict__ dst,
                                      int64_t       H,
                                      int64_t       n_tokens_chunk,
@@ -178,7 +182,7 @@ gated_delta_net_cuda(const float * __restrict__ q,
 
     const int64_t attn_score_elems = S_v * H * n_tokens_total * n_seqs;
     float *       attn_data        = dst;
-    float *       state            = dst + attn_score_elems;
+    float *       state            = rep.state_out != nullptr ? rep.state_out : dst + attn_score_elems;
 
     const int64_t state_offset       = (sequence * H + h_idx) * S_v * S_v;
     const int64_t state_size_per_token = S_v * S_v * H * n_seqs; // keep_intermediates_t only
@@ -716,7 +720,8 @@ static void launch_gated_delta_net(
     };
 
     if (use_chunked_prefill) {
-        float * state_base = dst_d + S_v * H * n_tokens * n_seqs;
+        // later chunks continue from the state the previous one wrote (K11: in the fused destination)
+        float * state_base = rep.state_out != nullptr ? rep.state_out : dst_d + S_v * H * n_tokens * n_seqs;
         const float * state_src = s_d;
 
         for (int64_t token_offset = 0; token_offset < n_tokens; token_offset += chunk_size) {
@@ -733,6 +738,7 @@ static void launch_gated_delta_net(
                 token_offset);
             state_src = state_base;
             rep_cur   = {};
+            rep_cur.state_out = rep.state_out;
         }
     } else {
         launch_once(
@@ -835,6 +841,10 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
         rep.n_pend = ggml_get_op_params_i32(dst, 1);
         rep.keep   = ggml_get_op_params_i32(dst, 2) != 0;
     }
+    // R172 K11: the state goes straight into the destination of its (fused) CPY
+    rep.state_out      = ctx.gdn_state_out;
+    ctx.gdn_state_out  = nullptr;
+    GGML_ASSERT(rep.state_out == nullptr || !keep_intermediates);
 
     if (kda) {
         if (keep_intermediates) {
@@ -933,7 +943,9 @@ void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml
     const float * s_d   = (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
 
-    const gdn_replay_args rep = {};
+    gdn_replay_args rep = {};
+    rep.state_out     = ctx.gdn_state_out;  // R172 K11
+    ctx.gdn_state_out = nullptr;
     cudaStream_t stream = ctx.stream();
     if (ggml_env_i64("GGML_GDN_FAST_EXP", 0, 0, 1) == 1) {
         gated_delta_net_cuda<128, false, false, true, true><<<grid_dims, block_dims, 0, stream>>>(

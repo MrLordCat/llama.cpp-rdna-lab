@@ -684,6 +684,45 @@ per-node cost on the GPU, as section 4e said. The host millisecond is a separate
 whether Vulkan pays it too. Graph device timing (`GGML_TRACE_CUDA_GRAPH_DEVICE_TIMING`) shows ~9.1 ms per
 decode graph on each card only because the spin handoff starts the destination graph early.
 
+## 4i. K11: the GDN state goes straight into the recurrent cache
+
+Each GDN layer ends with `CPY cache_s_l<N>`, which copies the 2 MiB final state from the `GATED_DELTA_NET`
+result into the recurrent cache. That is 29 launches per token, and 4 MiB of extra traffic per layer
+(2 MiB read, 2 MiB written). Vulkan removes the copy with `GDN_STATE_CPY` (D165 section 8.9). K11 does the
+same on HIP.
+
+- **Plan** (`ggml_cuda_gdn_state_cpy_build`, `runtime_graph.inc`, after the K7 prologue plan): a GDN qualifies
+  when all of these hold:
+  - it keeps no intermediate states and is not a graph output;
+  - the next launched node is a `CPY` of exactly its state rows into contiguous f32 memory of the same device;
+  - no other node reads those rows;
+  - no other input of the GDN, and no raw input of its K7 prologue, overlaps the destination;
+  - the state source is the destination itself or does not overlap it.
+
+  The `CPY` is then skipped. `try_fuse` is not called at that GDN, and a guard aborts if a fusion ever
+  swallows a planned node. Concurrent-stream graphs and `GGML_CUDA_DISABLE_FUSION` turn it off.
+- **Kernel** (`gated_delta_net.cu`): `ctx.gdn_state_out` redirects the final-state write of the decode kernel,
+  the K7 prologue kernel and the chunked prefill. Later chunks read the previous chunk's state from that same
+  place. Every thread reads its state elements before it writes them, so an in-place destination is safe
+  (`curr_state` loses `__restrict__`). The arithmetic is unchanged, so the result is bit-exact.
+- **Switches:** `GGML_CUDA_GDN_STATE_FUSE=0` turns it off. `GGML_CUDA_GDN_STATE_TRACE=N` logs the first N
+  plans with the reason for each rejection.
+
+`test-backend-ops -o GATED_DELTA_NET_STATE_CPY` adds a whole-graph case: the GDN, a view of its state, a CPY
+into a cache, and a CONCAT of the attention rows with the copy. It runs for decode, chunked prefill (130
+tokens), several sequences and a D148 replay, each in-place and to a separate buffer. All 10 cases fuse and pass
+on both cards. The 41 existing `GATED_DELTA_NET` cases still pass (41/41 on each card).
+
+In the real decode graph all GDN layers fuse: 15 of 15 on ROCm0 and 14 of 14 on ROCm1. Qwen4 Q4, L1, two cards,
+interleaved A/B. Answers were 2/2 and the hashes `1e1829de,e8f95fda,745da65c` in all four runs:
+
+| | decode |
+| --- | ---: |
+| `GGML_CUDA_GDN_STATE_FUSE=0` | 91.30 / 91.26 |
+| `GGML_CUDA_GDN_STATE_FUSE=1` (default) | **92.71 / 92.58** |
+
+That is +1.5%, about 0.16 ms per token or ~5.6 us per removed copy: a dispatch plus 4 MiB at DRAM speed.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -744,6 +783,9 @@ decode graph on each card only because the spin handoff starts the destination g
   single ~8 us dispatch. It is now the radix select in one workgroup and one launch (6.5 us), with the same
   selected set and identical hashes, for +1.3% decode at L1. FlashAttention, GDN and SSM_CONV are level with
   Vulkan per call. The L1 token is ~9.7-10 ms of GPU work plus ~1 ms on the host.
+- 2026-12-17, section 4i: K11 writes the GDN state straight into the recurrent cache (Vulkan's
+  `GDN_STATE_CPY`). It removes 29 copies per token, is bit-exact, and adds +1.5% decode at L1
+  (91.3 -> 92.65 t/s).
 
 ## Next
 
@@ -770,8 +812,8 @@ decode graph on each card only because the spin handoff starts the destination g
   the dispatch floor is the packet path itself - not the barrier, not the grid,
   not the enqueue, and not fixable with more streams (4e).
 - K3 remainder, as small change and only when a lane pass is cheap:
-  `SIGMOID_MUL`, `SSM_CONV_SILU`, `GDN_STATE_CPY`,
-  `TOPK_MOE_EARLY_SOFTMAX_NORM`, `MUL_MAT_ID_MUL`.
+  `SIGMOID_MUL`, `SSM_CONV_SILU`, `TOPK_MOE_EARLY_SOFTMAX_NORM`, `MUL_MAT_ID_MUL`
+  (`GDN_STATE_CPY` done as K11, section 4i).
 - New lead from the skip census: `ROPE + VIEW + SET_ROWS` does not fire on HIP
   (20 + 20 nodes with `skip=0` per token) - find out whether the guard rejects
   it or the pattern never matches. Worth 40 dispatches, so ~0.06 ms.
