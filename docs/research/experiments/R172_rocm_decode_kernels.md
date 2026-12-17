@@ -795,10 +795,25 @@ cards, interleaved A/B. Answers were 2/2 and the hashes `1e1829de,e8f95fda,745da
 That is +3.0% decode with prompt unchanged. The DMA copies cost more than their visible critical-path share:
 they also had to sync with the compute queues of both cards.
 
-**Where the remaining gap is.** A token is 10.5 ms on ROCm and 9.3 ms on Vulkan. ROCm1's share is ~5.5 ms:
-the small graph, then the delay, then the big graph. The CPU `GET_ROWS` of `ple_embd` (the per-layer
-embedding table lives in host RAM) sits between ROCm1's two graphs. If the model graph issued it first, ROCm1
-would run one graph per token, saving one submission. That would help Vulkan too.
+**One graph on ROCm1: the PLE gather goes first.** The CPU `GET_ROWS` of `ple_embd` (the per-layer embedding
+table lives in host RAM) entered the graph at its first consumer in layer 1. The scheduler then cut ROCm1's
+share in two around it. `qwen4exp.cpp` now expands it right after the token embeddings, so both CPU gathers
+form the first split and ROCm1 runs one graph. The ops are the same and only the order changes. A decode token
+goes from 5 splits to 3. Qwen4 Q4, L1, two cards, same hashes in all runs:
+
+| | ROCm prompt | ROCm decode | Vulkan prompt | Vulkan decode |
+| --- | ---: | ---: | ---: | ---: |
+| `LLAMA_QWEN4_PLE_FIRST=0` (old order) | 4536 / 4545 | 94.47 / 95.19 | 4776 / 4730 | 105.00 / 104.93 |
+| `LLAMA_QWEN4_PLE_FIRST=1` | 4555 / 4529 | **96.05 / 95.74** | 4741 / 4739 | 104.06 / 103.88 |
+
+ROCm gains +1.1%. Vulkan loses ~1%: a split costs it little, and the old order lets the CPU gather overlap
+layer 0 on the GPU. So the default follows the device of layer 0: PLE first on CUDA/ROCm, the old order
+otherwise, and `LLAMA_QWEN4_PLE_FIRST=0/1` forces either. Checked with the default: ROCm decode runs 3 splits
+at 96.51 t/s, and Vulkan runs 4 splits at 104.74 t/s.
+
+**Where the remaining gap is.** A token is now ~10.4 ms on ROCm against ~9.5 ms on Vulkan (96.5 against 104.7
+t/s, -8%). That is still the dispatch count times the per-dispatch floor (sections 4e, 4f): ROCm1's start
+delay of 4j is that cost, paid up front.
 
 ## 5. Guardrails
 
@@ -867,6 +882,9 @@ would run one graph per token, saving one submission. That would help Vulkan too
   outside `llama_decode`. On ROCm1 the per-dispatch cost shows up as a 1.2-1.4 ms start delay of the big
   graph, and chunking cannot hide it. K12 copies the small CPU-to-GPU split inputs with a kernel instead of
   a DMA: +3.0% decode (92.1 -> 94.8 t/s), bit-exact, prompt unchanged.
+- 2026-12-17, section 4j: the PLE gather is issued first on CUDA/ROCm, so ROCm1 runs one graph per token
+  (5 -> 3 splits): +1.1% decode, same hashes. Vulkan keeps the old order, where it is 1% faster. Decode
+  is 96.5 t/s against Vulkan's 104.7 (-8%; -15 to -17% at the start of the day).
 
 ## Next
 
@@ -881,9 +899,8 @@ would run one graph per token, saving one submission. That would help Vulkan too
   level with Vulkan per call. Still to price: `LIGHTNING_INDEXER`, `DSV4_HC_PRE`,
   `ROPE`+`SET_ROWS`, `FILL`, and the `TOP_K` of contexts above 16K tokens
   (rows of more than 4096 pools still take the 10-launch radix select).
-- **The host millisecond** (section 4h) is answered in section 4j: it was not host work. The token is
-  10.5 ms on ROCm and 9.3 ms on Vulkan, almost all of it GPU time. Open from there: issue the CPU
-  `GET_ROWS` of `ple_embd` before ROCm1's first graph, so that ROCm1 runs one graph per token.
+- **The host millisecond** (section 4h) is answered in section 4j: it was not host work, and ROCm1 now runs
+  one graph per token. What remains of the gap is GPU time per dispatch.
 - **K7:** collapse whole per-layer tails on HIP (the GDN chain, the norm/copy
   tails) into single kernels. Section 4e prices a fused pair at 1.5-2 us, so
   only tails of ten nodes and up are worth writing. Section 4g limits this to

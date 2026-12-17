@@ -363,6 +363,25 @@ static bool qwen4exp_hc_split_scale() {
     return on;
 }
 
+// R172 4j: the PLE gather (a CPU GET_ROWS while the table stays in host RAM) enters the graph right after the
+// token embeddings instead of at its first consumer. Otherwise the scheduler cuts the first GPU's share of the
+// graph in two around that CPU split. On CUDA/ROCm the second graph pays its own submission: +1.1% decode on two
+// RX 9070 XT. On Vulkan a split is cheap and the old order lets the gather overlap layer 0: -1% there. So the
+// default follows the device of layer 0; LLAMA_QWEN4_PLE_FIRST=0/1 forces the order.
+static bool qwen4exp_ple_first(const llama_model & model) {
+    static const int forced = [] {
+        const char * v = getenv("LLAMA_QWEN4_PLE_FIRST");
+        return v == nullptr ? -1 : (atoi(v) != 0 ? 1 : 0);
+    }();
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    ggml_backend_dev_t dev = model.dev_layer(0);
+    ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const char * name = reg != nullptr ? ggml_backend_reg_name(reg) : "";
+    return strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0;
+}
+
 // D170: a batched matmul of a BF16 weight rounds the f32 activations to bf16 (Vulkan, CPU): 1.3e-3 on the PLE value
 // of layer 1, while the one-row mat-vec keeps them f32. The BF16 weights (PLE key/value of layer 1, the indexer q/k)
 // are cast to f16 before a matmul of more than 8 rows: Qwen4 Q4 prefill KLD against an all-f32 path 0.0115 -> 0.0091
@@ -578,6 +597,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             ple_emb = build_inp_ple();
             break;
         }
+    }
+    if (ple_emb != nullptr && qwen4exp_ple_first(model)) {
+        ggml_build_forward_expand(gf, inpL);
+        ggml_build_forward_expand(gf, ple_emb);
     }
 
     for (int il = 0; il < n_main; ++il) {
