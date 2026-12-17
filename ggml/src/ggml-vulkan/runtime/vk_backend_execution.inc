@@ -3414,6 +3414,13 @@ static void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * 
                 in_qsa_pattern(j)) {
                 continue;
             }
+            // V174: the chunked QSA prefill (D159) builds one selection per slice of query tokens; pulling the next
+            // slice's indexer forward next to the previous slice's attention kept both slices' scores and masks
+            // alive, and the allocator reserved them side by side: 2205 -> 1948 MiB of compute buffer at 131K and
+            // ub 4096, same prompt speed. Decode and draft rows (<= 64) keep the old order.
+            if (graph->nodes[j]->op == GGML_OP_LIGHTNING_INDEXER && graph->nodes[j]->ne[1] > 64) {
+                continue;
+            }
             bool ok = true;
             for (int c = first_unused; c < j; ++c) {
                 if (!used[c] &&

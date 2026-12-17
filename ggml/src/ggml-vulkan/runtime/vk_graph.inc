@@ -1,4 +1,30 @@
 // Graph recording, command submission boundaries, preallocation, and cleanup.
+
+// V174: create one lazy scratch buffer, the old one already freed. If that fails, the size request is dropped
+// before the error goes up: the graph that asked fails, and the next op that needs the buffer asks again.
+// Keeping the request made every later graph retry the same allocation at its start
+// (ggml_backend_vk_graph_compute), so after one out-of-memory prefill even a 30-token request failed until
+// the server was restarted. GGML_VK_PREALLOC_FAIL_MIB=<n> makes every request above n MiB fail as out of
+// device memory, to test this without filling the VRAM.
+static vk_buffer ggml_vk_prealloc_create(ggml_backend_vk_context * ctx, const char * tag, size_t & size) {
+    static const size_t fail_above = [] {
+        const char * e = getenv("GGML_VK_PREALLOC_FAIL_MIB");
+        return e != nullptr && e[0] != '\0' ? (size_t) atoll(e) << 20 : SIZE_MAX;
+    }();
+    try {
+        if (size > fail_above) {
+            std::cerr << "ggml_vulkan: " << tag << ": injected allocation failure of " << size << " bytes (GGML_VK_PREALLOC_FAIL_MIB)" << std::endl;
+            throw vk::OutOfDeviceMemoryError("injected by GGML_VK_PREALLOC_FAIL_MIB");
+        }
+        return ggml_vk_create_buffer_device_tagged(tag, ctx->device, size);
+    } catch (const vk::SystemError &) {
+        GGML_LOG_ERROR("ggml_vulkan: %s: out of device memory growing the scratch buffer %s to %.0f MiB; this graph fails, "
+                       "later ones start without it\n", ctx->name.c_str(), tag, size / 1048576.0);
+        size = 0;
+        throw;
+    }
+}
+
 static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx) {
 #if defined(GGML_VULKAN_RUN_TESTS)
     const std::vector<size_t> vals {
@@ -110,7 +136,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
         if (ctx->prealloc_x != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_x);
         }
-        ctx->prealloc_x = ggml_vk_create_buffer_device_tagged("prealloc_x", ctx->device, ctx->prealloc_size_x);
+        ctx->prealloc_x = ggml_vk_prealloc_create(ctx, "prealloc_x", ctx->prealloc_size_x);
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
@@ -118,7 +144,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
         if (ctx->prealloc_y != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_y);
         }
-        ctx->prealloc_y = ggml_vk_create_buffer_device_tagged("prealloc_y", ctx->device, ctx->prealloc_size_y);
+        ctx->prealloc_y = ggml_vk_prealloc_create(ctx, "prealloc_y", ctx->prealloc_size_y);
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
     if (ctx->prealloc_split_k == nullptr || (ctx->prealloc_size_split_k > 0 && ctx->prealloc_split_k->size < ctx->prealloc_size_split_k)) {
@@ -127,7 +153,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
         if (ctx->prealloc_split_k != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_split_k);
         }
-        ctx->prealloc_split_k = ggml_vk_create_buffer_device_tagged("prealloc_split_k", ctx->device, ctx->prealloc_size_split_k);
+        ctx->prealloc_split_k = ggml_vk_prealloc_create(ctx, "prealloc_split_k", ctx->prealloc_size_split_k);
     }
     if (ctx->prealloc_fa_k16 == nullptr || (ctx->prealloc_size_fa_k16 > 0 && ctx->prealloc_fa_k16->size < ctx->prealloc_size_fa_k16)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(fa_k16_size: " << ctx->prealloc_size_fa_k16 << ")");
@@ -135,7 +161,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
             ggml_vk_destroy_buffer(ctx->prealloc_fa_k16);
         }
         ctx->kv_stage_valid = false;
-        ctx->prealloc_fa_k16 = ggml_vk_create_buffer_device_tagged("prealloc_fa_k16", ctx->device, ctx->prealloc_size_fa_k16);
+        ctx->prealloc_fa_k16 = ggml_vk_prealloc_create(ctx, "prealloc_fa_k16", ctx->prealloc_size_fa_k16);
     }
     if (ctx->prealloc_fa_v16 == nullptr || (ctx->prealloc_size_fa_v16 > 0 && ctx->prealloc_fa_v16->size < ctx->prealloc_size_fa_v16)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(fa_v16_size: " << ctx->prealloc_size_fa_v16 << ")");
@@ -143,7 +169,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
             ggml_vk_destroy_buffer(ctx->prealloc_fa_v16);
         }
         ctx->kv_stage_valid = false;
-        ctx->prealloc_fa_v16 = ggml_vk_create_buffer_device_tagged("prealloc_fa_v16", ctx->device, ctx->prealloc_size_fa_v16);
+        ctx->prealloc_fa_v16 = ggml_vk_prealloc_create(ctx, "prealloc_fa_v16", ctx->prealloc_size_fa_v16);
     }
     if (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(add_partials_size: " << ctx->prealloc_add_rms_partials << ")");

@@ -1714,10 +1714,25 @@ static void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // D147: tournament path is faster where it fits; use radix-select only past its k limit
-    // (upstream #28032)
+    // D147: the tournament path is used up to its k limit, radix-select past it (upstream #28032).
+    // V174: and for k >= 256 over >= 64 rows (the qwen4 QSA indexer in prefill, k 512 over a slice of
+    // up to LLAMA_QSA_CHUNK rows). There the tournament keeps half of each 1024-wide workgroup per
+    // pass, so it was 5-7x slower than radix (RX 9070 XT, 17920 x 1024: 1464 vs 196 us), and its
+    // double buffer in prealloc_x grew with the context (~2 KiB per KV cell at 1024 rows: 144 MiB at
+    // 72K, 256 MiB at 131K) outside every memory plan; a one-card report ran out of VRAM on it.
+    // Few long rows (decode, draft verify) stay on the tournament: 18 vs 72 us at 17920 x 1.
+    // GGML_VK_TOPK_PATH=radix|tournament forces a path where both apply (A/B).
+    static const int topk_path = [] {
+        const char * e = getenv("GGML_VK_TOPK_PATH");
+        if (e == nullptr) {
+            return 0;
+        }
+        return strcmp(e, "radix") == 0 ? 1 : strcmp(e, "tournament") == 0 ? 2 : 0;
+    }();
+    const bool radix_ok = ctx->device->pipeline_topk_radix_f32 != nullptr;
+    const bool prefer_radix = radix_ok && (topk_path == 1 || (topk_path == 0 && k >= 256 && nrows >= 64));
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr || prefer_radix) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
