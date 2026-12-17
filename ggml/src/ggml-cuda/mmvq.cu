@@ -1156,6 +1156,150 @@ static __global__ void mul_mat_vec_q_warp_row(
     }
 }
 
+// R172 K16: mul_mat_vec_q_warp_row for one token with an epilogue instead of the dst write. Each slot's dot is the
+// warp_row dot (same lane split and reduction), and every product and sum below is rounded on its own like the
+// separate MUL / ADD kernels it replaces, so the result is bit-identical to the unfused graph.
+//   R172_EPI_MOE_SUM: MUL_MAT_ID down -> MUL(router weights) -> ADD chain. A block is one row, its warp y the slot y
+//     (as many warps and the same work per warp as the unfused launch); the weighted dots meet in LDS and are summed
+//     in slot order. Grid: (nrows_x, 1, 1); block: (warp_size, n_slots).
+//   R172_EPI_GATE_ADD: MUL_MAT -> MUL(sigmoid(gate)) -> ADD(residual) (the qwen shared-expert tail).
+//     Grid: (ceil(nrows_x / nwarps), 1, 1); block: (warp_size, nwarps).
+enum { R172_EPI_MOE_SUM = 1, R172_EPI_GATE_ADD = 2 };
+
+static __device__ __forceinline__ float r172_mul_rn(const float a, const float b) {
+#pragma clang fp contract(off)
+    return a * b;
+}
+
+static __device__ __forceinline__ float r172_add_rn(const float a, const float b) {
+#pragma clang fp contract(off)
+    return a + b;
+}
+
+template <ggml_type type, int nwarps, int epi>
+__launch_bounds__(nwarps*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_warp_row_epi(
+        const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t n_slots, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
+        const float * __restrict__ moe_w, const int moe_w_stride,
+        const float * __restrict__ epi_gate, const float * __restrict__ epi_add, float * __restrict__ epi_dst) {
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const uint32_t row  = epi == R172_EPI_MOE_SUM ? blockIdx.x  : blockIdx.x*nwarps + threadIdx.y;
+    const uint32_t slot = epi == R172_EPI_MOE_SUM ? threadIdx.y : 0;
+    if (row >= nrows_x) {
+        return;  // MOE_SUM: row < nrows_x for the whole block, the barrier below is uniform
+    }
+
+    const int blocks_per_row_x = ncols_x / qk;
+
+    const uint32_t channel_x = epi == R172_EPI_MOE_SUM ? (uint32_t) ids[slot] : 0;
+    const uint32_t channel_y = epi == R172_EPI_MOE_SUM ? fastmodulo(slot, nchannels_y) : 0;
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y;
+    const int kbx_offset = channel_x*stride_channel_x + row*stride_row_x;
+
+    float sum = 0.0f;
+    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi/vdr));
+        sum += vec_dot_q_cuda(vx, &y[kby], kbx_offset + kbx, kqs);
+    }
+    sum = warp_reduce_sum<warp_size>(sum);
+
+    if constexpr (epi == R172_EPI_MOE_SUM) {
+        __shared__ float part[nwarps];
+        if (threadIdx.x == 0) {
+            part[slot] = r172_mul_rn(sum, moe_w[slot*moe_w_stride]);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0 && threadIdx.y == 0) {
+            float acc = part[0];
+            for (uint32_t s = 1; s < n_slots; ++s) {
+                acc = r172_add_rn(acc, part[s]);
+            }
+            epi_dst[row] = acc;
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            const float g = 1.0f / (1.0f + expf(-epi_gate[0]));  // op_sigmoid of unary.cu
+            epi_dst[row] = r172_add_rn(epi_add[row], r172_mul_rn(sum, g));
+        }
+    }
+    if constexpr (epi != R172_EPI_MOE_SUM) {
+        GGML_UNUSED_VARS(ids, n_slots, nchannels_y, stride_channel_x, stride_channel_y, moe_w, moe_w_stride);
+    }
+    if constexpr (epi != R172_EPI_GATE_ADD) {
+        GGML_UNUSED_VARS(epi_gate, epi_add);
+    }
+}
+
+// R172: GGML_MMVQ_RDNA4_SHORT_ROWS=2 takes the one-warp-per-row kernel for rows of any length (experiment), 0 never
+static int ggml_cuda_mmvq_rdna4_short_rows() {
+    static const int short_rows = [] {
+        const char * env = std::getenv("GGML_MMVQ_RDNA4_SHORT_ROWS");
+        return env == nullptr ? 1 : std::atoi(env);
+    }();
+    return short_rows;
+}
+
+// R172 K13: GGML_MMVQ_RDNA4_WARP_ROW_ID=0 restores the old single-token MUL_MAT_ID path
+static bool ggml_cuda_mmvq_rdna4_warp_row_id() {
+    static const bool warp_row_id = [] {
+        const char * env = std::getenv("GGML_MMVQ_RDNA4_WARP_ROW_ID");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    return warp_row_id;
+}
+
+// the case-1 (one token) choice of mul_mat_vec_q_switch_ncols_dst for an unfused launch: one warp per row?
+template <ggml_type type>
+static bool ggml_cuda_mmvq_warp_row_taken(const int ncols_x, const bool has_ids, const int warp_size) {
+    if constexpr (type == GGML_TYPE_Q3_K) {
+        GGML_UNUSED_VARS(ncols_x, has_ids, warp_size);
+        return false;
+    } else {
+        constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+        constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+        constexpr int vdr = get_vdr_mmvq(type);
+        const int blocks_per_row_x      = ncols_x / qk;
+        const int blocks_per_iter_1warp = vdr * warp_size / qi;
+        const int short_rows            = ggml_cuda_mmvq_rdna4_short_rows();
+        return warp_size == 32 && blocks_per_iter_1warp > 0 &&
+            ((has_ids && ggml_cuda_mmvq_rdna4_warp_row_id()) ||
+             (short_rows != 0 && (short_rows == 2 || blocks_per_row_x <= 2*blocks_per_iter_1warp)));
+    }
+}
+
+bool ggml_cuda_mmvq_warp_row_epilogue_ok(const int device, const ggml_type type, const int64_t ncols_x, const bool has_ids) {
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    if (get_device_table_id(cc) != MMVQ_PARAMETERS_RDNA4 || ncols_x <= 0 || ncols_x > INT32_MAX) {
+        return false;
+    }
+    switch (type) {
+        case GGML_TYPE_Q4_0:   return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_Q4_0>  ((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_Q4_1:   return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_Q4_1>  ((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_Q5_0:   return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_Q5_0>  ((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_Q5_1:   return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_Q5_1>  ((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_Q8_0:   return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_Q8_0>  ((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_Q4_K:   return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_Q4_K>  ((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_Q5_K:   return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_Q5_K>  ((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_Q6_K:   return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_Q6_K>  ((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_IQ4_NL: return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_IQ4_NL>((int) ncols_x, has_ids, warp_size);
+        case GGML_TYPE_IQ4_XS: return ggml_cuda_mmvq_warp_row_taken<GGML_TYPE_IQ4_XS>((int) ncols_x, has_ids, warp_size);
+        default:               return false;
+    }
+}
+
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
@@ -1458,6 +1602,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return use;
     };
 
+    GGML_ASSERT(fusion.epi_dst == nullptr || ncols_dst == 1);  // R172 K16
+
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
@@ -1478,22 +1624,36 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 constexpr int qi  = ggml_cuda_type_traits<type>::qi;
                 constexpr int vdr = get_vdr_mmvq(type);
                 // R172: GGML_MMVQ_RDNA4_SHORT_ROWS=2 takes this kernel for rows of any length (experiment)
-                static const int short_rows = [] {
-                    const char * env = std::getenv("GGML_MMVQ_RDNA4_SHORT_ROWS");
-                    return env == nullptr ? 1 : std::atoi(env);
-                }();
+                const int short_rows = ggml_cuda_mmvq_rdna4_short_rows();
                 // R172 K13: single-token MUL_MAT_ID (the MoE experts) takes it for any K, also with the gate/up GLU
                 // fused: one warp per row keeps every lane busy where the 8-warp row block idled half of them
                 // (q5_K gate 19.9 -> 10.3 us), +3.6% Qwen4 decode. GGML_MMVQ_RDNA4_WARP_ROW_ID=0 restores the old path.
-                static const bool warp_row_id = [] {
-                    const char * env = std::getenv("GGML_MMVQ_RDNA4_WARP_ROW_ID");
-                    return env == nullptr || std::atoi(env) != 0;
-                }();
+                const bool warp_row_id = ggml_cuda_mmvq_rdna4_warp_row_id();
                 const bool gate_only = fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
                     (fusion.glu_op == GGML_GLU_OP_SWIGLU || fusion.glu_op == GGML_GLU_OP_GEGLU);
                 const bool id_any_k = warp_row_id && has_ids && (!has_fusion || gate_only);
                 const int blocks_per_row_x      = ncols_x / qk;
                 const int blocks_per_iter_1warp = vdr * warp_size / qi;
+                // R172 K16: the host took this launch for an epilogue after ggml_cuda_mmvq_warp_row_epilogue_ok
+                if (fusion.epi_dst != nullptr) {
+                    GGML_ASSERT(!has_fusion && nsamples_dst == 1);
+                    GGML_ASSERT(table_id == MMVQ_PARAMETERS_RDNA4 && warp_size == 32 && blocks_per_iter_1warp > 0);
+                    constexpr int nw = 8;
+                    const dim3 block_nums((nrows_x + nw - 1) / nw, 1, 1);
+                    const dim3 block_dims(warp_size, nw, 1);
+                    if (fusion.moe_w != nullptr) {
+                        GGML_ASSERT(has_ids && nchannels_dst >= 1 && nchannels_dst <= nw);
+                        mul_mat_vec_q_warp_row_epi<type, nw, R172_EPI_MOE_SUM><<<dim3(nrows_x, 1, 1), dim3(warp_size, nchannels_dst, 1), 0, stream>>>(
+                            vx, vy, ids, ncols_x, nrows_x, nchannels_dst, nchannels_y_fd, stride_row_x, stride_channel_x,
+                            stride_channel_y, fusion.moe_w, fusion.moe_w_stride, nullptr, nullptr, fusion.epi_dst);
+                    } else {
+                        GGML_ASSERT(!has_ids && nchannels_dst == 1 && fusion.epi_gate != nullptr && fusion.epi_add != nullptr);
+                        mul_mat_vec_q_warp_row_epi<type, nw, R172_EPI_GATE_ADD><<<block_nums, block_dims, 0, stream>>>(
+                            vx, vy, nullptr, ncols_x, nrows_x, 1, nchannels_y_fd, stride_row_x, stride_channel_x,
+                            stride_channel_y, nullptr, 0, fusion.epi_gate, fusion.epi_add, fusion.epi_dst);
+                    }
+                    break;
+                }
                 if (table_id == MMVQ_PARAMETERS_RDNA4 && warp_size == 32 && blocks_per_iter_1warp > 0 &&
                         (id_any_k || (short_rows != 0 && !has_fusion &&
                             (short_rows == 2 || blocks_per_row_x <= 2*blocks_per_iter_1warp)))) {
@@ -1514,6 +1674,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     break;
                 }
             }
+
+            GGML_ASSERT(fusion.epi_dst == nullptr);  // R172 K16: epilogues exist only on the one-warp-per-row path
 
             bool use_small_k = should_use_small_k(c_ncols_dst);
 

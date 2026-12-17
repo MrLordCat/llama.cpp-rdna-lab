@@ -80,6 +80,10 @@ GGML_CUDA_MMVQ_TYPE_LIST(GGML_CUDA_MMVQ_DECLARE_TYPED_DISPATCH)
 bool ggml_cuda_mmvq_dispatch_qwen_hot(ggml_type type_x, GGML_CUDA_MMVQ_TYPED_DISPATCH_ARGS);
 bool ggml_cuda_mmvq_dispatch_rest(ggml_type type_x, GGML_CUDA_MMVQ_TYPED_DISPATCH_ARGS);
 
+// R172 K16: whether a one-token MMVQ of this weight type and row length runs one warp per row on this device, the
+// launch that carries the epilogues of ggml_cuda_mm_fusion_args_host (moe_w, epi_gate/epi_add)
+bool ggml_cuda_mmvq_warp_row_epilogue_ok(int device, ggml_type type, int64_t ncols_x, bool has_ids);
+
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 

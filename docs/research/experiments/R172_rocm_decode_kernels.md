@@ -1105,7 +1105,8 @@ barriers, against 933 with 665 on the second.
 **What ROCm can do about it.**
 
 - It cannot clear the barrier. The PAL runtime writes the barrier bit into every AQL header (`palkernel.cpp`,
-  a constant), and `hipExtAnyOrderLaunch` does not change it (section 4e, case F).
+  a constant), and `hipExtAnyOrderLaunch` does not change it (section 4e, case F). Corrected in section 4o:
+  the barrier comes from clr's memory-dependency tracking, not from that bit.
 - Overlap needs several streams inside the graph. ggml-cuda has that (`GGML_CUDA_GRAPH_OPT=1`, concurrent
   events), but it is off on RDNA4 by default, because of request-start hangs
   (`GGML_CUDA_ALLOW_RDNA4_GRAPH_OPT`), and it only runs with one device. Section 4e also measured independent
@@ -1113,6 +1114,102 @@ barriers, against 933 with 665 on the second.
 - Fewer dispatches remain the safe lever (K7). Each one removed saves the ~1.0-1.3 us front-end price, plus the
   drain when it waited on real work. At ~1.1 us, closing the 0.54 ms gap takes ~500 fewer dispatches, about 28%
   of the ~1780 per token.
+
+## 4o. Node stamps: the time of every launched node, against Vulkan's per-op timings
+
+**The tool.** `GGML_R172_NODE_STAMPS=1` (diagnostic, off by default, `runtime_graph.inc`) captures a one-thread
+stamp kernel before every launched node of the big decode graphs. The kernel adds the wall clock since the
+previous stamp to the previous node's slot in device memory, so the sums cover every replay without a host
+sync. Every 100 replays the host prints the time per token for each node class (the ops from one launched node
+to the next, i.e. a fused group), for each layer, the top slots, and one `seq` line per slot.
+`build_logs/r172-rocm/ns_shape.py` groups the `seq` lines by op, weight type, rows and K, and compares two logs.
+A stamp costs one dependent dispatch, so the run is at ~84 t/s. ROCm1's totals (5.26 ms against 4.89 ms
+untraced) put the stamp at ~0.43 us per slot.
+
+**A trap on the second card.** The stamps double the commands per graph. On ROCm0 the clr command builder then
+falls behind the GPU near the end of the graph. From about slot 300 the slots are irregular: matvecs appear
+2-3x faster than VRAM allows, small ops take 10-30 us, and two late slots absorb ~0.7 ms. ROCm1, which starts
+only after its command buffers are built, is clean in every layer (qkvz 45.6-46.8 us in all 16 GDN layers). So
+per-op times come from ROCm1 and from the head of ROCm0's graph.
+
+**Per op, ROCm1 against Vulkan.** Vulkan: `GGML_VK_PERF_LOGGER=1`, 50 graphs per block. Its per-op times
+include its own timestamps, as the ROCm slots include the ~0.43 us stamp.
+
+| op (one token) | ROCm us | Vulkan us |
+| --- | ---: | ---: |
+| q8_0 matvec 12288 x 2048 (qkvz) | 46.3 | 46.8-48.0 |
+| q8_0 matvec 8192 x 2048 (Q) | 32.0 | 31.5-32.4 |
+| q8_0 matvec 2048 x 4096 (ssm_out, attn_output) | 21.2-21.6 | 17.7 |
+| q8_0 matvec 260 x 8192 (hc down) | 7.2 | 6.4-6.9 |
+| gate/up GLU, experts (q4_K / iq4_xs) | 21.0 / 19.5 | 22.2 / 27.0 (two matvecs + GLU) |
+| down, experts q5_K | 15.5, + MUL 2.4 | 14.1 with the MUL fused |
+| topk_moe (softmax, argsort, norm) | 6.3 | 3.9-4.3 |
+| shared-expert gate, f32 1 x 2048 | 3.15 | 1.8-2.0 |
+| FlashAttention, QSA layer | 24.5 (3 kernels, sparse) | 11.3-12.9 (dense, masked) |
+| `TOP_K_MASK` | 4.8 | 33-39 |
+| `LIGHTNING_INDEXER` | 4.6 | 8.1-8.3 |
+| small elementwise (ADD, MUL, SIGMOID, ...) | 2.0-2.5 | 1.1-1.8 |
+
+The big matvecs are level, apart from K=4096. ROCm wins clearly on `TOP_K_MASK` (~150 us per card per token).
+The small ops differ by about the dispatch price. FlashAttention is the one large kernel ROCm loses:
+`GGML_CUDA_FA_SPARSE=0` (dense) is no better, at 25.6 us, and changes the hash (`a88b4508`). So the QSA attention
+on ROCm costs ~10 us more per layer either way.
+
+**Small experiments of this section** (one run each, Qwen4 Q4, L1, two cards):
+
+- `GPU_NUM_MEM_DEPENDENCY=0`: 97.65 against 98.86 (-1.2%), same hashes. The meaning is in the next paragraph.
+- `GGML_MMVQ_RDNA4_SHORT_ROWS=2` (one warp per row for every row length), with stamps: +166 us per token on
+  ROCm0 and +247 us on ROCm1, mostly the 260 x 8192 hc matvec. The hash changes (`ef3ab6ea`). Not kept.
+
+**Correction to section 4n: where the serialization comes from.** In the PAL backend the AQL packet that
+`palkernel.cpp` fills (barrier bit set) is only the dispatch-packet memory that the kernel reads through its
+dispatch pointer. The GPU runs PM4 dispatches, and their order comes from `CmdReleaseThenAcquire` barriers
+(CS to CS, shader coherence), which clr's `MemoryDependency` inserts before a kernel that touches an
+allocation written since the last barrier (`palvirtual.cpp`). The check uses whole allocations, and ggml puts
+every intermediate of a graph into one compute buffer, so nearly every kernel gets a barrier.
+`GPU_NUM_MEM_DEPENDENCY=0` disables the tracking, which barriers every kernel unconditionally. It costs 1.2%,
+so today's count is close to "all". A barrier can only be skipped through `anyOrder` launches with the tracking
+disabled. A graph sets `anyOrder` only for fan-out siblings under `DEBUG_HIP_FORCE_ASYNC_QUEUE=1` and
+`DEBUG_HIP_FORCE_GRAPH_QUEUES=1` (`hip_graph_internal.hpp`). That is a real but fragile lever, kept for later.
+Kernel arguments are not the cost either: clr places them in device memory by default (`HIP_FORCE_DEV_KERNARG`,
+`palsettings.cpp`).
+
+## 4p. K16: the MoE tails as epilogues of the one-warp-per-row matvec (+1.7%, bit-exact)
+
+Per layer, the decode token ended the MoE with eight small launches after the expert matvecs:
+
+- routed (F1): `MUL_MAT_ID` down, then `MUL` by the router weights, then the fused 7-`ADD` over the slots;
+- shared expert (F2): the q8_0 down matvec, the 1 x 2048 f32 gate matvec, `SIGMOID`, `MUL` (a broadcast, so
+  the unary+mul fusion does not take it), and `ADD ffn_out`.
+
+K16 adds an epilogue to the one-warp-per-row MMVQ of K13 (`mul_mat_vec_q_warp_row_epi`, `mmvq.cu`):
+
+- **F1.** A block is one output row and its warp y is slot y. That keeps the warp count and the work per warp
+  of the unfused launch (K14 showed that fewer, longer warps lose in the model). Each warp's dot is the
+  warp_row dot with the same lane split and reduction. The weighted dots meet in LDS, and lane 0 sums them
+  in slot order.
+- **F2.** The gate matvec runs first, then the down matvec writes `resid + row * sigmoid(gate)`, with the
+  sigmoid expression of `unary.cu`.
+- Every product and sum is rounded on its own (`#pragma clang fp contract(off)`), as in the separate MUL and
+  ADD kernels, so the result is bit-identical. The matcher (`runtime_graph.inc`) checks the chain, the use
+  counts and the aliasing. The kernel reads `ids` and the router weights while it writes the output, so those
+  must not overlap. The gate output now runs earlier, so it must not overlap the down's input. A predicate
+  confirms that the launch really goes one warp per row (`ggml_cuda_mmvq_warp_row_epilogue_ok`).
+- `GGML_CUDA_MOE_TAIL_FUSE=0` turns it off (`1` = F1 only, `2` = F2 only). `GGML_CUDA_MOE_TAIL_TRACE=N` logs
+  the first N fused or refused chains.
+
+Coverage per graph capture: F2 fuses 194 of 200 chains. F1 fuses 142 of 200; the rest are refused because the
+allocator placed the output over the `ids` tensor, which dies with the down matvec. Those layers keep the old
+three launches, which is correct but not yet optimal.
+
+Qwen4 Q4, L1, two cards, interleaved, answers 2/2 and hashes `81a1d561,e8f95fda,745da65c` in every run:
+
+| | decode run 1 | decode run 2 | mean |
+| --- | ---: | ---: | ---: |
+| `GGML_CUDA_MOE_TAIL_FUSE=0` | 98.32 | 98.60 | 98.46 |
+| K16 (default) | 100.59 | 99.62 | **100.10 (+1.7%)** |
+
+About 170 fewer launches per token, ~1 us each, as section 4m priced them.
 
 ## 5. Guardrails
 
@@ -1201,6 +1298,13 @@ barriers, against 933 with 665 on the second.
   Vulkan drops to 96.6 t/s, below ROCm's 99.15. An empty dependent dispatch costs 0.43 us on Vulkan against
   1.0-1.3 us on ROCm. ROCm loses 0.73 / 0.34 ms on the two cards and wins 0.31 ms between tokens. The safe lever
   is fewer dispatches (~500 to close the gap); overlap via streams in the graph is a risky one.
+- 2026-12-17, section 4o: node stamps (`GGML_R172_NODE_STAMPS=1`) price every launched node in the model. Against
+  Vulkan's per-op timings the big matvecs are level except K=4096 (21.4 against 17.7 us); QSA FlashAttention is
+  ~10 us slower per layer (sparse or dense), `topk_moe` ~2 us; ROCm wins `TOP_K_MASK` by ~30 us per layer. The
+  ROCm serialization comes from clr's per-allocation memory-dependency barriers, not from the AQL barrier bit.
+- 2026-12-17, section 4p: K16 folds the MoE tails into the one-warp-per-row matvec: the routed
+  MUL + ADD chain (F1) and the shared-expert sigmoid gate + MUL + ADD (F2). Bit-exact, ~170 fewer launches per
+  token, +1.7% decode (98.46 -> 100.10 t/s, two interleaved pairs, answers 2/2, same hashes).
 
 ## 7. Paused 2026-12-17: resume playbook
 
@@ -1242,7 +1346,9 @@ load pattern, and judge it only by an in-model A/B. A side item is the flaky `MU
 - microbenches: `dispatch_floor.cpp`, `worker_cost.cpp`, `l2_probe.cpp`;
 - `k14_k15_negative.patch`, `r172_resume_ko_pad_probe.patch` (the knockout and the PAD of section 4m),
   `r172_vk_twin_count_sync_pad.patch` (the Vulkan counters, `SYNC_ALL` and PAD of section 4n); `vtl.py` reads
-  `GGML_VK_TIMELINE=1`.
+  `GGML_VK_TIMELINE=1`;
+- `ns_shape.py <log> [<log B>]`: the node stamps of section 4o by op, type and shape, or the difference of two
+  runs; `vkperf1_blocks.txt`: the Vulkan per-op timings of section 4o.
 
 **Open hypothesis after the resume (sections 4m, 4n).** The expert kernels are level with Vulkan in the model,
 and ROCm's between-token gap is shorter than Vulkan's. The gap is serialization: ROCm serializes all of its
@@ -1264,6 +1370,18 @@ cmake --build build-vulkan-gcc16 --target llama-server test-backend-ops -j 16
 
 ## Next
 
+- After K16 (section 4p), by size, each bit-exact or with a proven-neutral quality check, and judged only in the
+  model:
+  - more epilogues on the matvecs: the hc `SCALE->SILU` into the 260 x 8192 hc-down matvec (2 per layer),
+    `DSV4_HC_PRE` into the 8192 x 256 hc-up matvec (2 per layer), and the GDN `RMS_NORM*w * sigmoid(z)` pair
+    (1 per GDN layer);
+  - the conv-state `CPY` written by the `CONCAT` kernel (1 per GDN layer);
+  - F1's refused layers (~29%): the output lands on `ids`, so the kernel would need a copy of `ids` and the weights
+    that the allocator cannot reuse;
+  - QSA FlashAttention (~10 us per layer against Vulkan), `topk_moe` (~2 us per layer), the K=4096 q8_0 matvec
+    (~3.5 us per call, 40 per token);
+  - the barrier lever of section 4o (`anyOrder` siblings with the dependency tracking off), only behind a
+    microbench.
 - K7 next steps by the run census: the `UNARY MUL ADD SCALE RMS_NORM` layer tail (35 per token: the
   `shared_expert_gate` sigmoid, shexp x gate, the `ffn_out` ADD, the fused `SCALE->SIGMOID->SCALE->
   DSV4_HC_POST` group and the next fused `RMS_NORM·MUL`). `ADD UNARY UNARY` is gone (the GDN prologue

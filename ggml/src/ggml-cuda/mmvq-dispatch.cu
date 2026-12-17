@@ -347,6 +347,25 @@ void ggml_cuda_mul_mat_vec_q(
             fusion_local.gate_bias = fusion->gate_bias->data;
         }
         fusion_local.glu_op = fusion->glu_op;
+        // R172 K16 epilogues
+        if (fusion->epi_dst) {
+            GGML_ASSERT(fusion->epi_dst->type == GGML_TYPE_F32 && ggml_is_contiguous(fusion->epi_dst));
+            GGML_ASSERT(fusion->epi_dst->ne[0] == dst->ne[0] && ggml_nrows(fusion->epi_dst) == 1);
+            GGML_ASSERT(!fusion->x_bias && !fusion->gate && !fusion->gate_bias);
+            fusion_local.epi_dst = (float *) fusion->epi_dst->data;
+        }
+        if (fusion->moe_w) {
+            GGML_ASSERT(ids && fusion->epi_dst && fusion->moe_w->type == GGML_TYPE_F32);
+            fusion_local.moe_w        = (const float *) fusion->moe_w->data;
+            fusion_local.moe_w_stride = (int) (fusion->moe_w->nb[1] / sizeof(float));
+        }
+        if (fusion->epi_gate) {
+            GGML_ASSERT(!ids && fusion->epi_dst && fusion->epi_add);
+            GGML_ASSERT(fusion->epi_gate->type == GGML_TYPE_F32 && fusion->epi_add->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_is_contiguous(fusion->epi_add) && fusion->epi_add->ne[0] == dst->ne[0]);
+            fusion_local.epi_gate = (const float *) fusion->epi_gate->data;
+            fusion_local.epi_add  = (const float *) fusion->epi_add->data;
+        }
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.

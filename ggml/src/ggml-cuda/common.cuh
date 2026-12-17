@@ -1639,10 +1639,23 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * gate = nullptr;
     const ggml_tensor * gate_bias = nullptr;
     ggml_glu_op glu_op;
+    // R172 K16: epilogues of the decode one-warp-per-row MMVQ (mul_mat_vec_q_warp_row_epi), which writes epi_dst
+    // instead of dst. moe_w: the MUL_MAT_ID rows weighted by moe_w[slot] and summed over the slots in order (MUL +
+    // ADD chain of build_moe_ffn). epi_gate + epi_add: epi_add + row*sigmoid(epi_gate[0]) (shared-expert tail).
+    const ggml_tensor * moe_w = nullptr;
+    const ggml_tensor * epi_gate = nullptr;
+    const ggml_tensor * epi_add = nullptr;
+    const ggml_tensor * epi_dst = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
     const void * gate_bias = nullptr;
     ggml_glu_op glu_op;
+    // R172 K16, see ggml_cuda_mm_fusion_args_host
+    const float * moe_w = nullptr;
+    int moe_w_stride = 0;
+    const float * epi_gate = nullptr;
+    const float * epi_add = nullptr;
+    float * epi_dst = nullptr;
 };

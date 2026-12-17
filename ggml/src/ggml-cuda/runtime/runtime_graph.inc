@@ -1649,6 +1649,176 @@ static bool ggml_cuda_gdn_pair_consume(const ggml_tensor * node) {
     return true;
 }
 
+// R172 K16: the decode MoE tails as epilogues of the one-warp-per-row MMVQ (mul_mat_vec_q_warp_row_epi), bit-exact.
+// GGML_CUDA_MOE_TAIL_FUSE=0 turns both off, =1 only the routed sum (F1), =2 only the shared-expert tail (F2).
+static int ggml_cuda_moe_tail_fuse_mode() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_MOE_TAIL_FUSE");
+        return env == nullptr ? 3 : atoi(env);
+    }();
+    return mode;
+}
+
+// GGML_CUDA_MOE_TAIL_TRACE=N logs the first N fused or refused chains
+static bool ggml_cuda_moe_tail_trace(const char * what, const ggml_tensor * node) {
+    static const int limit = [] {
+        const char * env = getenv("GGML_CUDA_MOE_TAIL_TRACE");
+        return env ? atoi(env) : 0;
+    }();
+    static std::atomic<int> n{0};
+    if (limit > 0 && n.fetch_add(1) < limit) {
+        GGML_LOG_INFO("R172 K16: %s at %s\n", what, node->name);
+    }
+    return false;
+}
+
+static bool ggml_cuda_r172_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+// F1: MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs -> n-1 ADDs (build_moe_ffn, one token) in one launch.
+// Returns the number of extra nodes consumed, 0 if the chain does not match.
+static int ggml_cuda_try_moe_sum_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * down = cgraph->nodes[i];
+    if (down->op != GGML_OP_MUL_MAT_ID || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * src0 = down->src[0];
+    const ggml_tensor * src1 = down->src[1];
+    const ggml_tensor * ids  = down->src[2];
+    const int64_t n_slots = down->ne[1];
+    if (n_slots < 2 || n_slots > 8 || down->ne[2] != 1 || down->ne[3] != 1 || down->type != GGML_TYPE_F32 ||
+            src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || ids->ne[1] != 1 || !ggml_is_quantized(src0->type)) {
+        return 0;
+    }
+    const int count = (int) (2 + n_slots + (n_slots - 1));
+    if (i + count > cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mul = cgraph->nodes[i + 1];
+    if (mul->op != GGML_OP_MUL || mul->src[0] != down || !ggml_are_same_shape(mul, down)) {
+        return 0;
+    }
+    const ggml_tensor * w = mul->src[1];
+    if (w->type != GGML_TYPE_F32 || w->ne[0] != 1 || w->ne[1] != n_slots || w->ne[2] != 1 || w->ne[3] != 1 ||
+            w->nb[1] % sizeof(float) != 0) {
+        return 0;
+    }
+    // the views, by slot
+    const ggml_tensor * view_of_slot[8] = {};
+    for (int s = 0; s < n_slots; ++s) {
+        const ggml_tensor * v = cgraph->nodes[i + 2 + s];
+        if (v->op != GGML_OP_VIEW || v->src[0] != mul || v->ne[0] != down->ne[0] || ggml_nelements(v) != down->ne[0] ||
+                v->view_offs % mul->nb[1] != 0) {
+            return 0;
+        }
+        const size_t slot = v->view_offs / mul->nb[1];
+        if (slot >= (size_t) n_slots || view_of_slot[slot] != nullptr) {
+            return 0;
+        }
+        view_of_slot[slot] = v;
+    }
+    // ((v0 + v1) + v2) + ... in slot order
+    const ggml_tensor * prev = nullptr;
+    for (int k = 0; k < n_slots - 1; ++k) {
+        const ggml_tensor * a = cgraph->nodes[i + 2 + n_slots + k];
+        if (a->op != GGML_OP_ADD || a->type != GGML_TYPE_F32 || a->ne[0] != down->ne[0] || ggml_nelements(a) != down->ne[0]) {
+            return 0;
+        }
+        const ggml_tensor * lhs = k == 0 ? view_of_slot[0] : prev;
+        if (a->src[0] != lhs || a->src[1] != view_of_slot[k + 1]) {
+            return 0;
+        }
+        prev = a;
+    }
+    ggml_tensor * out = cgraph->nodes[i + count - 1];
+    if (!ggml_is_contiguous(out)) {
+        return 0;
+    }
+    std::vector<ggml_op> ops;
+    ops.push_back(GGML_OP_MUL_MAT_ID);
+    ops.push_back(GGML_OP_MUL);
+    ops.insert(ops.end(), (size_t) n_slots, GGML_OP_VIEW);
+    ops.insert(ops.end(), (size_t) (n_slots - 1), GGML_OP_ADD);
+    const int out_idx = i + count - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops.data(), &out_idx, 1)) {
+        return ggml_cuda_moe_tail_trace("F1 refused (uses)", down);
+    }
+    // the kernel reads ids and w while it writes out, so they must not alias (they die before out is allocated).
+    // src1 may: its f32 values are read by the q8_1 quantize, which completes before the kernel starts.
+    if (ggml_cuda_r172_overlap(out, ids)) {
+        return ggml_cuda_moe_tail_trace("F1 refused (out aliases ids)", down);
+    }
+    if (ggml_cuda_r172_overlap(out, w)) {
+        return ggml_cuda_moe_tail_trace("F1 refused (out aliases weights)", down);
+    }
+    if (!ggml_cuda_mmvq_warp_row_epilogue_ok(cuda_ctx->device, src0->type, src0->ne[0], true)) {
+        return ggml_cuda_moe_tail_trace("F1 refused (not one warp per row)", down);
+    }
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.moe_w   = w;
+    fusion.epi_dst = out;
+    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, down, &fusion);
+    ggml_cuda_moe_tail_trace("F1 fused", down);
+    return count - 1;
+}
+
+// F2: MUL_MAT(x) -> [MUL_MAT(gate, one value)] -> SIGMOID(gate) -> MUL(x, sigmoid) -> ADD(residual, .) (qwen
+// shared expert). The gate matvec runs first on its own, then x with the epilogue: 2 launches for 5 nodes.
+static int ggml_cuda_try_gate_add_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || i + 4 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * gmv = cgraph->nodes[i + 1];
+    ggml_tensor * sig = cgraph->nodes[i + 2];
+    ggml_tensor * mul = cgraph->nodes[i + 3];
+    ggml_tensor * add = cgraph->nodes[i + 4];
+    if (gmv->op != GGML_OP_MUL_MAT || gmv->type != GGML_TYPE_F32 || ggml_nelements(gmv) != 1 ||
+            sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != gmv ||
+            mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return 0;
+    }
+    if (!((mul->src[0] == mm && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == mm))) {
+        return 0;
+    }
+    const ggml_tensor * resid = add->src[0] == mul ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (resid == nullptr || resid == mul || !ggml_is_quantized(src0->type) || src1->type != GGML_TYPE_F32 ||
+            mm->type != GGML_TYPE_F32 || ggml_nrows(mm) != 1 || ggml_nrows(src1) != 1 ||
+            !ggml_are_same_shape(mm, mul) || !ggml_are_same_shape(mm, add) || !ggml_are_same_shape(mm, resid) ||
+            resid->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(resid) || !ggml_is_contiguous(add)) {
+        return 0;
+    }
+    const enum ggml_op ops[5] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    const int out_idx = i + 4;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, &out_idx, 1)) {
+        return ggml_cuda_moe_tail_trace("F2 refused (uses)", mm);
+    }
+    // gmv now runs before mm: it must not overwrite mm's input; the epilogue reads gmv and resid while writing add
+    // (add may alias src1, read only by the q8_1 quantize that completes first)
+    if (ggml_cuda_r172_overlap(gmv, src1) || ggml_cuda_r172_overlap(gmv, resid)) {
+        return ggml_cuda_moe_tail_trace("F2 refused (gate aliases an input)", mm);
+    }
+    if (ggml_cuda_r172_overlap(add, gmv) || (add->data != resid->data && ggml_cuda_r172_overlap(add, resid))) {
+        return ggml_cuda_moe_tail_trace("F2 refused (out aliases gate or residual)", mm);
+    }
+    if (!ggml_cuda_mmvq_warp_row_epilogue_ok(cuda_ctx->device, src0->type, src0->ne[0], false)) {
+        return ggml_cuda_moe_tail_trace("F2 refused (not one warp per row)", mm);
+    }
+    ggml_cuda_mul_mat(*cuda_ctx, gmv->src[0], gmv->src[1], gmv);
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.epi_gate = gmv;
+    fusion.epi_add  = resid;
+    fusion.epi_dst  = add;
+    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, nullptr, mm, &fusion);
+    ggml_cuda_moe_tail_trace("F2 fused", mm);
+    return 4;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -1671,6 +1841,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // R172 K10: the whole decode hc segment as one persistent kernel
     if (const int seg = ggml_cuda_hc_seg_try(cuda_ctx, cgraph, i); seg > 0) {
         return seg;
+    }
+
+    // R172 K16: the decode MoE tails as MMVQ epilogues (F1 routed sum, F2 shared-expert gate + residual)
+    if ((ggml_cuda_moe_tail_fuse_mode() & 1) != 0) {
+        if (const int n = ggml_cuda_try_moe_sum_fuse(cuda_ctx, cgraph, i); n > 0) {
+            return n;
+        }
+    }
+    if ((ggml_cuda_moe_tail_fuse_mode() & 2) != 0) {
+        if (const int n = ggml_cuda_try_gate_add_fuse(cuda_ctx, cgraph, i); n > 0) {
+            return n;
+        }
     }
 
     // G10: paired GDN narrow f32 matvecs (ssm_alpha + ssm_beta share the
@@ -3008,6 +3190,157 @@ static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
     st.active = false;
 }
 
+// R172 NS (diagnostic, GGML_R172_NODE_STAMPS=1): per-node GPU time of the captured decode graphs. A 1-thread stamp
+// kernel before every launched node adds the wall-clock time since the previous stamp to the previous node's slot,
+// in device memory; every 100 replays the host prints the time per token by node class (the ops from one launched
+// node to the next, i.e. the fused group), per layer, the top slots and every slot ('seq' lines, read by
+// build_logs/r172-rocm/ns_shape.py). Each stamp costs one dependent dispatch and doubles the commands per graph: on
+// the second device the runtime's command builder then falls behind near the end of the graph and the last slots
+// absorb the wait (R172 section 4o), so trust the first device and the head of the second.
+struct r172_ns_state {
+    unsigned long long * d = nullptr;  // [0] previous time, [1] previous slot (-2 = none), then per slot: sum, count
+    std::vector<int> idx;              // launched node index of each slot
+    int n_nodes = 0;
+    int evals = 0;
+    int captures = 0;
+};
+static constexpr int r172_ns_max_slots = 8192;
+static r172_ns_state r172_ns_states[GGML_CUDA_MAX_DEVICES];
+static bool r172_ns_enabled() {
+    static const bool e = getenv("GGML_R172_NODE_STAMPS") != nullptr;
+    return e;
+}
+__global__ static void k_r172_ns(unsigned long long * st, int slot) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const unsigned long long t = wall_clock64();
+    const long long p = (long long) st[1];
+    if (p >= 0) {
+        st[2 + 2 * p] += t - st[0];
+        st[3 + 2 * p] += 1;
+    }
+    st[0] = t;
+    st[1] = (unsigned long long) (long long) slot;
+}
+static void r172_ns_prepare(ggml_backend_cuda_context * ctx, int n_nodes) {
+    r172_ns_state & s = r172_ns_states[ctx->device];
+    const size_t bytes = (2 + 2 * (size_t) r172_ns_max_slots) * sizeof(unsigned long long);
+    s.captures++;
+    s.idx.clear();
+    if (s.d != nullptr && s.n_nodes == n_nodes) {
+        return;  // same graph shape: keep accumulating
+    }
+    if (s.d == nullptr) {
+        CUDA_CHECK(cudaMalloc((void **) &s.d, bytes));
+    }
+    std::vector<unsigned long long> init(2 + 2 * (size_t) r172_ns_max_slots, 0);
+    init[1] = (unsigned long long) (long long) -2;
+    CUDA_CHECK(cudaMemcpy(s.d, init.data(), bytes, cudaMemcpyHostToDevice));
+    s.n_nodes = n_nodes;
+    s.evals = 0;
+}
+static void r172_ns_stamp(ggml_backend_cuda_context * ctx, int node_idx) {
+    r172_ns_state & s = r172_ns_states[ctx->device];
+    if (s.d == nullptr || (int) s.idx.size() >= r172_ns_max_slots - 1) {
+        return;
+    }
+    const int slot = node_idx < 0 ? -2 : (int) s.idx.size();
+    if (node_idx >= 0) {
+        s.idx.push_back(node_idx);
+    }
+    k_r172_ns<<<1, 32, 0, ctx->stream()>>>(s.d, slot);
+}
+static void r172_ns_report(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph) {
+    r172_ns_state & s = r172_ns_states[ctx->device];
+    if (s.d == nullptr || s.idx.empty() || cgraph->n_nodes != s.n_nodes || ++s.evals % 100 != 0) {
+        return;
+    }
+    const size_t n = 2 + 2 * s.idx.size();
+    std::vector<unsigned long long> h(n);
+    CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+    CUDA_CHECK(cudaMemcpy(h.data(), s.d, n * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+    std::map<std::string, std::pair<double, int>> by_cls;
+    std::map<int, double> by_layer;
+    double total = 0.0;
+    for (size_t k = 0; k < s.idx.size(); ++k) {
+        const unsigned long long cnt = h[3 + 2 * k];
+        if (cnt == 0) {
+            continue;
+        }
+        const double us = (double) h[2 + 2 * k] / (double) cnt / 100.0;  // 100 MHz wall clock
+        const int end = k + 1 < s.idx.size() ? s.idx[k + 1] : cgraph->n_nodes;
+        std::string cls;
+        for (int j = s.idx[k]; j < end; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+                    t->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            if (!cls.empty()) {
+                cls += "+";
+            }
+            cls += ggml_op_desc(t);
+        }
+        auto & e = by_cls[cls];
+        e.first += us;
+        e.second += 1;
+        total += us;
+        const char * dash = strrchr(cgraph->nodes[s.idx[k]]->name, '-');
+        by_layer[dash ? atoi(dash + 1) : -1] += us;
+    }
+    std::vector<std::pair<std::string, std::pair<double, int>>> v(by_cls.begin(), by_cls.end());
+    std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
+    GGML_LOG_INFO("R172 NS dev=%d evals=%d captures=%d slots=%zu total=%.1f us per token\n", ctx->device, s.evals, s.captures, s.idx.size(), total);
+    for (const auto & e : v) {
+        GGML_LOG_INFO("R172 NS dev=%d cls %8.1f us %4d x %6.2f us  %s\n", ctx->device, e.second.first, e.second.second,
+                      e.second.first / e.second.second, e.first.c_str());
+    }
+    std::string layers;
+    for (const auto & e : by_layer) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), " %d:%.0f", e.first, e.second);
+        layers += buf;
+    }
+    GGML_LOG_INFO("R172 NS dev=%d layers%s\n", ctx->device, layers.c_str());
+    std::vector<std::pair<double, int>> top;
+    for (size_t k = 0; k < s.idx.size(); ++k) {
+        const unsigned long long cnt = h[3 + 2 * k];
+        if (cnt != 0) {
+            top.push_back({ (double) h[2 + 2 * k] / (double) cnt / 100.0, (int) k });
+        }
+    }
+    std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+    for (size_t k = 0; k < s.idx.size(); ++k) {
+        const unsigned long long cnt = h[3 + 2 * k];
+        const double us = cnt ? (double) h[2 + 2 * k] / (double) cnt / 100.0 : -1.0;
+        const int end = k + 1 < s.idx.size() ? s.idx[k + 1] : cgraph->n_nodes;
+        std::string desc;
+        for (int j = s.idx[k]; j < end; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+                    t->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            const ggml_tensor * a = t->src[0];
+            const ggml_tensor * b = t->src[1];
+            char buf[256];
+            snprintf(buf, sizeof(buf), "|%s;%s;%s;%lld;%lld;%lld", ggml_op_desc(t), t->name, a ? ggml_type_name(a->type) : "-",
+                     (long long) t->ne[0], (long long) t->ne[1], (long long) (b ? b->ne[0] : (a ? a->ne[0] : 0)));
+            desc += buf;
+        }
+        GGML_LOG_INFO("R172 NS dev=%d seq %zu %.3f %s\n", ctx->device, k, us, desc.c_str());
+    }
+    for (size_t r = 0; r < top.size() && r < 40; ++r) {
+        const int k = top[r].second;
+        const ggml_tensor * t = cgraph->nodes[s.idx[k]];
+        const ggml_tensor * s0 = t->src[0];
+        GGML_LOG_INFO("R172 NS dev=%d top slot=%d node=%d %.2f us %s %s ne=%lld,%lld src0=%s type=%s\n", ctx->device, k, s.idx[k],
+                      top[r].first, ggml_op_desc(t), t->name, (long long) t->ne[0], (long long) t->ne[1],
+                      s0 ? s0->name : "-", s0 ? ggml_type_name(s0->type) : "-");
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
     cuda_ctx->q8_epoch++;  // R172 K8: q8_1 copies of src1 are reused only inside one evaluation
@@ -3291,6 +3624,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     chunk_launched++;
                 }
 #endif
+                if (r172_ns_enabled() && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes > 1000) {
+                    r172_ns_stamp(cuda_ctx, i);  // R172 NS diagnostic
+                }
 
                 double node_pre_sync_ms = 0.0;
                 bool node_pre_sync_applied = false;
@@ -3489,6 +3825,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
+            if (r172_ns_enabled() && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes > 1000) {
+                r172_ns_stamp(cuda_ctx, -1);  // R172 NS diagnostic: close the last slot
+            }
 #if defined(GGML_USE_HIP) && defined(_WIN32)
 #ifdef USE_CUDA_GRAPH
             ggml_cuda_d149_launch_predicted_puts(cuda_ctx, cuda_ctx->cuda_graph(graph_key), cgraph,
@@ -3956,6 +4295,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             cuda_ctx->d149_pending.size(), cuda_ctx->cuda_graph(graph_key)->d149_puts.size());
     }
 #endif
+    if (r172_ns_enabled() && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes > 1000) {
+        r172_ns_prepare(cuda_ctx, cgraph->n_nodes);  // R172 NS diagnostic (before the capture)
+    }
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -4032,6 +4374,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    if (r172_ns_enabled() && use_cuda_graph && cgraph->n_nodes > 1000) {
+        r172_ns_report(cuda_ctx, cgraph);  // R172 NS diagnostic
+    }
 
 #if defined(GGML_USE_HIP)
     if (device_trace_slot != nullptr) {
