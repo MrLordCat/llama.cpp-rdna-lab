@@ -1082,14 +1082,17 @@ static __global__ void mul_mat_vec_q_moe(
 // kernel either gives a whole 8-warp block to one row (7 warps idle) or, with small_k, shares
 // K across the block so only the first warp's worth of threads works on 8 rows.
 // Grid: (ceil(nrows_x / nwarps), nchannels_dst, nsamples_dst); block: (warp_size, nwarps).
-template <ggml_type type, int nwarps>
+// R172 K13: has_gate - the fused gate/up GLU of an FFN (gate-only fusion, no biases): both rows are dotted with
+// the same q8_1 activation and lane 0 applies the GLU like mul_mat_vec_q does.
+template <ggml_type type, int nwarps, bool has_gate = false>
 __launch_bounds__(nwarps*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_warp_row(
         const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids,
         float * __restrict__ dst, const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
         const uint32_t stride_row_x, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
-        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const void * __restrict__ vgate = nullptr, const ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU) {
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -1115,17 +1118,41 @@ static __global__ void mul_mat_vec_q_warp_row(
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row*stride_row_x;
     const int blocks_per_row_x = ncols_x / qk;
 
-    float sum = 0.0f;
+    float sum   = 0.0f;
+    float sum_g = 0.0f;
     for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1);
         const int kqs = vdr * (threadIdx.x % (qi/vdr));
         sum += vec_dot_q_cuda(vx, &y[kby], kbx_offset + kbx, kqs);
+        if constexpr (has_gate) {
+            sum_g += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + kbx, kqs);
+        }
     }
 
     sum = warp_reduce_sum<warp_size>(sum);
+    if constexpr (has_gate) {
+        sum_g = warp_reduce_sum<warp_size>(sum_g);
+    }
 
     if (threadIdx.x == 0) {
-        dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = sum;
+        float result = sum;
+        if constexpr (has_gate) {
+            switch (glu_op) {
+                case GGML_GLU_OP_SWIGLU:
+                    result *= ggml_cuda_op_silu_single(sum_g);
+                    break;
+                case GGML_GLU_OP_GEGLU:
+                    result *= ggml_cuda_op_gelu_single(sum_g);
+                    break;
+                default:
+                    result = result * sum_g;
+                    break;
+            }
+        }
+        dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = result;
+    }
+    if constexpr (!has_gate) {
+        GGML_UNUSED_VARS(vgate, glu_op, sum_g);
     }
 }
 
@@ -1450,21 +1477,40 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 constexpr int qk  = ggml_cuda_type_traits<type>::qk;
                 constexpr int qi  = ggml_cuda_type_traits<type>::qi;
                 constexpr int vdr = get_vdr_mmvq(type);
-                static const bool short_rows = [] {
+                // R172: GGML_MMVQ_RDNA4_SHORT_ROWS=2 takes this kernel for rows of any length (experiment)
+                static const int short_rows = [] {
                     const char * env = std::getenv("GGML_MMVQ_RDNA4_SHORT_ROWS");
+                    return env == nullptr ? 1 : std::atoi(env);
+                }();
+                // R172 K13: single-token MUL_MAT_ID (the MoE experts) takes it for any K, also with the gate/up GLU
+                // fused: one warp per row keeps every lane busy where the 8-warp row block idled half of them
+                // (q5_K gate 19.9 -> 10.3 us), +3.6% Qwen4 decode. GGML_MMVQ_RDNA4_WARP_ROW_ID=0 restores the old path.
+                static const bool warp_row_id = [] {
+                    const char * env = std::getenv("GGML_MMVQ_RDNA4_WARP_ROW_ID");
                     return env == nullptr || std::atoi(env) != 0;
                 }();
+                const bool gate_only = fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                    (fusion.glu_op == GGML_GLU_OP_SWIGLU || fusion.glu_op == GGML_GLU_OP_GEGLU);
+                const bool id_any_k = warp_row_id && has_ids && (!has_fusion || gate_only);
                 const int blocks_per_row_x      = ncols_x / qk;
                 const int blocks_per_iter_1warp = vdr * warp_size / qi;
-                if (short_rows && table_id == MMVQ_PARAMETERS_RDNA4 && !has_fusion && warp_size == 32 &&
-                        blocks_per_iter_1warp > 0 && blocks_per_row_x <= 2*blocks_per_iter_1warp) {
+                if (table_id == MMVQ_PARAMETERS_RDNA4 && warp_size == 32 && blocks_per_iter_1warp > 0 &&
+                        (id_any_k || (short_rows != 0 && !has_fusion &&
+                            (short_rows == 2 || blocks_per_row_x <= 2*blocks_per_iter_1warp)))) {
                     constexpr int nw = 8;
                     const dim3 block_nums((nrows_x + nw - 1) / nw, nchannels_dst, nsamples_dst);
                     const dim3 block_dims(warp_size, nw, 1);
-                    mul_mat_vec_q_warp_row<type, nw><<<block_nums, block_dims, 0, stream>>>(
-                        vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, channel_ratio_fd,
-                        stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                        stride_sample_x, stride_sample_y, stride_sample_dst);
+                    if (has_fusion) {
+                        mul_mat_vec_q_warp_row<type, nw, true><<<block_nums, block_dims, 0, stream>>>(
+                            vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, channel_ratio_fd,
+                            stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                            stride_sample_x, stride_sample_y, stride_sample_dst, fusion.gate, fusion.glu_op);
+                    } else {
+                        mul_mat_vec_q_warp_row<type, nw><<<block_nums, block_dims, 0, stream>>>(
+                            vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, channel_ratio_fd,
+                            stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                            stride_sample_x, stride_sample_y, stride_sample_dst);
+                    }
                     break;
                 }
             }

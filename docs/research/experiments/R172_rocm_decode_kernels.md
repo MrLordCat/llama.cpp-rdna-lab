@@ -815,6 +815,61 @@ at 96.51 t/s, and Vulkan runs 4 splits at 104.74 t/s.
 t/s, -8%). That is still the dispatch count times the per-dispatch floor (sections 4e, 4f): ROCm1's start
 delay of 4j is that cost, paid up front.
 
+## 4k. Tiny dispatches are cheap in a graph; the MoE expert matvecs were not (K13)
+
+**The attention-side hc_post chain.** The 4-node `SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST` fusion fires on
+the FFN side but not after attention. That side runs 3 launches in ~40 places per token. A rejection trace
+(`GGML_CUDA_HC_POST_FUSE_TRACE=N`, kept) shows every rejected chain failing the memory-range check. The raw
+post weights die at the first SCALE, so the graph allocator may give their bytes to hc_post's output. Two ways
+to fuse anyway, both with the same hashes:
+
+| attention-side chains fused by | decode, off | decode, on |
+| --- | ---: | ---: |
+| one workgroup that reads everything before it writes | 95.89 / 95.28 | 95.14 / 94.44 (-0.8%) |
+| 32 workgroups; the overlapping elements written last by the last one to arrive | 95.79 / 95.68 | 95.99 / 95.46 (0%) |
+
+The second variant removes ~80 tiny launches per token for nothing measurable, so neither was kept. A tiny
+dependent kernel replayed from a graph costs well under the 1.1-1.5 us of the section 4e microbench. The
+gains so far came from removing work: 2 MiB copies (K11), DMA waits (K12), a graph submission (PLE first) and
+the 10-launch `TOP_K` (K6).
+
+**The MoE expert matvecs.** Section 4d compared plain matmuls but never `MUL_MAT_ID`. The single-token expert
+shapes in `test-backend-ops perf` (weights cache-resident on both backends, ROCm including its q8_1 quantize
+launch), per call:
+
+| | ROCm gate/up 512 x 2048 | Vulkan | ROCm down 2048 x 512 | Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| q4_K | 10.6 us | 5.9 us | 11.5 us | 7.6 us |
+| q5_K | **20.0 us** | 5.4 us | 10.9 us | 7.8 us |
+| q6_K | 15.8 us | 5.3 us | 12.8 us | 8.5 us |
+
+The RDNA4 policy gives a single-token row of K 2048 one 8-warp block. With 8 superblocks per row and vdr 2,
+half of its 256 threads have nothing to do, and the 8-warp reduction adds two barriers. q4_K escapes through
+the `small_k` exception; q5_K and q6_K do not.
+
+**K13** (`mmvq.cu`): single-token `MUL_MAT_ID` takes the D147 one-warp-per-row kernel for any K. That kernel
+now also runs the fused gate/up GLU (gate-only fusion, SWIGLU or GEGLU): both rows are dotted with the same
+q8_1 activation, and lane 0 applies the GLU. `GGML_MMVQ_RDNA4_WARP_ROW_ID=0` restores the old path.
+
+- Gate per call: q4_K 10.2 -> 9.5 us, q5_K 19.9 -> 10.3 us, q6_K 15.8 -> 12.2 us, iq4_xs unchanged at 7.5 us.
+- Tests: `test-backend-ops` passes `MUL_MAT_ID` 771/771 and `MUL_MAT_VEC_FUSION` 502/502 on both cards. That
+  includes new fused cases at the expert shape 512 x 2048.
+
+The accumulation order changes, so the outputs are not bit-identical to the old path. Qwen4 Q4, L1, two cards,
+answers 2/2 in every run:
+
+| | decode | hashes |
+| --- | ---: | --- |
+| `GGML_MMVQ_RDNA4_WARP_ROW_ID=0` | 95.30 / 95.44 | `1e1829de,e8f95fda,745da65c` |
+| `GGML_MMVQ_RDNA4_WARP_ROW_ID=1` (default) | **98.56 / 99.02** | `81a1d561,e8f95fda,745da65c` |
+
+That is +3.6%. The first of the three responses changes. From here on, `81a1d561,e8f95fda,745da65c` is the
+reference set for ROCm runs.
+
+The experts are still ~1.6-2x their Vulkan time per call. The down projection is one-warp-per-row already,
+and its q8_1 input is still a separate quantize launch: the SWIGLU output has no producer. These are the next
+kernels to work on.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -885,6 +940,9 @@ delay of 4j is that cost, paid up front.
 - 2026-12-17, section 4j: the PLE gather is issued first on CUDA/ROCm, so ROCm1 runs one graph per token
   (5 -> 3 splits): +1.1% decode, same hashes. Vulkan keeps the old order, where it is 1% faster. Decode
   is 96.5 t/s against Vulkan's 104.7 (-8%; -15 to -17% at the start of the day).
+- 2026-12-17, section 4k: fusing the attention-side hc_post chains despite the overlap is neutral, so it
+  was not kept. K13: single-token MoE experts run one warp per row, including the fused gate/up GLU. That is
+  +3.6% decode (95.4 -> 98.8 t/s), answers 2/2, and the first response hash changes to `81a1d561`.
 
 ## Next
 

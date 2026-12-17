@@ -10396,6 +10396,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                 use_id, 16, 8, b, with_bias, with_gate));
                             test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 1, 32, 256,
                                 use_id, 16, 8, b, with_bias, with_gate, {1, 1}));
+                            // R172 K13: the qwen4exp expert shape (K 2048: more than two warp iterations per row)
+                            if (use_id && with_gate && !with_bias && glu_op == GGML_GLU_OP_SWIGLU &&
+                                    (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                                     type == GGML_TYPE_IQ4_XS)) {
+                                test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 1, 512, 2048,
+                                    true, 64, 8, b, false, true));
+                            }
                             if (!use_id) {
                                 // multi-column fusion (MTP verify batches, D145)
                                 for (int64_t m : {2, 3, 4, 5}) {
@@ -10754,6 +10761,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false,  512, 1, 2048));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1,  512));
+        }
+        // R172 K13: the expert gate/up with the SWIGLU fused, one token, broadcast activation (as in the model)
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 512, 2048,
+                true, 256, 8, true, false, true));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, 512, 1, 2048));
         }
     }
 

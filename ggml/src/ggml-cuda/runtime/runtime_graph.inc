@@ -542,21 +542,57 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     // scale_out*sigmoid(scale_in*post) as the hc_post weights (qwen4exp hc_combine)
     std::initializer_list<enum ggml_op> hc_post_gate_ops = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
-    if (is_equal(hc_post_gate_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
-        const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
-        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 2];
-
-        // the chain must feed hc_post->src[2]; a bias on either scale is not handled
-        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}}) &&
-            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
-            ggml_get_op_params_f32(scale_in, 1) == 0.0f && ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
-            scale_in->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
-            ggml_are_same_shape(scale_in->src[0], scale_out)) {
-            int out_nodes[] = { node_idx + 3 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+    if (is_equal(hc_post_gate_ops, ops)) {
+        // R172: GGML_CUDA_HC_POST_FUSE_TRACE=N explains the first N rejected chains
+        static int trace_left = [] {
+            const char * v = getenv("GGML_CUDA_HC_POST_FUSE_TRACE");
+            return v ? atoi(v) : 0;
+        }();
+        const char * why = nullptr;
+        bool ok = false;
+        if (node_idx + 3 >= cgraph->n_nodes || cgraph->nodes[node_idx]->op != GGML_OP_SCALE ||
+                cgraph->nodes[node_idx + 1]->op != GGML_OP_UNARY || cgraph->nodes[node_idx + 2]->op != GGML_OP_SCALE ||
+                cgraph->nodes[node_idx + 3]->op != GGML_OP_DSV4_HC_POST) {
+            return false;
         }
-        return false;
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
+            why = "subgraph (an intermediate has another user or is an output)";
+        } else {
+            const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
+            const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
+            const ggml_tensor * scale_out = cgraph->nodes[node_idx + 2];
+
+            // the chain must feed hc_post->src[2]; a bias on either scale is not handled
+            if (!ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}})) {
+                why = "edges";
+            } else if (!(ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+                    ggml_get_op_params_f32(scale_in, 1) == 0.0f && ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+                    scale_in->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(scale_in->src[0], scale_out))) {
+                why = "op params, types or shapes";
+            } else {
+                // the attention-side chains of qwen4exp land here: the raw post weights die at the first SCALE,
+                // so hc_post may get their bytes (R172 4k: fusing them anyway with deferred writes was neutral)
+                int out_nodes[] = { node_idx + 3 };
+                ok = ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+                if (!ok) {
+                    why = "memory ranges (the output overlaps an input of the chain)";
+                }
+            }
+        }
+        if (!ok && trace_left > 0) {
+            trace_left--;
+            char uses[96];
+            snprintf(uses, sizeof(uses), "uses %d/%d/%d, output flags %d/%d/%d",
+                    ggml_node_get_use_count(cgraph, node_idx), ggml_node_get_use_count(cgraph, node_idx + 1),
+                    ggml_node_get_use_count(cgraph, node_idx + 2),
+                    (cgraph->nodes[node_idx]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0,
+                    (cgraph->nodes[node_idx + 1]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0,
+                    (cgraph->nodes[node_idx + 2]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0);
+            GGML_LOG_INFO("%s: hc_post gate chain at %s not fused: %s (%s)\n", __func__, cgraph->nodes[node_idx + 3]->name,
+                    why, uses);
+        }
+        return ok;
     }
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
