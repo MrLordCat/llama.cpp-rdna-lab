@@ -1618,11 +1618,20 @@ static int ggml_cuda_hc_seg_try(ggml_backend_cuda_context * ctx, ggml_cgraph * c
     return m.end - i;
 }
 
+// R172 K18 verify (GGML_CUDA_HC_SEG_VERIFY=1 with K18 on): kernel C of the pending segment, run on the original
+// lo and xn once its DSV4_HC_PRE has run, into the scratch the comparison reads
+static ggml_cuda_hc_seg_args ggml_cuda_k18_pend[GGML_CUDA_MAX_DEVICES];
+static bool                  ggml_cuda_k18_pend_on[GGML_CUDA_MAX_DEVICES] = {};
+
 // verify mode: after the original DSV4_HC_PRE of a pending segment ran, compare
 static void ggml_cuda_hc_seg_after_node(ggml_backend_cuda_context * ctx, const ggml_tensor * node) {
     ggml_cuda_hc_seg_state & st = ggml_cuda_hc_seg_states[ctx->device];
     if (st.pend_pre == nullptr || node != st.pend_pre) {
         return;
+    }
+    if (ggml_cuda_k18_pend_on[ctx->device]) {
+        ggml_cuda_hc_gate_launch(ggml_cuda_k18_pend[ctx->device], ctx->stream());
+        ggml_cuda_k18_pend_on[ctx->device] = false;
     }
     for (int k = 0; k < 4; k++) {
         if (st.pend_n[k] > 0) {
@@ -1659,7 +1668,7 @@ static int ggml_cuda_moe_tail_fuse_mode() {
     return mode;
 }
 
-// GGML_CUDA_MOE_TAIL_TRACE=N logs the first N fused or refused chains
+// GGML_CUDA_MOE_TAIL_TRACE=N logs the first N fused or refused chains (K16 and K18)
 static bool ggml_cuda_moe_tail_trace(const char * what, const ggml_tensor * node) {
     static const int limit = [] {
         const char * env = getenv("GGML_CUDA_MOE_TAIL_TRACE");
@@ -1667,7 +1676,7 @@ static bool ggml_cuda_moe_tail_trace(const char * what, const ggml_tensor * node
     }();
     static std::atomic<int> n{0};
     if (limit > 0 && n.fetch_add(1) < limit) {
-        GGML_LOG_INFO("R172 K16: %s at %s\n", what, node->name);
+        GGML_LOG_INFO("R172 fuse: %s at %s\n", what, node->name);
     }
     return false;
 }
@@ -1676,6 +1685,131 @@ static bool ggml_cuda_r172_overlap(const ggml_tensor * a, const ggml_tensor * b)
     const char * a0 = (const char *) a->data;
     const char * b0 = (const char *) b->data;
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+// R172 K18: the decode hc segment (the chain of ggml_cuda_hc_seg_match, starting at its hc_post) as kernel A, the
+// down matmul and kernel C (dsv4-hc.cuh): 3 launches instead of 6, bit-identical. GGML_CUDA_HC_SPLIT=0 turns it off.
+static int ggml_cuda_try_hc_split_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    // 2 (diagnostic): kernel A only, the rest of the segment runs as the original nodes
+    static const int mode = [] {
+        const char * v = getenv("GGML_CUDA_HC_SPLIT");
+        return v == nullptr ? 1 : atoi(v);
+    }();
+    const ggml_tensor * n = cg->nodes[i];
+    if (mode == 0 || n->op != GGML_OP_SCALE || ctx->curr_stream_no != 0) {
+        return 0;
+    }
+    ggml_cuda_hc_seg_match_t m;
+    const char * why = nullptr;
+    if (!ggml_cuda_hc_seg_match(ctx, cg, i, m, why)) {
+        if (why != nullptr) {
+            ggml_cuda_moe_tail_trace(why, n);
+        }
+        return 0;
+    }
+    // n_embd 2048 only: kernel A sums two squares per thread there, which no reassociation can reorder; wider rows
+    // would need their own bit-exact check against rms_norm_f32 (-ffast-math)
+    if (m.post == nullptr || m.a.n_embd != 2048) {
+        return 0;
+    }
+    ggml_cuda_hc_seg_args a = m.a;
+
+    // the kernels order reads before writes only per thread (A) or not at all (C, against other blocks)
+    const size_t nres = (size_t) a.n_embd*a.hc*sizeof(float);
+    const size_t nemb = (size_t) a.n_embd*sizeof(float);
+    const size_t nlo  = (size_t) a.down_rows*sizeof(float);
+    const size_t npo  = (size_t) a.hc*sizeof(float);
+    auto ov = [](const void * p, size_t np, const void * q, size_t nq) {
+        return (const char *) p < (const char *) q + nq && (const char *) q < (const char *) p + np;
+    };
+    const bool bad_a = ov(a.res_out, nres, a.block_out, nemb) || ov(a.res_out, nres, a.post, npo) ||
+                       (ov(a.res_out, nres, a.res, nres) && (const void *) a.res_out != (const void *) a.res) ||
+                       ov(a.xn, nres, a.block_out, nemb) || ov(a.xn, nres, a.post, npo) ||
+                       (ov(a.xn, nres, a.res, nres) && (const void *) a.xn != (const void *) a.res) ||
+                       ov(a.xn, nres, a.res_out, nres);
+    const bool bad_c = ov(a.lo, nlo, a.xn, nres) || ov(a.mixed, nemb, a.lo, nlo) || ov(a.mixed, nemb, a.xn, nres);
+    if (bad_c) {
+        return ggml_cuda_moe_tail_trace("K18 refused (kernel C aliasing)", n);
+    }
+    // bad_a: the allocator gave xn or res_out bytes that another block of kernel A still reads; those segments keep
+    // the original hc_post and rms_norm launches and fuse only the rest (4 launches instead of 6)
+    if (ggml_cuda_hc_seg_verify_enabled()) {
+        // kernel A now into scratch (its inputs are intact), kernel C after the original DSV4_HC_PRE
+        ggml_cuda_hc_seg_state & st = ggml_cuda_hc_seg_states[ctx->device];
+        const int nr = a.n_embd*a.hc;
+        if (!ggml_cuda_hc_seg_alloc(ctx, st) || st.scratch == nullptr || st.pend_pre != nullptr ||
+                2*nr + a.n_embd > GGML_CUDA_HC_SEG_SCRATCH_F32) {
+            return 0;
+        }
+        ggml_cuda_hc_seg_args va = a;
+        va.res_out = st.scratch;
+        va.xn      = st.scratch + nr;
+        va.xn_q8   = nullptr;
+        if (!bad_a) {
+            ggml_cuda_hc_norm_launch(va, ctx->stream());
+        }
+        ggml_cuda_hc_seg_args vc = a;
+        vc.mixed    = st.scratch + 2*nr;
+        vc.mixed_q8 = nullptr;
+        ggml_cuda_k18_pend[ctx->device]    = vc;
+        ggml_cuda_k18_pend_on[ctx->device] = true;
+        st.pend_pre  = m.pre;
+        st.pend_n[0] = bad_a ? 0 : nr; st.pend_a[0] = va.res_out; st.pend_b[0] = a.res_out;
+        st.pend_n[1] = bad_a ? 0 : nr; st.pend_a[1] = va.xn;      st.pend_b[1] = a.xn;
+        st.pend_n[2] = 0;
+        st.pend_n[3] = a.n_embd;       st.pend_a[3] = vc.mixed;  st.pend_b[3] = a.mixed;
+        return 0;
+    }
+
+    int mul_idx = -1;
+    int mm1_idx = -1;
+    for (int k = i; k <= m.end; ++k) {
+        mul_idx = cg->nodes[k] == m.mul ? k : mul_idx;
+        mm1_idx = cg->nodes[k] == m.mm1 ? k : mm1_idx;
+    }
+    GGML_ASSERT(mul_idx > i && mm1_idx > mul_idx && m.end > mm1_idx);
+
+    const int q8_node = ctx->q8_node;
+
+    // A, with the q8_1 copy of xn that the down matmul then finds (K8/K9); or the two original launches, the fused
+    // gated hc_post and the fused RMS_NORM -> MUL (which writes that copy itself)
+    ggml_cuda_q8_out q8x;
+    if (!bad_a) {
+        ctx->q8_node = mul_idx;
+        q8x = ggml_cuda_q8_produce(*ctx, m.mul);
+        a.xn_q8             = q8x.y;
+        a.xn_q8_ne10        = q8x.ne10;
+        a.xn_q8_ne10_padded = q8x.ne10_padded;
+        ggml_cuda_hc_norm_launch(a, ctx->stream());
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        GGML_ASSERT(cg->nodes[mul_idx - 1]->op == GGML_OP_RMS_NORM);
+        ctx->q8_node = i;
+        ggml_cuda_op_dsv4_hc_post(*ctx, m.post, n, cg->nodes[i + 2]);
+        ctx->q8_node = mul_idx - 1;
+        ggml_cuda_op_rms_norm_fused(*ctx, cg->nodes[mul_idx - 1], m.mul);
+    }
+    if (mode == 2) {
+        ctx->q8_node = q8_node;
+        return mul_idx - i;
+    }
+
+    ctx->q8_node = mm1_idx;
+    ggml_cuda_mul_mat(*ctx, m.mm1->src[0], m.mm1->src[1], m.mm1);
+
+    // C, with the q8_1 copy of mixed for the matmul that reads it, searched from the DSV4_HC_PRE on
+    ctx->q8_node = m.end;
+    const ggml_cuda_q8_out q8m = ggml_cuda_q8_produce(*ctx, m.pre);
+    a.mixed_q8             = q8m.y;
+    a.mixed_q8_ne10        = q8m.ne10;
+    a.mixed_q8_ne10_padded = q8m.ne10_padded;
+    ggml_cuda_hc_gate_launch(a, ctx->stream());
+    CUDA_CHECK(cudaGetLastError());
+    ctx->q8_node = q8_node;
+
+    ggml_cuda_moe_tail_trace(bad_a ? "K18 fused (A as the original launches)" :
+                             q8x.y != nullptr ? "K18 fused" : "K18 fused (xn quantized by the matmul)", n);
+    return m.end - i;
 }
 
 // F1: MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs -> n-1 ADDs (build_moe_ffn, one token) in one launch.
@@ -1841,6 +1975,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // R172 K10: the whole decode hc segment as one persistent kernel
     if (const int seg = ggml_cuda_hc_seg_try(cuda_ctx, cgraph, i); seg > 0) {
         return seg;
+    }
+
+    // R172 K18: the hc segment in three launches
+    if (const int n = ggml_cuda_try_hc_split_fuse(cuda_ctx, cgraph, i); n > 0) {
+        return n;
     }
 
     // R172 K16: the decode MoE tails as MMVQ epilogues (F1 routed sum, F2 shared-expert gate + residual)

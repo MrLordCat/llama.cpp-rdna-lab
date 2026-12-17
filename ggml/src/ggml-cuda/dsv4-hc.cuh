@@ -27,7 +27,9 @@ struct ggml_cuda_hc_seg_args {
     const float * w_norm    = nullptr;  // [n_embd, hc]
     float         eps       = 0.0f;
     float *       xn        = nullptr;  // [n_embd*hc]
-    block_q8_1 *  xn_q8     = nullptr;  // [n_embd*hc/32] workspace
+    block_q8_1 *  xn_q8     = nullptr;  // [n_embd*hc/32] workspace (K10) or the matmul's q8_1 copy (K18)
+    int64_t       xn_q8_ne10        = 0;  // K18: its layout (ggml_cuda_q8_1_block); 0 = flat
+    int64_t       xn_q8_ne10_padded = 0;
     // phase B
     const void *  w_down          = nullptr;  // q8_0, rows of n_embd*hc
     int           down_rows       = 0;
@@ -66,3 +68,9 @@ bool ggml_cuda_hc_seg_shape_ok(int n_embd, int hc, int n_lo);
 // workgroups the persistent grid uses on this device for this n_embd (all must be resident at once); 0: not usable
 int  ggml_cuda_hc_seg_grid(int device, int n_embd);
 void ggml_cuda_hc_seg_launch(const ggml_cuda_hc_seg_args & a, int grid, cudaStream_t stream);
+
+// R172 K18: the same segment as three ordinary launches. Kernel A = [hc_post] + rms_norm * w_norm (+ xn_q8, if set),
+// then the down matmul (launched by the caller), then kernel C = silu -> W_up -> DSV4_HC_PRE (+ mixed_q8, if set).
+// A needs block_out (a segment that starts at its hc_post). Same arithmetic as hc_seg_kernel: bit-identical.
+void ggml_cuda_hc_norm_launch(const ggml_cuda_hc_seg_args & a, cudaStream_t stream);
+void ggml_cuda_hc_gate_launch(const ggml_cuda_hc_seg_args & a, cudaStream_t stream);

@@ -1233,6 +1233,48 @@ Unroll 4 lets the compiler reassociate the partial sums (the first response has 
 slower, so K17 is unroll 2, for every column count. In the ngram-v2 lane (verify batches of 2-3 columns) K16+K17
 give 97.26 t/s against 95.64 before them, same hashes, while Vulkan gives 98.43 there.
 
+## 4r. K18: the hc segment in three launches instead of six (+2.2%, bit-exact)
+
+Each of the 80 hc segments of a Qwen4 token (two per layer) launched six kernels: the gated `DSV4_HC_POST`,
+`RMS_NORM*w`, the 260 x 8192 down matvec, `SCALE->SILU`, the 8192 x 256 up matvec and `DSV4_HC_PRE`. K10 (section
+4g) put all six into one persistent kernel and lost to its grid barriers. K18 reuses K10's matcher and its
+arithmetic, but as three ordinary launches (`dsv4-hc.cu`, `runtime_graph.inc`):
+
+- **Kernel A**: hc_post + rms_norm*w, one block of 1024 per stream (the layout of `rms_norm_f32<1024>`), with the
+  q8_1 copy of xn that the down matvec then reuses (K8/K9).
+- **The down matvec** runs as before.
+- **Kernel C**: 64 blocks of 32 warps. A warp owns one column of mixed and its four gate rows (one per stream).
+  The block first makes the q8_1 copy of `silu(scale*lo + bias)` in LDS, while the gate weights are already in
+  flight. Then it runs the four dots, `DSV4_HC_PRE`, and the q8_1 copy of mixed.
+
+**Bit-exactness under `-ffast-math`.** `GGML_CUDA_HC_SEG_VERIFY=1` with `GGML_HIP_DISABLE_GRAPHS=1` now also checks
+K18: kernel A writes into scratch before the original nodes run, and kernel C runs into scratch after the original
+`DSV4_HC_PRE`, on its real inputs. Both are compared bit for bit. Two traps showed up:
+
+- An unrolled sum may be reassociated, so `DSV4_HC_PRE` keeps the run-time loop over the streams. Kernel A is
+  limited to n_embd 2048, where a thread sums only two squares.
+- The gate dot on prefetched registers (`vec_dot_q8_0_q8_1_impl`) differed in 3% of the mixed values. The source
+  says `(d8_0*d8_1)*sumi`, but the original warp-row kernel compiles it as `(d8_0*sumi)*d8_1`, which was found by
+  trying the three orders under `#pragma clang fp reassociate(off)`. That order is now pinned (`hc_gate_dot`). Staging
+  the weights in LDS for `vec_dot_q8_0_q8_1` itself is also exact, but costs ~1.5% decode.
+
+The verify run checks 109M values on the two cards with 0 differences, and the hashes never change.
+
+**Aliasing.** About 40% of the segments have xn or res_out on bytes that another block of kernel A still reads
+(an input that is dead in the graph once `DSV4_HC_POST` has run). Those segments keep the original hc_post and
+rms_norm launches and fuse only the rest: 4 launches instead of 6. Kernel C was never refused.
+`GGML_CUDA_HC_SPLIT=0` turns K18 off; `GGML_CUDA_MOE_TAIL_TRACE=N` also logs the K18 decisions.
+
+Qwen4 Q4, L1, two cards, interleaved, answers 2/2 and hashes `81a1d561,e8f95fda,745da65c` in every run:
+
+| | decode run 1 | decode run 2 | mean |
+| --- | ---: | ---: | ---: |
+| `GGML_CUDA_HC_SPLIT=0` | 100.07 | 100.46 | 100.27 |
+| K18 | 102.28 | 102.59 | **102.43 (+2.2%)** |
+
+Kernel A alone (diagnostic `GGML_CUDA_HC_SPLIT=2`) was worth ~0.2%; nearly all of the gain is kernel C, which
+also replaces the 1024-block up matvec with 64 blocks whose loads are issued before the activation is ready.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1330,6 +1372,10 @@ give 97.26 t/s against 95.64 before them, same hashes, while Vulkan gives 98.43 
 - 2026-12-17, section 4q: K17 unrolls the generic MMVQ K loop by 2: +1.1% decode (100.07 -> 101.13), same hashes.
   Unroll 4 changes the hash and is slower. ngram-v2 lane: ROCm 97.26 against Vulkan 98.43 (-1.2%); no-spec:
   ~101 against 104.7 (-3.5%). The node stamps cannot price kernels that change the dispatch tail.
+- 2026-12-17, section 4r: K18 runs the hc segment as kernel A (hc_post + rms_norm), the down matvec and kernel C
+  (silu, up matvec, hc_pre): 3 launches instead of 6 (4 where the allocator aliases an input of A). +2.2% decode
+  (100.27 -> 102.43), bit-exact by a value-by-value verify. Under -ffast-math the q8_0 dot is compiled as
+  `(d8_0*sumi)*d8_1`, so a register copy of it must pin that order.
 
 ## 7. Paused 2026-12-17: resume playbook
 

@@ -646,6 +646,174 @@ int ggml_cuda_hc_seg_grid(int device, int n_embd) {
     return grid[device][slot];
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// R172 K18: the hc segment as three ordinary launches (no grid barrier): kernel A = [hc_post] + rms_norm * w_norm
+// (+ the q8_1 copy of xn), then the down matmul as usual, then kernel C = silu -> W_up -> DSV4_HC_PRE (+ the q8_1
+// copy of mixed). The arithmetic is that of hc_seg_kernel (verified bit-exact there), in the native layouts.
+
+// Kernel A. Block s = stream s, thread t = the columns t + c*1024 of row s: the layout of rms_norm_f32<1024>, so
+// the partial sums and both reductions see the same values in the same order. Each thread reads its columns
+// before the first barrier and writes them after the last one; the host refuses outputs that overlap an input
+// another block reads (block_out, post), and allows xn on res only at the same address.
+template <int NC>
+static __global__ void __launch_bounds__(HC_SEG_RMS_BLOCK, 1) hc_norm_kernel(const ggml_cuda_hc_seg_args a) {
+    constexpr int ncols = NC*HC_SEG_RMS_BLOCK;
+    const int s    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    __shared__ float s_sum[HC_SEG_RMS_BLOCK/WARP_SIZE];
+
+    // dsv4_hc_post_f32<false, true>
+    float p = a.post[s];
+    p = a.post_out * (1.0f / (1.0f + expf(-(a.post_in * p))));
+
+    float r[NC];
+    float tmp = 0.0f;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int col = tid + c*HC_SEG_RMS_BLOCK;
+        float sum = a.block_out[col] * p;
+        sum += a.res[s*ncols + col];
+        r[c] = sum;
+        tmp += sum * sum;
+    }
+    tmp = warp_reduce_sum(tmp);
+    if (lane == 0) {
+        s_sum[warp] = tmp;
+    }
+    __syncthreads();
+    tmp = s_sum[lane];
+    tmp = warp_reduce_sum(tmp);
+
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + a.eps);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int   f = s*ncols + tid + c*HC_SEG_RMS_BLOCK;
+        const float v = scale * r[c] * a.w_norm[f];
+        a.res_out[f] = r[c];
+        a.xn[f]      = v;
+        if (a.xn_q8 != nullptr) {
+            ggml_cuda_q8_1_store_warp(v, ggml_cuda_q8_1_block(a.xn_q8, f, a.xn_q8_ne10, a.xn_q8_ne10_padded), lane);
+        }
+    }
+}
+
+// Kernel C. Block g = the 32 columns g*32 + j of mixed; warp j owns column g*32 + j and its HC gate rows
+// s*n_embd + g*32 + j (one K iteration each: n_lo <= 256), as mul_mat_vec_q_warp_row<q8_0> computes a row.
+// The gate weights are loaded into registers first, so that they arrive while the LDS copy of silu(lo) is being
+// made, and are dotted there by hc_gate_dot (the float product pinned to the order the original compiles to;
+// staging them in LDS for vec_dot_q8_0_q8_1 is also exact but costs ~1.5% decode). Then DSV4_HC_PRE (gated) of
+// the column, and its q8_1 copy.
+#define HC_GATE_NW 32
+
+// vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ> on registers. Its source says (d8_0*d8_1)*sumi, but under
+// -ffast-math mul_mat_vec_q_warp_row<q8_0> compiles it as (d8_0*sumi)*d8_1; of the three orders only this one
+// matched (R172 section 4r), so it is pinned here. A compiler change can move it: GGML_CUDA_HC_SEG_VERIFY=1 with
+// GGML_HIP_DISABLE_GRAPHS=1 compares kernel C with the original nodes.
+static __device__ __forceinline__ float hc_gate_dot(const int * v, const int * u, const float d0, const float d1) {
+#pragma clang fp reassociate(off)
+    int sumi = 0;
+#pragma unroll
+    for (int k = 0; k < VDR_Q8_0_Q8_1_MMVQ; ++k) {
+        sumi = ggml_cuda_dp4a(v[k], u[k], sumi);
+    }
+    return (d0 * (float) sumi) * d1;
+}
+
+template <int HC>
+static __global__ void __launch_bounds__(HC_GATE_NW*WARP_SIZE, 1) hc_gate_kernel(const ggml_cuda_hc_seg_args a) {
+    constexpr int qi   = QI8_0;
+    constexpr int vdr  = VDR_Q8_0_Q8_1_MMVQ;
+
+    const int lane = threadIdx.x;
+    const int w    = threadIdx.y;
+    const int i    = blockIdx.x*WARP_SIZE + w;  // the column of this warp
+
+    const int  bpr_up = a.n_lo/QK8_0;
+    const int  kbx    = lane/(qi/vdr);
+    const int  kqs    = vdr*(lane % (qi/vdr));
+    const bool active = kbx < bpr_up;
+
+    int  v[HC][vdr] = {};
+    half d[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        d[s] = __float2half(0.0f);
+        if (active) {
+            const block_q8_0 * bq = (const block_q8_0 *) a.w_up + (int64_t) (s*a.n_embd + i)*a.up_stride_row + kbx;
+#pragma unroll
+            for (int k = 0; k < vdr; ++k) {
+                v[s][k] = get_int_b2(bq->qs, kqs + k);
+            }
+            d[s] = bq->d;
+        }
+    }
+
+    // unary_op_scaled_kernel<op_silu> with its q8_1 copy, into LDS
+    __shared__ block_q8_1 lo_q8[HC_SEG_MAX_LO/QK8_1];
+    for (int b = w; b < a.n_lo/QK8_1; b += HC_GATE_NW) {
+        const int   k  = b*QK8_1 + lane;
+        const float xv = ggml_cuda_op_silu_single(a.lo_scale * a.lo[k] + a.lo_bias);
+        ggml_cuda_q8_1_store_warp(xv, &lo_q8[b], lane);
+    }
+
+    __syncthreads();
+
+    __shared__ float gate_lds[HC][HC_GATE_NW];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        float sum = 0.0f;
+        if (active) {
+            const block_q8_1 * bq8_1 = &lo_q8[kbx];
+            int u[vdr];
+#pragma unroll
+            for (int k = 0; k < vdr; ++k) {
+                u[k] = get_int_b4(bq8_1->qs, kqs + k);
+            }
+            sum += hc_gate_dot(v[s], u, __half2float(d[s]), __half2float(__low2half(bq8_1->ds)));
+        }
+        sum = warp_reduce_sum<WARP_SIZE>(sum);
+        if (lane == 0) {
+            gate_lds[s][w] = sum;
+        }
+    }
+    __syncthreads();
+
+    // dsv4_hc_pre_f32<true> of the 32 columns, lane = column, with its run-time loop over the streams: under
+    // -ffast-math an unrolled sum may be reassociated (R172 section 4r)
+    if (w == 0) {
+        const int i0 = blockIdx.x*WARP_SIZE + lane;
+        float sum = 0.0f;
+        for (int t = 0; t < a.hc; ++t) {
+            const float xv = a.xn[t*a.n_embd + i0];
+            const float wv = 1.0f / (1.0f + expf(-gate_lds[t][lane]));
+            sum += xv * wv;
+        }
+        const float mv = a.pre_scale * sum;
+        a.mixed[i0] = mv;
+        if (a.mixed_q8 != nullptr) {
+            ggml_cuda_q8_1_store_warp(mv, ggml_cuda_q8_1_block(a.mixed_q8, i0, a.mixed_q8_ne10, a.mixed_q8_ne10_padded), lane);
+        }
+    }
+}
+
+void ggml_cuda_hc_norm_launch(const ggml_cuda_hc_seg_args & a, cudaStream_t stream) {
+    GGML_ASSERT(ggml_cuda_hc_seg_shape_ok(a.n_embd, a.hc, a.n_lo) && a.block_out != nullptr);
+    switch (a.n_embd / HC_SEG_RMS_BLOCK) {
+        case 2: hc_norm_kernel<2><<<a.hc, HC_SEG_RMS_BLOCK, 0, stream>>>(a); break;
+        case 4: hc_norm_kernel<4><<<a.hc, HC_SEG_RMS_BLOCK, 0, stream>>>(a); break;
+        default: GGML_ABORT("hc norm: n_embd %d", a.n_embd);
+    }
+}
+
+void ggml_cuda_hc_gate_launch(const ggml_cuda_hc_seg_args & a, cudaStream_t stream) {
+    GGML_ASSERT(ggml_cuda_hc_seg_shape_ok(a.n_embd, a.hc, a.n_lo) && a.hc == 4 && a.n_embd % WARP_SIZE == 0);
+    hc_gate_kernel<4><<<a.n_embd/WARP_SIZE, dim3(WARP_SIZE, HC_GATE_NW, 1), 0, stream>>>(a);
+}
+
 void ggml_cuda_hc_seg_launch(const ggml_cuda_hc_seg_args & a, int grid, cudaStream_t stream) {
     GGML_ASSERT(ggml_cuda_hc_seg_shape_ok(a.n_embd, a.hc, a.n_lo) && grid >= a.hc);
     const dim3 block_dims(WARP_SIZE, HC_SEG_NW, 1);
