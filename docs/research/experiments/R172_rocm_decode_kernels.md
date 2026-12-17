@@ -1211,6 +1211,28 @@ Qwen4 Q4, L1, two cards, interleaved, answers 2/2 and hashes `81a1d561,e8f95fda,
 
 About 170 fewer launches per token, ~1 us each, as section 4m priced them.
 
+## 4q. K17: two K iterations per pass in the generic MMVQ (+1.1%, bit-exact)
+
+Section 4o found the q8_0 2048 x 4096 matvec at ~21.2 us against Vulkan's 17.7, and level in `test-backend-ops`
+(weights hot in cache). In the generic `mul_mat_vec_q` a thread runs `K/64` iterations for q8_0 (2 at K=4096, 4
+at K=8192), and with a runtime trip count each iteration's weight loads wait for the previous dot. `#pragma
+unroll 2` on that loop keeps the accumulation order and puts two iterations' loads in flight.
+
+The node stamps cannot price it. A stamp touches only its own buffer, so clr puts no barrier before it, and it
+fires once the previous kernel's last workgroup has been dispatched. With the unroll, ROCm1's qkvz slot read
+23.5 us, beyond what VRAM can deliver, and the drain moved into the next slots. So K17 is judged end to end only
+(Qwen4 Q4, L1, two cards, answers 2/2 in every run):
+
+| | decode | hashes |
+| --- | ---: | --- |
+| K16 | 100.00 / 100.14 | `81a1d561,e8f95fda,745da65c` |
+| K16 + unroll 2 (K17) | **101.15 / 101.10** | same |
+| K16 + unroll 4 | 99.45 / 100.36 | `2c6f8089,e8f95fda,745da65c` |
+
+Unroll 4 lets the compiler reassociate the partial sums (the first response has a near-tie, section 4l) and is
+slower, so K17 is unroll 2, for every column count. In the ngram-v2 lane (verify batches of 2-3 columns) K16+K17
+give 97.26 t/s against 95.64 before them, same hashes, while Vulkan gives 98.43 there.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1305,6 +1327,9 @@ About 170 fewer launches per token, ~1 us each, as section 4m priced them.
 - 2026-12-17, section 4p: K16 folds the MoE tails into the one-warp-per-row matvec: the routed
   MUL + ADD chain (F1) and the shared-expert sigmoid gate + MUL + ADD (F2). Bit-exact, ~170 fewer launches per
   token, +1.7% decode (98.46 -> 100.10 t/s, two interleaved pairs, answers 2/2, same hashes).
+- 2026-12-17, section 4q: K17 unrolls the generic MMVQ K loop by 2: +1.1% decode (100.07 -> 101.13), same hashes.
+  Unroll 4 changes the hash and is slower. ngram-v2 lane: ROCm 97.26 against Vulkan 98.43 (-1.2%); no-spec:
+  ~101 against 104.7 (-3.5%). The node stamps cannot price kernels that change the dispatch tail.
 
 ## 7. Paused 2026-12-17: resume playbook
 

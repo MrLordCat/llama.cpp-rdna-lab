@@ -743,6 +743,10 @@ static __global__ void mul_mat_vec_q(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
+    // R172 K17: two K iterations per pass put both iterations' weight loads in flight before the first dot (rows of
+    // K 4096 and 8192 are 2 and 4 iterations, latency-bound on cold weights): +1.1% decode, same hashes. Unrolling
+    // by 4 lets the compiler reassociate the partial sums (another hash) and is slower.
+#pragma unroll 2
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
 
