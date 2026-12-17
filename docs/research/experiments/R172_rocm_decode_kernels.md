@@ -1315,6 +1315,31 @@ Qwen4 Q4, L1, two cards, interleaved, answers 2/2 (first pair) and the same firs
 
 This saves 60 launches per token (30 GDN layers × 2).
 
+## 4t. K20: the gated norm of a GDN layer in one launch (+0.6%, bit-exact)
+
+`build_norm_gated` is `RMS_NORM -> MUL(w) -> SIGMOID(z) -> MUL`. It ran as `rms_norm_f32<256>` with the weight
+fused, then `unary_gated_op_kernel<op_sigmoid>` with the q8_1 copy for the output projection. K20 adds a `do_gate`
+epilogue to `rms_norm_f32` (`ggml_cuda_op_rms_norm_gated`, `norm.cu`): `sigmoid(z) * (scale*x*w)` plus the q8_1
+copy, with the same block size as the unfused launch.
+
+Two details keep it exact:
+
+- The normalized value passes through an empty `asm volatile`. The gate product is then compiled on an opaque
+  operand, as in `unary_gated_op_kernel`, which loads that value from memory. Without the barrier, `-ffast-math`
+  could fold the sigmoid factor into the `scale*x*w` product.
+- Views and reshapes of `z` sit between the nodes, so the matcher (`ggml_cuda_try_norm_gate_fuse`) skips view-like
+  nodes.
+
+`GGML_CUDA_NORM_GATE_FUSE=0` turns it off.
+
+Qwen4 Q4, L1, two cards, interleaved. Answers were 2/2 and the hashes `81a1d561,e8f95fda,745da65c` in the check
+run; the first hash was the same in every run:
+
+| | decode run 1 | decode run 2 | mean |
+| --- | ---: | ---: | ---: |
+| `GGML_CUDA_NORM_GATE_FUSE=0` | 104.00 | 103.87 | 103.94 |
+| K20 | 105.02 | 104.02 | **104.52 (+0.6%)** |
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1419,6 +1444,8 @@ This saves 60 launches per token (30 GDN layers × 2).
 - 2026-12-17, section 4s: K19 merges the decode GDN conv window (CONCAT + conv-state CPY + SSM_CONV/SILU) into one
   launch: +1.7% decode (102.70 -> 104.42), bit-exact once the compiled 4-tap order (3, 1, 2, 0) is pinned. ROCm is
   now level with the last Vulkan no-spec figure (104.6).
+- 2026-12-17, section 4t: K20 fuses the GDN gated norm (RMS_NORM, MUL, SIGMOID, MUL) into one launch: +0.6%
+  (103.94 -> 104.52), bit-exact. Census after K19: ~671 + 666 launches per token on the two cards.
 
 ## 7. Paused 2026-12-17: resume playbook
 

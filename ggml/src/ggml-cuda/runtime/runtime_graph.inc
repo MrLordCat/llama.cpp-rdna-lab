@@ -1893,6 +1893,48 @@ static int ggml_cuda_try_conv_state_fuse(ggml_backend_cuda_context * ctx, ggml_c
     return end - i;
 }
 
+// R172 K20: build_norm_gated (the qwen4exp GDN output): RMS_NORM -> MUL(w) -> UNARY(SIGMOID, z) -> MUL in one
+// launch (ggml_cuda_op_rms_norm_gated) instead of rms_norm_fused + unary_mul. GGML_CUDA_NORM_GATE_FUSE=0 turns it off.
+static int ggml_cuda_try_norm_gate_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_NORM_GATE_FUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (!enabled || cg->nodes[i]->op != GGML_OP_RMS_NORM || i + 3 >= cg->n_nodes) {
+        return 0;
+    }
+    // views and reshapes of the gate may sit between the nodes (they launch nothing)
+    const int ia = i + 1;
+    const int ib = ggml_cuda_hc_seg_next(cg, ia + 1);
+    const int ic = ib < cg->n_nodes ? ggml_cuda_hc_seg_next(cg, ib + 1) : cg->n_nodes;
+    if (ic >= cg->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * rn = cg->nodes[i];
+    ggml_tensor * m1 = cg->nodes[ia];
+    ggml_tensor * sg = cg->nodes[ib];
+    ggml_tensor * m2 = cg->nodes[ic];
+    if (m1->op != GGML_OP_MUL || sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID ||
+            m2->op != GGML_OP_MUL || !((m2->src[0] == m1 && m2->src[1] == sg) || (m2->src[0] == sg && m2->src[1] == m1))) {
+        return 0;
+    }
+    const int           idx[4] = { i, ia, ib, ic };
+    const enum ggml_op  ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    if (!ggml_cuda_can_fuse(cg, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) ||
+            !ggml_can_fuse_subgraph_ext(cg, idx, 4, ops, &idx[3], 1)) {
+        return ggml_cuda_moe_tail_trace("K20 refused (uses)", m2);
+    }
+    const int outs[] = { ic };
+    if (!ggml_cuda_check_fusion_memory_ranges(cg, i, ic - i + 1, outs, 1)) {
+        return ggml_cuda_moe_tail_trace("K20 refused (aliasing)", m2);
+    }
+    if (!ggml_cuda_op_rms_norm_gated(*ctx, rn, m1, sg, m2)) {
+        return ggml_cuda_moe_tail_trace("K20 refused (shape)", m2);
+    }
+    ggml_cuda_moe_tail_trace("K20 fused", m2);
+    return ic - i;
+}
+
 // F1: MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs -> n-1 ADDs (build_moe_ffn, one token) in one launch.
 // Returns the number of extra nodes consumed, 0 if the chain does not match.
 static int ggml_cuda_try_moe_sum_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2062,6 +2104,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // R172 K19: CONCAT + conv-state CPY + SSM_CONV (+ SILU) of a decode GDN layer
     if (const int n = ggml_cuda_try_conv_state_fuse(cuda_ctx, cgraph, i); n > 0) {
+        return n;
+    }
+
+    // R172 K20: RMS_NORM -> MUL -> SIGMOID -> MUL (the gated norm of a GDN layer)
+    if (const int n = ggml_cuda_try_norm_gate_fuse(cuda_ctx, cgraph, i); n > 0) {
         return n;
     }
 

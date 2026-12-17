@@ -72,7 +72,15 @@ static __global__ void group_norm_f32(const float * x, float * dst, const int gr
     }
 }
 
-template <int block_size, bool do_multiply = false, bool do_add = false, bool do_q8 = false>
+// R172 K20: op_sigmoid of unary.cu, for the gated epilogue below
+static __device__ __forceinline__ float rms_norm_gate_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+// do_gate (R172 K20, build_norm_gated): dst = sigmoid(gate) * (scale*x*mul), the RMS_NORM -> MUL -> MUL(SIGMOID)
+// chain in one launch. The normalized value goes through an empty asm so that the gate product is compiled on
+// an opaque operand, as in unary_gated_op_kernel, which reads it from memory: the results are bit-identical.
+template <int block_size, bool do_multiply = false, bool do_add = false, bool do_q8 = false, bool do_gate = false>
 static __global__ void rms_norm_f32(const float * x,
                                     float *       dst,
                                     const int     ncols,
@@ -98,7 +106,9 @@ static __global__ void rms_norm_f32(const float * x,
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
                                     block_q8_1 *  q8y                  = nullptr,
                                     const int64_t q8_ne10              = 0,
-                                    const int64_t q8_ne10_padded       = 0) {
+                                    const int64_t q8_ne10_padded       = 0,
+                                    const float * gate                 = nullptr,
+                                    const int64_t gate_stride_row      = 0) {
     const int nrows     = gridDim.x;
     const int nchannels = gridDim.y;
 
@@ -109,6 +119,7 @@ static __global__ void rms_norm_f32(const float * x,
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_q8 || (do_multiply && !do_add), "the q8_1 copy is written for RMS_NORM -> MUL only");
+    static_assert(!do_gate || (do_multiply && !do_add), "the gate is fused after RMS_NORM -> MUL only");
 
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
     const int64_t dst_flat = ((int64_t) (sample*nchannels + channel)*nrows + row)*ncols;
@@ -149,7 +160,15 @@ static __global__ void rms_norm_f32(const float * x,
             dst[col]          = scale * x[col] * mul[mul_col] + add[add_col];
         } else if constexpr (do_multiply) {
             const int mul_col = fastmodulo(col, mul_ncols_packed);
-            const float v     = scale * x[col] * mul[mul_col];
+            float v           = scale * x[col] * mul[mul_col];
+            if constexpr (do_gate) {
+#if defined(GGML_USE_HIP)
+                asm volatile("" : "+v"(v));
+#else
+                asm volatile("" : "+f"(v));
+#endif
+                v = rms_norm_gate_sigmoid(gate[(dst_flat / ncols) * gate_stride_row + col]) * v;
+            }
             dst[col]          = v;
             if constexpr (do_q8) {
                 // R172 K9: ncols % 32 == 0 and block_size % 32 == 0, so this warp holds one whole q8_1 block
@@ -567,6 +586,51 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                           /*add_s00*/ 0, 0, 0,
                           0, 0, 0, 0,
                           eps, stream, q8);
+}
+
+bool ggml_cuda_op_rms_norm_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor,
+        ggml_tensor * sig_node, ggml_tensor * out) {
+    const ggml_tensor * x_src   = dst->src[0];
+    const ggml_tensor * mul_src = mul_tensor->src[0] == dst ? mul_tensor->src[1] : mul_tensor->src[0];
+    const ggml_tensor * g_src   = sig_node->src[0];
+    const int64_t ne00 = x_src->ne[0];
+    if (x_src->type != GGML_TYPE_F32 || mul_src->type != GGML_TYPE_F32 || g_src->type != GGML_TYPE_F32 ||
+            out->type != GGML_TYPE_F32 || x_src->nb[0] != sizeof(float) || mul_src->nb[0] != sizeof(float) ||
+            g_src->nb[0] != sizeof(float) || !ggml_is_contiguous_1(g_src) || !ggml_are_same_shape(g_src, mul_tensor) ||
+            !ggml_are_same_shape(out, mul_tensor) || !ggml_is_contiguous(out) || ne00 % QK8_1 != 0 || ne00 >= 1024 ||
+            g_src->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(float));
+
+    const dim3 blocks_num(x_src->ne[1], x_src->ne[2], x_src->ne[3]);
+    const dim3 block_dims(256, 1, 1);
+    const size_t smem = 32 * sizeof(float);
+    const uint3 z = make_uint3(0, 0, 0);
+    const uint3 mnc = init_fastdiv_values((uint32_t) mul_src->ne[0]);
+    const uint3 mnr = init_fastdiv_values((uint32_t) mul_src->ne[1]);
+    const uint3 mnh = init_fastdiv_values((uint32_t) mul_src->ne[2]);
+    const uint3 mns = init_fastdiv_values((uint32_t) mul_src->ne[3]);
+    const int64_t s01 = x_src->nb[1] / sizeof(float), s02 = x_src->nb[2] / sizeof(float), s03 = x_src->nb[3] / sizeof(float);
+    const int64_t m01 = mul_src->nb[1] / sizeof(float), m02 = mul_src->nb[2] / sizeof(float), m03 = mul_src->nb[3] / sizeof(float);
+    const int64_t g01 = g_src->nb[1] / sizeof(float);
+
+    // R172 K9: the q8_1 copy for the quantized matmul that reads out, as unary_gated_op_kernel writes it
+    const ggml_cuda_q8_out q8 = ggml_cuda_q8_produce(ctx, out);
+    if (q8.y != nullptr) {
+        rms_norm_f32<256, true, false, true, true><<<blocks_num, block_dims, smem, ctx.stream()>>>(
+            (const float *) x_src->data, (float *) out->data, (int) ne00, s01, s02, s03, eps, (const float *) mul_src->data,
+            m01, m02, m03, mnc, mnr, mnh, mns, nullptr, 0, 0, 0, z, z, z, z, q8.y, q8.ne10, q8.ne10_padded,
+            (const float *) g_src->data, g01);
+    } else {
+        rms_norm_f32<256, true, false, false, true><<<blocks_num, block_dims, smem, ctx.stream()>>>(
+            (const float *) x_src->data, (float *) out->data, (int) ne00, s01, s02, s03, eps, (const float *) mul_src->data,
+            m01, m02, m03, mnc, mnr, mnh, mns, nullptr, 0, 0, 0, z, z, z, z, nullptr, 0, 0,
+            (const float *) g_src->data, g01);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
