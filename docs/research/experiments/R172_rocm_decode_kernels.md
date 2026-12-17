@@ -870,6 +870,69 @@ The experts are still ~1.6-2x their Vulkan time per call. The down projection is
 and its q8_1 input is still a separate quantize launch: the SWIGLU output has no producer. These are the next
 kernels to work on.
 
+## 4l. K14 and K15: faster in isolation, nothing in the model (negative, not kept)
+
+Both build on K13's one-warp-per-row kernel. Both were measured, then reverted. The patch is kept in
+`build_logs/r172-rocm/k14_k15_negative.patch`.
+
+**K14: several rows per warp.** Each warp computes `rpw` contiguous rows, and each row is reduced exactly as
+with one row per warp. More weight loads are in flight per warp. `test-backend-ops perf` on ROCm0, single-token
+experts, per call:
+
+| | rows per warp 1 | 2 | 4 |
+| --- | ---: | ---: | ---: |
+| gate/up q4_K 512 x 2048 | 9.81 us | **8.67** | 9.57 |
+| gate/up q5_K | 10.53 | **9.53** | 10.62 |
+| gate/up q6_K | 12.25 | **10.64** | 11.45 |
+| down q4_K 2048 x 512 | 11.23 | 10.01 | **9.75** |
+| down q5_K | 12.09 | 10.64 | **9.42** |
+| down q6_K | 13.33 | 12.31 | **11.61** |
+
+So the best count would be 2 for gate/up and 4 for down: 9-12% and 13-22% per call. Qwen4 Q4, L1, two cards,
+interleaved pairs, answers 2/2 in every run:
+
+| experts: gate/up rows, down rows | decode, 1 / 1 | decode, the variant |
+| --- | ---: | ---: |
+| 2 / 4 | 98.85 / 98.97 | 98.16 / 98.07 (-0.8%) |
+| 1 / 4 | 98.96 / 98.45 | 98.31 / 98.65 (-0.2%) |
+| 2 / 1 | 99.21 / 99.14 | 98.95 / 98.64 (-0.4%) |
+
+In `test-backend-ops` the 8 experts of one call stay in the cache across repetitions. In the model, every
+token streams other experts from VRAM, and fewer, larger workgroups hide that latency worse. Another kernel
+shape that only wins with hot weights is not worth writing; an expert kernel has to be judged in the model.
+The first response hash changes with every accumulation order (`3db44dba`, `76d6f8be`, `eea9a9aa`), so that
+prompt has a near-tie. The other two responses never changed.
+
+**K15: the down projection quantizes its own input.** The `SWIGLU` output has no producer that could write its
+q8_1 copy (section 4f), so 79 `quantize_q8_1` launches per token remained. K15 lets the one-warp-per-row
+kernel quantize a row of at most 1024 values into LDS itself, with the expressions of `quantize_q8_1`. That is
+a bit-identical copy, so the hashes do not move. The kernel is the same one for the down projection (K=512).
+
+- Per call it is slower, because every workgroup quantizes the same row again (2048 workgroups at one row per
+  warp): q4_K down 11.05 -> 18.23 us, q5_K 10.86 -> 20.11, q6_K 13.22 -> 17.87. At four rows per warp
+  (512 workgroups) it is level: 9.70 / 10.50 / 17.69.
+- In the model, four rows per warp for the down projection, inline on/off: 98.00 / 97.93 against
+  97.91 / 98.52. 79 fewer dispatches per token give 0%.
+
+This agrees with section 4k: a tiny dependent kernel replayed from a graph is nearly free, so removing small
+dispatches no longer pays. The gains of this session all removed work or waits: copies (K11), DMA waits (K12),
+a graph submission (PLE first), the 10-launch `TOP_K`, and half-idle expert workgroups (K13).
+
+**A flaky test outside this work.** `test-backend-ops -o MUL_MAT` fails
+`MUL_MAT(type_a=iq3_s, m=16, n=1, k=256)` in about one run of three (NaN, or an error ~1.0), on both cards. It
+also fails with the one-warp-per-row path fully off (`GGML_MMVQ_RDNA4_SHORT_ROWS=0`,
+`GGML_MMVQ_RDNA4_WARP_ROW_ID=0`), and run on its own it passed 12 of 12 times. The Qwen models do not use
+`iq3_s`. `build_logs/r172-rocm/mm_flaky.ps1` counts it.
+
+**Same-session reference after the revert** (HEAD = K13), Qwen4 Q4, L1, two cards, one run each:
+
+| | prompt | decode | hashes |
+| --- | ---: | ---: | --- |
+| ROCm | 4554 | **99.40** | `81a1d561,e8f95fda,745da65c` |
+| Vulkan | 4739 | 105.18 | `53f05479,e8f95fda,745da65c` |
+
+ROCm decode is -5.5% against Vulkan, down from -15 to -17% at the start of the day.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -943,6 +1006,9 @@ kernels to work on.
 - 2026-12-17, section 4k: fusing the attention-side hc_post chains despite the overlap is neutral, so it
   was not kept. K13: single-token MoE experts run one warp per row, including the fused gate/up GLU. That is
   +3.6% decode (95.4 -> 98.8 t/s), answers 2/2, and the first response hash changes to `81a1d561`.
+- 2026-12-17, section 4l: K14 (rows per warp) and K15 (the down projection quantizes its own input) were
+  faster per call or neutral in `test-backend-ops`, but -0.2 to -0.8% and 0% in the model. Both were
+  reverted. ROCm 99.4 t/s against Vulkan 105.2 in the same session (-5.5%).
 
 ## Next
 
@@ -950,8 +1016,13 @@ kernels to work on.
   `shared_expert_gate` sigmoid, shexp x gate, the `ffn_out` ADD, the fused `SCALE->SIGMOID->SCALE->
   DSV4_HC_POST` group and the next fused `RMS_NORM·MUL`). `ADD UNARY UNARY` is gone (the GDN prologue
   absorbed it), and the `SSM_CONV RMS_NORM SCALE RMS_NORM SCALE` run (27) is now just `SSM_CONV`.
-- K9 remainder: the `SWIGLU` quantize (79 per token) needs either an MMVQ that quantizes its small src1
-  (ne10 512) itself or a gate/up MMVQ that keeps 32 output rows in one workgroup.
+- K9 remainder: the `SWIGLU` quantize (79 per token). Section 4l showed that letting the down MMVQ quantize
+  its own src1 removes the launches for 0%, so this item is closed.
+- The expert matvecs are still ~1.6-2x their Vulkan time per call (section 4k). Section 4l showed that only
+  in-model A/B decides here. The next step is to read how Vulkan's `mul_mat_vec` shader loads the streamed
+  weights (load width per lane, split of K) and try that pattern, not more rows per workgroup.
+- The flaky `MUL_MAT iq3_s m=16 k=256` test (section 4l): find out whether the generic MMVQ or the test
+  data produces the NaN.
 
 - **K6** (section 4h): `TOP_K` done. FlashAttention, GDN and SSM_CONV are
   level with Vulkan per call. Still to price: `LIGHTNING_INDEXER`, `DSV4_HC_PRE`,
