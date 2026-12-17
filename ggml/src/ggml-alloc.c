@@ -13,6 +13,19 @@
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MAX_FREE_BLOCKS 256
 
+// V174: GGML_ALLOC_TRACE_MIB=<n> logs every graph reserve and each allocation and free of a tensor of n MiB or more,
+// to see what is alive at the peak of a compute buffer (build_logs/nail-report/alloc_trace.py reads it)
+static size_t ggml_alloc_trace_min(void) {
+    static int    init = 0;
+    static size_t min_bytes = 0;
+    if (!init) {
+        const char * e = getenv("GGML_ALLOC_TRACE_MIB");
+        min_bytes = e != NULL && e[0] != '\0' ? (size_t) strtoull(e, NULL, 10) << 20 : 0;
+        init = 1;
+    }
+    return min_bytes;
+}
+
 //#define GGML_ALLOCATOR_DEBUG
 
 //#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
@@ -301,6 +314,11 @@ static struct buffer_address ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * al
 #endif
 
     chunk->max_size = MAX(chunk->max_size, addr.offset + size);
+    if (ggml_alloc_trace_min() != 0 && size >= ggml_alloc_trace_min()) {
+        GGML_LOG_INFO("ggml_alloc_trace: alloc %s op=%s ne=[%lld,%lld,%lld,%lld] %.1f MiB chunk %d off %.1f max %.1f\n", tensor->name, ggml_op_desc(tensor),
+            (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3],
+            size / 1048576.0, addr.chunk, addr.offset / 1048576.0, chunk->max_size / 1048576.0);
+    }
 
     return addr;
 
@@ -516,7 +534,33 @@ static size_t ggml_parse_size_env(const char * name) {
     return (size_t) parsed;
 }
 
+// V174: a backend whose get_max_size is a batching preference for weights rather than an allocation limit can
+// report the size one compute buffer may really have ("ggml_backend_buft_compute_max_chunk", 0 = no opinion).
+// Vulkan batches weights into 1 GiB buffers; with that as the chunk limit, a graph of 4092 tokens that differed
+// from the reserved 4096 only in its sizes was laid out over two chunks of 1010 + 1024 MiB with 509 MiB of large
+// tensors alive at the peak, against 1514 MiB in one chunk (Qwen4, 98K, ub 4096).
+typedef size_t (*ggml_backend_buft_compute_max_chunk_t)(ggml_backend_buffer_type_t buft);
+
+static size_t ggml_gallocr_backend_max_chunk(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == NULL) {
+        return 0;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == NULL) {
+        return 0;
+    }
+    ggml_backend_buft_compute_max_chunk_t fn =
+        (ggml_backend_buft_compute_max_chunk_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_compute_max_chunk");
+    return fn != NULL ? fn(buft) : 0;
+}
+
 static size_t ggml_gallocr_max_chunk_size(ggml_backend_buffer_type_t buft, size_t max_buffer_size) {
+    const size_t backend_max = ggml_gallocr_backend_max_chunk(buft);
+    if (backend_max > max_buffer_size) {
+        max_buffer_size = backend_max;
+    }
+
     const size_t env_max_chunk = ggml_parse_size_env("GGML_COMPUTE_VBUFFER_MAX_CHUNK_SIZE");
     if (env_max_chunk > 0) {
         return MIN(env_max_chunk, max_buffer_size);
@@ -741,6 +785,9 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
 #ifdef GGML_ALLOCATOR_DEBUG
     remove_allocated_tensor(alloc, hn->addr, node);
 #endif
+    if (ggml_alloc_trace_min() != 0 && size >= ggml_alloc_trace_min()) {
+        GGML_LOG_INFO("ggml_alloc_trace: free %s %.1f MiB chunk %d off %.1f\n", node->name, size / 1048576.0, hn->addr.chunk, hn->addr.offset / 1048576.0);
+    }
 
     ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
     hn->allocated = false;
@@ -880,6 +927,9 @@ static bool ggml_gallocr_reserve_n_impl(
     }
 
     // allocate in hash table
+    if (ggml_alloc_trace_min() != 0) {
+        GGML_LOG_INFO("ggml_alloc_trace: reserve nodes=%d leafs=%d buffers=%d\n", graph->n_nodes, graph->n_leafs, galloc->n_buffers);
+    }
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
 
     // set the node_allocs from the hash table

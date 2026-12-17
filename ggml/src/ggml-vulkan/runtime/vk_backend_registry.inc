@@ -1490,8 +1490,26 @@ static bool ggml_backend_vk_buft_is_disk(ggml_backend_buffer_type_t buft) {
     return buft != nullptr && buft->iface.get_name == ggml_backend_vk_disk_buffer_type_name;
 }
 
+// V174: get_max_size (suballocation_block_size, 1 GiB) batches the weights; a compute buffer may be one allocation
+// up to the device limit, which keeps ggml-alloc from splitting it into 1 GiB chunks that fragment (ggml-alloc.c).
+// GGML_VK_COMPUTE_SINGLE_CHUNK=0 restores the 1 GiB chunks.
+static size_t ggml_backend_vk_buft_compute_max_chunk(ggml_backend_buffer_type_t buft) {
+    static const bool off = [] {
+        const char * e = getenv("GGML_VK_COMPUTE_SINGLE_CHUNK");
+        return e != nullptr && strcmp(e, "0") == 0;
+    }();
+    if (off || buft == nullptr || buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
+        return 0;
+    }
+    const auto * ctx = (const ggml_backend_vk_buffer_type_context *) buft->context;
+    return std::min(ctx->device->max_buffer_size, ctx->device->max_memory_allocation_size);
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_buft_compute_max_chunk") == 0) {
+        return (void *) ggml_backend_vk_buft_compute_max_chunk;
+    }
     if (strcmp(name, "ggml_backend_dev_internal_memory") == 0) {
         return (void *) ggml_backend_vk_dev_internal_memory;
     }

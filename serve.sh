@@ -310,7 +310,8 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
                 env("LLAMA_VK_KV_HOST_DIRECT", "1")
                 env("GGML_VK_EXPERT_CACHE_SLOTS", "64")
                 dense = W - L * E
-                fixed = dense + L * S + 37 + ctxK * idx + 2950 + mtpCost
+                # V174: +14 MiB per 1K of context above 128K (compute buffer and lazy KV stages; see serve.ps1)
+                fixed = dense + L * S + 37 + ctxK * idx + 2950 + 14 * max(0, ctxK - 128) + mtpCost
                 vram_layers = floor_num((free[1] - 400 - fixed) / (E - S))
                 if (vram_layers < 0) {
                     printf "TOO_SMALL\t%.0f\n", round_even(fixed + 400)

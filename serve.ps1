@@ -260,7 +260,10 @@ if ($p.moe) {
         $env_.LLAMA_VK_KV_HOST_LAYERS = "$($p.attn)"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
         $env_.GGML_VK_EXPERT_CACHE_SLOTS = '64'
         $dense = $p.W - $p.L * $p.E
-        $fixed = $dense + $p.L * $p.S + 37 + $ctxK * $p.idx + 2950 + $mtpCost
+        # V174: the compute buffer (the QSA slice mask and scores, the pool mask of the ubatch) and the lazy KV stages
+        # grow ~14 MiB per 1K of context beyond the indexer cache. Measured peak minus this plan (Q4, Vulkan0):
+        # 98K -412, 131K -39..+45, 160K +448 MiB; up to 128K the 2950 covers it.
+        $fixed = $dense + $p.L * $p.S + 37 + $ctxK * $p.idx + 2950 + 14 * [math]::Max(0, $ctxK - 128) + $mtpCost
         $kv = [math]::Floor(($gpus[0].free - 400 - $fixed) / ($p.E - $p.S))
         if ($kv -lt 0) { throw "this card has $($gpus[0].free) MiB free; $($p.name) needs at least $([int]($fixed + 400)) MiB" }
         $kv = [math]::Min($kv, $p.L)

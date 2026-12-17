@@ -3443,6 +3443,15 @@ private:
                         err = "Compute error.";
                     }
 
+                    if (ret == -2) {
+                        // V174: a buffer for this batch could not be allocated (a compute buffer, or a backend
+                        // scratch buffer that grows with the context). The server stays usable; the same request
+                        // fails again until memory is freed, so say what to change instead of a bare compute error.
+                        err = "Out of device memory while processing this batch: the backend could not allocate a "
+                              "buffer for it. Free GPU memory, or restart with a smaller context (-c) or ubatch (-ub); "
+                              "shorter requests can still run.";
+                    }
+
                     // TODO: handle ret == 2 (abort) when we start aborting
 
                     if (!err.empty()) {
