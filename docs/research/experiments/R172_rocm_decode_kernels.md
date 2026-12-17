@@ -1275,6 +1275,14 @@ Qwen4 Q4, L1, two cards, interleaved, answers 2/2 and hashes `81a1d561,e8f95fda,
 Kernel A alone (diagnostic `GGML_CUDA_HC_SPLIT=2`) was worth ~0.2%; nearly all of the gain is kernel C, which
 also replaces the 1024-block up matvec with 64 blocks whose loads are issued before the activation is ready.
 
+**Coverage, from a clr kernel census** (`kern_census.py`, `AMD_LOG_LEVEL=4`): on the second card the
+attention-side segments arrive with their gated hc_post chain unfused (it fails its own aliasing check), so K18
+also starts at the `RMS_NORM` of a segment: rms_norm runs as before, then the down matvec and kernel C. The same
+census showed F1 (section 4p) refused on every layer of that card, because the summed output always lands on
+`ids`. Now the quantize launch in front of F1 also copies `ids` and the router weights into a private pool buffer
+(`ggml_cuda_q8_side`, `quantize.cu`), and F1 reads that copy. Both are exact (verify 0 of 112M values, hashes
+unchanged). Decode is 102.58 / 102.92 against 102.28 / 102.59 before.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no

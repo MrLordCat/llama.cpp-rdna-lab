@@ -1,12 +1,21 @@
 #include "quantize.cuh"
 #include <cstdint>
 
+template <bool side = false>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const float * __restrict__ x, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
+        const int64_t ne0, const uint32_t ne1, const uint3 ne2, const ggml_cuda_q8_side sd = {}) {
     const int64_t i0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+
+    if constexpr (side) {
+        // R172 K16: the private copy of the MUL_MAT_ID ids and router weights (see ggml_cuda_q8_side)
+        if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && (int) threadIdx.x < sd.n) {
+            sd.ids_out[threadIdx.x] = sd.ids[threadIdx.x];
+            sd.w_out[threadIdx.x]   = sd.w[threadIdx.x*sd.w_stride];
+        }
+    }
 
     if (i0 >= ne0) {
         return;
@@ -380,6 +389,32 @@ void quantize_row_q8_1_cuda(
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     quantize_q8_1<<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
     GGML_UNUSED(type_src0);
+}
+
+void quantize_row_q8_1_side_cuda(
+        const float * x, void * vy, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, const ggml_cuda_q8_side & sd,
+        cudaStream_t stream) {
+    GGML_ASSERT(ne0 % QK8_1 == 0 && sd.n > 0 && sd.n <= CUDA_QUANTIZE_BLOCK_SIZE && sd.n <= ne0);
+
+    const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
+
+    const int64_t block_num_x = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+    const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    quantize_q8_1<true><<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv, sd);
+}
+
+static __global__ void quantize_q8_1_side_copy(const ggml_cuda_q8_side sd) {
+    if ((int) threadIdx.x < sd.n) {
+        sd.ids_out[threadIdx.x] = sd.ids[threadIdx.x];
+        sd.w_out[threadIdx.x]   = sd.w[threadIdx.x*sd.w_stride];
+    }
+}
+
+void quantize_q8_1_side_copy_cuda(const ggml_cuda_q8_side & sd, cudaStream_t stream) {
+    GGML_ASSERT(sd.n > 0 && sd.n <= 32);
+    quantize_q8_1_side_copy<<<1, 32, 0, stream>>>(sd);
 }
 
 void quantize_mmq_q8_1_cuda(

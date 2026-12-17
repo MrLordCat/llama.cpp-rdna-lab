@@ -325,6 +325,8 @@ void ggml_cuda_mul_mat_vec_q(
     float         *  dst_d =       (float         *)  dst->data;
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
+    ggml_cuda_pool_alloc<char> moe_side_buf(ctx.pool());
+    ggml_cuda_q8_side          moe_side{};
 
     if (fusion) {
         GGML_ASSERT( !ids || dst->ne[2] == 1);
@@ -358,6 +360,21 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(ids && fusion->epi_dst && fusion->moe_w->type == GGML_TYPE_F32);
             fusion_local.moe_w        = (const float *) fusion->moe_w->data;
             fusion_local.moe_w_stride = (int) (fusion->moe_w->nb[1] / sizeof(float));
+            if (fusion->moe_side) {
+                // the kernel writes epi_dst over ids or moe_w: it reads copies made in front of it (quantize.cuh)
+                const int n = (int) ids->ne[0];
+                GGML_ASSERT(n > 0 && n <= 32 && ids->ne[1] == 1);
+                moe_side_buf.alloc(64*sizeof(int32_t));
+                moe_side.ids      = ids_d;
+                moe_side.w        = fusion_local.moe_w;
+                moe_side.w_stride = fusion_local.moe_w_stride;
+                moe_side.n        = n;
+                moe_side.ids_out  = (int32_t *) moe_side_buf.get();
+                moe_side.w_out    = (float *) (moe_side_buf.get() + 32*sizeof(int32_t));
+                ids_d                     = moe_side.ids_out;
+                fusion_local.moe_w        = moe_side.w_out;
+                fusion_local.moe_w_stride = 1;
+            }
         }
         if (fusion->epi_gate) {
             GGML_ASSERT(!ids && fusion->epi_dst && fusion->epi_add);
@@ -451,7 +468,13 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1_ptr, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        if (moe_side.n > 0) {
+            quantize_row_q8_1_side_cuda(src1_d, src1_q8_1_ptr, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, moe_side, stream);
+        } else {
+            quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1_ptr, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        }
+    } else if (moe_side.n > 0) {
+        quantize_q8_1_side_copy_cuda(moe_side, stream);
     }
     static const bool q8_verify = [] {
         const char * v = getenv("GGML_CUDA_Q8_VERIFY");

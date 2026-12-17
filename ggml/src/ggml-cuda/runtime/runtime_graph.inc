@@ -1695,21 +1695,23 @@ static int ggml_cuda_try_hc_split_fuse(ggml_backend_cuda_context * ctx, ggml_cgr
         const char * v = getenv("GGML_CUDA_HC_SPLIT");
         return v == nullptr ? 1 : atoi(v);
     }();
+    // a segment starts at its gated hc_post (SCALE) or, when that chain does not fuse (the original nodes ran it), at
+    // the RMS_NORM
     const ggml_tensor * n = cg->nodes[i];
-    if (mode == 0 || n->op != GGML_OP_SCALE || ctx->curr_stream_no != 0) {
+    if (mode == 0 || (n->op != GGML_OP_SCALE && n->op != GGML_OP_RMS_NORM) || ctx->curr_stream_no != 0) {
         return 0;
     }
     ggml_cuda_hc_seg_match_t m;
     const char * why = nullptr;
     if (!ggml_cuda_hc_seg_match(ctx, cg, i, m, why)) {
-        if (why != nullptr) {
+        if (why != nullptr && n->op == GGML_OP_SCALE) {
             ggml_cuda_moe_tail_trace(why, n);
         }
         return 0;
     }
     // n_embd 2048 only: kernel A sums two squares per thread there, which no reassociation can reorder; wider rows
     // would need their own bit-exact check against rms_norm_f32 (-ffast-math)
-    if (m.post == nullptr || m.a.n_embd != 2048) {
+    if (m.a.n_embd != 2048) {
         return 0;
     }
     ggml_cuda_hc_seg_args a = m.a;
@@ -1722,7 +1724,8 @@ static int ggml_cuda_try_hc_split_fuse(ggml_backend_cuda_context * ctx, ggml_cgr
     auto ov = [](const void * p, size_t np, const void * q, size_t nq) {
         return (const char *) p < (const char *) q + nq && (const char *) q < (const char *) p + np;
     };
-    const bool bad_a = ov(a.res_out, nres, a.block_out, nemb) || ov(a.res_out, nres, a.post, npo) ||
+    const bool bad_a = m.post == nullptr ||
+                       ov(a.res_out, nres, a.block_out, nemb) || ov(a.res_out, nres, a.post, npo) ||
                        (ov(a.res_out, nres, a.res, nres) && (const void *) a.res_out != (const void *) a.res) ||
                        ov(a.xn, nres, a.block_out, nemb) || ov(a.xn, nres, a.post, npo) ||
                        (ov(a.xn, nres, a.res, nres) && (const void *) a.xn != (const void *) a.res) ||
@@ -1784,8 +1787,10 @@ static int ggml_cuda_try_hc_split_fuse(ggml_backend_cuda_context * ctx, ggml_cgr
         CUDA_CHECK(cudaGetLastError());
     } else {
         GGML_ASSERT(cg->nodes[mul_idx - 1]->op == GGML_OP_RMS_NORM);
-        ctx->q8_node = i;
-        ggml_cuda_op_dsv4_hc_post(*ctx, m.post, n, cg->nodes[i + 2]);
+        if (m.post != nullptr) {
+            ctx->q8_node = i;
+            ggml_cuda_op_dsv4_hc_post(*ctx, m.post, n, cg->nodes[i + 2]);
+        }
         ctx->q8_node = mul_idx - 1;
         ggml_cuda_op_rms_norm_fused(*ctx, cg->nodes[mul_idx - 1], m.mul);
     }
@@ -1880,22 +1885,19 @@ static int ggml_cuda_try_moe_sum_fuse(ggml_backend_cuda_context * cuda_ctx, ggml
     if (!ggml_can_fuse_subgraph(cgraph, i, count, ops.data(), &out_idx, 1)) {
         return ggml_cuda_moe_tail_trace("F1 refused (uses)", down);
     }
-    // the kernel reads ids and w while it writes out, so they must not alias (they die before out is allocated).
-    // src1 may: its f32 values are read by the q8_1 quantize, which completes before the kernel starts.
-    if (ggml_cuda_r172_overlap(out, ids)) {
-        return ggml_cuda_moe_tail_trace("F1 refused (out aliases ids)", down);
-    }
-    if (ggml_cuda_r172_overlap(out, w)) {
-        return ggml_cuda_moe_tail_trace("F1 refused (out aliases weights)", down);
-    }
+    // the kernel reads ids and w while it writes out. They die with the matmul, so the allocator may put out on
+    // them; then the quantize launch in front of the kernel copies them to a private buffer (moe_side). src1 may
+    // alias out: its f32 values are read only by that quantize.
+    const bool side = ggml_cuda_r172_overlap(out, ids) || ggml_cuda_r172_overlap(out, w);
     if (!ggml_cuda_mmvq_warp_row_epilogue_ok(cuda_ctx->device, src0->type, src0->ne[0], true)) {
         return ggml_cuda_moe_tail_trace("F1 refused (not one warp per row)", down);
     }
     ggml_cuda_mm_fusion_args_host fusion{};
-    fusion.moe_w   = w;
-    fusion.epi_dst = out;
+    fusion.moe_w    = w;
+    fusion.moe_side = side;
+    fusion.epi_dst  = out;
     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, down, &fusion);
-    ggml_cuda_moe_tail_trace("F1 fused", down);
+    ggml_cuda_moe_tail_trace(side ? "F1 fused (private ids and weights)" : "F1 fused", down);
     return count - 1;
 }
 

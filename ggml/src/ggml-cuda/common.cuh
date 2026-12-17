@@ -1643,6 +1643,7 @@ struct ggml_cuda_mm_fusion_args_host {
     // instead of dst. moe_w: the MUL_MAT_ID rows weighted by moe_w[slot] and summed over the slots in order (MUL +
     // ADD chain of build_moe_ffn). epi_gate + epi_add: epi_add + row*sigmoid(epi_gate[0]) (shared-expert tail).
     const ggml_tensor * moe_w = nullptr;
+    bool                moe_side = false;  // epi_dst overlaps ids or moe_w: the kernel reads private copies of them
     const ggml_tensor * epi_gate = nullptr;
     const ggml_tensor * epi_add = nullptr;
     const ggml_tensor * epi_dst = nullptr;
