@@ -380,7 +380,7 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(!ids && fusion->epi_dst && fusion->epi_add);
             GGML_ASSERT(fusion->epi_gate->type == GGML_TYPE_F32 && fusion->epi_add->type == GGML_TYPE_F32);
             GGML_ASSERT(ggml_is_contiguous(fusion->epi_add) && fusion->epi_add->ne[0] == dst->ne[0]);
-            fusion_local.epi_gate = (const float *) fusion->epi_gate->data;
+            fusion_local.epi_gate = fusion->epi_gate_data != nullptr ? fusion->epi_gate_data : (const float *) fusion->epi_gate->data;
             fusion_local.epi_add  = (const float *) fusion->epi_add->data;
         }
     }

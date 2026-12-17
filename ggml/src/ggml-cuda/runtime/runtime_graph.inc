@@ -1935,6 +1935,85 @@ static int ggml_cuda_try_norm_gate_fuse(ggml_backend_cuda_context * ctx, ggml_cg
     return ic - i;
 }
 
+// R172 K21: the MoE router matvec and the shared-expert gate matvec (one value, read by F2) take the same activation,
+// so one mul_mat_vec_f launch computes both (ggml_cuda_mul_mat_vec_f_rows2), bit-identical. The gate value goes to
+// a private device buffer: it is computed long before its own node, where the allocator may still keep other
+// tensors on its bytes. F2 reads it from there; when F2 does not fuse, the gate node runs as before.
+// GGML_CUDA_ROUTER_GATE_FUSE=0 turns it off. Returns -1 (node i launched alone) or 0.
+struct ggml_cuda_k21_state {
+    float *             buf   = nullptr;
+    int                 slot  = 0;
+    const ggml_tensor * gmv   = nullptr;  // computed into ptr during evaluation epoch
+    const float *       ptr   = nullptr;
+    uint64_t            epoch = 0;
+};
+static ggml_cuda_k21_state ggml_cuda_k21_states[GGML_CUDA_MAX_DEVICES];
+static constexpr int GGML_CUDA_K21_SLOTS    = 16;
+static constexpr int GGML_CUDA_K21_SLOT_F32 = 64;
+
+static int ggml_cuda_try_router_gate_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_ROUTER_GATE_FUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    ggml_tensor * node = cg->nodes[i];
+    if (!enabled || node->op != GGML_OP_MUL_MAT || node->src[0]->type != GGML_TYPE_F32 || node->src[1]->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    ggml_cuda_k21_state & st = ggml_cuda_k21_states[ctx->device];
+    if (st.buf == nullptr) {
+        // allocated outside a graph capture (the prompt and warmup evaluations are not captured)
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx->stream(), &cap));
+        if (cap != cudaStreamCaptureStatusNone) {
+            return 0;
+        }
+        CUDA_CHECK(cudaMalloc((void **) &st.buf, GGML_CUDA_K21_SLOTS*GGML_CUDA_K21_SLOT_F32*sizeof(float)));
+    }
+    if (node->src[1]->ne[1] != 1 || ggml_nrows(node->src[1]) != 1 || ggml_nelements(node) < 2) {
+        return 0;
+    }
+    // the shared-expert gate of the same layer: MUL_MAT(f32, same activation) of one value -> SIGMOID
+    const int jmax = std::min(cg->n_nodes - 1, i + 96);
+    for (int j = i + 1; j < jmax; j++) {
+        ggml_tensor * g = cg->nodes[j];
+        if (g->op != GGML_OP_MUL_MAT || g->src[1] != node->src[1] || ggml_nelements(g) != 1 ||
+                g->src[0]->type != GGML_TYPE_F32) {
+            continue;
+        }
+        // ggml_cuda_mul_mat takes mul_mat_vec_f for both only when the weights are not split across devices
+        if (ggml_backend_buft_is_cuda_split(node->src[0]->buffer->buft) || ggml_backend_buft_is_cuda_split(g->src[0]->buffer->buft)) {
+            return 0;
+        }
+        const ggml_tensor * sig = cg->nodes[j + 1];
+        if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != g ||
+                g->src[0]->ne[1] > GGML_CUDA_K21_SLOT_F32) {
+            return 0;
+        }
+        float * ptr = st.buf + st.slot*GGML_CUDA_K21_SLOT_F32;
+        if (!ggml_cuda_mul_mat_vec_f_rows2(*ctx, node->src[0], node->src[1], node, g->src[0], ptr)) {
+            return ggml_cuda_moe_tail_trace("K21 refused (shape)", node);
+        }
+        st.slot  = (st.slot + 1) % GGML_CUDA_K21_SLOTS;
+        st.gmv   = g;
+        st.ptr   = ptr;
+        st.epoch = ctx->q8_epoch;
+        ggml_cuda_moe_tail_trace("K21 fused", node);
+        return -1;
+    }
+    return 0;
+}
+
+// the K21 value of gmv if the router launch of this evaluation computed it (consumed), else nullptr
+static const float * ggml_cuda_k21_take(ggml_backend_cuda_context * ctx, const ggml_tensor * gmv) {
+    ggml_cuda_k21_state & st = ggml_cuda_k21_states[ctx->device];
+    if (st.gmv != gmv || st.epoch != ctx->q8_epoch) {
+        return nullptr;
+    }
+    st.gmv = nullptr;
+    return st.ptr;
+}
+
 // F1: MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs -> n-1 ADDs (build_moe_ffn, one token) in one launch.
 // Returns the number of extra nodes consumed, 0 if the chain does not match.
 static int ggml_cuda_try_moe_sum_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2063,9 +2142,14 @@ static int ggml_cuda_try_gate_add_fuse(ggml_backend_cuda_context * cuda_ctx, ggm
     if (!ggml_cuda_mmvq_warp_row_epilogue_ok(cuda_ctx->device, src0->type, src0->ne[0], false)) {
         return ggml_cuda_moe_tail_trace("F2 refused (not one warp per row)", mm);
     }
-    ggml_cuda_mul_mat(*cuda_ctx, gmv->src[0], gmv->src[1], gmv);
+    // R172 K21: computed with the router
+    const float * gate_pre = ggml_cuda_k21_take(cuda_ctx, gmv);
+    if (gate_pre == nullptr) {
+        ggml_cuda_mul_mat(*cuda_ctx, gmv->src[0], gmv->src[1], gmv);
+    }
     ggml_cuda_mm_fusion_args_host fusion{};
-    fusion.epi_gate = gmv;
+    fusion.epi_gate      = gmv;
+    fusion.epi_gate_data = gate_pre;
     fusion.epi_add  = resid;
     fusion.epi_dst  = add;
     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, nullptr, mm, &fusion);
@@ -2110,6 +2194,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // R172 K20: RMS_NORM -> MUL -> SIGMOID -> MUL (the gated norm of a GDN layer)
     if (const int n = ggml_cuda_try_norm_gate_fuse(cuda_ctx, cgraph, i); n > 0) {
         return n;
+    }
+
+    // R172 K21: the MoE router with the shared-expert gate value (-1: node i launched alone)
+    if (ggml_cuda_try_router_gate_fuse(cuda_ctx, cgraph, i) < 0) {
+        return -1;
     }
 
     // R172 K16: the decode MoE tails as MMVQ epilogues (F1 routed sum, F2 shared-expert gate + residual)
@@ -3924,6 +4013,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_ABORT("ggml_cuda: %s: a GDN with a prologue or a fused state copy cannot be host-staged", node->name);
                 }
                 int nodes_to_skip = (host_staged || gdn_pro >= 0 || gdn_state_out != nullptr) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // R172 K21: -1 = the fusion launched node i alone (nothing after it to skip)
+                const bool fused_self = nodes_to_skip < 0;
+                if (fused_self) {
+                    nodes_to_skip = 0;
+                }
                 // R172 K7/K11: a fusion must never compute a GDN whose inputs were left to its kernel, nor a GDN or
                 // a state CPY of a fused state copy
                 for (int k = 1; gdn_plan.any && k <= nodes_to_skip; k++) {
@@ -3940,7 +4034,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
 
-                if (nodes_to_skip != 0 && trace_node_events) {
+                if ((nodes_to_skip != 0 || fused_self) && trace_node_events) {
                     cudaEvent_t ev_end = trace_event_get();
                     CUDA_CHECK(cudaEventRecord(ev_end, cuda_ctx->stream()));
                     trace_event_recs.push_back({ i, nodes_to_skip, node, cuda_ctx->curr_stream_no, trace_ev_start, ev_end });
@@ -3948,7 +4042,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                if (nodes_to_skip != 0) {
+                if (nodes_to_skip != 0 || fused_self) {
                     if (trace_node_timing) {
                         const auto timing_after_launch = std::chrono::high_resolution_clock::now();
                         const double enqueue_ms = std::chrono::duration<double, std::milli>(timing_after_launch - node_timing_start).count();

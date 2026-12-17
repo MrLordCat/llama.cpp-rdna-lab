@@ -5,14 +5,30 @@
 #include "convert.cuh"
 #include <chrono>
 
-template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
+// rows2 (R172 K21): blocks from nrows_a on compute the rows of a second matrix x_b (row stride stride_row_b) into
+// dst_b, with the same per-row code: one launch for two matvecs on the same y (the MoE router and the shared-expert
+// gate), each row bit-identical to its own launch.
+template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
+          bool rows2 = false>
 static __global__ void mul_mat_vec_f(
         const T * __restrict__ x, const float * __restrict__ y, const int32_t * __restrict__ ids, const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
         const int ncols2, const uint3 nchannels_y, const int stride_row, const int stride_col_y2, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride) {
-    const int row         = blockIdx.x;
+        const int ids_stride, const T * __restrict__ x_b = nullptr, float * __restrict__ dst_b = nullptr,
+        const int nrows_a = 0, const int stride_row_b = 0) {
+    int row          = blockIdx.x;
+    int stride_row_k = stride_row;
+    if constexpr (rows2) {
+        if (row >= nrows_a) {
+            row         -= nrows_a;
+            x            = x_b;
+            dst          = dst_b;
+            stride_row_k = stride_row_b;
+        }
+    } else {
+        GGML_UNUSED_VARS(x_b, dst_b, nrows_a, stride_row_b);
+    }
     // for MUL_MAT_ID - blockIdx.y = n_expert_used, blockIdx.z = ncols_dst (tokens)
     const int channel_dst = blockIdx.y;
     const int tid         = threadIdx.x;
@@ -40,7 +56,7 @@ static __global__ void mul_mat_vec_f(
 
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
 
-    x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x   + row*stride_row;
+    x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x   + row*stride_row_k;
     y   += int64_t(sample_y)  *stride_sample_y   + channel_y  *stride_channel_y;
     dst += int64_t(sample_dst)*stride_sample_dst + channel_dst*stride_channel_dst;
     if constexpr (is_multi_token_id) {
@@ -77,7 +93,7 @@ static __global__ void mul_mat_vec_f(
     }
 
     if (use_gate) {
-        gate_x += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x   + row*stride_row;
+        gate_x += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x   + row*stride_row_k;
     }
 
     const int channel_bias = ids ? channel_x : channel_dst;
@@ -717,6 +733,70 @@ void ggml_cuda_mul_mat_vec_f_pair(
             GGML_ABORT("fatal error");
     }
     GGML_UNUSED(ctx);
+}
+
+template <int block_size>
+static void mul_mat_vec_f_rows2_launch(const float * xa, const float * xb, const float * y, float * dst_a, float * dst_b,
+        const int ncols, const int nrows_a, const int nrows_b, const int stride_row_a, const int stride_row_b,
+        const int stride_col_y, const int stride_col_dst, cudaStream_t stream) {
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const uint3 one = init_fastdiv_values(1);
+    mul_mat_vec_f<float, float, 1, block_size, false, false, true><<<dim3(nrows_a + nrows_b, 1, 1), dim3(block_size, 1, 1),
+            warp_size*sizeof(float), stream>>>(
+        xa, y, nullptr, ggml_cuda_mm_fusion_args_device{}, dst_a, ncols/2, make_uint3(0, 0, 0), stride_row_a, stride_col_y/2,
+        stride_col_dst, one, 0, 0, 0, one, 0, 0, 0, 0, xb, dst_b, nrows_a, stride_row_b);
+}
+
+bool ggml_cuda_mul_mat_vec_f_rows2(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_a, const ggml_tensor * src1,
+        ggml_tensor * dst_a, const ggml_tensor * src0_b, float * dst_b) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    auto plain_2d = [](const ggml_tensor * t) { return t->ne[2] == 1 && t->ne[3] == 1; };
+    if (src0_a->type != GGML_TYPE_F32 || src0_b->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+            dst_a->type != GGML_TYPE_F32 || !plain_2d(src0_a) || !plain_2d(src0_b) || !plain_2d(src1) || !plain_2d(dst_a) ||
+            src1->ne[1] != 1 || dst_a->ne[1] != 1 || src0_a->ne[0] != src1->ne[0] || src0_b->ne[0] != src1->ne[0] ||
+            dst_a->ne[0] != src0_a->ne[1] || src0_a->nb[0] != sizeof(float) || src0_b->nb[0] != sizeof(float) ||
+            src1->nb[0] != sizeof(float) || dst_a->nb[0] != sizeof(float) ||
+            !ggml_cuda_should_use_mmvf(src0_a->type, cc, src0_a->ne, src0_a->nb, 1) ||
+            !ggml_cuda_should_use_mmvf(src0_b->type, cc, src0_b->ne, src0_b->nb, 1)) {
+        return false;
+    }
+    const int64_t ncols  = src0_a->ne[0];
+    const int64_t s01_a  = src0_a->nb[1] / sizeof(float);
+    const int64_t s01_b  = src0_b->nb[1] / sizeof(float);
+    const int64_t s11    = src1->nb[1] / sizeof(float);
+    const int64_t s1     = dst_a->nb[1] / sizeof(float);
+    if (ncols % 2 != 0 || s01_a % 2 != 0 || s01_b % 2 != 0 || s11 % 2 != 0 ||
+            src0_a->ne[1] + src0_b->ne[1] > INT32_MAX || s01_a > INT32_MAX || s01_b > INT32_MAX) {
+        return false;
+    }
+    // the block size of launch_mul_mat_vec_f_cuda
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    int64_t block_size_best = warp_size;
+    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+    int64_t max_block_size  = 256;
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
+        max_block_size = 128;
+    }
+    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
+        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    const float * xa = (const float *) src0_a->data;
+    const float * xb = (const float *) src0_b->data;
+    const float * y  = (const float *) src1->data;
+    float * da = (float *) dst_a->data;
+    const int na = (int) src0_a->ne[1];
+    const int nb = (int) src0_b->ne[1];
+    switch (block_size_best) {
+        case 128: mul_mat_vec_f_rows2_launch<128>(xa, xb, y, da, dst_b, (int) ncols, na, nb, (int) s01_a, (int) s01_b, (int) s11, (int) s1, ctx.stream()); break;
+        case 256: mul_mat_vec_f_rows2_launch<256>(xa, xb, y, da, dst_b, (int) ncols, na, nb, (int) s01_a, (int) s01_b, (int) s11, (int) s1, ctx.stream()); break;
+        default: return false;  // the other sizes are not instantiated for rows2
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,

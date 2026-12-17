@@ -1340,6 +1340,30 @@ run; the first hash was the same in every run:
 | `GGML_CUDA_NORM_GATE_FUSE=0` | 104.00 | 103.87 | 103.94 |
 | K20 | 105.02 | 104.02 | **104.52 (+0.6%)** |
 
+## 4u. K21: the router and the shared-expert gate in one launch (+0.8%, bit-exact)
+
+Each MoE layer ran two `mul_mat_vec_f` launches on the same activation: the 256-row router and the one-row
+shared-expert gate that F2 (section 4p) reads.
+
+K21 adds a `rows2` flag to `mul_mat_vec_f`: blocks past the router's rows switch to the second matrix and its
+output. Only the pointer setup changes, so every row runs the code and block size of its own launch
+(`ggml_cuda_mul_mat_vec_f_rows2`, `mmvf.cu`).
+
+The gate value is computed long before its own node, where the allocator may still keep other tensors on its
+bytes. It is therefore written to a private device buffer, allocated outside graph capture. F2 takes it from
+there (`epi_gate_data`). When F2 does not fuse, the gate node runs as before.
+
+`ggml_cuda_try_fuse` may now return -1: "node i was launched alone". `GGML_CUDA_ROUTER_GATE_FUSE=0` turns K21
+off.
+
+Qwen4 Q4, L1, two cards, interleaved. The check run had answers 2/2 and hashes
+`81a1d561,e8f95fda,745da65c`; the first hash was the same in every run:
+
+| | decode run 1 | decode run 2 | mean |
+| --- | ---: | ---: | ---: |
+| `GGML_CUDA_ROUTER_GATE_FUSE=0` | 103.51 | 104.69 | 104.10 |
+| K21 | 105.18 | 104.75 | **104.97 (+0.8%)** |
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1446,6 +1470,8 @@ run; the first hash was the same in every run:
   now level with the last Vulkan no-spec figure (104.6).
 - 2026-12-17, section 4t: K20 fuses the GDN gated norm (RMS_NORM, MUL, SIGMOID, MUL) into one launch: +0.6%
   (103.94 -> 104.52), bit-exact. Census after K19: ~671 + 666 launches per token on the two cards.
+- 2026-12-17, section 4u: K21 computes the MoE router and the shared-expert gate value in one `mul_mat_vec_f`
+  launch: +0.8% (104.10 -> 104.97), bit-exact.
 
 ## 7. Paused 2026-12-17: resume playbook
 

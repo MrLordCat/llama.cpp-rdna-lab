@@ -1645,6 +1645,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * moe_w = nullptr;
     bool                moe_side = false;  // epi_dst overlaps ids or moe_w: the kernel reads private copies of them
     const ggml_tensor * epi_gate = nullptr;
+    const float *       epi_gate_data = nullptr;  // R172 K21: epi_gate's value already computed here (not in epi_gate)
     const ggml_tensor * epi_add = nullptr;
     const ggml_tensor * epi_dst = nullptr;
 };

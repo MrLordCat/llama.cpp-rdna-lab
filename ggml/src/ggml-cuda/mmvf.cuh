@@ -14,6 +14,12 @@ void ggml_cuda_mul_mat_vec_f_pair(
         const ggml_tensor * src0_a, const ggml_tensor * src1, ggml_tensor * dst_a,
         const ggml_tensor * src0_b, ggml_tensor * dst_b, cudaStream_t stream);
 
+// R172 K21: two one-token f32 matvecs on the same src1 in one launch: dst_a = src0_a*src1, dst_b = src0_b*src1 (dst_b
+// a device buffer of src0_b->ne[1] floats). The rows run the code of the mul_mat_vec_f launch each would get alone
+// (same block size), so both are bit-identical to it. false: not handled, nothing launched.
+bool ggml_cuda_mul_mat_vec_f_rows2(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_a, const ggml_tensor * src1,
+        ggml_tensor * dst_a, const ggml_tensor * src0_b, float * dst_b);
+
 void ggml_cuda_op_mul_mat_vec_f(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
