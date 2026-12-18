@@ -1464,6 +1464,65 @@ Vulkan's 2067. The largest remaining differences are all MoE MMQ, ROCm against V
 
 `CONT` (+19 ms) and `DSV4_HC_PRE` (+16 ms) follow.
 
+## 4x. K24 and K25: the prompt matmuls (+6.9%, quality gate closer to upstream; new first hash)
+
+**K24: expert tiles.** The expert (ids) MMQ picks its tile width as if every token could go to one expert
+(`ncols_max` = n_tokens), so a 1024-token ubatch gets 128-wide tiles. With 256 experts and 8 used, an expert sees
+~32 tokens, so three quarters of each tile's MMA work is empty. `test-backend-ops perf`, n=1024, spread routing:
+
+| type | 128-wide (default) | 64-wide | 48-wide | Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| q4_K m=512 k=2048 | 1055 us | 760 us | 711 us | 761 us |
+| q5_K m=512 k=2048 | 1088 us | 781 us | 729 us | 803 us |
+| q6_K m=2048 k=512 | 1856 us | 1201 us | 1080 us | 965 us |
+| iq4_xs m=512 k=2048 | 990 us | 696 us | 654 us | 806 us |
+
+`GGML_CUDA_MMQ_ID_VERIFY=N` (diagnostic, graphs not captured) runs every expert product a second time with tile
+width N and compares the bits:
+
+- 48 and 32 differ from 128 everywhere.
+- 64 matches 128 in `test-backend-ops` for all four types. In the model only q6_K matches. q4_K, q5_K and iq4_xs
+  differ by 1-3 ulp, but only in the columns 64..127 of hot experts. The 128-wide kernel compiles its upper half
+  in another order than its lower half, so no narrower tile can reproduce it.
+
+So K24 takes 64-wide tiles when the default is 128 and the average is <= 32 tokens per expert. It covers q4_K,
+q5_K, q6_K and iq4_xs on RDNA4. `GGML_CUDA_MMQ_ID_X64=0` turns it off; `=1` keeps only q6_K, which is
+bit-identical. `GGML_CUDA_MMQ_ID_X=N` forces a width (probe).
+
+**K25: dense q8_0 by MMQ.** On RDNA4, upstream #18537 sends q8_0 to MMQ only up to 128 columns; prompt ubatches
+went to dequant + hipBLAS. MMQ is faster in every measured shape at 512 and 1024 columns:
+
+- `test-backend-ops`: 4096x14336 n=512, 996 -> 729 us; 10240x5120 n=1024, 1705 -> 1202 us.
+- Qwen4 dense prompt matmuls: 5-47% per call.
+
+`ggml_rdna4_q8_0_mmq_max_ne11()` is now 1024; `GGML_MMQ_RDNA4_Q8_0_MAX_NE11` overrides it.
+
+**Quality.** Both change the response hash. The D171 gate is wikitext-2, 3 x 16384 tokens, KV f16, KLD against an
+upstream base written in the same session (`build_logs/r172-rocm/quality_k24.ps1`, `quality_k25.ps1`). The old
+routing reproduces the R173 numbers to the last digit, which also confirms that K16-K23 do not change the prompt
+path.
+
+| model | routing | mean KLD | PPL(Q)/PPL(base) | RMS dp | same top p |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen4 Q4 | old | 0.019713 | 0.998595 | 3.933% | 94.408% |
+| Qwen4 Q4 | K24 only | 0.019371 | 1.000008 | 3.852% | 94.474% |
+| Qwen4 Q4 | all q8_0 by MMQ only | 0.018062 | 0.998962 | 3.745% | 94.555% |
+| Qwen4 Q4 | K24 + K25 (new default) | **0.018027** | 0.997457 | 3.656% | 94.661% |
+| Qwen4 Q4 | Vulkan fork (R173) | 0.018286 | 1.000725 | 3.854% | 94.620% |
+| Qwen3.8-27B | old | 0.001397 | 1.002892 | 1.237% | 99.133% |
+| Qwen3.8-27B | K24 + K25 | **0.001081** | 1.002030 | 1.070% | 99.133% |
+
+The new routing is closer to upstream on both models: MMQ quantizes the activations to q8_1 as upstream's Vulkan
+prompt path does.
+
+Qwen4 Q4, L1, two cards, two interleaved pairs. Decode is unchanged. Answers were 2/2 in the check run, with the
+record hashes `e8f95fda,745da65c` unchanged; the first hash is now `1146c37b` (the same in both runs):
+
+| | prompt run 1 | prompt run 2 | mean |
+| --- | ---: | ---: | ---: |
+| `GGML_CUDA_MMQ_ID_X64=1;GGML_MMQ_RDNA4_Q8_0_MAX_NE11=128` | 4992 | 4926 | 4959 |
+| K24 + K25 | 5288 | 5311 | **5299 (+6.9%)** |
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1579,6 +1638,10 @@ Vulkan's 2067. The largest remaining differences are all MoE MMQ, ROCm against V
 - 2026-12-18, section 4w: K23 (hc_post indices by 32-bit fastdiv, the prompt conv-window `CONCAT` by
   shared-memory tiles): +1.7% prompt (4829 -> 4911), bit-exact. ROCm is ahead of Vulkan on prompt and decode in
   both lanes. The rest of the prompt difference is MoE MMQ (q6_K down 1.75x Vulkan per call).
+- 2026-12-18, section 4x: K24 (64-wide expert MMQ tiles when ~32 tokens per expert) and K25 (q8_0 MMQ up to 1024
+  columns on RDNA4): +6.9% prompt (4959 -> 5299). The first response hash changes to `1146c37b` (1-3 ulp in K24,
+  q8_1 activations in K25). The D171 KLD gate moves closer to upstream on Qwen4 Q4 (0.0197 -> 0.0180) and
+  Qwen3.8-27B (0.0014 -> 0.0011).
 
 ## 7. Paused 2026-12-17: resume playbook
 

@@ -6,6 +6,25 @@
 #include <chrono>
 #include <cstdlib>
 
+int ggml_cuda_mmq_id_x_override = 0;
+
+// R172 K24 verify: bitwise comparison of two results
+// bad[0]: differing values; bad[1..3]: index, bits of a and b of one of them
+static __global__ void mmq_verify_cmp(const float * a, const float * b, int64_t n, unsigned int * bad) {
+    unsigned int c = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        if (__float_as_uint(a[i]) != __float_as_uint(b[i])) {
+            c++;
+            bad[1] = (unsigned int) i;
+            bad[2] = __float_as_uint(a[i]);
+            bad[3] = __float_as_uint(b[i]);
+        }
+    }
+    if (c != 0) {
+        atomicAdd(bad, c);
+    }
+}
+
 static int ggml_rdna4_stream_k_min_ne11() {
     // Experimental override for RDNA4 stream-k threshold (default keeps existing behavior).
     int min_ne11 = 256;
@@ -30,6 +49,24 @@ static int ggml_rdna4_q4k_mmq_max_ne11() {
             max_ne11 = parsed;
         }
     }
+    return max_ne11;
+}
+
+// R172 section 4x (2026-12-18): q8_0 MMQ against dequant+hipBLAS on gfx1201 at ubatch 512/1024 is faster in every
+// measured shape (test-backend-ops: 4096x14336 n=512 996 -> 729 us, 10240x5120 n=1024 1705 -> 1202 us; Qwen4 dense
+// q8_0 prompt matmuls 5-47% per call) and closer to upstream (Qwen4 Q4 KLD 0.0197 -> 0.0181). Upstream #18537 keeps
+// q8_0 MMQ only up to 128 columns on RDNA4. Env always overrides.
+static int ggml_rdna4_q8_0_mmq_max_ne11() {
+    static const int max_ne11 = [] {
+        int v = 1024;
+        if (const char * env = std::getenv("GGML_MMQ_RDNA4_Q8_0_MAX_NE11")) {
+            const int parsed = std::atoi(env);
+            if (parsed > 0) {
+                v = parsed;
+            }
+        }
+        return v;
+    }();
     return max_ne11;
 }
 
@@ -440,6 +477,40 @@ void ggml_cuda_mul_mat_q(
         use_stream_k, ne12, q3k_padded_storage};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
+
+    // R172 K24 verify (diagnostic, GGML_CUDA_MMQ_ID_VERIFY=N, graphs not captured): the same product again with tile
+    // width N into scratch, compared bit for bit with the result above
+    static const int verify_x = [] {
+        const char * v = std::getenv("GGML_CUDA_MMQ_ID_VERIFY");
+        return v != nullptr ? atoi(v) : 0;
+    }();
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (verify_x > 0) {
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    }
+    if (verify_x > 0 && capture == cudaStreamCaptureStatusNone) {
+        const int64_t n = ggml_nelements(dst);
+        GGML_ASSERT(ggml_is_contiguous(dst));
+        ggml_cuda_pool_alloc<float> d2(ctx.pool(), n);
+        mmq_args a2 = args;
+        a2.dst = d2.ptr;
+        ggml_cuda_mmq_id_x_override = verify_x;
+        ggml_cuda_mul_mat_q_switch_type(ctx, a2, stream);
+        ggml_cuda_mmq_id_x_override = 0;
+        ggml_cuda_pool_alloc<unsigned int> bad(ctx.pool(), 4);
+        CUDA_CHECK(cudaMemsetAsync(bad.ptr, 0, 4*sizeof(unsigned int), stream));
+        mmq_verify_cmp<<<256, 256, 0, stream>>>(dst_d, d2.ptr, n, bad.ptr);
+        unsigned int h_bad[4] = {};
+        CUDA_CHECK(cudaMemcpyAsync(h_bad, bad.ptr, sizeof(h_bad), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        float va;
+        float vb;
+        memcpy(&va, &h_bad[2], sizeof(float));
+        memcpy(&vb, &h_bad[3], sizeof(float));
+        GGML_LOG_INFO("R172 K24 verify: %s %s x=%d n_tokens=%lld bad=%u of %lld (e.g. [%u] %.9g vs %.9g)\n",
+                      ggml_type_name(src0->type), dst->name, verify_x, (long long) ne12, h_bad[0], (long long) n,
+                      h_bad[1], va, vb);
+    }
 }
 
 void ggml_cuda_op_mul_mat_q(
@@ -611,6 +682,8 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                 case GGML_TYPE_Q3_K:
                 case GGML_TYPE_Q6_K:
                     return ne11 <= 192;
+                case GGML_TYPE_Q8_0:
+                    return ne11 <= ggml_rdna4_q8_0_mmq_max_ne11();
                 default:
                     return ne11 <= 128;
             }

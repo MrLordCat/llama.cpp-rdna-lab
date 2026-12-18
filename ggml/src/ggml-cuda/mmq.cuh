@@ -4505,6 +4505,9 @@ static mmq_kernel_resource_trace mmq_collect_kernel_resource_trace(
     return trace;
 }
 
+// R172 K24 verify: a tile width the expert path uses instead of its own choice (0: none), set around a second launch
+extern int ggml_cuda_mmq_id_x_override;
+
 template <ggml_type type>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int    id     = ggml_cuda_get_device();
@@ -4584,6 +4587,39 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 
     if (!use_rdna4_q3k_smalln_dp4a) {
         select_mmq_x_best(use_rdna4_moe_mmq_staging_effective);
+        // R172 K24 probe: GGML_CUDA_MMQ_ID_X=N forces the tile width of the expert (ids) path
+        static const int id_x_env = [] {
+            const char * v = std::getenv("GGML_CUDA_MMQ_ID_X");
+            return v != nullptr ? atoi(v) : 0;
+        }();
+        const int id_x = ggml_cuda_mmq_id_x_override != 0 ? ggml_cuda_mmq_id_x_override : id_x_env;
+        // R172 K24: the expert path picks its tile width for ncols_max = all tokens, so with ~32 tokens per expert
+        // (a 1024-token ubatch over 256 experts) three quarters of every 128-wide tile were empty; 64-wide tiles
+        // instead. For q6_K they give the same bits as 128-wide ones on RDNA4 (GGML_CUDA_MMQ_ID_VERIFY=128 in the model:
+        // 0 differing values). For the q8_1-scaled types (q4_K, q5_K, iq4_xs) the columns 64..127 of a 128-wide tile
+        // are compiled in another order than the columns 0..63, so they differ by 1-3 ulp there; the D171 quality
+        // gate is unchanged (Qwen4 Q4 KLD to upstream 0.0197 -> 0.0194, R172 section 4x).
+        // GGML_CUDA_MMQ_ID_X64=0 turns it off, =1 keeps only q6_K (bit-identical to the 128-wide tiles).
+        static const int x64_mode = [] {
+            const char * v = std::getenv("GGML_CUDA_MMQ_ID_X64");
+            return v == nullptr ? 2 : atoi(v);
+        }();
+        if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS) {
+            const bool x64_on = x64_mode >= 2 || (x64_mode == 1 && type == GGML_TYPE_Q6_K);
+            if (x64_on && id_x == 0 && args.expert_bounds != nullptr && mmq_x_best == 128 && GGML_CUDA_CC_IS_RDNA4(cc) &&
+                    args.ncols_dst <= 32 * args.nchannels_x && 64 <= mmq_x_max && 64 % mmq_get_granularity_host(64, cc) == 0 &&
+                    mmq_get_nbytes_shared<type>(64, mmq_y, cc, warp_size, nwarps, use_rdna4_moe_mmq_staging_effective) <= smpbo) {
+                mmq_x_best    = 64;
+                ntiles_x_best = (args.ncols_max + 63) / 64;
+            }
+        }
+        if (args.expert_bounds != nullptr && id_x > 0 && id_x <= mmq_x_max && id_x % 8 == 0 &&
+                id_x % mmq_get_granularity_host(id_x, cc) == 0 &&
+                mmq_get_nbytes_shared<type>(id_x, mmq_y, cc, warp_size, nwarps, use_rdna4_moe_mmq_staging_effective) <= smpbo) {
+            mmq_x_best    = id_x;
+            ntiles_x_best = (args.ncols_max + id_x - 1) / id_x;
+            mmq_x_forced  = id_x;
+        }
     }
 
     if (use_rdna4_q3k_smalln_dp4a) {
