@@ -221,6 +221,21 @@ static void ggml_cuda_d149_pending_signature(const ggml_backend_cuda_context * c
     }
 }
 
+#ifdef USE_CUDA_GRAPH
+// R172: consume a launched transfer of a channel into the channel's scratch (destination stream, in order)
+static void ggml_cuda_d149_drain(ggml_backend_cuda_context::d149_channel * ch, const int n16) {
+    ggml_backend_cuda_context * dctx = ch->dst_ctx;
+    ggml_cuda_set_device(dctx->device);
+    if (ch->scratch == nullptr) {
+        CUDA_CHECK(cudaMalloc(&ch->scratch, ch->capacity));
+    }
+    k_d149_handoff_get<<<1, 1024, 0, dctx->stream()>>>((const uint4 *) ch->host, (uint4 *) ch->scratch, n16,
+        ch->flag, ch->counter, ggml_cuda_d149_timeout_ticks(dctx->device), 1);
+    CUDA_CHECK(cudaGetLastError());
+    (void) hipStreamQuery(dctx->stream());
+}
+#endif
+
 static bool ggml_cuda_d149_spin_handoff(ggml_backend_cuda_context * ctx_src, ggml_backend_cuda_context * ctx_dst,
         const ggml_tensor * src, ggml_tensor * dst) {
     static const bool enabled = [] {
@@ -285,6 +300,50 @@ static bool ggml_cuda_d149_spin_handoff(ggml_backend_cuda_context * ctx_src, ggm
         ch.src_device = ctx_src->device;
         ch.dst_ctx = ctx_dst;
     }
+
+    const int n16 = (int) (nbytes / 16);
+
+#ifdef USE_CUDA_GRAPH
+    // D149: the source graph that just ran may already contain this put (predicted from its
+    // previous run); otherwise launch it now and record it so the next capture includes it.
+    // R172: puts of this channel that the graph launched ahead of the match are consumed in order
+    // first. The same graph object runs at every KV length, and the KQ mask that crosses the split
+    // grows by a 256-cell tile at a time: the prediction recorded at the old size still launched,
+    // the destination's get took that transfer, and the right one was later drained into scratch
+    // (every mask row past the old size came from an older transfer: NaN at -ub 1..4 from the
+    // first tile boundary, wrong rows in verify batches).
+    ggml_cuda_graph * last = ctx_src->d149_last_graph;
+    bool predicted = false;
+    if (last != nullptr) {
+        bool drained = false;
+        for (auto & p : last->d149_puts) {
+            if (p.consumed || p.ch != &ch) {
+                continue;
+            }
+            if (p.src == src->data && p.n16 == n16) {
+                p.consumed = true;
+                predicted  = true;
+                break;
+            }
+            if (ggml_cuda_d149_trace()) {
+                GGML_LOG_INFO("D149 handoff: stale graph=%p ch=%p src=%p n16=%d (now src=%p n16=%d)\n", (void *) last, p.ch, p.src,
+                    p.n16, src->data, n16);
+            }
+            ggml_cuda_d149_drain(&ch, p.n16);
+            p.ch    = nullptr;
+            drained = true;
+        }
+        if (drained) {
+            last->d149_puts.erase(std::remove_if(last->d149_puts.begin(), last->d149_puts.end(),
+                [](const ggml_cuda_graph::d149_put & p) { return p.ch == nullptr; }), last->d149_puts.end());
+            last->d149_dirty = true;
+            ggml_cuda_set_device(ctx_src->device);
+        }
+    }
+#else
+    const bool predicted = false;
+#endif
+
     if (ch.capacity < nbytes) {
         if (ch.host != nullptr) {
             // captured graphs on both sides may reference the old buffer: the destination's
@@ -320,26 +379,6 @@ static bool ggml_cuda_d149_spin_handoff(ggml_backend_cuda_context * ctx_src, ggm
         }
         ch.capacity = cap;
     }
-
-    const int n16 = (int) (nbytes / 16);
-
-#ifdef USE_CUDA_GRAPH
-    // D149: the source graph that just ran may already contain this put (predicted from its
-    // previous run); otherwise launch it now and record it so the next capture includes it
-    ggml_cuda_graph * last = ctx_src->d149_last_graph;
-    bool predicted = false;
-    if (last != nullptr) {
-        for (auto & p : last->d149_puts) {
-            if (!p.consumed && p.ch == &ch && p.src == src->data && p.n16 == n16) {
-                p.consumed = true;
-                predicted  = true;
-                break;
-            }
-        }
-    }
-#else
-    const bool predicted = false;
-#endif
     if (ggml_cuda_d149_trace()) {
         const volatile uint32_t * f = ch.flag;
         GGML_LOG_INFO("D149 handoff: %s ch=%p src=%s(%p) dst=%s n16=%d last=%p flag=%u ack=%u get_exp=%u put_seq=%u err=%u\n",
@@ -394,15 +433,7 @@ static void ggml_cuda_d149_finalize_last_graph(ggml_backend_cuda_context * ctx) 
             if (ggml_cuda_d149_trace()) {
                 GGML_LOG_INFO("D149 handoff: drain graph=%p ch=%p src=%p n16=%d\n", (void *) last, p.ch, p.src, p.n16);
             }
-            ggml_backend_cuda_context * dctx = ch->dst_ctx;
-            ggml_cuda_set_device(dctx->device);
-            if (ch->scratch == nullptr) {
-                CUDA_CHECK(cudaMalloc(&ch->scratch, ch->capacity));
-            }
-            k_d149_handoff_get<<<1, 1024, 0, dctx->stream()>>>((const uint4 *) ch->host, (uint4 *) ch->scratch, p.n16,
-                ch->flag, ch->counter, ggml_cuda_d149_timeout_ticks(dctx->device), 1);
-            CUDA_CHECK(cudaGetLastError());
-            (void) hipStreamQuery(dctx->stream());
+            ggml_cuda_d149_drain(ch, p.n16);
             p.ch = nullptr;
             dropped = true;
         }

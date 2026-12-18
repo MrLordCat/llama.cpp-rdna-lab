@@ -1716,6 +1716,65 @@ decode scheduler's buffers are freed (3.5 ms per device). With the keepalive off
 flight did not help. The likely cause is a fresh keepalive kernel on a device that has just woken; not measured
 yet. That is ~7 ms per request, ~0.5% of the L1 prompt time.
 
+## 4ab. D149 handed over a stale KQ mask whenever the mask grew (NaN at `-ub 1..4`; a correctness fix)
+
+**How it showed.** K28 (next section) changes the decode matvec, which the prompt-path KLD gate of D171 never
+runs. So the gate was moved to the decode path: `llama-perplexity -ub 1` on Qwen3.8-27B, FA on. On ROCm the first
+chunk was right and every later chunk was NaN. The new matvec made no difference: the old one did the same. The Vulkan
+fork was fine at `-ub 1` (ctx 1024: PPL 6.524; against upstream, same top 98.92%, RMS dp 0.529%).
+
+Repro matrix (2 chunks; PPL after chunk 1 / 2):
+
+| case | ROCm before | notes |
+| --- | --- | --- |
+| ctx 256, any switch | right | the mask never grows past one 256-cell tile |
+| ctx 512 / 1024, ub 1 or 2, FA on | right / **NaN** | |
+| ctx 512, ub 4 | **NaN / NaN** | |
+| FA off, or q8_0 KV | NaN with FA on, right with FA off | |
+| `GGML_HIP_DISABLE_GRAPHS`, `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_H2D_KERNEL=0`, the GDN/conv/q8 fusion switches | NaN | not these |
+| eval callback on every node (scheduler syncs) | right | |
+| **`GGML_ROCM_SPIN_HANDOFF=0`** | **right** | the D149 handoff |
+
+**Cause.** Two tensors cross the layer split per ubatch: `l_out` and the KQ mask. For the next run of the source
+graph, D149 predicts the handoff put and launches it at the end of that graph. One graph object serves every KV
+length. When the mask grew by a 256-cell tile, the prediction recorded at the old size still launched first. The
+scheduler's copy did not match it (different size) and launched a standalone put. The destination's get took the
+*first* transfer in sequence order, which was the stale one. Every mask row past the old size then came from older
+buffer contents, and the correct transfer was later drained into scratch. With FA off the mask is read differently,
+so the old bytes happened to do no harm there.
+
+A node-size check on the prediction was tried first and does not work: ggml-alloc places other nodes at the same
+address (an `l_out` crossing aliased a dozen nodes of 0-16 KiB), so the size of "the node at this address" means nothing.
+
+**Fix.** Sequence order is the invariant. When the scheduler's copy looks for its prediction, every put of the same
+channel that the last source graph launched ahead of the match is consumed first. A drain get into the channel's
+scratch goes on the destination stream before the real get is queued. The same helper drains the unrequested
+predictions in `ggml_cuda_d149_finalize_last_graph`. This happens before the capacity check, so a buffer regrow can
+no longer free a buffer that a launched put still owns.
+
+**Result.** Same matrix (Qwen3.8, 2 chunks):
+
+| case | fixed | `SPIN_HANDOFF=0` | Vulkan fork |
+| --- | --- | --- | --- |
+| ctx 512, ub 1 | 4.3001 / 6.0999 | 4.3001 / 6.0999 | 4.2957 / 6.1058 |
+| ctx 512, ub 2 | 4.2948 / 6.0977 | | |
+| ctx 512, ub 4 | 4.2928 / 6.1037 | 4.2928 / 6.1037 | |
+| ctx 1024, ub 1 | 3.8588 / 5.3341 | | |
+
+The fixed handoff is identical to the plain copy path. Server lanes (K28 off, `GGML_MMVQ_RDNA4_KQ_WARP_ROW_MIN_ROWS=0`):
+
+- **Qwen3.8 L1:** 1912 / 31.60, answers 2/2. The bench text hash changes from `c3ac2b93` to `50d5eaad`, and
+  `GGML_ROCM_SPIN_HANDOFF=0` gives `50d5eaad` too. **`c3ac2b93` (sections 4z and 4aa) was the bug's text.**
+- **Qwen4 L1:** 5215 / 106.95, `1146c37b` (unchanged).
+- **Qwen4 L3:** 4832 / 102.71, `dfe3e1a4` (unchanged).
+
+The speeds are within the day's noise; the drain runs only once per tile per graph object.
+
+**What else was affected.** Any graph object that runs again after the KV length crossed a tile, at any batch size.
+The graph key includes the first node's shape, so each speculative verify length has its own graph object. Each
+holds its own prediction from its last run, so verify batches hit the stale put more often than plain decode does.
+The ROCm ngram-v2 and MTP acceptance numbers measured before this fix are suspect and have to be measured again.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1849,6 +1908,11 @@ yet. That is ~7 ms per request, ~0.5% of the L1 prompt time.
   `hipFree` of the prompt buffers on the first decode token waited for them (46 ms). The queue is now capped at 256
   per device, read through an event every 64 launches: L3 decode +3.4% (100.01 -> 103.50), L1 +0.9%, Qwen3.8
   unchanged, bit-exact. ROCm is ahead of Vulkan on Qwen4 Q4 in both lanes (L3 level / +2.9%, L1 +11% / +2.4%).
+- 2026-12-18, section 4ab: correctness fix in the D149 handoff. A prediction recorded before the KQ mask grew still
+  launched, and the destination took that stale transfer (NaN at `-ub 1..4` from the second chunk; wrong mask rows
+  in decode and verify batches at tile crossings). Puts launched ahead of the match are now drained in sequence
+  order. PPL at `-ub 1/4` is identical to `GGML_ROCM_SPIN_HANDOFF=0`. The Qwen3.8 L1 hash `c3ac2b93` becomes `50d5eaad`
+  (the plain-copy result); Qwen4 `1146c37b` and `dfe3e1a4` are unchanged; speed is unchanged.
 
 ## 7. Paused 2026-12-17: resume playbook
 
