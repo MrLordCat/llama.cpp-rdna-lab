@@ -66,7 +66,9 @@ static __global__ void dsv4_hc_pre_f32(
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
-template <bool has_comb, bool gated>
+// R172 K23 (fd): the element indices by 32-bit fastdiv instead of three 64-bit divisions per element, which cost the
+// prompt ubatches (n_embd*hc*n_tokens = 8.4M elements) about half of the kernel's time; the arithmetic is unchanged
+template <bool has_comb, bool gated, bool fd = false>
 static __global__ void dsv4_hc_post_f32(
         const float * x,
         const float * residual,
@@ -90,7 +92,9 @@ static __global__ void dsv4_hc_post_f32(
         int64_t sd1,
         int64_t sd2,
         float gate_scale_in,
-        float gate_scale_out) {
+        float gate_scale_out,
+        const uint3 n_embd_fd = {},
+        const uint3 hc_fd     = {}) {
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * hc * n_tokens;
 
@@ -98,9 +102,20 @@ static __global__ void dsv4_hc_post_f32(
         return;
     }
 
-    const int64_t i0   = ir % n_embd;
-    const int64_t idst = (ir / n_embd) % hc;
-    const int64_t it   = ir / (n_embd * hc);
+    int64_t i0;
+    int64_t idst;
+    int64_t it;
+    if constexpr (fd) {
+        const uint2 a = fast_div_modulo((uint32_t) ir, n_embd_fd);
+        const uint2 b = fast_div_modulo(a.x, hc_fd);
+        i0   = a.y;
+        idst = b.y;
+        it   = b.x;
+    } else {
+        i0   = ir % n_embd;
+        idst = (ir / n_embd) % hc;
+        it   = ir / (n_embd * hc);
+    }
 
     float p = post[idst*sp0 + it*sp1];
     if constexpr (gated) {
@@ -196,8 +211,17 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const dim3 block_dims(CUDA_DSV4_HC_BLOCK_SIZE, 1, 1);
     const dim3 grid_dims((nr + CUDA_DSV4_HC_BLOCK_SIZE - 1) / CUDA_DSV4_HC_BLOCK_SIZE, 1, 1);
 
-    auto kernel = comb ? (gated ? dsv4_hc_post_f32<true,  true> : dsv4_hc_post_f32<true,  false>)
-                       : (gated ? dsv4_hc_post_f32<false, true> : dsv4_hc_post_f32<false, false>);
+    // R172 K23: 32-bit fastdiv indices when the element count fits (GGML_CUDA_HC_POST_FD=0 turns it off)
+    static const bool fd_on = [] {
+        const char * v = getenv("GGML_CUDA_HC_POST_FD");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    const bool fd = fd_on && nr + CUDA_DSV4_HC_BLOCK_SIZE < INT32_MAX;
+    auto kernel = fd ?
+        (comb ? (gated ? dsv4_hc_post_f32<true,  true, true> : dsv4_hc_post_f32<true,  false, true>)
+              : (gated ? dsv4_hc_post_f32<false, true, true> : dsv4_hc_post_f32<false, false, true>)) :
+        (comb ? (gated ? dsv4_hc_post_f32<true,  true> : dsv4_hc_post_f32<true,  false>)
+              : (gated ? dsv4_hc_post_f32<false, true> : dsv4_hc_post_f32<false, false>));
     kernel<<<grid_dims, block_dims, 0, ctx.stream()>>>(
             (const float *) x->data, (const float *) residual->data,
             (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
@@ -207,7 +231,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbp0 / sizeof(float), nbp1 / sizeof(float),
             nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
-            gate_in, gate_out);
+            gate_in, gate_out,
+            init_fastdiv_values((uint64_t) n_embd), init_fastdiv_values((uint64_t) hc));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

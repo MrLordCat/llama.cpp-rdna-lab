@@ -137,6 +137,57 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 }
 
 
+// R172 K23: dim-0 concat whose src1 is contiguous along dim 1 (the GDN conv window of a prompt ubatch:
+// concat(state [3, ch], transpose(x) [n_tokens, ch])). The generic kernel reads src1 with a stride of ch floats; this
+// one moves 32 x 32 tiles of src1 through shared memory, so both the reads and the writes are coalesced. A copy.
+#define CONCAT_T_TILE 32
+#define CONCAT_T_ROWS 8
+static __global__ void __launch_bounds__(CONCAT_T_TILE*CONCAT_T_ROWS) concat_f32_dim0_t(
+        const char * src0, const char * src1, char * dst,
+        const int64_t ne00, const int64_t ne10, const int64_t ne1, const int64_t ne2,
+        const uint64_t nb00, const uint64_t nb01, const uint64_t nb02, const uint64_t nb03,
+        const uint64_t nb10, const uint64_t nb11, const uint64_t nb12, const uint64_t nb13,
+        const uint64_t nb0,  const uint64_t nb1,  const uint64_t nb2,  const uint64_t nb3) {
+    __shared__ float tile[CONCAT_T_TILE][CONCAT_T_TILE + 1];
+    const int64_t i2 = blockIdx.z % ne2;
+    const int64_t i3 = blockIdx.z / ne2;
+    const int64_t t0 = (int64_t) blockIdx.x * CONCAT_T_TILE;  // i0 of src1
+    const int64_t c0 = (int64_t) blockIdx.y * CONCAT_T_TILE;  // i1
+    const int     tx = threadIdx.x;
+    const int     ty = threadIdx.y;
+
+    const char * s1 = src1 + i3*nb13 + i2*nb12;
+#pragma unroll
+    for (int k = 0; k < CONCAT_T_TILE; k += CONCAT_T_ROWS) {
+        const int64_t t = t0 + ty + k;
+        const int64_t c = c0 + tx;
+        if (t < ne10 && c < ne1) {
+            tile[ty + k][tx] = *(const float *) (s1 + t*nb10 + c*nb11);
+        }
+    }
+    __syncthreads();
+    char * d = dst + i3*nb3 + i2*nb2;
+#pragma unroll
+    for (int k = 0; k < CONCAT_T_TILE; k += CONCAT_T_ROWS) {
+        const int64_t c = c0 + ty + k;
+        const int64_t t = t0 + tx;
+        if (t < ne10 && c < ne1) {
+            *(float *) (d + (ne00 + t)*nb0 + c*nb1) = tile[tx][ty + k];
+        }
+    }
+    // src0 (ne00 <= CONCAT_T_TILE columns) by the first column of blocks
+    if (blockIdx.x == 0 && tx < ne00) {
+        const char * s0 = src0 + i3*nb03 + i2*nb02;
+#pragma unroll
+        for (int k = 0; k < CONCAT_T_TILE; k += CONCAT_T_ROWS) {
+            const int64_t c = c0 + ty + k;
+            if (c < ne1) {
+                *(float *) (d + tx*nb0 + c*nb1) = *(const float *) (s0 + tx*nb00 + c*nb01);
+            }
+        }
+    }
+}
+
 void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -171,6 +222,20 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             CUDA_CHECK(cudaMemcpyAsync(dst_d,           src0_d, size0, cudaMemcpyDeviceToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(dst_d + size0/4, src1_d, size1, cudaMemcpyDeviceToDevice, stream));
         }
+    } else if (dim == 0 && src1->nb[1] == sizeof(float) && src1->nb[0] > sizeof(float) && src0->ne[0] <= CONCAT_T_TILE &&
+               src1->ne[2] == dst->ne[2] && src1->ne[3] == dst->ne[3] && dst->ne[2]*dst->ne[3] <= 65535 &&
+               dst->ne[1] <= (int64_t) 65535*CONCAT_T_TILE && [] {
+                   static const bool on = getenv("GGML_CUDA_CONCAT_T") == nullptr || atoi(getenv("GGML_CUDA_CONCAT_T")) != 0;
+                   return on;
+               }()) {
+        const dim3 grid_dim((src1->ne[0] + CONCAT_T_TILE - 1) / CONCAT_T_TILE, (dst->ne[1] + CONCAT_T_TILE - 1) / CONCAT_T_TILE,
+                            dst->ne[2]*dst->ne[3]);
+        concat_f32_dim0_t<<<grid_dim, dim3(CONCAT_T_TILE, CONCAT_T_ROWS, 1), 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+            src0->ne[0], src1->ne[0], dst->ne[1], dst->ne[2],
+            src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+            dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
     } else {
         dim3 grid_dim(dst->ne[1], dst->ne[2], dst->ne[3]);
         auto launch_kernel = [&](auto dim) {

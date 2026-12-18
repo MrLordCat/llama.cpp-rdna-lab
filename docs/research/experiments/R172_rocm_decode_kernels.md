@@ -1427,6 +1427,43 @@ Qwen4 Q4, L1, two cards, same session, hipBLAS route as by default:
 
 That is +6.3% prompt, bit-exact. The ROCm prompt (4868-4882) is now above the last Vulkan figure (4814).
 
+Same session, with answers 2/2 on every lane:
+
+| lane | ROCm prompt | Vulkan prompt | ROCm decode | Vulkan decode |
+| --- | ---: | ---: | ---: | ---: |
+| no-spec | 4882 | 4819 | 105.49 | 104.94 |
+| ngram-v2 (draft acceptance 1/63) | 4837 | 4821 | 100.46 | 98.17 |
+
+## 4w. K23: hc_post and the GDN conv window of the prompt (+1.7%, bit-exact)
+
+Two more prompt kernels at 2x Vulkan's time per call (section 4v):
+
+- `dsv4_hc_post_f32` computed three runtime 64-bit divisions per output element (8.4M per ubatch). The indices
+  now come from 32-bit `fast_div_modulo` when the element count fits; the arithmetic is unchanged. 199 -> 118 us
+  per call (Vulkan 100). `GGML_CUDA_HC_POST_FD=0` turns it off.
+- The prompt `CONCAT(state [3, ch], transpose(x) [n_tokens, ch])` took the generic non-contiguous kernel, which
+  reads src1 with a stride of `ch` floats. `concat_f32_dim0_t` moves 32 x 32 tiles through shared memory instead.
+  It is a copy: 249 -> 160 us per call (Vulkan 95). `GGML_CUDA_CONCAT_T=0` turns it off.
+
+Qwen4 Q4, L1, two cards, two interleaved pairs; hashes `81a1d561` in every run, and answers 2/2 with the other two
+hashes unchanged in the check run:
+
+| | prompt run 1 | prompt run 2 | mean |
+| --- | ---: | ---: | ---: |
+| both off | 4793 | 4864 | 4829 |
+| K23 | 4867 | 4955 | **4911 (+1.7%)** |
+
+The prompt stamps after K23 (same 16 ubatches, default hipBLAS route for dense q8_0) total 2110 ms against
+Vulkan's 2067. The largest remaining differences are all MoE MMQ, ROCm against Vulkan per call:
+
+| type | ROCm | Vulkan |
+| --- | ---: | ---: |
+| q4_K up/gate | 786 us | 685 us |
+| q6_K down | 1582 us | 907 us |
+| q5_K up/gate | 855 us | 764 us |
+
+`CONT` (+19 ms) and `DSV4_HC_PRE` (+16 ms) follow.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1539,6 +1576,9 @@ That is +6.3% prompt, bit-exact. The ROCm prompt (4868-4882) is now above the la
   because the wave-per-column kernel needs two rounds of waves. K22 uses 8 lanes per column with the same reduction
   tree: +6.3% prompt (4586 -> 4868-4882), bit-exact. Still slower than Vulkan per call: hc_post and `CONCAT` (2x).
   MoE MMQ is about 10-70% slower depending on the type.
+- 2026-12-18, section 4w: K23 (hc_post indices by 32-bit fastdiv, the prompt conv-window `CONCAT` by
+  shared-memory tiles): +1.7% prompt (4829 -> 4911), bit-exact. ROCm is ahead of Vulkan on prompt and decode in
+  both lanes. The rest of the prompt difference is MoE MMQ (q6_K down 1.75x Vulkan per call).
 
 ## 7. Paused 2026-12-17: resume playbook
 
