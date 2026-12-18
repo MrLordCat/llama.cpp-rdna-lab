@@ -1575,6 +1575,73 @@ L1 with G5: no-spec 5320 / 106.46, ngram-v2 5414 / 103.94, answers 2/2 and `1146
 L3 decode is still 2.7% behind Vulkan. From the same stamps, the next candidate is `TOP_K` over the 16128 pool
 scores: 33-40 us per call against Vulkan's 18.
 
+## 4z. K26: the decode TOP_K by a bitwise search in registers (L3 decode +1.6%, bit-exact)
+
+**What it replaces.** At L3 every indexer layer selects 512 of 16128 pool scores, one row per decode token,
+10 calls per token on the two cards. Rows above 4096 columns took the 10-launch radix select
+(`top_k_radix_cuda`): 33-40 us per call in the node stamps, against Vulkan's 18 us. The one-launch radix row
+of section 4h, forced to 16128 columns, was no better, because it streams the row four times and its 256 LDS
+bins collide on the clustered scores.
+
+**Kernel** (`top_k_bsearch_row<KPT>`, `top-k.cu`):
+
+- One workgroup of 1024 threads per row. Each thread keeps its KPT keys (columns `tid + j*1024`, KPT 2-32) in
+  registers as order-preserving `uint32`.
+- T, the largest value with at least k keys >= T, is built from the top bit down in 32 steps. Each step counts the
+  keys >= `T | bit` with one ballot and a scalar popcount per key, then one LDS add per wave and one barrier.
+  Three counters rotate, so no second barrier is needed to clear them.
+- The per-thread counts of keys above T and of its ties go through one block scan. The keys above T are written
+  in scan order. When the ties exactly fill the k - n_greater places (the usual case), all of them are written
+  too. Otherwise a column-ordered pass over memory takes the lowest columns among the ties.
+- The set is that of the radix select (every key above the k-th, the lowest columns among its ties). The order
+  differs; `ggml_top_k` is unordered, and the multi-launch radix already wrote its keys above T in atomic
+  order.
+
+**Two things that cost more than the arithmetic.** Single-row times, `test-backend-ops perf`:
+
+| version | 8064 x 1 | 16128 x 1 |
+| --- | ---: | ---: |
+| radix select (10 launches) | 42.7 us | 49.8 us |
+| unrolled 32-step loop, gather per tile | 18.0 | 97.4 |
+| rolled loop, one gather scan | 11.3 | 25.8 |
+| + ballot count | **8.4** | **13.0** |
+
+The first version was slower than the radix select at 16128 columns, although its code had no scratch and no
+register indexing. Its time grew with the code size: fully unrolled, KPT 8, 16 and 32 were about 9, 16 and
+30 KB. A lone workgroup ran much slower than the same workgroup among many: KPT 16 forced on 8192 columns took
+54 us on one row, but 22 us on 64 rows. The likely cause is instruction fetch, because the runtime invalidates
+the instruction cache at every launch and a single workgroup stalls on each miss. This was not measured
+directly. The rolled loop and the single scan fixed most of it.
+
+KPT 32 (17920-32767 columns, contexts above 64K) is still erratic even rolled: 37-43 us on one row, but 56-60 us
+on 2-8 rows, against the radix select's 49-55. So the default range ends at 16384 columns. At the other end,
+K26 also beats the one-launch radix row: 1984 x 1 (the L1 row) 5.7 against 6.4 us, 4096 x 2 6.6 against 9.2.
+
+**Switches.**
+
+- `GGML_CUDA_TOP_K_BS=0`: off (the radix row up to 4096 columns, the 10-launch radix above).
+- `GGML_CUDA_TOP_K_BS_MIN_COLS`: lower bound, default 1025.
+- `GGML_CUDA_TOP_K_BS_MAX_COLS`: upper bound, default 16384, at most 32767 (the packed 16-bit scan).
+- Rows: at most `GGML_CUDA_TOP_K_ROW_MAX_ROWS` (128), so prompt slices keep the radix select.
+
+**Checks.**
+
+- `test-backend-ops -o TOP_K`: 474/474 with the defaults, with `MIN_COLS=1025` and unlimited rows, and with
+  `MAX_COLS=40000` (the KPT 32 template, ties cases included).
+- New perf cases: the decode rows at 32K and 64K (8064 and 16128 x 1, k 512).
+
+**Result.** Qwen4 Q4, two cards, same session:
+
+| | L3 prompt | L3 decode | hash |
+| --- | ---: | ---: | --- |
+| `GGML_CUDA_TOP_K_BS=0` | 4815 / 4822 | 98.73 / 98.38 (98.56) | `dfe3e1a4` |
+| K26 | 4829 / 4807 | 100.01 / 100.11 (**100.06, +1.5%**) | `dfe3e1a4` |
+| Vulkan (section 4y session, V175 fixed) | 4937-4945 | 100.28-100.64 | `53427b32` |
+
+The fully unrolled first version gave the same hash at 97.76: correct, but slower. L1 with K26: 5282 / 106.24,
+answers 2/2, `1146c37b,e8f95fda,745da65c`. L3 decode is now level with Vulkan within 0.5%. The L3 prompt is
+still ~2.5% behind.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1698,6 +1765,10 @@ scores: 33-40 us per call against Vulkan's 18.
   indices; the GET_ROWS is not launched): L3 decode +2.2% (96.44 -> 98.57), bit-exact. The inherited match
   condition missed the indexer's own output, which ggml-alloc can place over the freed indices; that is fixed
   here, and Vulkan has the same bound.
+- 2026-12-18, section 4z: K26, the decode `TOP_K` of 1025-16384 columns by a bitwise search over keys in
+  registers (one launch; ballot counts; the loop kept rolled, because a lone workgroup pays for every line of
+  code). Perf 16128 x 1: 49.8 -> 13.0 us. L3 decode +1.5% (98.56 -> 100.06), bit-exact. L3 decode is level with
+  Vulkan; the L3 prompt is ~2.5% behind.
 
 ## 7. Paused 2026-12-17: resume playbook
 
@@ -1796,8 +1867,8 @@ cmake --build build-vulkan-gcc16 --target llama-server test-backend-ops -j 16
 
 - **K6** (section 4h): `TOP_K` done. FlashAttention, GDN and SSM_CONV are
   level with Vulkan per call. Still to price: `LIGHTNING_INDEXER`, `DSV4_HC_PRE`,
-  `ROPE`+`SET_ROWS`, `FILL`, and the `TOP_K` of contexts above 16K tokens
-  (rows of more than 4096 pools still take the 10-launch radix select).
+  `ROPE`+`SET_ROWS`, `FILL`. The `TOP_K` of contexts above 16K tokens is K26 (section 4z) up to 16384 pools
+  (64K tokens); longer rows still take the 10-launch radix select (KPT 32 is erratic).
 - **The host millisecond** (section 4h) is answered in section 4j: it was not host work, and ROCm1 now runs
   one graph per token. What remains of the gap is GPU time per dispatch.
 - **K7:** collapse whole per-layer tails on HIP (the GDN chain, the norm/copy
