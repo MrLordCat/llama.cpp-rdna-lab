@@ -192,14 +192,15 @@ function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [i
 }
 
 # the layer split (and with no -Devices the card order) that leaves the most room on the tighter card
-function Find-Split([bool]$kvRam, [int]$kRam, [bool]$mtp) {
+# kvFirst: only the first card's attention KV goes to RAM
+function Find-Split([bool]$kvRam, [int]$kRam, [bool]$mtp, [bool]$kvFirst = $false) {
     $best = $null
     $orders = @(@(0, 1), @(1, 0))
     if ($Devices) { $orders = @(, @(0, 1)) }
     foreach ($o in $orders) {
         $g0 = $gpus[$o[0]]; $g1 = $gpus[$o[1]]
         for ($n0 = 1; $n0 -le $p.L - [math]::Max(1, $kRam); $n0++) {
-            $need0 = Card-Need 0 $n0 $true $false $kvRam 0 $false $g0.free
+            $need0 = Card-Need 0 $n0 $true $false ($kvRam -or $kvFirst) 0 $false $g0.free
             $need1 = Card-Need $n0 $p.L $false $true $kvRam $kRam $mtp $g1.free
             $spare = [math]::Min($g0.limit - $need0, $g1.limitLast - $need1)
             if ($null -eq $best -or $spare -gt $best.spare) {
@@ -210,17 +211,21 @@ function Find-Split([bool]$kvRam, [int]$kRam, [bool]$mtp) {
     return $best
 }
 
-# tiers: everything in VRAM, then the attention KV in RAM (D158), then k expert layers of the last card in RAM
+# tiers: everything in VRAM, then the first card's attention KV in RAM, then all of it (D158), then k expert layers
+# of the last card in RAM. R173 section 3n, Q6 on two ROCm cards (all in VRAM does not fit there): the first card's
+# KV in RAM decoded 105.95 / 101.59 t/s at L1 / L3, all KV in RAM 99.95 / 96.63, at the same prompt speed.
 function Find-Plan([bool]$mtp) {
     $s = Find-Split $false 0 $mtp
-    if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 0; k = 0; kvRam = $false; split = $s } }
+    if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 0; k = 0; kvRam = $false; kvFirst = $false; split = $s } }
+    $s = Find-Split $false 0 $mtp $true
+    if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 0.5; k = 0; kvRam = $false; kvFirst = $true; split = $s } }
     $s = Find-Split $true 0 $mtp
-    if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 1; k = 0; kvRam = $true; split = $s } }
+    if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 1; k = 0; kvRam = $true; kvFirst = $false; split = $s } }
     for ($k = 1; $k -le $p.L / 2; $k++) {
         $s = Find-Split $true $k $mtp
-        if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 2; k = $k; kvRam = $true; split = $s } }
+        if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 2; k = $k; kvRam = $true; kvFirst = $false; split = $s } }
     }
-    return [pscustomobject]@{ rank = 3; k = [int]($p.L / 2); kvRam = $true; split = $s }
+    return [pscustomobject]@{ rank = 3; k = [int]($p.L / 2); kvRam = $true; kvFirst = $false; split = $s }
 }
 
 $cardLines = @()
@@ -261,11 +266,15 @@ if ($p.moe) {
         $gpus = @($gpus[$s.order[0]], $gpus[$s.order[1]])
         $ts = @($s.n0, ($p.L + 2 - $s.n0))   # n_layer counts the MTP block: L + 2 split units with the output
         if ($plan.kvRam) { $env_.LLAMA_VK_KV_HOST_LAYERS = "$($p.attn)"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1' }
+        elseif ($plan.kvFirst) {
+            $attn0 = @(0..($s.n0 - 1) | Where-Object { $_ % 4 -eq 3 }).Count
+            $env_.LLAMA_VK_KV_HOST_LAYERS = "$attn0"; $env_.LLAMA_VK_KV_HOST_POSITION = 'first'; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
+        }
         if ($plan.k -gt 0) {
             $env_.LLAMA_VK_EXPERTS_HOST = 'blk[.](' + ((($p.L - $plan.k)..($p.L - 1)) -join '|') + ')[.]ffn_.*_exps'
             $env_.GGML_VK_EXPERT_CACHE_SLOTS = '64'
             $tier = "experts ($($plan.k) layers in RAM)"
-        } elseif ($plan.kvRam) { $tier = 'kv-ram' } else { $tier = 'full' }
+        } elseif ($plan.kvRam) { $tier = 'kv-ram' } elseif ($plan.kvFirst) { $tier = 'kv-ram (first card)' } else { $tier = 'full' }
         if ($plan.rank -eq 3) { $notes += "even with $($plan.k) expert layers in RAM a card is $([int](-$s.spare)) MiB short: expect it to run slowly; lower -Ctx" }
         $cardLines += "{0}: layers 0-{1}, peak ~{2:N0} MiB of {3:N0}" -f $gpus[0].dev, ($s.n0 - 1), $s.need[0], $gpus[0].limit
         $cardLines += "{0}: layers {1}-{2} + output{3}, peak ~{4:N0} MiB of {5:N0}" -f $gpus[1].dev, $s.n0, ($p.L - 1), $(if ($Mtp) { ' + MTP' } else { '' }), $s.need[1], $gpus[1].limitLast

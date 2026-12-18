@@ -770,6 +770,26 @@ warm prompts 4521-4618 / 4058-4073, decode 99.95 / 96.63 (the previous ROCm plan
 85.5 / 83.5, measured before the undervolt came back). `serve.sh` keeps its Linux rule (free minus 350): the
 overhead was measured on Windows only.
 
+**A tier between them: the first card's KV in RAM.** Only the first card overflows under Vulkan's plan, so its
+5 attention layers' KV can go to RAM alone (`LLAMA_VK_KV_HOST_LAYERS=5`, `LLAMA_VK_KV_HOST_POSITION=first`) while
+the other card keeps everything. Q6, 21/21, ngram-v2, after the restore, answers 4/4 in each:
+
+| ROCm plan | x4 / x8 peak | warm prompts 8K / 64K | decode L1 / L3 |
+| --- | --- | --- | --- |
+| all KV in RAM (`serve.ps1` before this tier) | 15,940 / 15,114 | 4521-4618 / 4058-4073 | 99.95 / 96.63 |
+| first card's KV in RAM, `ROCm0` (x4) first | 15,939 / 15,451 | 4430-4532 / 3979-3990 | 105.23 / 100.78 |
+| first card's KV in RAM, `ROCm1` (x8) first | 15,384 / 16,007 | 4456-4560 / 4172-4185 | 105.95 / 101.59 |
+| the same, as `serve.ps1` now prints it | 15,384 / 16,007 | 4510-4570 / 4177-4205 | 106.35 / 102.50 |
+| Vulkan, everything in VRAM | 15,952 / 15,057 | 4904-4946 / 5094-5116 | 106.88 / 99.41 |
+
+(The x8 card's 16,007 includes 17-68 MB of a desktop.) `Find-Plan` in `serve.ps1` and `find_plan` in `serve.sh`
+now try this tier after "everything in VRAM" and before "all KV in RAM"; the card order stays the planner's
+(`ROCm1,ROCm0` on a tie, section 3f), which puts the host KV on the x8 link. Vulkan's plans do not change: they
+fit in VRAM. `serve.sh` was checked with a stub device list (free 16400 ... 15600 MiB: full, full without ngram,
+first card, all KV). Against Vulkan's full plan ROCm now decodes -0.5% / +3.1% and reads prompts -8% / -18%; what
+is left in the prompt is the staging of those 5 layers' K/V (about 19 GB over the link at 64K), which Vulkan
+prefetches on its transfer queue and ROCm copies in line.
+
 One card after the restore (Q4 serve plan, staging fix, warm answer prompts; answers 4/4): ROCm0 1621-1630 / 1461
 prefill, 49.45 / 49.69 decode; Vulkan1 1668-1675 / 1546, 56.32 / 52.83. ROCm is -2.5% / -5.5% in prefill and
 -12% / -6% in decode; the decode gap is the per-tensor expert cache of section 3k.

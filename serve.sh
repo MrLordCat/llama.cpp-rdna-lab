@@ -226,13 +226,14 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
         if (last && mtpon) { w += mtpw; fixed += 673 + ctxK * (kvram ? 0.27 : 1.27) }
         return w + c + fixed
     }
-    # the layer split (and without --devices the card order) that leaves the most room on the tighter card
-    function find_split(kvram, kram, mtpon,   o, g0, g1, n0, need0, need1, spare, have) {
+    # the layer split (and without --devices the card order) that leaves the most room on the tighter card;
+    # kvfirst: only the attention KV of the first card goes to RAM
+    function find_split(kvram, kram, mtpon, kvfirst,   o, g0, g1, n0, need0, need1, spare, have) {
         have = 0
         for (o = 0; o < (fixed_order ? 1 : 2); o++) {
             g0 = o ? 2 : 1; g1 = o ? 1 : 2
             for (n0 = 1; n0 <= L - max(1, kram); n0++) {
-                need0 = card_need(0, n0, 1, 0, kvram, 0, 0, free[g0])
+                need0 = card_need(0, n0, 1, 0, kvram || kvfirst, 0, 0, free[g0])
                 need1 = card_need(n0, L, 0, 1, kvram, kram, mtpon, free[g1])
                 spare = min(limit[g0] - need0, limit[g1] - need1)
                 if (!have || spare > best_spare) {
@@ -242,14 +243,17 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
             }
         }
     }
-    # tiers: everything in VRAM, then the attention KV in RAM, then k expert layers of the last card in RAM
+    # tiers: everything in VRAM, then the attention KV of the first card in RAM, then all of it, then k expert layers of
+    # the last card in RAM (the first-card tier: R173 section 3n, see serve.ps1)
     function find_plan(mtpon,   k) {
-        plan_kvram = 0; plan_k = 0
-        find_split(0, 0, mtpon); plan_rank = 0; if (best_spare >= 0) return
-        plan_kvram = 1
-        find_split(1, 0, mtpon); plan_rank = 1; if (best_spare >= 0) return
+        plan_kvram = 0; plan_kvfirst = 0; plan_k = 0
+        find_split(0, 0, mtpon, 0); plan_rank = 0; if (best_spare >= 0) return
+        plan_kvfirst = 1
+        find_split(0, 0, mtpon, 1); plan_rank = 0.5; if (best_spare >= 0) return
+        plan_kvfirst = 0; plan_kvram = 1
+        find_split(1, 0, mtpon, 0); plan_rank = 1; if (best_spare >= 0) return
         plan_rank = 2
-        for (k = 1; k <= L / 2; k++) { plan_k = k; find_split(1, k, mtpon); if (best_spare >= 0) return }
+        for (k = 1; k <= L / 2; k++) { plan_k = k; find_split(1, k, mtpon, 0); if (best_spare >= 0) return }
         plan_rank = 3
     }
     # Linux reports what is really free, so both cards get the same allowance. On Windows serve.ps1 lets the
@@ -296,11 +300,17 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
                 printf "ORDER\t%d %d\n", best_g0 - 1, best_g1 - 1
                 printf "TS\t%d\nTS\t%d\n", best_n0, L + 2 - best_n0
                 if (plan_kvram) { env("LLAMA_VK_KV_HOST_LAYERS", attn); env("LLAMA_VK_KV_HOST_DIRECT", "1") }
+                else if (plan_kvfirst) {
+                    attn0 = 0; for (i = 0; i < best_n0; i++) if (i % 4 == 3) attn0++
+                    env("LLAMA_VK_KV_HOST_LAYERS", attn0); env("LLAMA_VK_KV_HOST_POSITION", "first")
+                    env("LLAMA_VK_KV_HOST_DIRECT", "1")
+                }
                 if (plan_k > 0) {
                     env("LLAMA_VK_EXPERTS_HOST", expert_regex(L - plan_k, L - 1))
                     env("GGML_VK_EXPERT_CACHE_SLOTS", "64")
                     tier = sprintf("experts (%d layers in RAM)", plan_k)
                 } else if (plan_kvram) tier = "kv-ram"
+                else if (plan_kvfirst) tier = "kv-ram (first card)"
                 if (plan_rank == 3) printf "NOTE\teven with %d expert layers in RAM a card is %d MiB short: expect it to run slowly; lower --ctx\n", plan_k, -best_spare
                 printf "CARD\t%d\tlayers 0-%d, peak ~%.0f MiB of %.0f\n", best_g0 - 1, best_n0 - 1, best_need0, limit[best_g0]
                 printf "CARD\t%d\tlayers %d-%d + output%s, peak ~%.0f MiB of %.0f\n", best_g1 - 1, best_n0, L - 1, mtp ? " + MTP" : "", best_need1, limit[best_g1]
