@@ -1775,6 +1775,48 @@ The graph key includes the first node's shape, so each speculative verify length
 holds its own prediction from its last run, so verify batches hit the stale put more often than plain decode does.
 The ROCm ngram-v2 and MTP acceptance numbers measured before this fix are suspect and have to be measured again.
 
+## 4ac. K28: one warp per row for the dense q4_K / q5_K matvecs (Qwen3.8 decode +5.1%, KLD gate passed)
+
+**Where.** After 4aa, ROCm was ahead of Vulkan on Qwen4, but on the dense control Qwen3.8-27B its decode was
+behind: 31.72 against 32.71 (-3%). Per-op timing put the gap in the `q4_K` one-token matvec, which reached only
+~470 GB/s (17408 x 5120: 106 us against Vulkan's 85.7). On RDNA4 a one-token MMVQ gives each row a block of
+8 warps. A `q4_K` row of K 5120 is 20 blocks, and one 8-warp pass covers 16. So the second pass ran a quarter
+full, and every row paid a cross-warp reduction. `GGML_MMVQ_RDNA4_SHORT_ROWS=2` (one warp per row for every type)
+brought `q4_K` and `q5_K` close to Vulkan, but made `q8_0` (48 rows: 2.8 -> 7.4 us), `q6_K`, `iq4_xs` and `iq4_nl`
+slower.
+
+**Change.** One-token `q4_K` and `q5_K` MUL_MATs of at least 1024 rows use `mul_mat_vec_q_warp_row`, the
+one-warp-per-row kernel of K13 (`GGML_MMVQ_RDNA4_KQ_WARP_ROW_MIN_ROWS`, default 1024; 0 = off). This includes the
+fused gate/up GLU and the fused bias or residual ADD. The kernel gains the `x_bias` epilogue, added before the GLU
+as in `mul_mat_vec_q`. Gate biases and MUL_MAT_ID keep their paths.
+
+**Tests.** `MUL_MAT_VEC_FUSION` 52/52 and `MUL_MAT` 54/54 for `q4_K|q5_K` at MIN_ROWS 1, 1024 and 0.
+
+**Quality.** The summation order changes, so the first response hash of Qwen3.8 changes. The prompt-path KLD gate of
+D171 never runs this kernel (the prompt is MMQ). The gate was therefore run at `-ub 1`, where every matmul is a
+one-column MMVQ. That run found the 4ab bug first; it was re-run after the fix. Qwen3.8-27B, ctx 1024, 4 chunks,
+base = upstream Vulkan (PPL 6.5268):
+
+| | mean KLD | max KLD | 99.9% KLD | RMS dp | same top |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ROCm, 8-warp rows (MIN_ROWS=0) | 0.000377 | 0.0540 | 0.00627 | 0.489% | 99.12 +/- 0.21% |
+| **ROCm, K28** | **0.000334** | **0.0136** | **0.00572** | 0.493% | 98.78 +/- 0.24% |
+| Vulkan fork | 0.000339 | 0.0167 | 0.00685 | 0.529% | 98.92 +/- 0.23% |
+
+K28 is as close to upstream as the Vulkan fork, and closer than the 8-warp rows on mean and max KLD. The same-top
+rates are within their errors.
+
+**Result** (same session, after the 4ab fix):
+
+| | Qwen3.8 L1 | Qwen4 L1 | Qwen4 L3 |
+| --- | ---: | ---: | ---: |
+| K28 off | 1912 / 31.60, `50d5eaad` | 5215 / 106.95, `1146c37b` | 4832 / 102.71, `dfe3e1a4` |
+| **K28** | 1916 / **33.21**, `29e677c3` | 5168 / 106.28, `1146c37b` | 4828 / 102.40, `dfe3e1a4` |
+| Vulkan (earlier the same day) | 1782 / 32.71 | 4817 / 104.97 | 4927-4946 / 100.43-100.64 |
+
+All answers are 2/2. Qwen3.8 decode is +5.1% and now ahead of Vulkan (+1.5%; prompt +7.5%). Qwen4 is unchanged:
+its hashes stay the same, and the speeds are within noise.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1913,6 +1955,9 @@ The ROCm ngram-v2 and MTP acceptance numbers measured before this fix are suspec
   in decode and verify batches at tile crossings). Puts launched ahead of the match are now drained in sequence
   order. PPL at `-ub 1/4` is identical to `GGML_ROCM_SPIN_HANDOFF=0`. The Qwen3.8 L1 hash `c3ac2b93` becomes `50d5eaad`
   (the plain-copy result); Qwen4 `1146c37b` and `dfe3e1a4` are unchanged; speed is unchanged.
+- 2026-12-18, section 4ac: K28. One-token `q4_K`/`q5_K` matvecs of >= 1024 rows take one warp per row, with the
+  GLU and bias epilogues. Qwen3.8 L1 decode +5.1% (31.60 -> 33.21, Vulkan 32.71); new hash `29e677c3`. The `-ub 1`
+  KLD gate: mean 0.000334 against 0.000377 before and Vulkan fork 0.000339. Qwen4 is unchanged.
 
 ## 7. Paused 2026-12-17: resume playbook
 

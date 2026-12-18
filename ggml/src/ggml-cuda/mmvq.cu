@@ -1088,6 +1088,7 @@ static __global__ void mul_mat_vec_q_moe(
 // Grid: (ceil(nrows_x / nwarps), nchannels_dst, nsamples_dst); block: (warp_size, nwarps).
 // R172 K13: has_gate - the fused gate/up GLU of an FFN (gate-only fusion, no biases): both rows are dotted with
 // the same q8_1 activation and lane 0 applies the GLU like mul_mat_vec_q does.
+// R172 K28: x_bias - the fused bias or residual ADD of a one-token MUL_MAT, added before the GLU as in mul_mat_vec_q.
 template <ggml_type type, int nwarps, bool has_gate = false>
 __launch_bounds__(nwarps*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_warp_row(
@@ -1096,7 +1097,8 @@ static __global__ void mul_mat_vec_q_warp_row(
         const uint32_t stride_row_x, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
-        const void * __restrict__ vgate = nullptr, const ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU) {
+        const void * __restrict__ vgate = nullptr, const ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU,
+        const float * __restrict__ x_bias = nullptr) {
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -1140,6 +1142,10 @@ static __global__ void mul_mat_vec_q_warp_row(
 
     if (threadIdx.x == 0) {
         float result = sum;
+        if (x_bias != nullptr) {
+            const uint32_t channel_bias = ids ? channel_x : channel_dst;
+            result += x_bias[sample_dst*stride_sample_dst + channel_bias*stride_channel_dst + row];
+        }
         if constexpr (has_gate) {
             switch (glu_op) {
                 case GGML_GLU_OP_SWIGLU:
@@ -1253,6 +1259,18 @@ static int ggml_cuda_mmvq_rdna4_short_rows() {
         return env == nullptr ? 1 : std::atoi(env);
     }();
     return short_rows;
+}
+
+// R172 K28: one-token q4_K / q5_K matvecs of at least this many rows take one warp per row (0 = never). A row of
+// K 5120 is 20 blocks; the 8-warp row block covers 16 per pass, so its second pass ran a quarter full and every row
+// paid a cross-warp reduction: q4_K reached ~470 GB/s against Vulkan's ~585 on Qwen3.8 (17408 x 5120: 106 -> 86.5 us,
+// Vulkan 85.7). q6_K, iq4_xs, iq4_nl and q8_0 do not gain (q8_0 of 48 rows: 2.8 -> 7.4 us), so they keep the block.
+static int ggml_cuda_mmvq_rdna4_kq_warp_row_min_rows() {
+    static const int min_rows = [] {
+        const char * env = std::getenv("GGML_MMVQ_RDNA4_KQ_WARP_ROW_MIN_ROWS");
+        return env == nullptr ? 1024 : std::atoi(env);
+    }();
+    return min_rows;
 }
 
 // R172 K13: GGML_MMVQ_RDNA4_WARP_ROW_ID=0 restores the old single-token MUL_MAT_ID path
@@ -1636,6 +1654,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 const bool gate_only = fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
                     (fusion.glu_op == GGML_GLU_OP_SWIGLU || fusion.glu_op == GGML_GLU_OP_GEGLU);
                 const bool id_any_k = warp_row_id && has_ids && (!has_fusion || gate_only);
+                // R172 K28: q4_K / q5_K rows, also with the fused gate/up GLU and the fused bias or residual ADD
+                const int  kq_min_rows = ggml_cuda_mmvq_rdna4_kq_warp_row_min_rows();
+                const bool kq_rows = (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) && !has_ids &&
+                    kq_min_rows > 0 && nrows_x >= kq_min_rows && fusion.gate_bias == nullptr &&
+                    (fusion.gate == nullptr || fusion.glu_op == GGML_GLU_OP_SWIGLU || fusion.glu_op == GGML_GLU_OP_GEGLU);
                 const int blocks_per_row_x      = ncols_x / qk;
                 const int blocks_per_iter_1warp = vdr * warp_size / qi;
                 // R172 K16: the host took this launch for an epilogue after ggml_cuda_mmvq_warp_row_epilogue_ok
@@ -1659,21 +1682,23 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     break;
                 }
                 if (table_id == MMVQ_PARAMETERS_RDNA4 && warp_size == 32 && blocks_per_iter_1warp > 0 &&
-                        (id_any_k || (short_rows != 0 && !has_fusion &&
+                        (id_any_k || kq_rows || (short_rows != 0 && !has_fusion &&
                             (short_rows == 2 || blocks_per_row_x <= 2*blocks_per_iter_1warp)))) {
                     constexpr int nw = 8;
                     const dim3 block_nums((nrows_x + nw - 1) / nw, nchannels_dst, nsamples_dst);
                     const dim3 block_dims(warp_size, nw, 1);
-                    if (has_fusion) {
+                    // the bias only on the K28 path; the others take no fusion or a gate alone
+                    const float * x_bias = kq_rows ? (const float *) fusion.x_bias : nullptr;
+                    if (fusion.gate != nullptr) {
                         mul_mat_vec_q_warp_row<type, nw, true><<<block_nums, block_dims, 0, stream>>>(
                             vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, channel_ratio_fd,
                             stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                            stride_sample_x, stride_sample_y, stride_sample_dst, fusion.gate, fusion.glu_op);
+                            stride_sample_x, stride_sample_y, stride_sample_dst, fusion.gate, fusion.glu_op, x_bias);
                     } else {
                         mul_mat_vec_q_warp_row<type, nw><<<block_nums, block_dims, 0, stream>>>(
                             vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, channel_ratio_fd,
                             stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                            stride_sample_x, stride_sample_y, stride_sample_dst);
+                            stride_sample_x, stride_sample_y, stride_sample_dst, nullptr, GGML_GLU_OP_SWIGLU, x_bias);
                     }
                     break;
                 }
