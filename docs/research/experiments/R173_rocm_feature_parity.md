@@ -790,6 +790,12 @@ first card, all KV). Against Vulkan's full plan ROCm now decodes -0.5% / +3.1% a
 is left in the prompt is the staging of those 5 layers' K/V (about 19 GB over the link at 64K), which Vulkan
 prefetches on its transfer queue and ROCm copies in line.
 
+The main lane after the restore (Q4, two cards, both `serve.ps1` plans: everything in VRAM, ngram-v2; answers
+4/4 each): ROCm `ROCm1,ROCm0` 21/21 L1 5162 / 111.75, L3 4975 / 104.46, warm prompts 5210-5451 / 5031-5059;
+Vulkan `Vulkan1,Vulkan0` 22/20 L1 4892 / 103.49, L3 5022 / 105.62, warm prompts 5068-5107 / 5087-5117. Each side
+had one rejected 63-token draft (~100 ms; ROCm in L3, Vulkan in L1), so decode is level; prompts are +3-7% at 8K
+and -1% at 64K for ROCm.
+
 One card after the restore (Q4 serve plan, staging fix, warm answer prompts; answers 4/4): ROCm0 1621-1630 / 1461
 prefill, 49.45 / 49.69 decode; Vulkan1 1668-1675 / 1546, 56.32 / 52.83. ROCm is -2.5% / -5.5% in prefill and
 -12% / -6% in decode; the decode gap is the per-tensor expert cache of section 3k.
