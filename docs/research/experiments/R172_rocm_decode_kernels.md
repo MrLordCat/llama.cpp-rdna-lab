@@ -1817,6 +1817,26 @@ rates are within their errors.
 All answers are 2/2. Qwen3.8 decode is +5.1% and now ahead of Vulkan (+1.5%; prompt +7.5%). Qwen4 is unchanged:
 its hashes stay the same, and the speeds are within noise.
 
+## 4ad. K19b: the conv-window fusion also with ngram (the D148 replay layout; bit-exact)
+
+With ngram (or MTP) on, the model keeps the conv history channels first (`build_conv_state_replay_at`): the window
+is a TRANSPOSE of a `[nch, 3]` block and the state write is a TRANSPOSE of the tail view. K19 matched only the
+token-major cells, so every GDN layer of an ngram decode ran CONCAT, CPY and SSM_CONV+SILU as three launches. The
+node-stamp profile of Qwen4 L3 (ngram against plain) showed it as the whole difference: +125 us on ROCm0 and
++178 us on ROCm1 per token, all in CONCAT, `CPY+SCALE+GET_ROWS...` and `SSM_CONV+SILU...`.
+
+`ggml_cuda_op_ssm_conv_state` now takes strides for the state read and write (`ggml_cuda_conv_state_io`): 3, 1 for
+the cells, 1, n_channels for the replay history. The matcher accepts both layouts; the aliasing test uses the real
+spans. After it the ngram profile is within 17 / 50 us of plain.
+
+| Two cards, ngram-v2 | Qwen4 L1 | Qwen4 L3 | Qwen3.8 L1 |
+| --- | ---: | ---: | ---: |
+| before (K19 token-major only) | 5037 / 103.90 | 4798 / 97.19 | 1874 / 32.70 (`GGML_CUDA_CONV_STATE_FUSE=0`) |
+| **K19b** | 5013 / **105.57** | 4786 / **98.88** | 1890 / **32.89** |
+| hashes | `1146c37b` both | `563b48df` both | `29e677c3` both |
+
+All answers 2/2. Plain decode is unaffected: it still takes the token-major branch (L3 `dfe3e1a4`).
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no

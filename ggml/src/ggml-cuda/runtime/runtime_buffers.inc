@@ -123,15 +123,16 @@ struct ggml_cuda_keepalive {
         for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
             dev_queue & q = queues[dev];
             if (q.stream != nullptr) {
-                cudaSetDevice(dev);
-                cudaStreamSynchronize(q.stream);
+                // teardown: errors are ignored
+                (void) cudaSetDevice(dev);
+                (void) cudaStreamSynchronize(q.stream);
                 for (auto & m : q.marks) {
-                    cudaEventDestroy(m.first);
+                    (void) cudaEventDestroy(m.first);
                 }
                 for (cudaEvent_t ev : q.spare) {
-                    cudaEventDestroy(ev);
+                    (void) cudaEventDestroy(ev);
                 }
-                cudaStreamDestroy(q.stream);
+                (void) cudaStreamDestroy(q.stream);
             }
         }
     }

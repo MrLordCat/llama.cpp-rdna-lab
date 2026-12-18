@@ -2,16 +2,17 @@
 #include "unary.cuh"
 
 // R172 K19 (fused_state, one token, one sequence): src0 is not read. The d_conv - 1 state columns of channel c come
-// from st_in[c*(d_conv-1) + j], the new column from x_new[c*x_new_stride], and the shifted state goes to st_out the
-// same way (the CONCAT and the CPY of the conv-state update). st_in and st_out may be the same cells: a thread
-// reads its channel before it writes it, so neither is __restrict__.
+// from st_in[c*in_sc + j*in_sj], the new column from x_new[c*x_new_stride], and the shifted state goes to
+// st_out[c*out_sc + j*out_sj] (the CONCAT and the CPY of the conv-state update). st_in and st_out may be the same
+// cells (same strides): a thread reads its channel before it writes it, so neither is __restrict__.
 template <bool apply_silu, size_t split_d_inner, size_t d_conv, bool fused_state = false>
 static __global__ void ssm_conv_f32(const float * __restrict__ src0, const float * __restrict__ src1,
                                     const float * __restrict__ bias,
                                     const int src0_nb0, const int src0_nb1, const int src0_nb2, const int src1_nb1,
                                     float * __restrict__ dst, const int dst_nb0, const int dst_nb1, const int dst_nb2,
                                     const int64_t n_t, const float * st_in = nullptr,
-                                    const float * x_new = nullptr, const int x_new_stride = 0, float * st_out = nullptr) {
+                                    const float * x_new = nullptr, const int x_new_stride = 0, float * st_out = nullptr,
+                                    const int in_sc = 0, const int in_sj = 0, const int out_sc = 0, const int out_sj = 0) {
     GGML_UNUSED(src0_nb0);
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
@@ -39,13 +40,13 @@ static __global__ void ssm_conv_f32(const float * __restrict__ src0, const float
         static_assert(d_conv == 4, "K19 handles d_conv 4");
         GGML_UNUSED(n_t);
         const int   c  = bidy * split_d_inner + tid;
-        const float x0 = st_in[c * 3 + 0];
-        const float x1 = st_in[c * 3 + 1];
-        const float x2 = st_in[c * 3 + 2];
+        const float x0 = st_in[c * in_sc];
+        const float x1 = st_in[c * in_sc + in_sj];
+        const float x2 = st_in[c * in_sc + 2 * in_sj];
         const float x3 = x_new[c * x_new_stride];
-        st_out[c * 3 + 0] = x1;
-        st_out[c * 3 + 1] = x2;
-        st_out[c * 3 + 2] = x3;
+        st_out[c * out_sc]              = x1;
+        st_out[c * out_sc + out_sj]     = x2;
+        st_out[c * out_sc + 2 * out_sj] = x3;
         float sumf;
         {
             // the order the generic kernel compiles to for its first token under -ffast-math (gfx1201 ISA of
@@ -179,7 +180,7 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
 }
 
 bool ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node,
-        ggml_tensor * silu_dst, const float * st_in, const float * x_new, int64_t x_new_stride, float * st_out) {
+        ggml_tensor * silu_dst, const ggml_cuda_conv_state_io & io) {
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
     const struct ggml_tensor * out  = silu_dst != nullptr ? silu_dst : dst;
     const struct ggml_tensor * bias = bias_add_node != nullptr ?
@@ -190,7 +191,10 @@ bool ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (nc != 4 || out->ne[1] != 1 || out->ne[2] != 1 || nr % threads != 0 || out->type != GGML_TYPE_F32 ||
             src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) || out->ne[0] != nr ||
             (bias_add_node != nullptr && silu_dst == nullptr) ||
-            (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != nr))) {
+            (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != nr)) ||
+            io.in_sc < 0 || io.in_sj < 0 || io.out_sc < 0 || io.out_sj < 0 || io.x_new_stride < 0 ||
+            (nr - 1)*io.in_sc + 2*io.in_sj > INT32_MAX || (nr - 1)*io.out_sc + 2*io.out_sj > INT32_MAX ||
+            (nr - 1)*io.x_new_stride > INT32_MAX) {
         return false;
     }
     const dim3 blocks(1, nr / threads, 1);
@@ -198,11 +202,13 @@ bool ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (silu_dst != nullptr) {
         ssm_conv_f32<true, threads, 4, true><<<blocks, threads, 0, ctx.stream()>>>(nullptr, (const float *) src1->data,
             bias_d, 0, 0, 0, src1->nb[1], (float *) out->data, out->nb[0], out->nb[1], out->nb[2], 1,
-            st_in, x_new, (int) x_new_stride, st_out);
+            io.st_in, io.x_new, (int) io.x_new_stride, io.st_out, (int) io.in_sc, (int) io.in_sj, (int) io.out_sc,
+            (int) io.out_sj);
     } else {
         ssm_conv_f32<false, threads, 4, true><<<blocks, threads, 0, ctx.stream()>>>(nullptr, (const float *) src1->data,
             bias_d, 0, 0, 0, src1->nb[1], (float *) out->data, out->nb[0], out->nb[1], out->nb[2], 1,
-            st_in, x_new, (int) x_new_stride, st_out);
+            io.st_in, io.x_new, (int) io.x_new_stride, io.st_out, (int) io.in_sc, (int) io.in_sj, (int) io.out_sc,
+            (int) io.out_sj);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

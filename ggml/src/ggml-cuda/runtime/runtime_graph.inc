@@ -2025,7 +2025,9 @@ static int ggml_cuda_try_hc_split_fuse(ggml_backend_cuda_context * ctx, ggml_cgr
 
 // R172 K19: the decode conv window of a GDN layer in one launch: CONCAT(conv state, new column), the CPY of its last
 // d_conv-1 columns into the conv-state cache, and SSM_CONV [+ ADD] + SILU (ggml_cuda_op_ssm_conv_state).
-// GGML_CUDA_CONV_STATE_FUSE=0 turns it off.
+// Two layouts: the token-major cells (state [3, nch] contiguous, tail a VIEW) and the D148 replay history with
+// ngram/MTP (build_conv_state_replay_at: the window a TRANSPOSE of a [nch, 3] block, the tail a TRANSPOSE of the
+// window view, the cells channels first). GGML_CUDA_CONV_STATE_FUSE=0 turns it off.
 static int ggml_cuda_try_conv_state_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
     static const bool enabled = [] {
         const char * v = getenv("GGML_CUDA_CONV_STATE_FUSE");
@@ -2040,8 +2042,15 @@ static int ggml_cuda_try_conv_state_fuse(ggml_backend_cuda_context * ctx, ggml_c
     const ggml_tensor * st  = cat->src[0];
     const ggml_tensor * xn  = cat->src[1];
     if (st->type != GGML_TYPE_F32 || st->ne[0] != 3 || st->ne[1] != nch || ggml_nelements(st) != 3*nch ||
-            !ggml_is_contiguous(st) || xn->type != GGML_TYPE_F32 || xn->ne[0] != 1 || xn->ne[1] != nch ||
+            st->nb[0] % sizeof(float) != 0 || st->nb[1] % sizeof(float) != 0 ||
+            xn->type != GGML_TYPE_F32 || xn->ne[0] != 1 || xn->ne[1] != nch ||
             ggml_nelements(xn) != nch || xn->nb[1] % sizeof(float) != 0) {
+        return 0;
+    }
+    // column j of channel c at st[c*in_sc + j*in_sj]: contiguous (3, 1) or the replay window (1, nch)
+    const int64_t in_sj = (int64_t) (st->nb[0] / sizeof(float));
+    const int64_t in_sc = (int64_t) (st->nb[1] / sizeof(float));
+    if (!(in_sj == 1 && in_sc == 3) && !(in_sc == 1 && in_sj >= nch)) {
         return 0;
     }
     const int j = ggml_cuda_hc_seg_next(cg, i + 1);
@@ -2050,11 +2059,19 @@ static int ggml_cuda_try_conv_state_fuse(ggml_backend_cuda_context * ctx, ggml_c
     }
     const ggml_tensor * tail = cg->nodes[j]->src[0];
     const ggml_tensor * sdst = cg->nodes[j]->src[1];
-    if (tail->op != GGML_OP_VIEW || tail->view_src != cat || tail->view_offs != sizeof(float) || tail->ne[0] != 3 ||
-            tail->ne[1] != nch || ggml_nelements(tail) != 3*nch || tail->nb[1] != cat->nb[1] ||
+    // the CPY walks the tail in its logical order into the contiguous cells: [3, nch] (a VIEW, columns 1..3 of each
+    // channel) gives out[c*3 + j], [nch, 3] (the TRANSPOSE of that view) gives out[c + j*nch]
+    const bool tail_tok = tail->op == GGML_OP_VIEW && tail->ne[0] == 3 && tail->ne[1] == nch &&
+                          tail->nb[0] == sizeof(float) && tail->nb[1] == cat->nb[1];
+    const bool tail_chn = tail->op == GGML_OP_TRANSPOSE && tail->ne[0] == nch && tail->ne[1] == 3 &&
+                          tail->nb[0] == cat->nb[1] && tail->nb[1] == sizeof(float);
+    if ((!tail_tok && !tail_chn) || tail->view_src != cat || tail->view_offs != sizeof(float) ||
+            ggml_nelements(tail) != 3*nch ||
             sdst->type != GGML_TYPE_F32 || !ggml_is_contiguous(sdst) || ggml_nelements(sdst) != 3*nch) {
         return 0;
     }
+    const int64_t out_sc = tail_tok ? 3 : 1;
+    const int64_t out_sj = tail_tok ? 1 : nch;
     const int k = ggml_cuda_hc_seg_next(cg, j + 1);
     if (k >= cg->n_nodes || cg->nodes[k]->op != GGML_OP_SSM_CONV || cg->nodes[k]->src[0] != cat) {
         return 0;
@@ -2078,21 +2095,27 @@ static int ggml_cuda_try_conv_state_fuse(ggml_backend_cuda_context * ctx, ggml_c
     // thread c reads its state cells and x_new[c] before it writes its state cells and out[c]; anything else that
     // overlaps would be read by one thread after another wrote it
     const ggml_tensor * out = silu != nullptr ? silu : conv;
-    const size_t nst = 3*nch*sizeof(float);
+    const size_t nsi = (size_t) ((nch - 1)*in_sc + 2*in_sj + 1)*sizeof(float);
+    const size_t nso = (size_t) ((nch - 1)*out_sc + 2*out_sj + 1)*sizeof(float);
     const size_t nxn = (size_t) (nch - 1)*xn->nb[1] + sizeof(float);
     const size_t nou = ggml_nbytes(out);
     auto ov = [](const void * p, size_t np, const void * q, size_t nq) {
         return (const char *) p < (const char *) q + nq && (const char *) q < (const char *) p + np;
     };
-    const bool x_contig = xn->nb[1] == sizeof(float);
-    if ((ov(sdst->data, nst, st->data, nst) && sdst->data != st->data) || ov(sdst->data, nst, xn->data, nxn) ||
-            ov(out->data, nou, st->data, nst) || ov(out->data, nou, sdst->data, nst) ||
+    const bool x_contig  = xn->nb[1] == sizeof(float);
+    const bool same_cell = sdst->data == st->data && in_sc == out_sc && in_sj == out_sj;
+    if ((ov(sdst->data, nso, st->data, nsi) && !same_cell) || ov(sdst->data, nso, xn->data, nxn) ||
+            ov(out->data, nou, st->data, nsi) || ov(out->data, nou, sdst->data, nso) ||
             (ov(out->data, nou, xn->data, nxn) && !(out->data == xn->data && x_contig)) ||
             !ggml_is_contiguous(out)) {
         return ggml_cuda_moe_tail_trace("K19 refused (aliasing)", cat);
     }
-    if (!ggml_cuda_op_ssm_conv_state(*ctx, conv, bias_add, silu, (const float *) st->data, (const float *) xn->data,
-                                     (int64_t) (xn->nb[1] / sizeof(float)), (float *) sdst->data)) {
+    const ggml_cuda_conv_state_io io = {
+        (const float *) st->data, in_sc, in_sj,
+        (const float *) xn->data, (int64_t) (xn->nb[1] / sizeof(float)),
+        (float *) sdst->data, out_sc, out_sj,
+    };
+    if (!ggml_cuda_op_ssm_conv_state(*ctx, conv, bias_add, silu, io)) {
         return ggml_cuda_moe_tail_trace("K19 refused (shape)", cat);
     }
     ggml_cuda_moe_tail_trace("K19 fused", cat);
