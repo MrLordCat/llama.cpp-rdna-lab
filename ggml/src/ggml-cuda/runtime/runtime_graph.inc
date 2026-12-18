@@ -3294,11 +3294,52 @@ static void ggml_cuda_disk_verify(ggml_backend_cuda_context & ctx, const ggml_cu
     CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(), ggml_cuda_disk_verify_cb, arg));
 }
 
-static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) {
-    static const int slots_env = [] {
+// R173 P6: slots per expert tensor, from GGML_CUDA_EXPERT_CACHE_SLOTS or else from the planner's
+// GGML_VK_EXPERT_CACHE_SLOTS (serve.ps1 and GUI 2.0 write that name). A bare number is the default (128 without
+// either), "ROCm<N>=S" sets device N, entries naming another backend ("Vulkan0=128") are ignored; 0 turns it off.
+static int ggml_cuda_expert_cache_slots(int device) {
+    static const std::vector<int> slots = [] {
+        std::vector<int> s(GGML_CUDA_MAX_DEVICES, 128);
         const char * v = getenv("GGML_CUDA_EXPERT_CACHE_SLOTS");
-        return v ? atoi(v) : 128;
+        if (v == nullptr) {
+            v = getenv("GGML_VK_EXPERT_CACHE_SLOTS");
+        }
+        if (v == nullptr) {
+            return s;
+        }
+        std::vector<std::string> toks;
+        std::string str(v);
+        for (size_t b = 0; b <= str.size();) {
+            const size_t e = std::min(str.find(',', b), str.size());
+            std::string t = str.substr(b, e - b);
+            t.erase(0, t.find_first_not_of(" \t"));
+            t.erase(t.find_last_not_of(" \t") + 1);
+            if (!t.empty()) {
+                toks.push_back(t);
+            }
+            b = e + 1;
+        }
+        for (const auto & t : toks) {
+            if (t.find('=') == std::string::npos) {
+                std::fill(s.begin(), s.end(), atoi(t.c_str()));
+            }
+        }
+        for (const auto & t : toks) {
+            const size_t eq = t.find('=');
+            if (eq != std::string::npos && t.compare(0, 4, "ROCm") == 0) {
+                const int d = atoi(t.substr(4, eq - 4).c_str());
+                if (d >= 0 && d < GGML_CUDA_MAX_DEVICES) {
+                    s[d] = atoi(t.c_str() + eq + 1);
+                }
+            }
+        }
+        return s;
     }();
+    return device >= 0 && device < GGML_CUDA_MAX_DEVICES ? slots[device] : 128;
+}
+
+static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) {
+    const int slots_env = ggml_cuda_expert_cache_slots(ctx.device);
     if (slots_env <= 0) {
         return nullptr;
     }

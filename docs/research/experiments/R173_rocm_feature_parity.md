@@ -680,6 +680,36 @@ answer (`53427b32`). A plain step is faster on ROCm (median 9.78 against 10.02 m
    The ROCm D149 fix (R172 §4ab) was also re-checked against the drift: L3 4823 without it, 4761 with it, one
    pair, inside the run-to-run spread of this session; it stays.
 
+## 3n. P6: the one-card `serve.ps1` plan on ROCm (2026-12-18)
+
+Running the plan that `serve.ps1 -Model q4 -Devices ROCm0` prints (`build_logs/d165-decode/readme_run.ps1
+-PlanBin/-RunBin build-rocm102/...`) found two faults:
+
+1. **The 60 slots of section 3l never reached ROCm.** The expert cache read only `GGML_CUDA_EXPERT_CACHE_SLOTS`
+   (default 128), and the plans write `GGML_VK_EXPERT_CACHE_SLOTS`. `ggml_cuda_expert_cache_slots`
+   (`runtime_graph.inc`) now falls back to the Vulkan name, takes a bare number as the default and `ROCm<N>=S`
+   per device, and ignores other backends' entries. The plan sets 60 on a ROCm card and 64 on Vulkan (`serve.ps1`,
+   and `serve.sh` the same way); the log shows "60 of 256 experts".
+2. **The second request aborted** (`runtime_backend.inc:37`, "unsupported buffer type") in `prompt_save`: the
+   plan's `--cache-ram 2048` reads the sequence state through the backend's async get, and the KV of the layers in
+   RAM lives in `ROCm0_Host_Direct`. The four async set/get calls now wait for the stream and copy through the
+   buffer's own interface when the buffer is host memory (host-direct or pinned host); the host-direct `set_tensor`
+   already drops the P2c blocks of the range it writes. Saves (78-871 MiB) and a restore (`found better prompt`,
+   7913 tokens) ran, and the answer after the restore was right.
+
+The plan on this machine: experts of 11 layers in VRAM and 29 in RAM, KV of 10 layers in RAM, 98K, ub 4096 (the
+hand-picked runs of section 3l had 28 in RAM). Same card, same session, prefill / decode t/s, answers 4/4 in each:
+
+| run | L1 | L3 | answer prompts (8K / 64K) |
+| --- | --- | --- | --- |
+| ROCm0, 60 slots, first run after the rebuild | 1461.3 / 48.40 | 1395.0 / 48.94 | 1610-1620 / 1451 |
+| ROCm0, 60 slots, `LLAMA_UBATCH_TIMING=1` | 1600.1 / 49.31 | 1438.7 / 49.60 | 1613-1620 / 1445-1450 |
+| Vulkan1, 64 slots | 1649.4 / 55.19 | 1533.3 / 51.96 | 1659-1663 / 1535 |
+
+The first ROCm run's bench prompts were the only slow ones (its answer prompts of the same size ran at the second
+run's speed), so it is counted as a one-off. On the plan users get, ROCm is -3% / -6% in prefill and -11% / -5% in
+decode against Vulkan on the same card; the decode gap is the per-tensor expert cache of section 3k.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -752,15 +782,20 @@ in the exe).
 - 2026-12-18, section 3l: P2c done and bit-exact (+13% decode with KV in RAM at equal slots). It needs about
   0.5 GiB of free VRAM after load on Windows HIP: the one-card Q4 98K plan takes 60 instead of 64 expert slots
   and still gains 9% decode. The one-card plan stays behind Vulkan (decode -18% / -10%).
+- 2026-12-18, section 3n: P6 for one card. The plans' slot count now reaches the ROCm build (60 on ROCm),
+  and the prompt cache no longer aborts with KV in RAM. On the `serve.ps1` plan ROCm is at -3% / -6% prefill
+  and -11% / -5% decode against Vulkan on the same card, answers 4/4.
 
 ## Next
 
-- P6 has to plan the P2c margin (60 slots on the one-card Q4 98K plan).
+- Two-card ROCm plans with experts in RAM: check the P2c margin (they keep 64 slots).
+- One-card decode: a per-layer expert cache with the fusions kept (the Vulkan D159 shape), estimated at ~2 ms
+  per token; the section 3n gap is 2.2 ms (L1) and 0.9 ms (L3).
 - The disk flips of section 3k: verify mode on the Q6 plan, more repetitions.
 - Q6 prefill: partial disk reads (only the experts not in the decode cache, holes from VRAM).
 - Decode on host tiers: fewer bytes per miss, or misses overlapped with the cached experts' matmuls.
-- P6: `serve.ps1` / `serve.sh` emit the ROCm tier env with the cache budget,
-  RAM expert layers on `ROCm1`.
+- P6: RAM expert layers on `ROCm1` in the two-card plans; README and GUI still describe the scripts as Vulkan
+  plans (the GUI has no tier planner, `docs/research/ENV_VARS.md` lists the ROCm switches).
 - Open question for P2b: whether the KV staging can reuse the pool the backend
   already allocates for FA, or needs its own scratch per layer.
 

@@ -267,7 +267,11 @@ if ($p.moe) {
         $tier = 'experts'
         $batch = 4096; $ubatch = 4096
         $env_.LLAMA_VK_KV_HOST_LAYERS = "$($p.attn)"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
-        $env_.GGML_VK_EXPERT_CACHE_SLOTS = '64'
+        # R173 section 3l: ROCm keeps freed VRAM in the HIP runtime's resource cache, and its decode block cache
+        # of the host KV (P2c) is made after the prompt: with 64 slots on Q4 at 98K every prompt after the first
+        # decode ran 2.2x slower, 60 slots leave room (+9% decode against 64 without P2c). The ROCm build reads
+        # this Vulkan name too (GGML_CUDA_EXPERT_CACHE_SLOTS takes precedence).
+        $env_.GGML_VK_EXPERT_CACHE_SLOTS = $(if ($gpus[0].dev -like 'ROCm*') { '60' } else { '64' })
         $dense = $p.W - $p.L * $p.E
         # V174: the compute buffer (the QSA slice mask and scores, the pool mask of the ubatch) and the lazy KV stages
         # grow ~14 MiB per 1K of context beyond the indexer cache. Measured peak minus this plan (Q4, Vulkan0):

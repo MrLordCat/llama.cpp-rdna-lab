@@ -191,7 +191,7 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
     -v kv="$kv" -v kvq4="$kvq4" -v idx="$idx" -v rs="$rs" -v attn="$attn" \
     -v ctx="$ctx" -v mtp="$mtp" -v ngram="$ngram" -v ram="$ram_mib" -v bytes="$file_bytes" \
     -v lw_s="$lw" -v ex_s="$ex" -v out="$out" -v mtpw="$mtpw" -v emb="$emb" -v pad="$pad" \
-    -v fixed_order="$([[ -n $devices ]] && echo 1 || echo 0)" '
+    -v fixed_order="$([[ -n $devices ]] && echo 1 || echo 0)" -v dev0="${gpu_dev[0]}" '
     function floor_num(x, i) { i = int(x); return i - (x < i) }
     function ceil_num(x, i) { i = int(x); return i + (x > i) }
     function round_even(x, i, d) {
@@ -308,7 +308,9 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
                 batch = 4096; ubatch = 4096
                 env("LLAMA_VK_KV_HOST_LAYERS", attn)
                 env("LLAMA_VK_KV_HOST_DIRECT", "1")
-                env("GGML_VK_EXPERT_CACHE_SLOTS", "64")
+                # R173 section 3l: a ROCm build keeps freed VRAM in the HIP resource cache and makes its decode
+                # cache of the host KV after the prompt; 60 slots leave the room for it (see serve.ps1)
+                env("GGML_VK_EXPERT_CACHE_SLOTS", dev0 ~ /^ROCm/ ? "60" : "64")
                 dense = W - L * E
                 # V174: +14 MiB per 1K of context above 128K (compute buffer and lazy KV stages; see serve.ps1)
                 fixed = dense + L * S + 37 + ctxK * idx + 2950 + 14 * max(0, ctxK - 128) + mtpCost

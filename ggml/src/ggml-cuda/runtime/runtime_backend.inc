@@ -15,10 +15,27 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+// R173 P6: the KV of the layers in RAM lives in this device's host-direct buffer, and the prompt cache
+// (llama_state_seq_get_data / set_data with --cache-ram) reaches it through these async calls: the second request of
+// a ROCm serve.ps1 plan with KV in RAM aborted on "unsupported buffer type". Such memory is host memory: wait for
+// the stream (kernels may still read or write it), then copy through the buffer's own interface, which also drops
+// the decode block caches (P2c) of a written range.
+static bool ggml_backend_cuda_async_io_on_host(ggml_backend_cuda_context * cuda_ctx, ggml_backend_buffer_t buf) {
+    if (!ggml_backend_buft_is_cuda_host_direct(buf->buft) && !ggml_backend_buft_is_cuda_host(buf->buft)) {
+        return false;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    return true;
+}
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    if (ggml_backend_cuda_async_io_on_host(cuda_ctx, buf)) {
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     if (ggml_cuda_q3k_padded_storage_tensor_physical(tensor)) {
@@ -34,6 +51,10 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    if (ggml_backend_cuda_async_io_on_host(cuda_ctx, buf)) {
+        ggml_backend_tensor_get(tensor, data, offset, size);
+        return;
+    }
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     if (ggml_cuda_q3k_padded_storage_tensor_physical(tensor)) {
@@ -49,6 +70,10 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    if (ggml_backend_cuda_async_io_on_host(cuda_ctx, buf)) {
+        ggml_backend_tensor_set_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     if (ggml_cuda_q3k_padded_storage_tensor_physical(tensor)) {
@@ -70,6 +95,10 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    if (ggml_backend_cuda_async_io_on_host(cuda_ctx, buf)) {
+        ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     if (ggml_cuda_q3k_padded_storage_tensor_physical(tensor)) {

@@ -173,6 +173,22 @@ Reporting:
 | --- | --- |
 | `GGML_VK_MEM_REPORT=<MiB>` | log backend allocations of at least 64 MiB and a per-tag device table each time the device-local total grows by that step (`<= 1` means 256 MiB); the same counters back the memory breakdown's `backend` and `peak` columns |
 
+## ROCm/HIP - host KV cache and MoE experts (R173)
+
+The ROCm build reads the Vulkan names above for the placement, and backend-neutral aliases
+(`LLAMA_KV_HOST_*`, `LLAMA_EXPERTS_HOST`, `LLAMA_EXPERTS_DISK`; the `LLAMA_VK_*` name wins when both are set).
+The memory lands in `ROCm<N>_Host_Direct`. The kernels' own switches:
+
+| Var | Purpose |
+| --- | --- |
+| `GGML_CUDA_KV_POOL_CACHE=0` | disable (default on) the per-layer VRAM cache of 4-cell decode blocks of host KV (P2c) and read host memory in place |
+| `GGML_CUDA_KV_POOL_CACHE_SLOTS=N` | 4-cell blocks per layer (default 2048). On Windows the HIP runtime keeps freed VRAM in its resource cache, so this cache needs ~0.5 GiB free after load; `serve.ps1` / `serve.sh` plan one ROCm card with 60 expert slots instead of 64 for it (R173 section 3l) |
+| `GGML_CUDA_EXPERT_CACHE_SLOTS=N` | decode-cache experts per host or disk tensor: a bare number is the default (default 128), `ROCm1=96` sets one device, entries of another backend are ignored, `0` turns the cache off. Unset, the value of `GGML_VK_EXPERT_CACHE_SLOTS` is used, so the plans' setting reaches both builds |
+| `GGML_CUDA_EXPERT_CACHE_WARM=0` | disable (default on) the warm-up of the decode cache from a large-batch expert node's VRAM copy |
+| `GGML_CUDA_EXPERT_GATHER=0` | copy whole host expert tensors for small batches instead of gathering the routed experts (default on; disk tensors always gather) |
+| `GGML_CUDA_EXPERT_PREFETCH=0` | disable (default on) the copy of the next host expert tensor on a second stream while the current node computes |
+| `GGML_CUDA_EXPERT_CACHE_STATS=N` | diagnostics: hit and miss counts every N calls (synchronizes; run with `GGML_HIP_DISABLE_GRAPHS=1`) |
+
 ## ROCm/HIP - observability
 
 `GGML_TRACE_*`: CUDA graph state/timing/alloc/diff, node timing, pool,
