@@ -602,6 +602,65 @@ on Vulkan, and the memory plan has to leave room for it: on this plan 60 slots w
 margin than the cache's 83 MiB. The free VRAM reported at exit was 321 MiB for 64 slots with P2c (broken) and
 521 MiB for 60 slots (works).
 
+## 3m. ngram-v2 on ROCm against Vulkan: where the edit tasks lose (2026-12-18)
+
+The L1/L3 bench text gives ngram almost nothing (1 of 63 drafted tokens accepted), so ngram-v2 was compared on
+the D169 S1 edit set (`build_logs/d169-ngram/run.py`, now with `D169_BIN` for the ROCm binary), two cards, Qwen4
+Q4. Where both backends write the same text, ROCm was 3-10% slower (ru_edit 217 against 243 t/s). The step logs
+(`build_logs/r173-rocm/postverify.py`) split it:
+
+| Step | ROCm | Vulkan |
+| --- | ---: | ---: |
+| decode, no draft (median) | 9.13 ms | 9.11 ms |
+| verify, 32 rows | 47.9 ms | 43.8 ms |
+| verify, 64 rows | 69.1 ms | 73.5 ms |
+| first decode after a verify (mean) | 17.5 ms (+8.4) | 13.1 ms (+4.0) |
+
+Three findings, in order:
+
+1. **K19 missed the ngram layout** (R172 section 4ad, K19b, committed): with ngram on, every GDN layer ran its
+   conv window as three launches. Fixed, bit-exact, ngram decode +1.6%.
+2. **Capturing the verify graphs is slower.** They run uncaptured because `MUL_MAT_ID` with more rows than the
+   MMVQ limit is marked as needing a sync. The MMQ path it takes keeps the expert ids on the device, so capture
+   would be safe; it was tried and rejected: verify +10 ms (w32 58 against 48 ms, w64 80 against 69), edit tasks
+   294.8 against 322.6 t/s, same texts. Large captured graphs replay no faster than direct launches on Windows HIP
+   (as in R172).
+3. **Four graphs in three slots.** ngram-v2 verifies 64 rows, and 32 after a re-anchor (v2.3, `RE_LEN` 31, sized
+   for three graphs next to MTP). Without MTP, the default, four TG graphs rotate (w64, w32, decode, decode after
+   a partial accept), but the target parked only two. The LRU rebuilt a graph after most drafts; on ROCm the
+   rebuilt graph also goes through warm-up and capture again (`build_logs/r173-rocm/gseq.py` on a
+   `GGML_TRACE_CUDA_GRAPH_STATE` log). `LLAMA_TG_GRAPH_SLOTS_TARGET` now defaults to 3 for such a target
+   (`llama-context.cpp`). Slots are made on demand.
+
+Edit set, 98K context (the lane's), same texts in every pair, OS memory counters (`build_logs/r173-rocm/slots_mem.ps1`):
+
+| Lane | 2 slots | 3 slots | VRAM peak |
+| --- | ---: | ---: | --- |
+| Q4 ROCm | 321.5 | 327.6 (default build: 325.7) | unchanged |
+| Q4 Vulkan | 339.2 | 345.3 | +36 MB |
+| Q6 Vulkan (full card, 0 MiB free at exit) | 275.4 | **323.3** | +83 MB, shared unchanged |
+| Q4 Vulkan ngram-v2 + MTP | 410.5 | 409.3 | - |
+
+On Q6 the two-slot run lost ru_edit (58.6 against 222.1 t/s, verify mean 91 against 69 ms): a rebuilt graph
+re-allocates on a card with no free VRAM. Next to MTP three graphs rotate, so nothing changes there. The L1/L3
+lane is unchanged (one verify per request): ROCm 4990 / 105.48 and 4787 / 98.96, Vulkan 4754 / 97.77 and
+4846 / 99.18, hashes as before, answers 4/4.
+
+What is left of the ROCm gap on edits (Q4, 98K, three slots: ROCm 325.7-328.9 against Vulkan 345.3 t/s) is the
+first decode after a verify: +6.6 ms over a plain decode on ROCm, +2.8 ms on Vulkan. With `LLAMA_UBATCH_TIMING_SYNC`
+and the graph states per step (py_hints): replayed, that graph costs 9.95 ms (plain decode 8.98), run direct 15.8
+and captured 17.8. It rarely gets to a replay: every 256 KV cells the KQ mask grows a tile and every TG graph is
+rebuilt, and ngram commits 30-60 tokens per verify, so the graph that runs once per verify is new again after a
+few verifies. It is the HIP launch cost of R172 (about 3500 direct launches), not a missing mechanism.
+
+4. **Rejected: recapture on a D149 change.** A rebuilt graph on ROCm1 ran direct twice before its capture (its
+   first run learns its D149 put, which reset the warm-up). Treating a D149 change as "capture again" instead
+   made both cards go direct, capture, replay in step, but measured neutral: edits +0.4% / +0.2% (327.6 against
+   328.9 and 328.4), L3 decode 102.68 / 102.44 against 103.17 / 102.93, same hashes. Not kept.
+
+Open: a coarser KV padding for the TG graphs (fewer rebuilds on both backends) would change the FA tiling; it
+needs a KLD gate and is in `DEFERRED.md`.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,

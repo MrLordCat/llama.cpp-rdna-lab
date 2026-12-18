@@ -469,15 +469,19 @@ llama_context::llama_context(
     // target's TG compute buffers grow with the context: three extra target schedulers at 98K context
     // oversubscribed the VRAM and WDDM paging made prefill 10x slower, so the target opts in with
     // LLAMA_TG_GRAPH_SLOTS_TARGET=N. Other MTP models opt in with LLAMA_TG_GRAPH_SLOTS=N.
-    // D169 v2.4: a target verifying long drafts parks two graphs by default, so the verify-width graph, the decode
-    // graph and the decode graph that replays the kept tokens after a partial accept are all kept (a switch rebuilt
-    // and re-split the graph, 5-7 ms on Qwen4, twice per draft)
+    // D169 v2.4: a target verifying long drafts parks graphs, so the verify-width graphs, the decode graph and the
+    // decode graph that replays the kept tokens after a partial accept are all kept (a switch rebuilt and re-split
+    // the graph, 5-7 ms on Qwen4, twice per draft). R173: three, not two - ngram-v2 without MTP verifies two widths
+    // (64 rows, and 32 after a re-anchor), so four graphs rotate; with two slots the LRU rebuilt one after most
+    // drafts (ROCm also re-captures it). Slots are made on demand: the third costs no VRAM until a fourth graph
+    // appears (+0..83 MB measured). Edit tasks at 98K: Q4 ROCm +1.9%, Q4 Vulkan +1.8%, Q6 Vulkan +17% (ru_edit 3.8x
+    // on the full card), same texts.
     tg_wide_verify = rs_seq_replay_raised && sched_tg_max_seq_tokens > tg_seq_tokens_default_base;
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS",
                 model.arch == LLM_ARCH_QWEN4EXP ? 3u : 0u, 0u, 8u);
     } else {
-        tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS_TARGET", tg_wide_verify ? 2u : 0u, 0u, 8u);
+        tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS_TARGET", tg_wide_verify ? 3u : 0u, 0u, 8u);
     }
 
     cparams.op_offload = params.op_offload;

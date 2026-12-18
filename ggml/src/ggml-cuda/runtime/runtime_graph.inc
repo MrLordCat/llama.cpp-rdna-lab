@@ -45,6 +45,8 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             const int mmvq_mmid_max = get_mmvq_mmid_max_batch(node->src[0]->type, cc);
+            // R173: the MMQ path is capture-safe, but capturing the 32/64-row draft-verify graphs was measured slower
+            // on Windows HIP (verify +10 ms, ngram-v2 edit tasks -8.6%), so these graphs stay direct
             if (!ggml_is_quantized(node->src[0]->type) || node->ne[2] > mmvq_mmid_max) {
                 // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
                 // TODO: figure out a way to enable for larger batch sizes, without hurting performance
@@ -4934,7 +4936,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
 #if defined(GGML_USE_HIP) && defined(_WIN32)
             {
-                // D149: the handoff gets are part of the captured graph
+                // D149: the handoff gets are part of the captured graph. R173 (section 3m): recapturing on a change
+                // here instead of a new warm-up was measured neutral (ngram-v2 edits +0.2..0.4%) and not kept
                 static thread_local std::vector<uintptr_t> sig;
                 ggml_cuda_d149_pending_signature(cuda_ctx, sig);
                 if (sig != graph->d149_sig) {

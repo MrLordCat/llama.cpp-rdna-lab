@@ -446,7 +446,8 @@ keeps the MTP depth of 3 until it has a replay path (it got one in section 14, s
 3. **Parked graphs.** Each switch between the 64-row verify and the decode width rebuilt and re-split the target
    graph: build 1.5 ms plus allocation 5.4 ms, on both sides of a wide draft. The MTP step right after a wide
    verify took 21.9 ms instead of 14.7.
-   - Such a target now keeps two parked TG graphs (`LLAMA_TG_GRAPH_SLOTS_TARGET`, D148 slots).
+   - Such a target now keeps two parked TG graphs (`LLAMA_TG_GRAPH_SLOTS_TARGET`, D148 slots). Three since
+     2026-12-18: the v2.3 re-anchor adds a 32-row verify, so four graphs rotate without MTP (R173 §3m).
    - Next to MTP two graphs alternate (the 3-row verify always takes the replay path). One slot already gave
      14.8 ms there.
    - Without MTP three graphs rotate: the 64-row verify, the decode that replays the kept tokens after a partial
