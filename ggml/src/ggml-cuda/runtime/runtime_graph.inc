@@ -3568,7 +3568,11 @@ static bool r172_ns_enabled() {
     static const bool e = getenv("GGML_R172_NODE_STAMPS") != nullptr;
     return e;
 }
-__global__ static void k_r172_ns(unsigned long long * st, int slot) {
+// dep (PP mode): a pointer into the compute buffer, unused by the kernel. clr's memory-dependency tracking sees the
+// allocation among the kernel arguments and puts a barrier before the stamp, so it fires only after the previous
+// node has finished (without it the stamp only waits for the previous node's last workgroup to be dispatched).
+__global__ static void k_r172_ns(unsigned long long * st, int slot, const void * dep) {
+    GGML_UNUSED(dep);
     if (threadIdx.x != 0) {
         return;
     }
@@ -3598,7 +3602,7 @@ static void r172_ns_prepare(ggml_backend_cuda_context * ctx, int n_nodes) {
     s.n_nodes = n_nodes;
     s.evals = 0;
 }
-static void r172_ns_stamp(ggml_backend_cuda_context * ctx, int node_idx) {
+static void r172_ns_stamp(ggml_backend_cuda_context * ctx, int node_idx, const void * dep = nullptr) {
     r172_ns_state & s = r172_ns_states[ctx->device];
     if (s.d == nullptr || (int) s.idx.size() >= r172_ns_max_slots - 1) {
         return;
@@ -3607,8 +3611,96 @@ static void r172_ns_stamp(ggml_backend_cuda_context * ctx, int node_idx) {
     if (node_idx >= 0) {
         s.idx.push_back(node_idx);
     }
-    k_r172_ns<<<1, 32, 0, ctx->stream()>>>(s.d, slot);
+    k_r172_ns<<<1, 32, 0, ctx->stream()>>>(s.d, slot, dep);
 }
+// R172 PP (diagnostic, GGML_R172_PP_STAMPS=N): the same stamps on the graphs that are not captured (the prompt
+// ubatches). Every evaluation is read back and summed per op class (the launched group, matmul source types); every
+// N evaluations per device the host prints the totals ('R172 PP dev=D' lines).
+static int r172_pp_every() {
+    static const int n = getenv("GGML_R172_PP_STAMPS") != nullptr ? std::max(1, atoi(getenv("GGML_R172_PP_STAMPS"))) : 0;
+    return n;
+}
+struct r172_pp_acc {
+    std::map<std::string, std::pair<double, long long>> by_cls;
+    double total = 0.0;
+    int    evals = 0;
+};
+static r172_pp_acc r172_pp_accs[GGML_CUDA_MAX_DEVICES];
+static void r172_pp_begin(ggml_backend_cuda_context * ctx) {
+    r172_ns_state & s = r172_ns_states[ctx->device];
+    const size_t bytes = (2 + 2 * (size_t) r172_ns_max_slots) * sizeof(unsigned long long);
+    if (s.d == nullptr) {
+        CUDA_CHECK(cudaMalloc((void **) &s.d, bytes));
+    }
+    static std::vector<unsigned long long> init;
+    if (init.empty()) {
+        init.assign(2 + 2 * (size_t) r172_ns_max_slots, 0);
+        init[1] = (unsigned long long) (long long) -2;
+    }
+    CUDA_CHECK(cudaMemcpy(s.d, init.data(), bytes, cudaMemcpyHostToDevice));
+    s.idx.clear();
+    s.n_nodes = -1;  // not a captured graph: r172_ns_report ignores it
+}
+static void r172_pp_end(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph) {
+    r172_ns_state & s = r172_ns_states[ctx->device];
+    if (s.d == nullptr || s.idx.empty()) {
+        return;
+    }
+    const size_t n = 2 + 2 * s.idx.size();
+    std::vector<unsigned long long> h(n);
+    CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+    CUDA_CHECK(cudaMemcpy(h.data(), s.d, n * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+    r172_pp_acc & a = r172_pp_accs[ctx->device];
+    for (size_t k = 0; k < s.idx.size(); ++k) {
+        if (h[3 + 2 * k] == 0) {
+            continue;
+        }
+        const double us = (double) h[2 + 2 * k] / 100.0;  // 100 MHz wall clock
+        const int end = k + 1 < s.idx.size() ? s.idx[k + 1] : cgraph->n_nodes;
+        std::string cls;
+        for (int j = s.idx[k]; j < end; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+                    t->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            if (!cls.empty()) {
+                cls += "+";
+            }
+            cls += ggml_op_desc(t);
+            if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && t->src[0] != nullptr) {
+                cls += ":";
+                cls += ggml_type_name(t->src[0]->type);
+                char buf[32];
+                snprintf(buf, sizeof(buf), "[%lldx%lld]", (long long) t->src[0]->ne[0], (long long) t->src[0]->ne[1]);
+                cls += buf;
+            }
+        }
+        // the first node's name without its layer suffix
+        std::string nm = cgraph->nodes[s.idx[k]]->name;
+        const size_t dash = nm.rfind('-');
+        if (dash != std::string::npos && dash + 1 < nm.size() && isdigit((unsigned char) nm[dash + 1])) {
+            nm.resize(dash);
+        }
+        cls += "  {" + nm + "}";
+        auto & e = a.by_cls[cls];
+        e.first  += us;
+        e.second += 1;
+        a.total  += us;
+    }
+    s.idx.clear();
+    if (++a.evals % r172_pp_every() != 0) {
+        return;
+    }
+    std::vector<std::pair<std::string, std::pair<double, long long>>> v(a.by_cls.begin(), a.by_cls.end());
+    std::sort(v.begin(), v.end(), [](const auto & x, const auto & y) { return x.second.first > y.second.first; });
+    GGML_LOG_INFO("R172 PP dev=%d evals=%d total=%.1f ms\n", ctx->device, a.evals, a.total / 1000.0);
+    for (const auto & e : v) {
+        GGML_LOG_INFO("R172 PP dev=%d cls %9.1f us %6lld x %8.2f us  %s\n", ctx->device, e.second.first, e.second.second,
+                      e.second.first / (double) e.second.second, e.first.c_str());
+    }
+}
+
 static void r172_ns_report(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph) {
     r172_ns_state & s = r172_ns_states[ctx->device];
     if (s.d == nullptr || s.idx.empty() || cgraph->n_nodes != s.n_nodes || ++s.evals % 100 != 0) {
@@ -3982,8 +4074,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     chunk_launched++;
                 }
 #endif
-                if (r172_ns_enabled() && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes > 1000) {
-                    r172_ns_stamp(cuda_ctx, i);  // R172 NS diagnostic
+                if ((r172_ns_enabled() && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes > 1000) ||
+                        (r172_pp_every() > 0 && !use_cuda_graph && cgraph->n_nodes > 1000)) {
+                    r172_ns_stamp(cuda_ctx, i, use_cuda_graph ? nullptr : node->data);  // R172 NS / PP diagnostic
                 }
 
                 double node_pre_sync_ms = 0.0;
@@ -4188,8 +4281,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
-            if (r172_ns_enabled() && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes > 1000) {
-                r172_ns_stamp(cuda_ctx, -1);  // R172 NS diagnostic: close the last slot
+            if ((r172_ns_enabled() && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes > 1000) ||
+                    (r172_pp_every() > 0 && !use_cuda_graph && cgraph->n_nodes > 1000)) {
+                r172_ns_stamp(cuda_ctx, -1, use_cuda_graph ? nullptr : cgraph->nodes[cgraph->n_nodes - 1]->data);  // R172 NS / PP: close the last slot
             }
 #if defined(GGML_USE_HIP) && defined(_WIN32)
 #ifdef USE_CUDA_GRAPH
@@ -4736,9 +4830,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif
 
+    const bool r172_pp = r172_pp_every() > 0 && !use_cuda_graph && cgraph->n_nodes > 1000;
+    if (r172_pp) {
+        r172_pp_begin(cuda_ctx);  // R172 PP diagnostic
+    }
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
     if (r172_ns_enabled() && use_cuda_graph && cgraph->n_nodes > 1000) {
         r172_ns_report(cuda_ctx, cgraph);  // R172 NS diagnostic
+    }
+    if (r172_pp) {
+        r172_pp_end(cuda_ctx, cgraph);  // R172 PP diagnostic
     }
 
 #if defined(GGML_USE_HIP)

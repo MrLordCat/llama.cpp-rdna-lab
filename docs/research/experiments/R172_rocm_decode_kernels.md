@@ -1364,6 +1364,69 @@ Qwen4 Q4, L1, two cards, interleaved. The check run had answers 2/2 and hashes
 | `GGML_CUDA_ROUTER_GATE_FUSE=0` | 103.51 | 104.69 | 104.10 |
 | K21 | 105.18 | 104.75 | **104.97 (+0.8%)** |
 
+## 4v. The prompt: per-op stamps, and K22 (GDN prefill, +6.3%, bit-exact)
+
+After K21, decode was ahead of Vulkan (105.13 against 104.80 no-spec, 100.45 against 98.20 with ngram-v2), but the
+prompt was not (4486 against 4814 t/s, -6.8%).
+
+**Prompt profiler.** `GGML_R172_PP_STAMPS=N` (diagnostic, off by default) puts the node stamps of section 4o on the
+graphs that are not captured, which are the prompt ubatches. Each stamp gets a compute-buffer pointer as a dummy
+argument, so clr puts a barrier before it and the stamp fires when the previous node has finished, not merely
+dispatched. Every evaluation is read back and summed per launched group, and every N evaluations per device the
+host prints `R172 PP dev=D` lines. `build_logs/r172-rocm/pp_diff.py` subtracts two cumulative blocks, so one request
+can be cut out; `pp_cmp.py` reads the same lines or Vulkan's `GGML_VK_PERF_LOGGER` blocks.
+
+Two things showed up before the comparison:
+
+- The first hipBLAS GEMM of a new shape costs 0.3-0.5 s once (Tensile setup). It falls in the harness's
+  528-token warmup request, not in the measured prompt, so it does not affect the lane numbers.
+- On RDNA4 the dense q8_0 prompt matmuls take hipBLAS (`ggml_cuda_should_use_mmq`: q8_0 MMQ only up to 128
+  columns). `GGML_CUDA_FORCE_MMQ_RUNTIME=1` gives +4.5% prompt (4487 -> 4687) with answers 2/2, but the first
+  response hash changes (`3d7eb493`), so it is not taken here.
+
+The same 16 ubatches (the 7876-token L1 prompt, both cards), device time per op class. ROCm runs with MMQ forced
+and the stamps; Vulkan with its perf logger:
+
+| op | ROCm per call | Vulkan per call | ROCm total - Vulkan total |
+| --- | ---: | ---: | ---: |
+| `GATED_DELTA_NET` (+ state CPY) | 1281 us | 613 us | **+165 ms** |
+| hc_post (`SCALE SIGMOID SCALE DSV4_HC_POST`) | 199 us | 100 us | +62 ms |
+| `CONCAT` | 249 us | 95 us | +50 ms |
+| `MUL_MAT_ID` q4_K up/gate, q6_K down | 772 / 1550 us | 685 / 907 us | ~+80 ms |
+| dense q8_0 (qkvz, 4096 x 2048) | 506 / 191 us | 640 / 292 us | -66 ms |
+| FlashAttention | | | -22 ms |
+| total | | | 2252 against 2067 ms |
+
+**K22: the GDN prefill kernel.** `gated_delta_net_cuda` gives every state column its own wave, so 32 heads x 128
+columns make 4096 waves. That is about twice what the two SIMDs per CU hold at once, so the sequential
+1024-token loop ran in two rounds. Vulkan's shader uses 8 lanes per column.
+
+`gated_delta_net_lanes_cuda` (`gated_delta_net.cu`) uses L lanes per column, so one wave serves 32/L columns.
+Lane p of a column group holds the rows of the original lanes p + L*j:
+
+- Each original lane keeps its own fma chain over its 4 rows.
+- `warp_reduce_sum`'s butterfly levels 16 .. L pair original lanes inside one lane, so they run in registers in
+  the same order, behind opaque barriers. The levels below L stay shuffles.
+- The next token's k, q, v, g and beta are loaded while the current token is computed.
+- The kernel runs as one launch instead of the 128-token chunks; the chunks only stored and reloaded the state.
+
+It covers non-KDA, `S_v` 128, n_tokens >= 2, no snapshots, no replay. Other cases keep the old kernel.
+`GGML_CUDA_GDN_LANES=4|8|16` picks L (default 8), `=0` turns K22 off. `GGML_CUDA_GDN_VERIFY=1` (graphs not
+captured) also runs K22 into scratch and compares its attention output and final state with the old kernel's,
+bit for bit. Over the whole run: 0 differing values.
+
+Qwen4 Q4, L1, two cards, same session, hipBLAS route as by default:
+
+| | prompt | decode | hashes |
+| --- | ---: | ---: | --- |
+| `GGML_CUDA_GDN_LANES=0` | 4586 | 105.58 | `81a1d561` |
+| K22, L 8 | 4868 / 4882 | 105.30 / 105.49 | `81a1d561,e8f95fda,745da65c`, answers 2/2 |
+| K22, L 4 | 4861 | 105.56 | `81a1d561` |
+| K22, L 16 | 4718 | 104.49 | `81a1d561` |
+| K22, L 8, ngram-v2 | 4837 | 100.46 | `81a1d561,e8f95fda,745da65c`, answers 2/2 |
+
+That is +6.3% prompt, bit-exact. The ROCm prompt (4868-4882) is now above the last Vulkan figure (4814).
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1472,6 +1535,10 @@ Qwen4 Q4, L1, two cards, interleaved. The check run had answers 2/2 and hashes
   (103.94 -> 104.52), bit-exact. Census after K19: ~671 + 666 launches per token on the two cards.
 - 2026-12-17, section 4u: K21 computes the MoE router and the shared-expert gate value in one `mul_mat_vec_f`
   launch: +0.8% (104.10 -> 104.97), bit-exact.
+- 2026-12-18, section 4v: prompt stamps (`GGML_R172_PP_STAMPS`). GDN prefill was 2.1x Vulkan's time per call,
+  because the wave-per-column kernel needs two rounds of waves. K22 uses 8 lanes per column with the same reduction
+  tree: +6.3% prompt (4586 -> 4868-4882), bit-exact. Still slower than Vulkan per call: hc_post and `CONCAT` (2x).
+  MoE MMQ is about 10-70% slower depending on the type.
 
 ## 7. Paused 2026-12-17: resume playbook
 
