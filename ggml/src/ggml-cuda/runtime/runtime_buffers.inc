@@ -1472,6 +1472,37 @@ static bool ggml_backend_buft_is_cuda_host_direct(ggml_backend_buffer_type_t buf
     return buft->iface.get_name == ggml_backend_cuda_host_direct_buffer_type_name;
 }
 
+bool ggml_cuda_buffer_is_host_direct(const ggml_backend_buffer * buffer) {
+    return buffer != nullptr && buffer->buft != nullptr && ggml_backend_buft_is_cuda_host_direct(buffer->buft);
+}
+
+// R173 P2c: host writes into a host-direct buffer (state restore, cache clear, copies) reset the decode block caches
+// of fattn-qsa-sparse.cu, whose blocks may hold the old contents. The CPU buffer functions do the work.
+static ggml_backend_buffer_i ggml_cuda_host_direct_cpu_iface = {};
+
+static void ggml_backend_cuda_host_direct_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    ggml_cuda_host_direct_cpu_iface.memset_tensor(buffer, tensor, value, offset, size);
+    ggml_cuda_kv_pool_cache_host_write();
+}
+
+static void ggml_backend_cuda_host_direct_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_cuda_host_direct_cpu_iface.set_tensor(buffer, tensor, data, offset, size);
+    ggml_cuda_kv_pool_cache_host_write();
+}
+
+static bool ggml_backend_cuda_host_direct_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    const bool ok = ggml_cuda_host_direct_cpu_iface.cpy_tensor(buffer, src, dst);
+    if (ok) {
+        ggml_cuda_kv_pool_cache_host_write();
+    }
+    return ok;
+}
+
+static void ggml_backend_cuda_host_direct_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    ggml_cuda_host_direct_cpu_iface.clear(buffer, value);
+    ggml_cuda_kv_pool_cache_host_write();
+}
+
 // R173 P3 step 2: VRAM caches of routed experts, one per host-direct expert tensor (see runtime_graph.inc).
 // The registry lives here so that freeing a host-direct buffer drops the caches of its tensors: a later
 // model could get the same host addresses, and a stale cache would then serve the wrong weights.
@@ -1526,6 +1557,7 @@ static void ggml_cuda_expert_cache_drop_range(int device, const char * lo, const
 static void ggml_backend_cuda_host_direct_free_buffer(ggml_backend_buffer_t buffer) {
     const auto * ctx = (const struct ggml_backend_cuda_host_direct_buffer_type_context *) buffer->buft->context;
     ggml_cuda_expert_cache_drop_range(ctx->device, (const char *) buffer->context, (const char *) buffer->context + buffer->size);
+    ggml_cuda_kv_pool_cache_drop_range((const char *) buffer->context, (const char *) buffer->context + buffer->size);
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -1570,6 +1602,20 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_direct_alloc_buffer(ggml_bac
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft              = buft;
     buffer->iface.free_buffer = ggml_backend_cuda_host_direct_free_buffer;
+    // R173 P2c: writes go through the CPU functions and reset the decode block caches
+    ggml_cuda_host_direct_cpu_iface = buffer->iface;
+    if (buffer->iface.memset_tensor) {
+        buffer->iface.memset_tensor = ggml_backend_cuda_host_direct_memset_tensor;
+    }
+    if (buffer->iface.set_tensor) {
+        buffer->iface.set_tensor = ggml_backend_cuda_host_direct_set_tensor;
+    }
+    if (buffer->iface.cpy_tensor) {
+        buffer->iface.cpy_tensor = ggml_backend_cuda_host_direct_cpy_tensor;
+    }
+    if (buffer->iface.clear) {
+        buffer->iface.clear = ggml_backend_cuda_host_direct_clear;
+    }
 
     return buffer;
 }

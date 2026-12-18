@@ -1215,6 +1215,7 @@ struct ggml_cuda_graph {
     };
     std::vector<d149_put>        d149_puts;
     bool                         d149_dirty = false;
+    uint64_t                     kvpc_epoch = 0;  // R173 P2c: ggml_cuda_kv_pool_cache_epoch() at the last capture
     void clear_chunks() {
         for (auto & inst : chunk_instances) {
             if (inst != nullptr) {

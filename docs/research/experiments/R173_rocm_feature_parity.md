@@ -559,6 +559,49 @@ The cause is not found. The data reaching the kernels was verified exact in the 
 next step is the verify mode on the Q6 plan and more repetitions, to tell a disk-path race from a rare
 timing-dependent path elsewhere.
 
+## 3l. P2c: the VRAM cache of host KV blocks (2026-12-18)
+
+The HIP twin of D158 item 6, in `fattn-qsa-sparse.cu`: after the compaction of a one-token sparse FA call,
+`kvpc_update` maps the selected 4-cell blocks to cache slots (CLOCK), `kvpc_copy` brings the misses in, and the
+attention kernels read K, V and the mask through the rewritten list, in the same order, so the result is
+bit-identical. `SET_ROWS` into host KV drops the blocks it writes (`runtime_compute.inc`, and the ROPE+SET_ROWS
+fusion in `runtime_graph.inc`); host writes into a host-direct buffer and graphs that write host memory with
+anything else reset the caches; a freed host-direct buffer frees them; graphs captured before a cache existed are
+captured again (`kvpc_epoch`). On by default, `GGML_CUDA_KV_POOL_CACHE=0` reads in place,
+`GGML_CUDA_KV_POOL_CACHE_SLOTS` (2048). 8.3 MiB per attention layer of the card.
+
+One card (ROCm0, x4), Qwen4 Q4, 98K, KV of 10 layers and the experts of 28 layers in RAM, prefill / decode t/s:
+
+| plan | L1 | L3 | prompts after the first decode |
+| --- | --- | --- | --- |
+| 64 slots, P2c off | 1621.7 / 42.20 | 1460.7 / 44.00 | 1639-1650 |
+| 64 slots, P2c on | 1630.5 / 47.89 | 653.6 / 49.69 | **448-662** |
+| 62 slots, P2c on | 1629.6 / 47.07 | 652.7 / 48.39 | **656-733** |
+| **60 slots, P2c on** | **1627.5 / 46.08** | **1463.2 / 47.83** | 1643-1654 |
+| 58 slots, P2c on | 1624.1 / 45.23 | not run | 1652 |
+| 56 slots, P2c on | 1629.8 / 44.37 | 1465.1 / 45.63 | 1643-1652 |
+| Vulkan1, 64 slots, D158 cache | 1676.2 / 56.34 | 1557.4 / 52.99 | 1558-1693 |
+
+The 60-slot plan against 64 slots without P2c: decode +9.2% (L1) and +8.7% (L3), prefill unchanged. Against
+Vulkan on the same card and session it is still -2.9% / -6.0% prefill and -18.2% / -9.7% decode (Vulkan hashes
+`14fde5b0`, `e07ff077` for the bench texts, the records match).
+
+Same binary, `GPU_RESOURCE_CACHE_SIZE=0`, adjacent: on 1601.5 / 47.34 and 1459.7 / 49.31, off 1595.1 / 41.78 and
+1456.0 / 43.74 (decode +13.3% / +12.7%). The response hashes are the same with P2c on and off in every run
+(`555f8c1b`, `7b37b6ab`, `e8f95fda`, `745da65c`), answers 4/4.
+
+**Why 64 and 62 slots break the prompts.** HIP's PAL runtime keeps every freed allocation below
+`max(VRAM/8, 64 MiB)` (about 2 GiB here) committed in its resource cache (`GPU_RESOURCE_CACHE_SIZE`,
+`rocclr/device/pal/palresource.cpp`, `palsettings.cpp`). So the prompt buffers that `LLAMA_TG_DROP_PP_SCHED`
+frees before decode stay committed. On a nearly full card, a new allocation during decode then leaves a later
+prompt working from shared memory (2.2x slower), and freeing the block caches before the prompt does not help,
+because they go into the same resource cache. `GPU_RESOURCE_CACHE_SIZE=0` fixes the single card (later prompts
+1466) but was rejected: on the two-card lane it costs 5% prompt and 2% decode (L1 4882 / 105.1 and 4854 / 103.6
+against 5091 / 106.2 and 5125 / 106.7, same hashes). The cache is therefore kept for the life of its KV buffer, as
+on Vulkan, and the memory plan has to leave room for it: on this plan 60 slots work and 62 do not, a larger
+margin than the cache's 83 MiB. The free VRAM reported at exit was 321 MiB for 64 slots with P2c (broken) and
+521 MiB for 60 slots (works).
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -628,15 +671,18 @@ in the exe).
   baseline and resume commands are in R172 section 7. The items below stay open, and there is no push until
   they are closed.
 
+- 2026-12-18, section 3l: P2c done and bit-exact (+13% decode with KV in RAM at equal slots). It needs about
+  0.5 GiB of free VRAM after load on Windows HIP: the one-card Q4 98K plan takes 60 instead of 64 expert slots
+  and still gains 9% decode. The one-card plan stays behind Vulkan (decode -18% / -10%).
+
 ## Next
 
+- P6 has to plan the P2c margin (60 slots on the one-card Q4 98K plan).
 - The disk flips of section 3k: verify mode on the Q6 plan, more repetitions.
 - Q6 prefill: partial disk reads (only the experts not in the decode cache, holes from VRAM).
 - Decode on host tiers: fewer bytes per miss, or misses overlapped with the cached experts' matmuls.
 - P6: `serve.ps1` / `serve.sh` emit the ROCm tier env with the cache budget,
   RAM expert layers on `ROCm1`.
-- P2c: VRAM cache of host KV blocks for decode (the D158 twin), worth up to
-  ~13% decode on an 8-layer plan.
 - Open question for P2b: whether the KV staging can reuse the pool the backend
   already allocates for FA, or needs its own scratch per layer.
 

@@ -15,3 +15,20 @@ int64_t ggml_cuda_fattn_qsa_sparse_n_kv_max(const ggml_tensor * dst);
 bool ggml_cuda_fattn_qsa_sparse_supported(int cc, const ggml_tensor * dst);
 
 void ggml_cuda_flash_attn_ext_qsa_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// R173 P2c: VRAM cache of 4-cell K/V blocks for one-token sparse FA over a host-resident KV cache (the D158 item 6
+// twin of the Vulkan backend). GGML_CUDA_KV_POOL_CACHE=0 reads host memory in place instead.
+// - a SET_ROWS into host-direct memory drops the cached blocks it writes (stream-ordered, captured with the graph);
+void ggml_cuda_kv_pool_cache_invalidate(ggml_backend_cuda_context & ctx, const ggml_tensor * idx, const ggml_tensor * dst);
+// - before a graph runs: pending resets go into the stream; a graph that writes host-direct memory with anything
+//   but SET_ROWS (K shift, copies) resets the caches before the next graph;
+void ggml_cuda_kv_pool_cache_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+// - a host write into a host-direct buffer (set/memset/copy/clear: state restore, cache clear) resets them as well;
+void ggml_cuda_kv_pool_cache_host_write();
+// - a freed host-direct buffer drops the caches of its tensors;
+void ggml_cuda_kv_pool_cache_drop_range(const char * lo, const char * hi);
+// - bumped whenever a cache is created: graphs captured before must be captured again so their SET_ROWS invalidate it.
+uint64_t ggml_cuda_kv_pool_cache_epoch();
+
+// defined with the host-direct buffer type (runtime_buffers.inc)
+bool ggml_cuda_buffer_is_host_direct(const ggml_backend_buffer * buffer);

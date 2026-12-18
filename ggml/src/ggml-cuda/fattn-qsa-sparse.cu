@@ -6,8 +6,12 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 static constexpr int QSA_THREADS = 256;            // 8 warps of 32
 static constexpr int QSA_WARPS   = QSA_THREADS / 32;
@@ -889,6 +893,470 @@ static void qsa_sparse_dispatch_types(const qsa_sparse_params & p, ggml_type kt,
     qsa_sparse_launch<D, GMAX, half, half>(p, ne3, stream);
 }
 
+// ---------------------------------------------------------------------------------------
+// R173 P2c: decode block cache for host-resident K/V (the twin of Vulkan's kv_pool_cache_{update,copy,inval}.comp,
+// D158 item 6). Consecutive tokens select mostly the same 4-cell blocks, so only the new ones cross PCIe. After the
+// compaction of a one-token call, kvpc_update maps the selected blocks to cache slots (hits keep theirs, misses
+// take slots from a CLOCK hand) and writes the list rewritten to cache rows (slot*4 + cell%4) and the mask row
+// gathered into cache-row order; kvpc_copy brings the missed blocks in. The attention kernels then read K, V and
+// the mask through the same list as before: the list keeps its order, so the result is bit-identical to the
+// in-place reads.
+//
+// State (int32 in VRAM): [0] hand, [1] queued misses, ref[C] at 4, slot -> block at 4 + C, block -> slot at
+// 4 + 2C, (block, slot) pairs at 4 + 2C + n_blocks.
+//
+// VRAM: a cache lives as long as its KV buffer, 8.3 MiB per attention layer of the card (2080 slots x 4 cells x
+// 1 KiB K+V for Qwen4, the mask and the state), and the memory plan has to count it. Freeing it for the prompts gains
+// nothing on Windows: HIP's PAL runtime keeps freed allocations below max(VRAM/8, 64 MiB) committed in its resource
+// cache (GPU_RESOURCE_CACHE_SIZE), the prompt scheduler's buffers that LLAMA_TG_DROP_PP_SCHED frees included. One
+// card at 98K with 64 expert slots per layer had less than these 83 MiB left: every prompt after the first decode
+// ran at 656 instead of 1462 t/s (GPU_RESOURCE_CACHE_SIZE=0 avoids that, but costs the two-card lane 5% prompt and
+// 2% decode).
+
+static constexpr int KVPC_WG   = 1024;  // update block
+static constexpr int KVPC_MAXN = 4096;  // longest index list
+static constexpr int KVPC_MAXC = 8192;  // most slots
+
+static constexpr int KVPC_SLOT_NONE   = -1;  // padding entry, or a block outside the map
+static constexpr int KVPC_SLOT_MISS   = -2;  // leader without a slot yet
+static constexpr int KVPC_SLOT_FOLLOW = -3;  // same block as the previous entry
+
+static __device__ __forceinline__ bool kvpc_bit(const uint32_t * w, const int s) {
+    return (w[s >> 5] >> (s & 31)) & 1u;
+}
+
+static __global__ void __launch_bounds__(KVPC_WG) kvpc_update(
+        const int32_t * __restrict__ list, const half * __restrict__ mrow, int32_t * __restrict__ meta,
+        int32_t * __restrict__ out_list, half * __restrict__ out_mask,
+        const int n, const int C, const int n_blocks, const int ref_off, const int slot_off, const int map_off, const int miss_off) {
+    __shared__ int      sh_slot[KVPC_MAXN];
+    __shared__ int      sh_miss[KVPC_MAXN];
+    __shared__ uint32_t sh_hit[KVPC_MAXC / 32];
+    __shared__ uint32_t sh_taken[KVPC_MAXC / 32];
+    __shared__ int      sh_wsum[KVPC_WG / 32];
+    __shared__ int      sh_nmiss;
+    __shared__ int      sh_final;
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+
+    for (int w = tid; w < (C + 31) / 32; w += KVPC_WG) {
+        sh_hit[w]   = 0;
+        sh_taken[w] = 0;
+    }
+    if (tid == 0) {
+        sh_nmiss = 0;
+        sh_final = 0;
+    }
+    __syncthreads();
+
+    // 1. one lookup per block: the list is ascending, so the cells of a block are adjacent
+    for (int i = tid; i < n; i += KVPC_WG) {
+        const int c = list[i];
+        int slot = KVPC_SLOT_NONE;
+        if (c >= 0) {
+            const int  b      = c >> 2;
+            const bool leader = i == 0 || (list[i - 1] >> 2) != b;
+            if (!leader) {
+                slot = KVPC_SLOT_FOLLOW;
+            } else if (b < n_blocks) {
+                const int s = meta[map_off + b];
+                if (s >= 0) {
+                    slot = s;
+                    atomicOr(&sh_hit[s >> 5], 1u << (s & 31));
+                    meta[ref_off + s] = 1;
+                } else {
+                    sh_miss[atomicAdd(&sh_nmiss, 1)] = i;
+                    slot = KVPC_SLOT_MISS;
+                }
+            }
+        }
+        sh_slot[i] = slot;
+    }
+    __syncthreads();
+
+    // 2. CLOCK, at most two laps from the hand. A slot is free when it was neither hit nor taken in this call and
+    //    its reference bit is clear; on the second lap the first one has cleared every bit.
+    const int M    = sh_nmiss;
+    const int hand = meta[0];
+    int assigned = 0;
+    for (int base = 0; base < 2 * C && assigned < M; base += KVPC_WG) {
+        const int pos = base + tid;
+        const int s   = (hand + pos) % C;
+        bool free_slot = false;
+        if (pos < 2 * C) {
+            free_slot = !kvpc_bit(sh_hit, s) && !kvpc_bit(sh_taken, s) && (pos >= C || meta[ref_off + s] == 0);
+        }
+        const int f    = free_slot ? 1 : 0;
+        const int incl = warp_prefix_inclusive_sum<int, 32>(f);
+        if (lane == 31) {
+            sh_wsum[warp] = incl;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int v  = lane < KVPC_WG / 32 ? sh_wsum[lane] : 0;
+            const int vi = warp_prefix_inclusive_sum<int, 32>(v);
+            if (lane < KVPC_WG / 32) {
+                sh_wsum[lane] = vi;
+            }
+        }
+        __syncthreads();
+        const int total = sh_wsum[KVPC_WG / 32 - 1];
+        const int rank  = (warp > 0 ? sh_wsum[warp - 1] : 0) + incl - f;
+        if (free_slot && assigned + rank < M) {
+            const int k   = assigned + rank;
+            const int e   = sh_miss[k];
+            const int b   = list[e] >> 2;
+            const int old = meta[slot_off + s];
+            if (old >= 0) {
+                meta[map_off + old] = -1;
+            }
+            meta[map_off + b]          = s;
+            meta[slot_off + s]         = b;
+            meta[miss_off + 2 * k]     = b;
+            meta[miss_off + 2 * k + 1] = s;
+            sh_slot[e] = s;
+            atomicOr(&sh_taken[s >> 5], 1u << (s & 31));
+            if (k == M - 1) {
+                sh_final = pos + 1;
+            }
+        }
+        assigned = min(M, assigned + total);
+        __syncthreads();
+    }
+
+    // 3. the hand clears the reference bits it passed (slots taken now start clear); hits keep theirs
+    const int passed = sh_final;
+    for (int pos = tid; pos < passed; pos += KVPC_WG) {
+        const int s = (hand + pos) % C;
+        if (!kvpc_bit(sh_hit, s)) {
+            meta[ref_off + s] = 0;
+        }
+    }
+    if (tid == 0) {
+        meta[0] = (hand + passed) % C;
+        meta[1] = assigned;
+    }
+
+    // 4. the list rewritten to cache rows, the mask gathered into the same order
+    for (int i = tid; i < n; i += KVPC_WG) {
+        const int c = list[i];
+        int out = -1;
+        if (c >= 0) {
+            int j = i;
+            while (j > 0 && sh_slot[j] == KVPC_SLOT_FOLLOW) {
+                j--;
+            }
+            const int s = sh_slot[j];
+            if (s >= 0) {
+                out = s * 4 + (c & 3);
+                out_mask[out] = mrow[c];
+            }
+        }
+        out_list[i] = out;
+    }
+}
+
+// the blocks queued by kvpc_update, host -> cache: 4 rows of K and 4 of V per block, 16 bytes per thread
+static __global__ void kvpc_copy(const int32_t * __restrict__ meta, const uint4 * __restrict__ hk, const uint4 * __restrict__ hv,
+        uint4 * __restrict__ ck, uint4 * __restrict__ cv, const int miss_off, const int k_row, const int v_row, const int KV) {
+    const int M         = meta[1];
+    const int kb        = 4 * k_row;
+    const int per_block = kb + 4 * v_row;
+    const int total     = M * per_block;
+    for (int u = blockIdx.x * blockDim.x + threadIdx.x; u < total; u += gridDim.x * blockDim.x) {
+        const int m = u / per_block;
+        int       w = u - m * per_block;
+        const int b = meta[miss_off + 2 * m];
+        const int s = meta[miss_off + 2 * m + 1];
+        if (w < kb) {
+            const int r   = w / k_row;
+            const int x   = w - r * k_row;
+            const int src = b * 4 + r;
+            if (src < KV) {
+                ck[(int64_t) (s * 4 + r) * k_row + x] = hk[(int64_t) src * k_row + x];
+            }
+        } else {
+            w -= kb;
+            const int r   = w / v_row;
+            const int x   = w - r * v_row;
+            const int src = b * 4 + r;
+            if (src < KV) {
+                cv[(int64_t) (s * 4 + r) * v_row + x] = hv[(int64_t) src * v_row + x];
+            }
+        }
+    }
+}
+
+// the cached blocks of the rows a SET_ROWS writes are dropped (threads hitting one block write the same values)
+static __global__ void kvpc_inval(const char * __restrict__ ix, const int n, const int idx64, const int64_t row0,
+        int32_t * __restrict__ meta, const int n_blocks, const int ref_off, const int slot_off, const int map_off) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int64_t row = (idx64 ? ((const int64_t *) ix)[i] : (int64_t) ((const int32_t *) ix)[i]) + row0;
+    const int64_t b   = row >> 2;
+    if (b < 0 || b >= n_blocks) {
+        return;
+    }
+    const int s = meta[map_off + b];
+    if (s >= 0) {
+        meta[map_off + b]  = -1;
+        meta[slot_off + s] = -1;
+        meta[ref_off + s]  = 0;
+    }
+}
+
+struct ggml_cuda_kv_pool_cache {
+    int          device   = -1;
+    const char * k_host   = nullptr;  // cell 0 of the layer's K / V in host memory
+    const char * v_host   = nullptr;
+    size_t       k_row    = 0;        // bytes per cell
+    size_t       v_row    = 0;
+    int          n_blocks = 0;        // blocks up to the end of the cache tensor
+    int          slots    = 0;
+    char *       mem      = nullptr;  // one allocation: kc | vc | mask | meta
+    char *       kc       = nullptr;
+    char *       vc       = nullptr;
+    half *       mask     = nullptr;
+    int32_t *    meta     = nullptr;
+    uint64_t     generation = 0;      // kvpc_generation the contents match
+    bool         reset      = false;  // clear the state before the next graph on this device
+
+    int    ref_off()   const { return 4; }
+    int    slot_off()  const { return 4 + slots; }
+    int    map_off()   const { return 4 + 2 * slots; }
+    int    miss_off()  const { return 4 + 2 * slots + n_blocks; }
+    size_t meta_ints() const { return (size_t) miss_off() + 2 * KVPC_MAXN; }
+};
+
+static std::mutex                                             kvpc_mutex;
+static std::vector<std::unique_ptr<ggml_cuda_kv_pool_cache>> kvpc_caches;
+static std::atomic<int>                                       kvpc_count{0};
+static std::atomic<uint64_t>                                  kvpc_generation{1};
+static std::atomic<uint64_t>                                  kvpc_epoch{0};
+
+static bool kvpc_enabled() {
+    static const bool on = [] {
+        const char * env = getenv("GGML_CUDA_KV_POOL_CACHE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return on;
+}
+
+static int kvpc_slots_env() {
+    static const int slots = [] {
+        const char * env = getenv("GGML_CUDA_KV_POOL_CACHE_SLOTS");
+        return env ? std::max(0, atoi(env)) : 2048;
+    }();
+    return slots;
+}
+
+// header + reference bits -> 0, slot -> block and block -> slot -> -1
+static void kvpc_reset(const ggml_cuda_kv_pool_cache & c, cudaStream_t stream) {
+    CUDA_CHECK(cudaMemsetAsync(c.meta, 0, (size_t) c.slot_off() * sizeof(int32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(c.meta + c.slot_off(), 0xFF, (size_t) (c.miss_off() - c.slot_off()) * sizeof(int32_t), stream));
+}
+
+uint64_t ggml_cuda_kv_pool_cache_epoch() {
+    return kvpc_epoch.load();
+}
+
+void ggml_cuda_kv_pool_cache_host_write() {
+    if (kvpc_count.load() > 0) {
+        kvpc_generation.fetch_add(1);
+    }
+}
+
+// frees the caches that match (caller holds kvpc_mutex); graphs captured with them are captured again (epoch)
+template <typename F>
+static int kvpc_free_if(F && match) {
+    int n = 0;
+    for (auto it = kvpc_caches.begin(); it != kvpc_caches.end();) {
+        const ggml_cuda_kv_pool_cache & c = **it;
+        if (match(c)) {
+            ggml_cuda_set_device(c.device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaFree(c.mem));
+            it = kvpc_caches.erase(it);
+            kvpc_count.fetch_sub(1);
+            n++;
+        } else {
+            ++it;
+        }
+    }
+    if (n > 0) {
+        kvpc_epoch.fetch_add(1);
+    }
+    return n;
+}
+
+void ggml_cuda_kv_pool_cache_drop_range(const char * lo, const char * hi) {
+    std::lock_guard<std::mutex> lock(kvpc_mutex);
+    kvpc_free_if([&](const ggml_cuda_kv_pool_cache & c) {
+        return (c.k_host >= lo && c.k_host < hi) || (c.v_host >= lo && c.v_host < hi);
+    });
+}
+
+void ggml_cuda_kv_pool_cache_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    if (kvpc_count.load() == 0) {
+        return;
+    }
+    // a graph that writes host-direct memory with anything but SET_ROWS (K shift, cache copies) may change cached blocks
+    const ggml_tensor * writer = nullptr;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op != GGML_OP_SET_ROWS && !ggml_op_is_empty(n->op) && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                n->buffer != nullptr && ggml_cuda_buffer_is_host_direct(n->buffer)) {
+            writer = n;
+            break;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(kvpc_mutex);
+    const uint64_t gen = kvpc_generation.load();
+    for (auto & c : kvpc_caches) {
+        if (c->device == ctx.device && (c->reset || c->generation != gen)) {
+            kvpc_reset(*c, ctx.stream());
+            c->reset      = false;
+            c->generation = gen;
+        }
+    }
+    // the writer's changes land after this graph: the caches start over before the next one
+    if (writer != nullptr) {
+        kvpc_generation.fetch_add(1);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("%s: decode block caches reset: %s (%s) writes host memory\n", __func__, writer->name, ggml_op_name(writer->op));
+        }
+    }
+}
+
+void ggml_cuda_kv_pool_cache_invalidate(ggml_backend_cuda_context & ctx, const ggml_tensor * idx, const ggml_tensor * dst) {
+    if (kvpc_count.load() == 0 || dst->buffer == nullptr || !ggml_cuda_buffer_is_host_direct(dst->buffer)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(kvpc_mutex);
+    const char * d      = (const char *) dst->data;
+    const size_t dbytes = ggml_nbytes(dst);
+    for (auto & cp : kvpc_caches) {
+        ggml_cuda_kv_pool_cache & c = *cp;
+        if (c.device != ctx.device) {
+            continue;
+        }
+        for (int s = 0; s < 2; s++) {
+            const char * base = s ? c.v_host : c.k_host;
+            const size_t row  = s ? c.v_row : c.k_row;
+            const char * end  = base + (size_t) c.n_blocks * 4 * row;
+            if (d >= end || d + dbytes <= base) {
+                continue;
+            }
+            const bool simple = d >= base && (size_t) (d - base) % row == 0 && (size_t) dst->nb[1] == row &&
+                                dst->ne[2] == 1 && dst->ne[3] == 1 && ggml_is_contiguous(idx) &&
+                                ggml_nelements(idx) == idx->ne[0] && idx->ne[0] > 0 &&
+                                (idx->type == GGML_TYPE_I64 || idx->type == GGML_TYPE_I32) &&
+                                (idx->buffer == nullptr || !ggml_cuda_buffer_is_host_direct(idx->buffer));
+            if (!simple) {
+                kvpc_reset(c, ctx.stream());
+                continue;
+            }
+            const int n = (int) idx->ne[0];
+            kvpc_inval<<<(n + 255) / 256, 256, 0, ctx.stream()>>>((const char *) idx->data, n, idx->type == GGML_TYPE_I64 ? 1 : 0,
+                (int64_t) ((size_t) (d - base) / row), c.meta, c.n_blocks, c.ref_off(), c.slot_off(), c.map_off());
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+}
+
+// the cache of the layer whose K / V start at k->data / v->data (cell 0), created on first use; nullptr = read in place
+static ggml_cuda_kv_pool_cache * kvpc_get(ggml_backend_cuda_context & ctx, const ggml_tensor * k, const ggml_tensor * v, const int n_list) {
+    std::lock_guard<std::mutex> lock(kvpc_mutex);
+    for (auto & c : kvpc_caches) {
+        if (c->device == ctx.device && c->k_host == (const char *) k->data && c->v_host == (const char *) v->data &&
+                c->k_row == k->nb[1] && c->v_row == v->nb[1] && c->slots >= n_list) {
+            return c.get();
+        }
+    }
+    static bool failed[GGML_CUDA_MAX_DEVICES] = {};  // no VRAM once: read in place from then on
+    if (failed[ctx.device]) {
+        return nullptr;
+    }
+    // no allocation while a graph is captured: the in-place reads run, and the next direct run creates the cache
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+    if (cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    // cells from cell 0 of the view to the end of the cache tensor: every index the list can hold
+    const auto rows_to_end = [](const ggml_tensor * t) -> size_t {
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        const size_t off   = t->view_src ? t->view_offs : 0;
+        const size_t bytes = ggml_nbytes(base);
+        return bytes > off ? (bytes - off) / t->nb[1] : 0;
+    };
+    const size_t rows = std::min(rows_to_end(k), rows_to_end(v));
+    int slots = std::max({ kvpc_slots_env(), n_list, KVPC_WG });
+    slots = (slots + 31) & ~31;
+    if (rows == 0 || rows > (size_t) INT32_MAX / 2 || slots > KVPC_MAXC) {
+        return nullptr;
+    }
+
+    auto c = std::make_unique<ggml_cuda_kv_pool_cache>();
+    c->device   = ctx.device;
+    c->k_host   = (const char *) k->data;
+    c->v_host   = (const char *) v->data;
+    c->k_row    = k->nb[1];
+    c->v_row    = v->nb[1];
+    c->n_blocks = (int) ((rows + 3) / 4);
+    c->slots    = slots;
+    ggml_cuda_set_device(ctx.device);
+    const size_t kc_bytes   = GGML_PAD((size_t) slots * 4 * c->k_row, 256);
+    const size_t vc_bytes   = GGML_PAD((size_t) slots * 4 * c->v_row, 256);
+    const size_t mask_bytes = GGML_PAD((size_t) slots * 4 * sizeof(half), 256);
+    const size_t meta_bytes = c->meta_ints() * sizeof(int32_t);
+    if (cudaMalloc((void **) &c->mem, kc_bytes + vc_bytes + mask_bytes + meta_bytes) == cudaSuccess) {
+        c->kc   = c->mem;
+        c->vc   = c->kc + kc_bytes;
+        c->mask = (half *) (c->vc + vc_bytes);
+        c->meta = (int32_t *) ((char *) c->mask + mask_bytes);
+    } else {
+        (void) cudaGetLastError();
+        failed[ctx.device] = true;
+        GGML_LOG_WARN("%s: device %d: no VRAM for the decode block cache, reading host KV in place\n", __func__, ctx.device);
+        return nullptr;
+    }
+    kvpc_reset(*c, ctx.stream());
+    c->generation = kvpc_generation.load();
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: device %d: decode block cache for host KV: %d blocks x 4 cells per layer (K %zu + V %zu bytes per cell, %.1f MiB)\n",
+            __func__, ctx.device, slots, c->k_row, c->v_row,
+            ((double) slots * 4 * (c->k_row + c->v_row + sizeof(half)) + (double) c->meta_ints() * sizeof(int32_t)) / (1024.0 * 1024.0));
+    }
+    kvpc_caches.push_back(std::move(c));
+    kvpc_count.fetch_add(1);
+    kvpc_epoch.fetch_add(1);
+    return kvpc_caches.back().get();
+}
+
+// whole cell rows (a multiple of 16 bytes holding every KV head), the first KV stream (SET_ROWS writes the whole
+// cache tensor, which maps onto the cache's block range only from cell 0), one mask row
+static bool kvpc_ok(const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * mask, const int n_kv_max) {
+    if (!kvpc_enabled() || Q->ne[1] != 1 || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[3] != 1 ||
+            n_kv_max > KVPC_MAXN || K->buffer == nullptr || V->buffer == nullptr ||
+            !ggml_cuda_buffer_is_host_direct(K->buffer) || !ggml_cuda_buffer_is_host_direct(V->buffer)) {
+        return false;
+    }
+    const auto stream0 = [](const ggml_tensor * t) { return t->view_src == nullptr || t->view_offs == 0; };
+    return stream0(K) && stream0(V) && K->nb[1] % 16 == 0 && V->nb[1] % 16 == 0 &&
+           (size_t) (K->ne[2] - 1) * K->nb[2] + ggml_row_size(K->type, K->ne[0]) <= (size_t) K->nb[1] &&
+           (size_t) (V->ne[2] - 1) * V->nb[2] + ggml_row_size(V->type, V->ne[0]) <= (size_t) V->nb[1];
+}
+
 void ggml_cuda_flash_attn_ext_qsa_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -943,6 +1411,26 @@ void ggml_cuda_flash_attn_ext_qsa_sparse(ggml_backend_cuda_context & ctx, ggml_t
     p.idx  = idx.get();
     p.dst  = (float *) dst->data;
 
+    // R173 P2c: one-token calls over host-resident K/V read the selected cells through the VRAM block cache
+    ggml_cuda_pool_alloc<int32_t> idx_cache(ctx.pool());
+    bool pool_cache = false;
+    if (kvpc_ok(Q, K, V, mask, n_kv_max)) {
+        if (ggml_cuda_kv_pool_cache * c = kvpc_get(ctx, K, V, n_kv_max)) {
+            idx_cache.alloc((size_t) n_kv_max);
+            kvpc_update<<<1, KVPC_WG, 0, stream>>>(idx.get(), (const half *) mask->data, c->meta, idx_cache.get(), c->mask,
+                n_kv_max, c->slots, c->n_blocks, c->ref_off(), c->slot_off(), c->map_off(), c->miss_off());
+            CUDA_CHECK(cudaGetLastError());
+            kvpc_copy<<<64, 256, 0, stream>>>(c->meta, (const uint4 *) K->data, (const uint4 *) V->data, (uint4 *) c->kc, (uint4 *) c->vc,
+                c->miss_off(), (int) (c->k_row / 16), (int) (c->v_row / 16), KV);
+            CUDA_CHECK(cudaGetLastError());
+            p.K    = c->kc;
+            p.V    = c->vc;
+            p.mask = c->mask;
+            p.idx  = idx_cache.get();
+            pool_cache = true;
+        }
+    }
+
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
     p.n_tokens  = n_tokens;
     p.n_head_kv = (int) K->ne[2];
@@ -956,6 +1444,12 @@ void ggml_cuda_flash_attn_ext_qsa_sparse(ggml_backend_cuda_context & ctx, ggml_t
     p.nbv1 = V->nb[1]; p.nbv2 = V->nb[2]; p.nbv3 = V->nb[3];
     p.nbm1 = (int64_t) (mask->nb[1]/mts);
     p.nbm3 = (int64_t) (mask->nb[3]/mts);
+    if (pool_cache) {
+        // the one mask row, gathered into cache-row order
+        p.nbm1 = 0;
+        p.nbm3 = 0;
+        p.nem3 = 1;
+    }
     p.nb1 = dst->nb[1]; p.nb2 = dst->nb[2]; p.nb3 = dst->nb[3];
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;

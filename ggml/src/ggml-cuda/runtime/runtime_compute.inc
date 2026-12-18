@@ -1898,6 +1898,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_SET_ROWS:
             ggml_cuda_op_set_rows(ctx, dst);
+            ggml_cuda_kv_pool_cache_invalidate(ctx, dst->src[1], dst);  // R173 P2c
             break;
         case GGML_OP_SET:
             ggml_cuda_op_set(ctx, dst);

@@ -2559,6 +2559,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_tensor * set_rows = cgraph->nodes[i + 2];
 
         ggml_cuda_op_rope_fused(*cuda_ctx, rope, set_rows);
+        ggml_cuda_kv_pool_cache_invalidate(*cuda_ctx, set_rows->src[1], set_rows);  // R173 P2c
         return 2;
     }
 
@@ -4871,6 +4872,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     bool warmup_after = false;
     bool instance_before = false;
 
+    // R173 P2c: pending decode block cache resets go into the stream before this graph
+    ggml_cuda_kv_pool_cache_graph_begin(*cuda_ctx, cgraph);
+
 #ifdef USE_CUDA_GRAPH
 #if defined(GGML_USE_HIP) && defined(_WIN32)
     ggml_cuda_d149_finalize_last_graph(cuda_ctx);
@@ -4896,6 +4900,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
         if (graph_compatible) {
             properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            {
+                // R173 P2c: a graph captured before a decode block cache existed has no invalidation after its
+                // SET_ROWS (and reads in place): capture it again
+                const uint64_t ep = ggml_cuda_kv_pool_cache_epoch();
+                if (graph->kvpc_epoch != ep) {
+                    graph->kvpc_epoch  = ep;
+                    properties_changed = true;
+                }
+            }
 #if defined(GGML_USE_HIP) && defined(_WIN32)
             {
                 // D149: the handoff gets are part of the captured graph
