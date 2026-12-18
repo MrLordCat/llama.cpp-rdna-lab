@@ -41,6 +41,7 @@ read once at backend init (some cached per pipeline family).
 | `GGML_CUDA_ALLOW_RDNA4_GRAPH_OPT` | enable RDNA4-specific graph optimizations |
 | `GGML_HIP_DISABLE_GRAPHS` | disable HIP graphs entirely |
 | `GGML_CUDA_WDDM_STRICT_GLOBAL` / `GGML_CUDA_NO_WDDM_BUDGET` | WDDM memory budget controls |
+| `GGML_VK_FREE_OS=1` | R173, Windows: the device listing reports the adapter's dedicated VRAM as the total and that minus the other processes' share as free, as the Vulkan backend does (see the Vulkan table); without it HIP reports the WDDM budget and its own runtime as taken |
 | `GGML_CUDA_NO_PINNED` / `GGML_CUDA_REGISTER_HOST` | pinned/host memory controls |
 | `GGML_CUDA_P2P` / `GGML_CUDA_NO_PEER_COPY_RUNTIME` | peer-to-peer copy switches |
 | `GGML_CUDA_ENABLE_UNIFIED_MEMORY` | unified memory (VMM) toggle |

@@ -200,7 +200,10 @@ static bool ggml_cuda_get_pci_address(int device, D3DKMT_ADAPTERADDRESS * addres
     return true;
 }
 
-static bool ggml_cuda_get_wddm_budget_memory(int device, size_t * free, size_t * total) {
+// os_total / os_free (optional): the adapter's dedicated VRAM and that minus what the other processes hold on it
+// (PDH minus this process), the numbers the Vulkan backend reports under GGML_VK_FREE_OS=1; 0 without the counter.
+static bool ggml_cuda_get_wddm_budget_memory(int device, size_t * free, size_t * total,
+        size_t * os_total = nullptr, size_t * os_free = nullptr) {
     if (std::getenv("GGML_CUDA_NO_WDDM_BUDGET") != nullptr) {
         return false;
     }
@@ -308,6 +311,13 @@ static bool ggml_cuda_get_wddm_budget_memory(int device, size_t * free, size_t *
 
     *total = (size_t) best_info.Budget;
     *free  = best_info.Budget > current_usage ? (size_t) (best_info.Budget - current_usage) : 0;
+    if (os_total != nullptr && os_free != nullptr) {
+        // the counter includes this process: the HIP runtime holds ~190 MiB per device as soon as it is up
+        const uint64_t own    = (uint64_t) best_info.CurrentUsage;
+        const uint64_t others = global_dedicated_usage > own ? global_dedicated_usage - own : 0;
+        *os_total = has_global_usage ? (size_t) best_dedicated : 0;
+        *os_free  = has_global_usage && (uint64_t) best_dedicated > others ? (size_t) ((uint64_t) best_dedicated - others) : 0;
+    }
 
     if (std::getenv("GGML_TRACE_CUDA_WDDM_BUDGET") != nullptr) {
         GGML_LOG_INFO(

@@ -102,10 +102,24 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 #if defined(_WIN32)
     size_t wddm_free = 0;
     size_t wddm_total = 0;
-    if (ggml_cuda_get_wddm_budget_memory(ctx->device, &wddm_free, &wddm_total)) {
-        *free = std::min(*free, wddm_free);
-        if (wddm_total > 0) {
-            *total = std::min(*total, wddm_total);
+    size_t os_total = 0;
+    size_t os_free = 0;
+    // R173 P6: GGML_VK_FREE_OS=1 (the second device listing of serve.ps1) reports the physical VRAM and what the
+    // other processes hold, as the Vulkan backend does. Without it HIP lists the WDDM budget as the total (15419 of
+    // 16304 MiB on an RX 9070 XT) and the runtime's reserve as taken, so the plans saw ~870 MiB less than on Vulkan.
+    static const bool report_os_free = [] {
+        const char * e = getenv("GGML_VK_FREE_OS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (ggml_cuda_get_wddm_budget_memory(ctx->device, &wddm_free, &wddm_total, &os_total, &os_free)) {
+        if (report_os_free && os_total > 0) {
+            *total = os_total;
+            *free  = os_free;
+        } else {
+            *free = std::min(*free, wddm_free);
+            if (wddm_total > 0) {
+                *total = std::min(*total, wddm_total);
+            }
         }
     }
 #endif

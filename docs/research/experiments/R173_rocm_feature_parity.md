@@ -757,6 +757,19 @@ ROCm's best Q6 two-card plan: -6% / -20% prefill and -3% / 0% decode against Vul
   run ran at 1261-3298 t/s and the answer prompts of the same size later in the same run at full speed. It hit
   whichever backend ran after a different model or under RAM pressure; warm prompts are compared.
 
+### The planner on ROCm
+
+Under `GGML_VK_FREE_OS=1` (the second listing of `serve.ps1`) the HIP backend now reports what Vulkan reports:
+the adapter's dedicated VRAM as the total (DXGI, 16191 MiB) and that minus the other processes' share as free
+(the PDH counter minus this process, whose HIP runtime alone holds ~190 MiB per device): `ROCm0` 16191 / 16156,
+`ROCm1` 16191 / 16141, against 15419 / 15268 without it. `serve.ps1` takes that total, and takes 120 MiB more
+off a ROCm card's limit for the ~230 MB ROCm holds beyond Vulkan (less the 113 MiB its total reads below
+Vulkan's heap). Q4 on two cards stays in VRAM; Q6 gets KV in RAM with ngram-v2 instead of KV and 2 expert layers
+in RAM without it. That plan, as `serve.ps1` prints it (`ROCm0,ROCm1` 21/21): answers 4/4, x4 peak 15,940,
+warm prompts 4521-4618 / 4058-4073, decode 99.95 / 96.63 (the previous ROCm plan: 3298-4126 / 3679-3935 and
+85.5 / 83.5, measured before the undervolt came back). `serve.sh` keeps its Linux rule (free minus 350): the
+overhead was measured on Windows only.
+
 One card after the restore (Q4 serve plan, staging fix, warm answer prompts; answers 4/4): ROCm0 1621-1630 / 1461
 prefill, 49.45 / 49.69 decode; Vulkan1 1668-1675 / 1546, 56.32 / 52.83. ROCm is -2.5% / -5.5% in prefill and
 -12% / -6% in decode; the decode gap is the per-tensor expert cache of section 3k.
@@ -838,13 +851,10 @@ in the exe).
   and -12% / -6% decode against Vulkan on the same card, answers 4/4. The P2b staging scratch no longer grows
   the pool every ubatch (326 -> 194 MiB). On two cards the ROCm plan for Q6 is ~870 MiB too strict, and
   Vulkan's full plan is ~230 MB too large for ROCm; KV in RAM is ROCm's best Q6 tier (-6% / -20% prefill,
-  -3% / 0% decode).
+  -3% / 0% decode). HIP now lists the physical VRAM under `GGML_VK_FREE_OS=1`, and `serve.ps1` plans that tier.
 
 ## Next
 
-- Planner: HIP should report the physical VRAM and the other processes' share like Vulkan does under
-  `GGML_VK_FREE_OS=1` (device LUID, DXGI, the PDH counter), and `serve.ps1` / `serve.sh` then need a ROCm margin
-  (~240 MB on this machine) so Q6 on two cards gets the KV-in-RAM tier.
 - ROCm VRAM outside the ggml buffers (~230 MB more than Vulkan): the legacy pool's growth steps and the block
   that the re-reserve after a warm-up decode strands in the HIP resource cache. Fitting Vulkan's full Q6 plan
   would keep ROCm's decode lead there (+8% / +12% stock).

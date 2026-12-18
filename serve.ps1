@@ -101,11 +101,18 @@ foreach ($gpu in ($listed.Values | Sort-Object dev)) {
     # integrated GPUs share the RAM ("AMD Radeon(TM) Graphics", "Radeon 780M Graphics", "Intel(R) UHD Graphics")
     if ($gpu.name -match 'Graphics\s*$' -and $gpu.name -notmatch '\bRX\b') { continue }
     $os = $listedOs[$gpu.dev]
+    # R173 section 3n: a ROCm build lists the WDDM budget as the total (15419 of 16191 MiB) and its own runtime as
+    # taken; under GGML_VK_FREE_OS=1 it lists the physical VRAM and the other processes, as Vulkan does
+    if ($os -and $os.total -gt $gpu.total) { $gpu.total = $os.total }
     $others = if ($os) { [math]::Max(0, $gpu.total - $os.free) } else { $gpu.total - $gpu.free }
     # D168: a card of its own took 326 MiB past the WDDM budget at full speed; on the card that also held a desktop
     # (143-269 MiB, dwm of a virtual display), 128 MiB past it cut prompt reading 4x; with an active RDP desktop
     # (1268 MiB) 175 MiB under the budget still spilled. 200 MiB: driver memory outside the ggml buffers.
     $limit = if ($others -lt 64) { $gpu.total - 350 } else { $gpu.free - 150 - [int]($others / 4) }
+    # R173 section 3n: next to the same ggml buffers ROCm holds ~230 MB more than Vulkan (its pool, blocks kept by
+    # the HIP resource cache, the kernel code), and its physical total reads 113 MiB below Vulkan's heap. Q6 on two
+    # cards with everything in VRAM peaked at 16,183 MB there and read prompts at 1900-2000 t/s instead of ~4500.
+    if ($gpu.dev -like 'ROCm*') { $limit -= 120 }
     # 12-15: the card that holds the output layer spills where the other one does not. Q6 at 98K, measured peaks:
     # 15,745 on the first card read prompts at 4856 t/s, while 15,724 on the last card gave 1708-4805 t/s from run
     # to run (its logits and output buffers come on top of the counted peak). Keep the last card inside the budget.
