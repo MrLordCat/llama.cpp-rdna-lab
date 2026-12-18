@@ -790,6 +790,37 @@ first card, all KV). Against Vulkan's full plan ROCm now decodes -0.5% / +3.1% a
 is left in the prompt is the staging of those 5 layers' K/V (about 19 GB over the link at 64K), which Vulkan
 prefetches on its transfer queue and ROCm copies in line.
 
+**Prefetch of the host KV (`GGML_CUDA_KV_PREFETCH`, default on).** The HIP twin of D158 item 5, in
+`runtime_graph.inc` (`ggml_cuda_kv_prefetch_*`): a second stream copies the next attention layer's K/V span into one
+VRAM stage (96 MiB at 98K) while the layers before it compute, and every `SET_ROWS` into that span also writes its
+rows into the stage after the copy. A layer whose writes were not all mirrored falls back to the in-line copy. Same
+binary, switch on / off, Q6, KV of the first card's 5 layers in RAM, warm prompts 8K / 64K:
+
+| first card | prefetch on | prefetch off | 64K |
+| --- | --- | --- | --- |
+| `ROCm0` (x4), no ngram | 4613-4700 / 4461-4484 | 4392-4543 / 4034-4037 | +11% |
+| `ROCm1` (x8), ngram-v2 (the usual plan) | 4426-4521 / 4392-4419 | 4429-4528 / 4185-4210 | +5% |
+
+Answers 4/4 in all four, x4 peak 15,777 against 15,814. The bench texts with the prefetch have the hashes of the
+eleven earlier Q6 ROCm runs (`68efea75`, `93f7093a`). On the one-card Q4 plan (29 expert layers in RAM) it gave
+1610-1615 / 1477 against 1626-1633 / 1461 with the same hashes and 200 MB more VRAM, so a device that streams experts
+keeps the in-line copy. (Checking the graph for expert nodes was not enough: a 4096-token ubatch there runs a part of
+the graph that has none, and the stage was allocated anyway. The expert ring of the device is checked too, and a
+layer without a `SET_ROWS` in the graph is left to the in-line copy.) Against Vulkan's full Q6 plan the 64K prompt is now at about -14% (4392-4419 against
+5094-5116 earlier in the session; a later Vulkan run without answers read its bench prompt at 4981).
+
+Two observations from these runs that are not explained:
+
+- One run with the prefetch off gave other bench texts at both levels (`1ad4ad42`, `6f4c495c`, answers 4/4); its
+  repeat gave the usual hashes. One run in fifteen on this lane, on the in-line path.
+- Decode was lower than earlier in the session with the switch on and off alike: 99.9 / 98.1 and 99.5 / 98.0 on the
+  `ROCm1`-first plan against 106.35 / 102.50 before. Vulkan fell too, but less (104.2 / 97.8 against 106.9 / 99.4),
+  and the one-card decode did not fall (49.5-50.3 against 49.5-49.7). The two runs of the final code an hour later
+  were at 102.8-103.2 / 99.9-100.3.
+
+Final code on the usual plan (`ROCm1` first, ngram-v2), two runs: warm prompts 4500-4601 / 4402-4436, answers 4/4 and
+the usual hashes in both; on the one-card plan the prefetch stays off and the peak is back at 15,233 MB.
+
 The main lane after the restore (Q4, two cards, both `serve.ps1` plans: everything in VRAM, ngram-v2; answers
 4/4 each): ROCm `ROCm1,ROCm0` 21/21 L1 5162 / 111.75, L3 4975 / 104.46, warm prompts 5210-5451 / 5031-5059;
 Vulkan `Vulkan1,Vulkan0` 22/20 L1 4892 / 103.49, L3 5022 / 105.62, warm prompts 5068-5107 / 5087-5117. Each side
@@ -878,9 +909,15 @@ in the exe).
   the pool every ubatch (326 -> 194 MiB). On two cards the ROCm plan for Q6 is ~870 MiB too strict, and
   Vulkan's full plan is ~230 MB too large for ROCm; KV in RAM is ROCm's best Q6 tier (-6% / -20% prefill,
   -3% / 0% decode). HIP now lists the physical VRAM under `GGML_VK_FREE_OS=1`, and `serve.ps1` plans that tier.
+  Later the same day: only the first card's KV in RAM (decode 106.35 / 102.50), and a prefetch of that KV on a
+  second stream (64K prompts +5% on the usual plan, +11% with the x4 card first, same texts).
 
 ## Next
 
+- Repeat the Q6 two-card decode next to Vulkan (98-106 t/s within one session), and watch the in-line KV copy for
+  another changed text.
+- `serve.ps1`: the Q6 ROCm plan changes between runs (card order, ngram on or off) when a card's other processes
+  cross the 64 MiB threshold; the desktop moves between 17 and 68 MB here.
 - ROCm VRAM outside the ggml buffers (~230 MB more than Vulkan): the legacy pool's growth steps and the block
   that the re-reserve after a warm-up decode strands in the HIP resource cache. Fitting Vulkan's full Q6 plan
   would keep ROCm's decode lead there (+8% / +12% stock).

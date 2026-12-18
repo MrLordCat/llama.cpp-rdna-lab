@@ -2890,6 +2890,7 @@ struct ggml_cuda_host_stage {
     struct ggml_cuda_expert_prefetch * pf = nullptr;  // R173: the copy lives in this prefetch ring slot
     int                        pf_slot   = -1;
     cudaStream_t               pf_stream = nullptr;
+    struct ggml_cuda_kv_prefetch * kvpf  = nullptr;   // R173: K and V are in the KV prefetch stage
 };
 
 static bool ggml_cuda_tensor_is_host_direct(const ggml_tensor * t) {
@@ -3731,12 +3732,261 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     return true;
 }
 
-static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st,
-        const ggml_cgraph * cgraph = nullptr, int node_idx = -1) {
+static int64_t ggml_cuda_host_stage_min_tokens() {
     static const int64_t min_tokens = [] {
         const char * v = getenv("GGML_CUDA_HOST_STAGE_MIN_TOKENS");
         return v ? (int64_t) atoll(v) : (int64_t) 128;
     }();
+    return min_tokens;
+}
+
+// R173: prefetch of the host-resident KV of prompt flash attention, the HIP twin of ggml_vk_kv_prefetch_plan (D158).
+// P2b copied a layer's K/V span in line, so a prompt ubatch paid the PCIe copy on top of the compute. Here the copy
+// runs on a second stream while the layers before the attention layer compute:
+//   - graph start: the first planned layer's span is copied once the earlier work of this device is done;
+//   - every SET_ROWS into a planned span waits for that copy and then also writes its rows into the stage, because
+//     the copy may have read those host rows before they were written;
+//   - after the FA the stage is free and the next layer's span is copied into it.
+// One stage (K + V of the largest layer) per device, in place of the pool scratch P2b used. A layer that does not fit
+// the pattern keeps the in-line copy, and so does a graph that streams experts from RAM or disk: there the link is
+// the limit, and the prefetch gave +1% / -1% for 200 MB of VRAM (Qwen4 Q4, one card). GGML_CUDA_KV_PREFETCH=0: off.
+struct ggml_cuda_kv_prefetch_layer {
+    const ggml_tensor * fa = nullptr;
+    const ggml_tensor * k  = nullptr;
+    const ggml_tensor * v  = nullptr;
+    size_t v_off      = 0;      // of V in the stage, K is at 0
+    int    n_writers  = 0;
+    int    n_mirrored = 0;
+    bool   waited     = false;  // the compute stream already waits for the copy
+};
+
+struct ggml_cuda_kv_prefetch_writer {
+    const ggml_tensor * node = nullptr;
+    size_t layer     = 0;
+    size_t stage_off = 0;
+};
+
+struct ggml_cuda_kv_prefetch {
+    bool         failed    = false;
+    bool         logged    = false;
+    cudaStream_t stream    = nullptr;
+    char *       stage     = nullptr;
+    size_t       size      = 0;
+    cudaEvent_t  start     = nullptr;
+    cudaEvent_t  ready     = nullptr;
+    cudaEvent_t  freed     = nullptr;
+    bool         freed_rec = false;
+    // plan of the graph being evaluated
+    std::vector<ggml_cuda_kv_prefetch_layer>  layers;
+    std::vector<ggml_cuda_kv_prefetch_writer> writers;
+    size_t       cur       = 0;
+};
+
+static ggml_cuda_kv_prefetch ggml_cuda_kv_prefetches[GGML_CUDA_MAX_DEVICES];
+
+// bytes from the start of a host KV view to the end of its parent (the layer's whole cache)
+static size_t ggml_cuda_host_view_room(const ggml_tensor * t) {
+    const size_t n = ggml_nbytes(t);
+    if (t->view_src == nullptr || (const char *) t->data < (const char *) t->view_src->data) {
+        return n;
+    }
+    const size_t off    = (size_t) ((const char *) t->data - (const char *) t->view_src->data);
+    const size_t parent = ggml_nbytes(t->view_src);
+    return off < parent ? std::max(n, parent - off) : n;
+}
+
+static void ggml_cuda_kv_prefetch_issue(ggml_cuda_kv_prefetch & pf) {
+    const ggml_cuda_kv_prefetch_layer & l = pf.layers[pf.cur];
+    if (pf.freed_rec) {
+        CUDA_CHECK(cudaStreamWaitEvent(pf.stream, pf.freed, 0));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(pf.stage,           l.k->data, ggml_nbytes(l.k), cudaMemcpyHostToDevice, pf.stream));
+    CUDA_CHECK(cudaMemcpyAsync(pf.stage + l.v_off, l.v->data, ggml_nbytes(l.v), cudaMemcpyHostToDevice, pf.stream));
+    CUDA_CHECK(cudaEventRecord(pf.ready, pf.stream));
+}
+
+// finds the layers of this graph and starts the first copy; called before anything of the graph is launched
+static void ggml_cuda_kv_prefetch_plan(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_KV_PREFETCH");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    ggml_cuda_kv_prefetch & pf = ggml_cuda_kv_prefetches[ctx.device];
+    pf.layers.clear();
+    pf.writers.clear();
+    pf.cur = 0;
+    const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
+    // an expert ring on this device: part of a split graph may hold no expert node, the link is busy all the same
+    if (!enabled || pf.failed || min_tokens <= 0 || ggml_cuda_expert_prefetches[ctx.device].size > 0) {
+        return;
+    }
+
+    constexpr size_t align = 256;
+    std::vector<int> host_writers;  // nodes of this graph that write host-direct memory
+    size_t need    = 0;
+    int    prev_fa = -1;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node) || node->op == GGML_OP_NONE ||
+                node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
+                node->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (ggml_cuda_prefetch_candidate(node, min_tokens)) {
+            pf.layers.clear();
+            pf.writers.clear();
+            return;
+        }
+        if (ggml_cuda_tensor_is_host_direct(node)) {
+            host_writers.push_back(i);
+            continue;
+        }
+        if (node->op != GGML_OP_FLASH_ATTN_EXT || ggml_cuda_host_stage_tokens(node) < min_tokens) {
+            continue;
+        }
+        const ggml_tensor * kv[2] = { node->src[1], node->src[2] };
+        bool ok = kv[0] != nullptr && kv[1] != nullptr && ggml_cuda_tensor_is_host_direct(kv[0]) && ggml_cuda_tensor_is_host_direct(kv[1]);
+        for (int j = 0; j < GGML_MAX_SRC && ok; j++) {
+            const ggml_tensor * s = node->src[j];
+            ok = s == nullptr || j == 1 || j == 2 || !(ggml_cuda_tensor_is_host_direct(s) || ggml_cuda_tensor_is_disk(s));
+        }
+        if (!ok) {
+            continue;
+        }
+        const size_t room[2] = { GGML_PAD(ggml_cuda_host_view_room(kv[0]), align), GGML_PAD(ggml_cuda_host_view_room(kv[1]), align) };
+
+        ggml_cuda_kv_prefetch_layer l;
+        l.fa    = node;
+        l.k     = kv[0];
+        l.v     = kv[1];
+        l.v_off = room[0];
+        std::vector<ggml_cuda_kv_prefetch_writer> lw;
+        for (size_t w = 0; w < host_writers.size() && ok; w++) {
+            const ggml_tensor * n  = cgraph->nodes[host_writers[w]];
+            const char *        d0 = (const char *) n->data;
+            for (int s = 0; s < 2 && ok; s++) {
+                const char * b0 = (const char *) kv[s]->data;
+                if (d0 >= b0 + ggml_nbytes(kv[s]) || b0 >= d0 + ggml_nbytes(n)) {
+                    continue;
+                }
+                // the mirror write has to come after the previous layer's FA and to stay inside the stage
+                ok = n->op == GGML_OP_SET_ROWS && host_writers[w] > prev_fa && d0 >= b0 &&
+                     (size_t) (d0 - b0) + ggml_nbytes(n) <= room[s];
+                if (ok) {
+                    lw.push_back({ n, pf.layers.size(), (size_t) (d0 - b0) + (s == 1 ? l.v_off : 0) });
+                }
+            }
+        }
+        if (!ok || lw.empty()) {  // no write of this layer in the graph: not the known pattern, copy in line
+            continue;
+        }
+        l.n_writers = (int) lw.size();
+        need = std::max(need, room[0] + room[1]);
+        pf.writers.insert(pf.writers.end(), lw.begin(), lw.end());
+        pf.layers.push_back(l);
+        prev_fa = i;
+    }
+    if (pf.layers.empty()) {
+        return;
+    }
+
+    if (pf.stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&pf.stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&pf.start, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&pf.ready, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&pf.freed, cudaEventDisableTiming));
+    }
+    if (pf.size < need) {
+        // grow: nothing may still use the old stage
+        CUDA_CHECK(cudaStreamSynchronize(pf.stream));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        if (pf.stage != nullptr) {
+            CUDA_CHECK(cudaFree(pf.stage));
+            pf.stage = nullptr;
+        }
+        pf.size      = 0;
+        pf.freed_rec = false;
+        const size_t sz = GGML_PAD(need, 1 << 20);
+        if (cudaMalloc((void **) &pf.stage, sz) != cudaSuccess) {
+            (void) cudaGetLastError();
+            pf.stage  = nullptr;
+            pf.failed = true;
+            pf.layers.clear();
+            pf.writers.clear();
+            GGML_LOG_WARN("%s: device %d: no VRAM for the KV prefetch stage (%.1f MiB), copies stay in line\n",
+                    __func__, ctx.device, sz / 1024.0 / 1024.0);
+            return;
+        }
+        pf.size = sz;
+    }
+    if (!pf.logged) {
+        pf.logged = true;
+        GGML_LOG_INFO("%s: device %d: KV prefetch of %zu layers, %zu SET_ROWS mirrors, stage %.1f MiB\n", __func__, ctx.device,
+                pf.layers.size(), pf.writers.size(), pf.size / 1024.0 / 1024.0);
+    }
+
+    // earlier graphs of this device may still be writing the host KV
+    CUDA_CHECK(cudaEventRecord(pf.start, ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(pf.stream, pf.start, 0));
+    ggml_cuda_kv_prefetch_issue(pf);
+}
+
+static void ggml_cuda_kv_prefetch_wait(ggml_backend_cuda_context & ctx, ggml_cuda_kv_prefetch & pf, ggml_cuda_kv_prefetch_layer & l) {
+    if (!l.waited) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready, 0));
+        l.waited = true;
+    }
+}
+
+// after a SET_ROWS into host memory: the same rows into the stage of the layer being prefetched
+static void ggml_cuda_kv_prefetch_mirror(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    ggml_cuda_kv_prefetch & pf = ggml_cuda_kv_prefetches[ctx.device];
+    if (pf.cur >= pf.layers.size()) {
+        return;
+    }
+    for (const auto & w : pf.writers) {
+        if (w.node != node || w.layer != pf.cur) {
+            continue;
+        }
+        ggml_cuda_kv_prefetch_layer & l = pf.layers[w.layer];
+        ggml_cuda_kv_prefetch_wait(ctx, pf, l);
+        ggml_tensor m = *node;
+        m.data = pf.stage + w.stage_off;
+        ggml_cuda_op_set_rows(ctx, &m);
+        l.n_mirrored++;
+    }
+}
+
+static bool ggml_cuda_kv_prefetch_take(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st) {
+    ggml_cuda_kv_prefetch & pf = ggml_cuda_kv_prefetches[ctx.device];
+    if (pf.cur >= pf.layers.size() || pf.layers[pf.cur].fa != node) {
+        return false;
+    }
+    ggml_cuda_kv_prefetch_layer & l = pf.layers[pf.cur];
+    ggml_cuda_kv_prefetch_wait(ctx, pf, l);
+    if (l.n_mirrored != l.n_writers) {
+        // a write went through a fused kernel, so the stage misses rows: this graph goes on with in-line copies
+        GGML_LOG_DEBUG("%s: %s: %d of %d KV writes mirrored, copying in line\n", __func__, node->name, l.n_mirrored, l.n_writers);
+        pf.layers.clear();
+        pf.writers.clear();
+        return false;
+    }
+    for (int j = 1; j <= 2; j++) {
+        st.copy[j]      = *node->src[j];
+        st.copy[j].data = pf.stage + (j == 2 ? l.v_off : 0);
+        st.orig[j]      = node->src[j];
+        node->src[j]    = &st.copy[j];
+    }
+    st.node      = node;
+    st.active    = true;
+    st.kvpf      = &pf;
+    st.pf_stream = ctx.stream();
+    return true;
+}
+
+static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st,
+        const ggml_cgraph * cgraph = nullptr, int node_idx = -1) {
+    const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
     // R173 P4: a node reading a disk-tier tensor is always staged, whatever the settings: its address is not readable
     const bool disk = ggml_cuda_node_reads_disk(node);
     if (min_tokens <= 0 && !disk) {
@@ -3751,6 +4001,9 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
         }
     }
 
+    if (ggml_cuda_kv_prefetch_take(ctx, node, st)) {
+        return true;
+    }
     if (ggml_cuda_host_stage_prefetched(ctx, cgraph, node_idx, node, st, min_tokens)) {
         return true;
     }
@@ -3766,16 +4019,8 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
     for (int j = 0; j < GGML_MAX_SRC; j++) {
         const ggml_tensor * src = node->src[j];
         if (src && (ggml_cuda_tensor_is_host_direct(src) || ggml_cuda_tensor_is_disk(src))) {
-            const size_t n = ggml_nbytes(src);
-            size_t span = n;
-            if (src->view_src != nullptr && !ggml_cuda_tensor_is_disk(src) &&
-                    (const char *) src->data >= (const char *) src->view_src->data) {
-                const size_t off    = (size_t) ((const char *) src->data - (const char *) src->view_src->data);
-                const size_t parent = ggml_nbytes(src->view_src);
-                if (off < parent) {
-                    span = std::max(n, parent - off);
-                }
-            }
+            const size_t n    = ggml_nbytes(src);
+            const size_t span = ggml_cuda_tensor_is_disk(src) ? n : ggml_cuda_host_view_room(src);
             total   += GGML_PAD(n, align);
             reserve += GGML_PAD(span, align);
         }
@@ -3830,6 +4075,15 @@ static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
         CUDA_CHECK(cudaEventRecord(st.pf->freed[st.pf_slot], st.pf_stream));
         st.pf->freed_rec[st.pf_slot] = true;
         st.pf = nullptr;
+    }
+    if (st.kvpf != nullptr) {
+        ggml_cuda_kv_prefetch & pf = *st.kvpf;
+        CUDA_CHECK(cudaEventRecord(pf.freed, st.pf_stream));
+        pf.freed_rec = true;
+        if (++pf.cur < pf.layers.size()) {
+            ggml_cuda_kv_prefetch_issue(pf);
+        }
+        st.kvpf = nullptr;
     }
     for (int j = 0; j < GGML_MAX_SRC; j++) {
         if (st.orig[j]) {
@@ -4221,6 +4475,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_gdn_state_cpy_build(cgraph, gdn_plan, cuda_ctx->device, stream_ctx.concurrent_events.size() > 0);
             ggml_cuda_li_gather_build(cgraph, li_plan, stream_ctx.concurrent_events.size() > 0);
 
+            // R173: before the handoff waits, so the first KV copy runs while this device waits for its input
+            if (!use_cuda_graph && stream_ctx.concurrent_events.empty()) {
+                ggml_cuda_kv_prefetch_plan(*cuda_ctx, cgraph);
+            } else {
+                ggml_cuda_kv_prefetches[cuda_ctx->device].layers.clear();
+            }
+
 #if defined(GGML_USE_HIP) && defined(_WIN32)
             // D149: cross-device handoff waits run first inside this graph
             ggml_cuda_d149_launch_pending_gets(cuda_ctx);
@@ -4528,6 +4789,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 GGML_ASSERT(cuda_ctx->gdn_state_out == nullptr && "a fused GDN state copy was not consumed");
                 ggml_cuda_host_stage_end(host_stage);
+                if (node->op == GGML_OP_SET_ROWS) {
+                    ggml_cuda_kv_prefetch_mirror(*cuda_ctx, node);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
