@@ -1622,7 +1622,7 @@ K26 also beats the one-launch radix row: 1984 x 1 (the L1 row) 5.7 against 6.4 u
 - `GGML_CUDA_TOP_K_BS=0`: off (the radix row up to 4096 columns, the 10-launch radix above).
 - `GGML_CUDA_TOP_K_BS_MIN_COLS`: lower bound, default 1025.
 - `GGML_CUDA_TOP_K_BS_MAX_COLS`: upper bound, default 16384, at most 32767 (the packed 16-bit scan).
-- Rows: at most `GGML_CUDA_TOP_K_ROW_MAX_ROWS` (128), so prompt slices keep the radix select.
+- `GGML_CUDA_TOP_K_BS_MAX_ROWS`: row bound, unlimited by default (K26b below).
 
 **Checks.**
 
@@ -1641,6 +1641,33 @@ K26 also beats the one-launch radix row: 1984 x 1 (the L1 row) 5.7 against 6.4 u
 The fully unrolled first version gave the same hash at 97.76: correct, but slower. L1 with K26: 5282 / 106.24,
 answers 2/2, `1146c37b,e8f95fda,745da65c`. L3 decode is now level with Vulkan within 0.5%. The L3 prompt is
 still ~2.5% behind.
+
+**K26b: the prompt slices too.** The L3 prompt profile (`GGML_R172_PP_STAMPS=1` against `GGML_VK_PERF_LOGGER=1`)
+puts two context-dependent ops behind Vulkan. One is `LIGHTNING_INDEXER` (1024 against 775 us per call). The
+other is `TOP_K` over 1024 rows of up to 16128 pools: 372 us per call against 40-195 us. The rows above 128 still
+took the 10-launch radix select, which reads the scores about five times. One workgroup per row wins at any row
+count (`test-backend-ops perf`, k 512):
+
+| shape | radix select | K26 |
+| --- | ---: | ---: |
+| 16128 x 1024 | 775 us | **236 us** |
+| 8064 x 1024 | 350 | 155 |
+| 1984 x 1024 (L1 prompt) | 201 | 97 |
+| 8192 x 128 | 81 | 22 |
+
+So K26 has its own row bound, unlimited by default. Same session, hashes unchanged:
+
+| | L3 prompt | L3 decode | L1 prompt / decode |
+| --- | ---: | ---: | ---: |
+| K26 up to 128 rows | 4829 / 4807 | 100.01 / 100.11 | 5282 / 106.24 |
+| K26b, any rows | **4983 / 4972 (+3.2%)** | 100.20 / 100.45 | 5353 / 106.55, answers 2/2 |
+
+A false lead on the way: the profile totals put the f32 MoE router (`MUL_MAT:f32[2048x256]`, hipBLAS) at 345 us per
+call against Vulkan's 30. `pp_series.py` (per-evaluation time of one class) showed that 841 ms of it is evaluation 2,
+the warmup prompt, where the first hipBLAS GEMM of each device initializes the library. The median is 44 us. The
+host side of `hipblasGemmEx` costs 31-35 us per call (`blas_host_probe.patch`), and the legacy pool allocates only
+14 times in a whole L3 run (`GGML_TRACE_CUDA_POOL=1`). So compare the prompt profiles from evaluation 3 on
+(`pp_diff.py log 0:2:N 1:2:M`; Vulkan `pp_cmp.py --n 1024,774`).
 
 ## 5. Guardrails
 
@@ -1769,6 +1796,8 @@ still ~2.5% behind.
   registers (one launch; ballot counts; the loop kept rolled, because a lone workgroup pays for every line of
   code). Perf 16128 x 1: 49.8 -> 13.0 us. L3 decode +1.5% (98.56 -> 100.06), bit-exact. L3 decode is level with
   Vulkan; the L3 prompt is ~2.5% behind.
+- 2026-12-18, section 4z (K26b): K26 for the prompt slices too (any row count; 16128 x 1024: 775 -> 236 us).
+  L3 prompt +3.2% (~4818 -> 4978), bit-exact; now ahead of Vulkan's 4937-4945 of the same day.
 
 ## 7. Paused 2026-12-17: resume playbook
 

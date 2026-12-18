@@ -570,6 +570,16 @@ static int64_t top_k_bsearch_min_cols() {
     return v;
 }
 
+// Any number of rows: one workgroup per row also beats the radix select on the prompt slices (k 512, 1024 rows):
+// 16128 cols 236 us (radix 775), 8064 155 us (350), 1984 97 us (201). GGML_CUDA_TOP_K_BS_MAX_ROWS caps it.
+static int64_t top_k_bsearch_max_rows() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_BS_MAX_ROWS");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) INT_MAX;
+    }();
+    return v;
+}
+
 static int64_t top_k_bsearch_max_cols() {
     static const int64_t v = [] {
         const char * e = getenv("GGML_CUDA_TOP_K_BS_MAX_COLS");
@@ -807,7 +817,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     // R172 K26: the bitwise search in registers for long rows (GGML_CUDA_TOP_K_BS=0 turns it off)
     if (ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && ncols >= top_k_bsearch_min_cols() &&
-            ncols <= top_k_bsearch_max_cols() && nrows <= top_k_row_max_rows() && top_k_bsearch_enabled()) {
+            ncols <= top_k_bsearch_max_cols() && nrows <= top_k_bsearch_max_rows() && top_k_bsearch_enabled()) {
         const int kpt = (int) ((ncols + TOP_K_ROW_BLOCK - 1) / TOP_K_ROW_BLOCK);
         const dim3 grid((unsigned) nrows);
         if (kpt <= 2) {

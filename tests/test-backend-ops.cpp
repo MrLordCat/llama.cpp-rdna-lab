@@ -10758,6 +10758,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, 1, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,   1, 1, 2048, {1, 1}, {1, 1}));
+        // R172: the f32 router and the shared-expert gate of a 1024-token prompt ubatch
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, 1024, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,   1, 1024, 2048, {1, 1}, {1, 1}));
         for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false,  512, 1, 2048));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1,  512));
@@ -10920,9 +10923,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (auto nrows : {1, 743, 1024}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1984, nrows, 1, 1}, 512));
     }
-    // R172 K26: the decode row at a 64K context (16128 pools) and at 32K (8064)
+    // R172 K26: the decode row at a 64K context (16128 pools) and at 32K (8064), and their prompt slices (ub 1024)
     for (auto cols : {8064, 16128}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 1, 1, 1}, 512));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 1024, 1, 1}, 512));
     }
     // V174: the indexer prefill slice at 32K/72K/98K/131K of KV (n_pool = n_kv/4), LLAMA_QSA_CHUNK 1024 and ub 512
     for (auto cols : {8192, 17920, 24576, 32768}) {
