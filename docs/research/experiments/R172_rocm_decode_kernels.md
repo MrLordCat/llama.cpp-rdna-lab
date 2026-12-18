@@ -1669,6 +1669,53 @@ host side of `hipblasGemmEx` costs 31-35 us per call (`blas_host_probe.patch`), 
 14 times in a whole L3 run (`GGML_TRACE_CUDA_POOL=1`). So compare the prompt profiles from evaluation 3 on
 (`pp_diff.py log 0:2:N 1:2:M`; Vulkan `pp_cmp.py --n 1024,774`).
 
+## 4aa. The keepalive backlog: 46 ms on the first token after a long prompt (L3 decode +3.4%, bit-exact)
+
+**Where.** With K26b the steady decode token was level with Vulkan's, and the L3 decode rate was still ~0.5% behind.
+`LLAMA_DECODE_TIMELINE=1` and `LLAMA_UBATCH_TIMING=1` located the difference in a single token. The first decode token
+after the 64K prompt took 69 ms on ROCm against 30 ms on Vulkan. 47 ms of it was the scheduler switch: the decode
+scheduler frees the prompt scheduler's compute buffers (`LLAMA_TG_DROP_PP_SCHED`). `release_probe.patch` timed the
+pieces. The 246 MiB prompt buffer took 20 ms to `hipFree` on ROCm1 and 26 ms on ROCm0. The other buffers took
+microseconds.
+
+**Cause.** `hipFree` drains the device first. The D145 keepalive thread launches an empty kernel on a private stream
+of each device every 50 us. A device that runs a 200 ms prompt ubatch does not run them, so about 4000 queued up
+behind every ubatch, and the free waited for them. With `GGML_HIP_KEEPALIVE_US=0` the same frees took 0.01 ms.
+
+**Fix.** The kernels queued per device are capped (`GGML_HIP_KEEPALIVE_MAX_QUEUED`, default 256; 0 restores the old
+unlimited queue). The cap does not change the D145 cadence on an idle device: an idle device never reaches it. Two
+variants on the way:
+
+| variant | Qwen4 L3 decode | Qwen3.8 L1 decode | why |
+| --- | ---: | ---: | --- |
+| unlimited (old) | 99.91 / 99.37 / 100.12 / 100.01 | 31.72 / 31.72 / 31.71 / 31.72 | |
+| one kernel in flight (stream query) | 102.92 / 102.86 | **28.10 / 28.05** | completion is seen ~1 ms late |
+| cap 128 or 512, an event every 16 launches | 103.46 / 103.46 / 103.28 | 31.58 / 31.52 / 31.56 / 31.51 | an event every 0.8 ms |
+| cap 128, an event every 64 launches | | 31.74 / 31.72 | |
+| **cap 256, an event every 64 (default)** | **103.50** | **31.72** | |
+
+HIP reports a kernel's completion about a millisecond late (the 1.2-1.4 ms event lag of sections 4j and 4m), so "one in flight" cut the
+idle cadence to about one kernel per millisecond. D145 had measured that 500 us or more does not keep the front-end
+up. The event marks fix that, because the host reads them only at the cap. They still cost something: each record
+carries a release fence, and one every 0.8 ms cost Qwen3.8 0.6%. One every 3.2 ms (cap/4) costs nothing measurable.
+
+**Result** (same session; every run bit-exact: L3 `dfe3e1a4`; L1 answers 2/2 with `1146c37b,e8f95fda,745da65c` on
+Qwen4 and `c3ac2b93,e8f95fda,745da65c` on Qwen3.8):
+
+| | Qwen4 L3 | Qwen4 L1 | Qwen3.8 L1 |
+| --- | ---: | ---: | ---: |
+| before (K26b) | 4958 / 100.01 | 5353 / 106.55 | 1943 / 31.71 |
+| capped keepalive | 4933 / **103.50** | 5360 / **107.52** | 1926 / 31.72 |
+| Vulkan, same day | 4927-4946 / 100.43-100.64 | 4817 / 104.97 | |
+
+ROCm is now ahead of Vulkan on Qwen4 Q4 in both lanes: L3 prompt level and decode +2.9%; L1 prompt +11% and decode
++2.4%.
+
+The first decode token after the 64K prompt is now 24 ms (Vulkan 30). Still open: when a new request starts, the
+decode scheduler's buffers are freed (3.5 ms per device). With the keepalive off that takes 0.01 ms, and one kernel in
+flight did not help. The likely cause is a fresh keepalive kernel on a device that has just woken; not measured
+yet. That is ~7 ms per request, ~0.5% of the L1 prompt time.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1798,6 +1845,10 @@ host side of `hipblasGemmEx` costs 31-35 us per call (`blas_host_probe.patch`), 
   Vulkan; the L3 prompt is ~2.5% behind.
 - 2026-12-18, section 4z (K26b): K26 for the prompt slices too (any row count; 16128 x 1024: 775 -> 236 us).
   L3 prompt +3.2% (~4818 -> 4978), bit-exact; now ahead of Vulkan's 4937-4945 of the same day.
+- 2026-12-18, section 4aa: the D145 keepalive queued ~4000 empty kernels behind every prompt ubatch, and the
+  `hipFree` of the prompt buffers on the first decode token waited for them (46 ms). The queue is now capped at 256
+  per device, read through an event every 64 launches: L3 decode +3.4% (100.01 -> 103.50), L1 +0.9%, Qwen3.8
+  unchanged, bit-exact. ROCm is ahead of Vulkan on Qwen4 Q4 in both lanes (L3 level / +2.9%, L1 +11% / +2.4%).
 
 ## 7. Paused 2026-12-17: resume playbook
 

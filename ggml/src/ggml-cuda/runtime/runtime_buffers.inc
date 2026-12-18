@@ -8,7 +8,14 @@
 // the stage at 14.0 ms; 500 us or more, or only the last millisecond, does not help.
 // While any graph was computed within GGML_HIP_KEEPALIVE_WINDOW_MS (default 50), a host
 // thread launches an empty kernel on a private stream of every device that computed.
+// R172: the kernels queued per device are capped (GGML_HIP_KEEPALIVE_MAX_QUEUED, default 256 = 12.8 ms of periods;
+// 0 = no cap). A busy device does not run them, so every period queued one more: ~4000 behind a 200 ms prompt
+// ubatch. hipFree drains the device first, and the first decode token after a 64K prompt, which frees the prompt
+// scheduler's buffers, waited 20 + 26 ms for the two backlogs. A cap of one kernel in flight (stream query) removed
+// that but cost Qwen3.8 11% decode: HIP reports a completion ~1 ms late, so the cadence fell to one per ms. Here an
+// event is recorded every cap/4 launches and only read at the cap, which an idle device does not reach.
 #if defined(GGML_USE_HIP)
+#include <deque>
 #include <thread>
 
 static __global__ void ggml_cuda_keepalive_kernel() {}
@@ -28,8 +35,22 @@ struct ggml_cuda_keepalive {
         return instance;
     }
 
+    struct dev_queue {
+        cudaStream_t stream   = nullptr;
+        uint64_t     launched = 0;  // kernels submitted
+        uint64_t     done     = 0;  // kernels known to be complete
+        std::deque<std::pair<cudaEvent_t, uint64_t>> marks;  // an event every mark_every launches, oldest first
+        std::vector<cudaEvent_t> spare;
+    };
+
     void run() {
-        cudaStream_t streams[GGML_CUDA_MAX_DEVICES] = {};
+        static const uint64_t max_queued = [] {
+            const char * env = std::getenv("GGML_HIP_KEEPALIVE_MAX_QUEUED");
+            return (env && env[0] != '\0') ? (uint64_t) std::strtoull(env, nullptr, 10) : (uint64_t) 256;
+        }();
+        // every 16 launches (one release fence per 0.8 ms) cost Qwen3.8 0.6% decode; every 64 is free
+        const uint64_t mark_every = std::max<uint64_t>(1, max_queued / 4);
+        dev_queue queues[GGML_CUDA_MAX_DEVICES];
         int64_t next_us = ggml_time_us();
         while (!stop.load(std::memory_order_relaxed)) {
             const int64_t now = ggml_time_us();
@@ -52,21 +73,65 @@ struct ggml_cuda_keepalive {
                     (void) cudaGetLastError();
                     continue;
                 }
-                if (streams[dev] == nullptr &&
-                        cudaStreamCreateWithFlags(&streams[dev], cudaStreamNonBlocking) != cudaSuccess) {
+                dev_queue & q = queues[dev];
+                if (q.stream == nullptr &&
+                        cudaStreamCreateWithFlags(&q.stream, cudaStreamNonBlocking) != cudaSuccess) {
                     (void) cudaGetLastError();
-                    streams[dev] = nullptr;
+                    q.stream = nullptr;
                     continue;
                 }
-                ggml_cuda_keepalive_kernel<<<1, 1, 0, streams[dev]>>>();
-                (void) cudaGetLastError();
+                if (max_queued > 0 && q.launched - q.done >= max_queued) {
+                    // the completed marks, oldest first; without a mark, the stream itself
+                    while (!q.marks.empty() && hipEventQuery(q.marks.front().first) == hipSuccess) {
+                        q.done = q.marks.front().second;
+                        q.spare.push_back(q.marks.front().first);
+                        q.marks.pop_front();
+                    }
+                    if (q.marks.empty() && cudaStreamQuery(q.stream) == cudaSuccess) {
+                        q.done = q.launched;
+                    }
+                    (void) cudaGetLastError();  // hipErrorNotReady
+                    if (q.launched - q.done >= max_queued) {
+                        continue;
+                    }
+                }
+                ggml_cuda_keepalive_kernel<<<1, 1, 0, q.stream>>>();
+                if (cudaGetLastError() != cudaSuccess) {
+                    continue;
+                }
+                q.launched++;
+                if (max_queued > 0 && q.launched % mark_every == 0) {
+                    cudaEvent_t ev = nullptr;
+                    if (!q.spare.empty()) {
+                        ev = q.spare.back();
+                        q.spare.pop_back();
+                    } else if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        ev = nullptr;
+                    }
+                    if (ev != nullptr) {
+                        if (cudaEventRecord(ev, q.stream) == cudaSuccess) {
+                            q.marks.emplace_back(ev, q.launched);
+                        } else {
+                            (void) cudaGetLastError();
+                            q.spare.push_back(ev);
+                        }
+                    }
+                }
             }
         }
         for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
-            if (streams[dev] != nullptr) {
+            dev_queue & q = queues[dev];
+            if (q.stream != nullptr) {
                 cudaSetDevice(dev);
-                cudaStreamSynchronize(streams[dev]);
-                cudaStreamDestroy(streams[dev]);
+                cudaStreamSynchronize(q.stream);
+                for (auto & m : q.marks) {
+                    cudaEventDestroy(m.first);
+                }
+                for (cudaEvent_t ev : q.spare) {
+                    cudaEventDestroy(ev);
+                }
+                cudaStreamDestroy(q.stream);
             }
         }
     }
