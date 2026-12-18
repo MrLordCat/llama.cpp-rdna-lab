@@ -1557,8 +1557,8 @@ scores. Decode survived because each block reads its own tile of indices before 
 
 The check "nothing between the GET_ROWS and the indexer writes the rows or the indices" now includes the indexer's
 own output. So those two layers keep their GET_ROWS, and the other eight per token read through the indices.
-Vulkan's `ggml_vk_find_li_gather` has the same bound (`j < i`), so the same overlap is possible there; it is checked
-in its own Vulkan note.
+Vulkan's `ggml_vk_find_li_gather` had the same bound (`j < i`). There the overlap occurred in a few decode graphs and
+changed a response hash once: V175.
 The probe switches used to find it are in `build_logs/r172-rocm/g5_probes.patch`.
 
 **Result.** Qwen4 Q4, two cards, same session; hashes unchanged in every run (`dfe3e1a4` at L3; L1 checks the
