@@ -1178,6 +1178,212 @@ static void ggml_cuda_gdn_state_cpy_build(const ggml_cgraph * cg, ggml_cuda_gdn_
     }
 }
 
+// R172 G5 (the Vulkan D165 G5 port, ggml_vk_find_li_gather): every token the qwen4exp indexer gathers all pooled keys
+// of its cache (q8_0 rows to f32, ~4x the bytes) and reads them once. A LIGHTNING_INDEXER whose keys come (through
+// whole-tensor reshapes and views) from such a GET_ROWS reads the cache rows through the GET_ROWS indices instead
+// (ggml_cuda_lightning_indexer_gather) and the GET_ROWS is not launched; the keys get the same values. Conditions as
+// on Vulkan: the GET_ROWS result has no other reader and is no graph output, nothing between the two nodes writes its
+// sources, a key row is 128 values of a type the indexer reads, and the indexer scores all tokens of its query (no
+// QSA prefill slice, D166). plan[i] = index of the GET_ROWS for such an indexer i, -2 for a skipped GET_ROWS, -1
+// otherwise (empty when there is none). GGML_CUDA_LI_GATHER_FUSE=0 turns it off.
+static void ggml_cuda_li_gather_build(const ggml_cgraph * cg, std::vector<int> & plan, bool concurrent) {
+    plan.clear();
+    static const bool on = [] {
+        const char * v = getenv("GGML_CUDA_LI_GATHER_FUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+    if (!on || disable_fusion || concurrent) {
+        return;
+    }
+    auto is_view = [](const ggml_tensor * t) {
+        return t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+               t->op == GGML_OP_TRANSPOSE || ggml_is_empty(t);
+    };
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 != nullptr && b0 != nullptr && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    auto device_buf = [](const ggml_tensor * t) {
+        const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+        return base->buffer != nullptr && !ggml_backend_buffer_is_host(base->buffer) &&
+               !ggml_backend_buft_is_cuda_disk(base->buffer->buft) && !ggml_backend_buft_is_cuda_host_direct(base->buffer->buft) &&
+               !ggml_backend_buft_is_cuda_split(base->buffer->buft);
+    };
+    struct cand { int li; int gi; const ggml_tensor * g; const ggml_tensor * chain[4]; int n_chain; bool ok; };
+    std::vector<cand> cands;
+    for (int i = 0; i < cg->n_nodes; ++i) {
+        const ggml_tensor * li = cg->nodes[i];
+        if (li->op != GGML_OP_LIGHTNING_INDEXER) {
+            continue;
+        }
+        const ggml_tensor * q = li->src[0];
+        const ggml_tensor * k = li->src[1];
+        if (k->type != GGML_TYPE_F32 || k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1 || q->ne[3] != 1) {
+            continue;
+        }
+        // D166: not a slice of a chunked QSA prefill (the slices of a layer can land in different graph splits)
+        if (q->view_src != nullptr && ggml_nelements(q) != ggml_nelements(q->view_src)) {
+            continue;
+        }
+        const ggml_tensor * chain[4];
+        int n_chain = 0;
+        const ggml_tensor * g = k;
+        while (g != nullptr && (g->op == GGML_OP_RESHAPE || g->op == GGML_OP_VIEW) && g->view_offs == 0 &&
+               ggml_is_contiguous(g) && n_chain < 4) {
+            chain[n_chain++] = g;
+            g = g->src[0];
+        }
+        if (g == nullptr || g->op != GGML_OP_GET_ROWS || g->type != GGML_TYPE_F32 || !ggml_is_contiguous(g) ||
+                ggml_nelements(g) != ggml_nelements(k) || (g->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+        const ggml_tensor * rows = g->src[0];
+        const ggml_tensor * idx  = g->src[1];
+        if (idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(idx) || ggml_nelements(idx) != idx->ne[0] ||
+                idx->ne[0] != k->ne[2] || g->ne[1] != idx->ne[0] ||
+                rows->ne[0] != 128 || rows->ne[2] != 1 || rows->ne[3] != 1 ||
+                !ggml_cuda_lightning_indexer_gather_type_ok(rows->type) || rows->nb[0] != ggml_type_size(rows->type) ||
+                !device_buf(rows) || !device_buf(idx)) {
+            continue;
+        }
+        // the vector loads of unquantized keys need 16-byte rows
+        if (!ggml_is_quantized(rows->type) && (rows->nb[1] % 16 != 0 || (uintptr_t) rows->data % 16 != 0)) {
+            continue;
+        }
+        int gi = -1;
+        for (int j = i - 1; j >= 0; --j) {
+            if (cg->nodes[j] == g) {
+                gi = j;
+                break;
+            }
+        }
+        if (gi < 0) {
+            continue;
+        }
+        // nothing from the GET_ROWS up to and including the indexer itself writes the rows or the indices. The indexer
+        // counts: ggml-alloc frees the indices after their last reader in the graph, which is the GET_ROWS, so the
+        // indexer of the last layer of a split can get its output over them; its blocks would then read indices that
+        // other blocks have already overwritten with scores (a memory fault in the prompt tile kernel).
+        bool ok = true;
+        for (int j = gi + 1; j <= i && ok; ++j) {
+            const ggml_tensor * n = cg->nodes[j];
+            if (!is_view(n) && (overlaps(n, rows) || overlaps(n, idx))) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            cand c = { i, gi, g, {}, n_chain, true };
+            std::copy(chain, chain + n_chain, c.chain);
+            cands.push_back(c);
+        }
+    }
+    if (cands.empty()) {
+        return;
+    }
+    // the GET_ROWS result is read only along the chain to its indexer: one pass over the graph for all candidates
+    auto in_chain = [](const cand & c, const ggml_tensor * t) {
+        for (int m = 0; m < c.n_chain; ++m) {
+            if (c.chain[m] == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    int j0 = cg->n_nodes;
+    for (const auto & c : cands) {
+        j0 = std::min(j0, c.gi + 1);
+    }
+    for (int j = j0; j < cg->n_nodes; ++j) {
+        const ggml_tensor * n = cg->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * t = n->src[s];
+            if (t == nullptr || (t->op != GGML_OP_GET_ROWS && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_VIEW)) {
+                continue;
+            }
+            for (auto & c : cands) {
+                if ((t == c.g || in_chain(c, t)) && j != c.li && !in_chain(c, n)) {
+                    c.ok = false;
+                }
+            }
+        }
+    }
+    for (const auto & c : cands) {
+        if (!c.ok) {
+            continue;
+        }
+        if (plan.empty()) {
+            plan.assign(cg->n_nodes, -1);
+        }
+        plan[c.li] = c.gi;
+        plan[c.gi] = -2;
+    }
+}
+
+// R172 G5 verify (diagnostic, GGML_CUDA_LI_GATHER_VERIFY=1, graphs not captured): the GET_ROWS and the original
+// indexer run into scratch, then the gather into dst; each is synchronized (a fault names its kernel), the index range
+// is checked against the rows, and the two scores are compared bit for bit.
+static __global__ void k_li_verify_cmp(const float * a, const float * b, int64_t n, unsigned int * bad) {
+    unsigned int c = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        c += __float_as_uint(a[i]) != __float_as_uint(b[i]);
+    }
+    if (c != 0) {
+        atomicAdd(bad, c);
+    }
+}
+static bool ggml_cuda_li_gather_verify_enabled() {
+    static const bool on = getenv("GGML_CUDA_LI_GATHER_VERIFY") != nullptr && atoi(getenv("GGML_CUDA_LI_GATHER_VERIFY")) != 0;
+    return on;
+}
+static void ggml_cuda_li_gather_verify(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_tensor * g) {
+    static long long n_calls[GGML_CUDA_MAX_DEVICES] = {};
+    static long long n_bad_calls[GGML_CUDA_MAX_DEVICES] = {};
+    cudaStream_t st = ctx.stream();
+    const ggml_tensor * rows = g->src[0];
+    const ggml_tensor * idx  = g->src[1];
+    std::vector<int32_t> hi(idx->ne[0]);
+    CUDA_CHECK(cudaMemcpyAsync(hi.data(), idx->data, hi.size()*sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    int32_t mn = INT32_MAX;
+    int32_t mx = INT32_MIN;
+    for (int32_t v : hi) {
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
+    }
+    const bool range_ok = hi.empty() || (mn >= 0 && mx < rows->ne[1]);
+
+    const int64_t n = ggml_nelements(node);
+    GGML_ASSERT(ggml_is_contiguous(node));
+    ggml_cuda_pool_alloc<float> scratch(ctx.pool(), n);
+    GGML_ASSERT(ggml_cuda_compute_forward(ctx, g));
+    ggml_tensor tmp = *node;
+    tmp.data = scratch.ptr;
+    ggml_cuda_lightning_indexer(ctx, &tmp);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    ggml_cuda_lightning_indexer_gather(ctx, node, rows, idx);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    ggml_cuda_pool_alloc<unsigned int> bad(ctx.pool(), 1);
+    CUDA_CHECK(cudaMemsetAsync(bad.ptr, 0, sizeof(unsigned int), st));
+    k_li_verify_cmp<<<256, 256, 0, st>>>((const float *) node->data, scratch.ptr, n, bad.ptr);
+    unsigned int h_bad = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&h_bad, bad.ptr, sizeof(h_bad), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    const int dev = ctx.device;
+    n_calls[dev]++;
+    n_bad_calls[dev] += h_bad != 0;
+    if (h_bad != 0 || !range_ok || n_calls[dev] <= 4 || n_calls[dev] % 200 == 0) {
+        GGML_LOG_INFO("R172 G5 verify dev=%d %s: n_kv=%lld n_tokens=%lld rows=%lld nb1=%zu type=%s idx=[%d, %d]%s bad=%u of %lld"
+                      " (calls %lld, with differences %lld)\n",
+                      dev, node->name, (long long) node->src[1]->ne[2], (long long) node->src[0]->ne[2],
+                      (long long) rows->ne[1], rows->nb[1], ggml_type_name(rows->type), mn, mx,
+                      range_ok ? "" : " OUT OF RANGE", h_bad, (long long) n, n_calls[dev], n_bad_calls[dev]);
+    }
+}
+
 // R172 K10: the decode hc segment of qwen4exp as one persistent kernel (dsv4-hc.cuh). Matched at its first node
 // (the SCALE of the hc_post gate chain, or the RMS_NORM when no hc_post precedes it); the nodes up to its
 // DSV4_HC_PRE are then not launched. Off by default, GGML_CUDA_HC_SEG=1 enables it: bit-exact, but at 27-30 us
@@ -3911,6 +4117,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     // R172 K7: GDN prologue plan of this evaluation (verify mode: counters per device, read when graphs are off)
     ggml_cuda_gdn_prologue_plan gdn_plan;
+    std::vector<int> li_plan;  // R172 G5
     static const bool gdn_verify = getenv("GGML_CUDA_GDN_PROLOGUE_VERIFY") != nullptr && atoi(getenv("GGML_CUDA_GDN_PROLOGUE_VERIFY")) != 0;
     static unsigned int * gdn_bad[GGML_CUDA_MAX_DEVICES] = {};
 
@@ -3927,6 +4134,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_gdn_prologue_build(cgraph, gdn_plan, gdn_verify && gdn_bad[cuda_ctx->device] != nullptr,
                                          gdn_bad[cuda_ctx->device]);
             ggml_cuda_gdn_state_cpy_build(cgraph, gdn_plan, cuda_ctx->device, stream_ctx.concurrent_events.size() > 0);
+            ggml_cuda_li_gather_build(cgraph, li_plan, stream_ctx.concurrent_events.size() > 0);
 
 #if defined(GGML_USE_HIP) && defined(_WIN32)
             // D149: cross-device handoff waits run first inside this graph
@@ -4057,6 +4265,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (gdn_plan.any && (gdn_plan.absorbed[i] || (!gdn_plan.state_cpy.empty() && gdn_plan.state_cpy[i]))) {
                     continue;
                 }
+                // R172 G5: a key gather its indexer reads through the indices
+                const int li_gi = li_plan.empty() ? -1 : li_plan[i];
+                if (li_gi == -2) {
+                    continue;
+                }
 
 #ifdef USE_CUDA_GRAPH
                 // D149: cut the capture into chunks at clean node boundaries (no fused GDN
@@ -4105,7 +4318,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if ((gdn_pro >= 0 || gdn_state_out != nullptr) && host_staged) {
                     GGML_ABORT("ggml_cuda: %s: a GDN with a prologue or a fused state copy cannot be host-staged", node->name);
                 }
-                int nodes_to_skip = (host_staged || gdn_pro >= 0 || gdn_state_out != nullptr) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = (host_staged || gdn_pro >= 0 || gdn_state_out != nullptr || li_gi >= 0) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (li_gi >= 0 && host_staged) {
+                    GGML_ABORT("ggml_cuda: %s: an indexer reading its keys by index cannot be host-staged", node->name);
+                }
+                for (int k = 1; !li_plan.empty() && k <= nodes_to_skip; k++) {
+                    if (li_plan[i + k] >= 0) {
+                        GGML_ABORT("ggml_cuda: fusion at %s swallowed the indexer %s that reads its keys by index",
+                                   node->name, cgraph->nodes[i + k]->name);
+                    }
+                }
                 // R172 K21: -1 = the fusion launched node i alone (nothing after it to skip)
                 const bool fused_self = nodes_to_skip < 0;
                 if (fused_self) {
@@ -4209,6 +4431,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 cuda_ctx->gdn_state_out = gdn_state_out;  // R172 K11, consumed by the GDN op
                 if (gdn_pro >= 0) {
                     ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, node, gdn_plan.pro[gdn_pro]);
+                } else if (li_gi >= 0) {
+                    ggml_tensor * g = cgraph->nodes[li_gi];
+                    if (ggml_cuda_li_gather_verify_enabled() && !use_cuda_graph) {
+                        ggml_cuda_li_gather_verify(*cuda_ctx, node, g);
+                    } else {
+                        ggml_cuda_lightning_indexer_gather(*cuda_ctx, node, g->src[0], g->src[1]);
+                    }
                 } else {
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 }

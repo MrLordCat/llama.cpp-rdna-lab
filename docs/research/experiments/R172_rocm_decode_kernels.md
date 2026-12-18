@@ -1523,6 +1523,58 @@ record hashes `e8f95fda,745da65c` unchanged; the first hash is now `1146c37b` (t
 | `GGML_CUDA_MMQ_ID_X64=1;GGML_MMQ_RDNA4_Q8_0_MAX_NE11=128` | 4992 | 4926 | 4959 |
 | K24 + K25 | 5288 | 5311 | **5299 (+6.9%)** |
 
+## 4y. G5 on ROCm: the indexer reads its keys through the gather indices (L3 decode +2.2%, bit-exact)
+
+**Where L3 was behind.** At L3 (64K prompt) ROCm decode was behind Vulkan's in the same session: 95.49 against
+101.29 t/s, with the prompt at 4788 against 4937. The node stamps (decode, `GGML_R172_NODE_STAMPS=1`) and Vulkan's
+perf logger (`pp_cmp.py --decode`) agree on most matvecs per call. The clear difference is a node Vulkan does not
+run at all: every indexer layer gathers all pooled keys of its cache into f32 (`GET_ROWS q8_0`, 128 x 16128),
+32-35 us per call, 5 calls per device per token. Vulkan reads the q8_0 rows through the gather indices instead
+(D165 G5, `ggml_vk_find_li_gather`).
+
+**Port.** The three CUDA indexer kernels (`lightning-indexer.cu`) take an optional `K_idx`. Key `i` is then row
+`K_idx[i]` of the cache view, and without it the old address is used. `ggml_cuda_li_gather_build`
+(`runtime_graph.inc`) matches the pairs under the Vulkan conditions; the GET_ROWS is not launched and the
+indexer calls `ggml_cuda_lightning_indexer_gather`. The kernel family is chosen as for f32 keys (vec, or tile in
+the prompt), and only the key type follows the cache. So each key gets the value the GET_ROWS would have written.
+`GGML_CUDA_LI_GATHER_FUSE=0` turns it off. `GGML_CUDA_LI_GATHER_VERIFY=1` (graphs not captured) runs the GET_ROWS
+and the old indexer into scratch, the gather into the output, and compares bit for bit. Over a whole L3 run
+(prompt tiles of 16128 keys x 1024 tokens, every decode token) there were 0 differing values and every index was
+in range.
+
+**A bug in the inherited condition.** The first version faulted (`unspecified launch failure`) at the end of
+every L3 prompt. Every serializing variant passed:
+
+- `GGML_CUDA_LI_GATHER_VERIFY=1` (syncs around the GET_ROWS, the old indexer and the gather);
+- a host sync before the gather, or after it;
+- launching the GET_ROWS anyway.
+
+The cause is the allocator. The indices are the scheduler's input copy (`ROCm1#leaf_3#0`, no INPUT flag with one
+scheduler copy), and ggml-alloc frees them after their last reader in the graph, which is the GET_ROWS. The
+indexer of the last indexer layer of a split (19 on ROCm1, 39 on ROCm0) then got its output allocated over the
+indices. In the prompt tile kernel, some blocks read indices that other blocks had already overwritten with
+scores. Decode survived because each block reads its own tile of indices before it writes the same tile.
+
+The check "nothing between the GET_ROWS and the indexer writes the rows or the indices" now includes the indexer's
+own output. So those two layers keep their GET_ROWS, and the other eight per token read through the indices.
+Vulkan's `ggml_vk_find_li_gather` has the same bound (`j < i`), so the same overlap is possible there; it is checked
+in its own Vulkan note.
+The probe switches used to find it are in `build_logs/r172-rocm/g5_probes.patch`.
+
+**Result.** Qwen4 Q4, two cards, same session; hashes unchanged in every run (`dfe3e1a4` at L3; L1 checks the
+answers):
+
+| | L3 prompt | L3 decode |
+| --- | ---: | ---: |
+| `GGML_CUDA_LI_GATHER_FUSE=0` | 4899 / 4826 | 96.73 / 96.15 (96.44) |
+| G5 | 4859 / 4836 / 4828 | 98.42 / 98.74 / 98.55 (**98.57, +2.2%**) |
+| Vulkan (same session, before G5) | 4937 | 101.29 |
+
+L1 with G5: no-spec 5320 / 106.46, ngram-v2 5414 / 103.94, answers 2/2 and `1146c37b,e8f95fda,745da65c` in both.
+
+L3 decode is still 2.7% behind Vulkan. From the same stamps, the next candidate is `TOP_K` over the 16128 pool
+scores: 33-40 us per call against Vulkan's 18.
+
 ## 5. Guardrails
 
 - One sequential owner for the GPUs: no discovery, no second server, no
@@ -1642,6 +1694,10 @@ record hashes `e8f95fda,745da65c` unchanged; the first hash is now `1146c37b` (t
   columns on RDNA4): +6.9% prompt (4959 -> 5299). The first response hash changes to `1146c37b` (1-3 ulp in K24,
   q8_1 activations in K25). The D171 KLD gate moves closer to upstream on Qwen4 Q4 (0.0197 -> 0.0180) and
   Qwen3.8-27B (0.0014 -> 0.0011).
+- 2026-12-18, section 4y: G5 ported from Vulkan (the indexer reads the q8_0 key rows through the gather
+  indices; the GET_ROWS is not launched): L3 decode +2.2% (96.44 -> 98.57), bit-exact. The inherited match
+  condition missed the indexer's own output, which ggml-alloc can place over the freed indices; that is fixed
+  here, and Vulkan has the same bound.
 
 ## 7. Paused 2026-12-17: resume playbook
 

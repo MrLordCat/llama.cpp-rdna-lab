@@ -14,10 +14,17 @@
 // heads whose queries the tile kernel stages per pass
 #define LIGHTNING_INDEXER_TILE_HEADS_PER_PASS 4
 
+// R172 G5 (Vulkan D165 G5): the address of key i_kv. With K_idx the keys are the rows K_idx[i_kv] of the cache view K
+// (row stride nbk2) and the GET_ROWS that gathered them into f32 is not launched; the dequantized values are the same.
+static __device__ __forceinline__ const char * li_k_row(const char * K, const int32_t * K_idx, const int64_t i_kv,
+        const int i_stream, const size_t nbk2, const size_t nbk3) {
+    return K_idx != nullptr ? K + (int64_t) K_idx[i_kv]*nbk2 : K + i_kv*nbk2 + i_stream*nbk3;
+}
+
 
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_mma(
-        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        const float * Q, const char * K, const int32_t * K_idx, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
         size_t nb1, size_t nb2, size_t nb3,
         size_t nbq1, size_t nbq2, size_t nbq3,
@@ -77,7 +84,7 @@ static __global__ void lightning_indexer_kernel_mma(
             const int i_embd4 = i % (N_EMBD / 4);
             const int i_kv    = start_kv + i_k_vec;
             if (i_kv < n_kv) {
-                const int2 * k_ptr = (const int2 *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
+                const int2 * k_ptr = (const int2 *) li_k_row(K, K_idx, i_kv, i_stream, nbk2, nbk3);
                 *(int2 *) &k_shared[i_k_vec][i_embd4*4] = k_ptr[i_embd4];
             } else {
                 *(int2 *) &k_shared[i_k_vec][i_embd4*4] = make_int2(0, 0);
@@ -90,7 +97,7 @@ static __global__ void lightning_indexer_kernel_mma(
             const int i_embd4 = i % (N_EMBD / 4);
             const int i_kv    = start_kv + i_k_vec;
             if (i_kv < n_kv) {
-                const void * k_ptr = (const void *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
+                const void * k_ptr = (const void *) li_k_row(K, K_idx, i_kv, i_stream, nbk2, nbk3);
                 dequantize_k(k_ptr, &k_shared[i_k_vec][i_embd4*4], i_embd4*4);
             } else {
                 *(int2 *) &k_shared[i_k_vec][i_embd4*4] = make_int2(0, 0);
@@ -187,7 +194,7 @@ static __global__ void lightning_indexer_kernel_mma(
 
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_vec(
-        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        const float * Q, const char * K, const int32_t * K_idx, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
         size_t nb1, size_t nb2, size_t nb3,
         size_t nbq1, size_t nbq2, size_t nbq3,
@@ -223,7 +230,7 @@ static __global__ void lightning_indexer_kernel_vec(
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
             int i_kv = start_kv + k;
             if (i_kv < n_kv) {
-                const float4 * k_base = (const float4 *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
+                const float4 * k_base = (const float4 *) li_k_row(K, K_idx, i_kv, i_stream, nbk2, nbk3);
                 k_reg_f[k] = k_base[i_lane];
             } else {
                 k_reg_f[k] = make_float4(0, 0, 0, 0);
@@ -236,7 +243,7 @@ static __global__ void lightning_indexer_kernel_vec(
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
             int i_kv = start_kv + k;
             if (i_kv < n_kv) {
-                const void * k_base = (const void *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
+                const void * k_base = (const void *) li_k_row(K, K_idx, i_kv, i_stream, nbk2, nbk3);
                 dequantize_k(k_base, &k_reg_f[k], i_lane * 4);
             } else {
                 k_reg_f[k] = make_float4(0, 0, 0, 0);
@@ -333,7 +340,7 @@ static __global__ void lightning_indexer_kernel_vec(
 // element is widened once for all heads, so no dot product needs a cross thread reduction
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_tile(
-        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        const float * Q, const char * K, const int32_t * K_idx, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
         size_t nb1, size_t nb2, size_t nb3,
         size_t nbq1, size_t nbq2, size_t nbq3,
@@ -374,7 +381,7 @@ static __global__ void lightning_indexer_kernel_tile(
         half2 lo = make_half2(0.0f, 0.0f);
         half2 hi = lo;
         if (start_kv + r < n_kv) {
-            const char * k_row = K + (start_kv + r)*nbk2 + i_stream*nbk3;
+            const char * k_row = li_k_row(K, K_idx, start_kv + r, i_stream, nbk2, nbk3);
             if constexpr (TYPE_K == GGML_TYPE_F16) {
                 lo = ((const half2 *) k_row)[2*c4 + 0];
                 hi = ((const half2 *) k_row)[2*c4 + 1];
@@ -485,15 +492,16 @@ static __global__ void lightning_indexer_kernel_tile(
     }
 }
 
+// K is unused: the key type is kt's (the cache rows with R172 G5)
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
-    if (K->type == (type_K)) {                                                              \
+    if (kt->type == (type_K)) {                                                             \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
             <<<grid, block, 0, ctx.stream()>>>(                                             \
-            q_d, k_d, w_d, m_d, dst_d,                                                      \
+            q_d, k_d, kidx_d, w_d, m_d, dst_d,                                              \
             n_stream, n_batch, n_kv,                                                        \
             nb1, nb2, nb3,                                                                  \
             nbq1, nbq2, nbq3,                                                               \
-            nbk1, nbk2, nbk3,                                                               \
+            nbk1, nbk2_e, nbk3_e,                                                           \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
             nem3                                                                            \
@@ -501,6 +509,14 @@ static __global__ void lightning_indexer_kernel_tile(
     } else
 
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_lightning_indexer_gather(ctx, dst, nullptr, nullptr);
+}
+
+// k_rows/k_idx (R172 G5): the src0/src1 of the GET_ROWS that produced the f32 keys; the kernels read the cache rows
+// through the indices instead. The kernel family is chosen as for the f32 keys (not the mma kernel of quantized keys)
+// and only its key type follows the cache, so every key gets the value the GET_ROWS would have written.
+void ggml_cuda_lightning_indexer_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * k_rows, const ggml_tensor * k_idx) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
@@ -541,7 +557,12 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int n_kv     = k->ne[2];
 
     const float *   q_d = (const float *)   q->data;
-    const char  *   k_d = (const char  *)   k->data;
+    const char  *   k_d = (const char  *)   (k_rows != nullptr ? k_rows->data : k->data);
+    const int32_t * kidx_d = k_idx != nullptr ? (const int32_t *) k_idx->data : nullptr;
+    const ggml_tensor * kt = k_rows != nullptr ? k_rows : k;  // the key type of the kernel
+    const size_t    nbk2_e = k_rows != nullptr ? k_rows->nb[1] : nbk2;
+    const size_t    nbk3_e = k_rows != nullptr ? 0 : nbk3;
+    GGML_ASSERT(k_rows == nullptr || (k_idx != nullptr && q->ne[3] == 1 && k_idx->ne[0] == k->ne[2]));
     const float *   w_d = (const float *)   w->data;
     const half  *   m_d = (const half  *)   m->data;
     float       * dst_d = (      float *) dst->data;
@@ -697,6 +718,22 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         GGML_ABORT("fatal error");
     } else {
         GGML_ABORT("fatal error");
+    }
+}
+
+bool ggml_cuda_lightning_indexer_gather_type_ok(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q4_0:
+            return true;
+        default:
+            return false;
     }
 }
 
