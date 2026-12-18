@@ -661,6 +661,25 @@ few verifies. It is the HIP launch cost of R172 (about 3500 direct launches), no
 Open: a coarser KV padding for the TG graphs (fewer rebuilds on both backends) would change the FA tiling; it
 needs a KLD gate and is in `DEFERRED.md`.
 
+**The two-card lanes in one session** (evening of 2026-12-18; the machine ran ~6% slower than in the morning on
+both backends, so only same-session pairs count):
+
+| Lane | ROCm | Vulkan |
+| --- | ---: | ---: |
+| L3 plain | 4757 / 101.49 | 4635 / 98.55, 4628 / 98.36 |
+| L3 ngram-v2 | 4749 / 97.91 | 4643 / 97.71 |
+
+The morning's "L3 prompt 2% behind" was this drift: ROCm is ahead on prompt (+2.3..2.7%) and decode. With ngram
+the L3 decode of ROCm drops more than Vulkan's only because of the text. The step log (`LLAMA_SPEC_STEP_LOG`)
+shows one 63-token draft in the ROCm answer (`563b48df`, 1 token accepted: 80.6 + 19.5 ms) and none in the Vulkan
+answer (`53427b32`). A plain step is faster on ROCm (median 9.78 against 10.02 ms).
+
+5. **Rejected: the ngram verify warm-up on ROCm.** Vulkan warms the 64-row verify at start (D169 v2.2, a 1.2 s
+   first-use cost on Qwen3.8). On ROCm the warm-up took 0.91 s of start-up, and the first verify of a session
+   (`run.py`, py_hints) was 81.6 ms with it against 93.9 ms without, so it would cost start-up for 12 ms. Not kept.
+   The ROCm D149 fix (R172 §4ab) was also re-checked against the drift: L3 4823 without it, 4761 with it, one
+   pair, inside the run-to-run spread of this session; it stays.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
