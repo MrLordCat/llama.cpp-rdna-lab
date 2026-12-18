@@ -1304,8 +1304,11 @@ static void ggml_vk_find_li_gather(ggml_backend_vk_context * ctx, const struct g
         }
 
         bool ok = true;
-        // nothing between the two nodes writes the rows or the indices
-        for (int j = gi + 1; j < i && ok; ++j) {
+        // nothing from the GET_ROWS up to and including the indexer itself writes the rows or the indices. The
+        // indexer counts: ggml-alloc frees the indices after their last reader in the graph, which is the GET_ROWS,
+        // so the indexer of the last indexer layer of a split can get its output over them, and its workgroups would
+        // read indices that others have already overwritten with scores (R172 section 4y found it on ROCm).
+        for (int j = gi + 1; j <= i && ok; ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
             if (!ggml_vk_is_empty(const_cast<ggml_tensor *>(n)) && (overlaps(n, rows) || overlaps(n, idx))) {
                 ok = false;
