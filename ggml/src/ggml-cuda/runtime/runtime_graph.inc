@@ -3755,11 +3755,29 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
         return true;
     }
 
+    // R173 P6: the pool is asked for the most a source can span, not for this node's span. The K and V views of
+    // the host KV grow by one ubatch of cells per prompt ubatch, each a few MiB more than the 5% look-ahead of the
+    // legacy pool, so it allocated a new scratch at every ubatch and kept all the smaller ones: 326 MiB per card
+    // (73 MiB active) at the 64K prompt of Qwen4 Q6 with the KV in RAM, and on Windows HIP never handed back.
+    // A view now reserves its parent from its start (the layer's whole cache), so one scratch serves every ubatch.
     constexpr size_t align = 256;
-    size_t total = 0;
+    size_t total   = 0;
+    size_t reserve = 0;
     for (int j = 0; j < GGML_MAX_SRC; j++) {
-        if (node->src[j] && (ggml_cuda_tensor_is_host_direct(node->src[j]) || ggml_cuda_tensor_is_disk(node->src[j]))) {
-            total += GGML_PAD(ggml_nbytes(node->src[j]), align);
+        const ggml_tensor * src = node->src[j];
+        if (src && (ggml_cuda_tensor_is_host_direct(src) || ggml_cuda_tensor_is_disk(src))) {
+            const size_t n = ggml_nbytes(src);
+            size_t span = n;
+            if (src->view_src != nullptr && !ggml_cuda_tensor_is_disk(src) &&
+                    (const char *) src->data >= (const char *) src->view_src->data) {
+                const size_t off    = (size_t) ((const char *) src->data - (const char *) src->view_src->data);
+                const size_t parent = ggml_nbytes(src->view_src);
+                if (off < parent) {
+                    span = std::max(n, parent - off);
+                }
+            }
+            total   += GGML_PAD(n, align);
+            reserve += GGML_PAD(span, align);
         }
     }
     if (total == 0) {
@@ -3767,7 +3785,7 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
     }
 
     st.buf.pool = &ctx.pool();
-    char * base = st.buf.alloc(total);
+    char * base = st.buf.alloc(reserve);
     size_t off  = 0;
     for (int j = 0; j < GGML_MAX_SRC; j++) {
         ggml_tensor * src = node->src[j];

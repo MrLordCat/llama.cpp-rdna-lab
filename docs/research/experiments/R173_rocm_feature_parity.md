@@ -706,9 +706,60 @@ hand-picked runs of section 3l had 28 in RAM). Same card, same session, prefill 
 | ROCm0, 60 slots, `LLAMA_UBATCH_TIMING=1` | 1600.1 / 49.31 | 1438.7 / 49.60 | 1613-1620 / 1445-1450 |
 | Vulkan1, 64 slots | 1649.4 / 55.19 | 1533.3 / 51.96 | 1659-1663 / 1535 |
 
-The first ROCm run's bench prompts were the only slow ones (its answer prompts of the same size ran at the second
-run's speed), so it is counted as a one-off. On the plan users get, ROCm is -3% / -6% in prefill and -11% / -5% in
-decode against Vulkan on the same card; the decode gap is the per-tensor expert cache of section 3k.
+The slow bench prompts of the first run are a cold page cache, not ROCm (see "Two things that moved the numbers"
+below). These three runs were also made before the GPU undervolt was restored; the comparison after it is further
+down.
+
+### The two-card Q6 plan, and the staging scratch
+
+On two cards `serve.ps1 -Model q6` gives different plans per backend. Vulkan lists the physical heap (16304 MiB)
+and, with `GGML_VK_FREE_OS=1`, what other processes hold, so its limit is 16304 - 350 and Q6 runs with
+everything in VRAM. HIP lists the WDDM budget as the total (15419 MiB, 15268 free), and the script reads the
+151 MiB difference as "other processes": the limit becomes ~15081, about 870 MiB lower on the same card, and the
+plan moves the KV of all 10 attention layers and the experts of 2 layers to RAM (3298-4126 / 83-85, ngram off).
+
+What the card actually holds (dedicated peak on the x4 card, memwatch; Vulkan's full plan peaks at 15,952 and runs
+at full speed). "Stock" rows ran while the undervolt was lost (next subsection), "uv" rows after it was restored:
+
+| Q6, two cards 21/21, ngram-v2 | state | x4 peak | prefill (warm 8K / 64K) | decode L1 / L3 |
+| --- | --- | --- | --- | --- |
+| ROCm, everything in VRAM (Vulkan's plan) | stock | 16,183, shared +260 | 1965-1988 / 1909-1922 | 106.0 / 100.9 |
+| ROCm, the same, `LLAMA_TG_DROP_PP_SCHED=0` | stock | 16,177, both spill | 2554 / 712 | 105.5 / 102.2 |
+| ROCm, KV of 10 layers in RAM | stock | 16,073 | 4234-4469 / 4077-4089 | 88.6 / 88.9 |
+| ROCm, KV in RAM, staging fix below | stock | 15,940 | 4540-4651 / 4066-4076 | 88.5 / 89.1 |
+| Vulkan, everything in VRAM | stock | 15,952 | 4585-4660 / 4782-4831 | 98.0 / 90.4 |
+| ROCm, everything in VRAM, `-ub 512` | uv | 15,987 | 3509-3679 / 3616-3717 | 104.8 / 96.4 |
+| ROCm, KV in RAM, staging fix | uv | 15,920-15,940 | 4488-4653 / 3987-4084 | 103.8-104.3 / 98.9-99.1 |
+| Vulkan, everything in VRAM | uv | 15,952 | 4795-4946 / 5050-5116 | 106.9 / 99.4 |
+
+Answers 4/4 in every run that finished (the `DROP_PP_SCHED=0` run timed out in its L3 answers). With everything in
+VRAM ROCm decoded faster than Vulkan (stock: +8% / +12%), but its prompt working set does not fit: the card is
+~230 MB fuller than under Vulkan for the same buffers. The ggml buffers are smaller on ROCm (self 15103 against 15257 MiB); the difference
+is outside them: the legacy pool (93 MiB, 53 active), a 96 MiB block left behind in the HIP resource cache when the
+re-reserve after the warm-up decode placed the buffers in another order (`GGML_TRACE_CUDA_BUFFER_ALLOC`), and the
+kernel code (`ggml-hip.dll` is 75 MiB).
+
+**The staging scratch (fixed).** With the KV in RAM, moving 480 MiB of KV per card out of VRAM saved only 110 MB
+of peak, because the pool grew by 233 MiB (326 MiB allocated, 73 active): P2b staged each K/V span at its exact
+size, each ubatch's span was ~3 MiB larger than the last, just past the pool's 5% look-ahead, so the pool
+allocated a new scratch every ubatch and kept the old ones. `ggml_cuda_host_stage_begin` now asks the pool for the
+rest of the view's parent (the layer's whole cache) so one scratch serves the whole prompt: pool 194 MiB on Q6 two
+cards and on the Q4 one-card plan, x4 peak 16,053 -> 15,940, the same answers. The KV-in-RAM tier then fits and is
+ROCm's best Q6 two-card plan: -6% / -20% prefill and -3% / 0% decode against Vulkan's full plan.
+
+### Two things that moved the numbers
+
+- **The GPU undervolt was lost and restored during this session** (between 17:12 and 17:46). Vulkan Q6 on two
+  cards read 8K prompts at 4585-4660 before and 4904-4946 after, decode 98.0 -> 106.9. Only pairs measured on the
+  same side of it are compared here.
+- **The first prompts after a model switch read the per-layer token embedding table from disk.** It stays in the
+  mmap'd second shard (11 GB on Q4, 20.7 GB on Q6), so when the page cache does not hold it the bench prompts of a
+  run ran at 1261-3298 t/s and the answer prompts of the same size later in the same run at full speed. It hit
+  whichever backend ran after a different model or under RAM pressure; warm prompts are compared.
+
+One card after the restore (Q4 serve plan, staging fix, warm answer prompts; answers 4/4): ROCm0 1621-1630 / 1461
+prefill, 49.45 / 49.69 decode; Vulkan1 1668-1675 / 1546, 56.32 / 52.83. ROCm is -2.5% / -5.5% in prefill and
+-12% / -6% in decode; the decode gap is the per-tensor expert cache of section 3k.
 
 ## 4. Lane contract
 
@@ -783,12 +834,20 @@ in the exe).
   0.5 GiB of free VRAM after load on Windows HIP: the one-card Q4 98K plan takes 60 instead of 64 expert slots
   and still gains 9% decode. The one-card plan stays behind Vulkan (decode -18% / -10%).
 - 2026-12-18, section 3n: P6 for one card. The plans' slot count now reaches the ROCm build (60 on ROCm),
-  and the prompt cache no longer aborts with KV in RAM. On the `serve.ps1` plan ROCm is at -3% / -6% prefill
-  and -11% / -5% decode against Vulkan on the same card, answers 4/4.
+  and the prompt cache no longer aborts with KV in RAM. On the `serve.ps1` plan ROCm is at -2.5% / -5.5% prefill
+  and -12% / -6% decode against Vulkan on the same card, answers 4/4. The P2b staging scratch no longer grows
+  the pool every ubatch (326 -> 194 MiB). On two cards the ROCm plan for Q6 is ~870 MiB too strict, and
+  Vulkan's full plan is ~230 MB too large for ROCm; KV in RAM is ROCm's best Q6 tier (-6% / -20% prefill,
+  -3% / 0% decode).
 
 ## Next
 
-- Two-card ROCm plans with experts in RAM: check the P2c margin (they keep 64 slots).
+- Planner: HIP should report the physical VRAM and the other processes' share like Vulkan does under
+  `GGML_VK_FREE_OS=1` (device LUID, DXGI, the PDH counter), and `serve.ps1` / `serve.sh` then need a ROCm margin
+  (~240 MB on this machine) so Q6 on two cards gets the KV-in-RAM tier.
+- ROCm VRAM outside the ggml buffers (~230 MB more than Vulkan): the legacy pool's growth steps and the block
+  that the re-reserve after a warm-up decode strands in the HIP resource cache. Fitting Vulkan's full Q6 plan
+  would keep ROCm's decode lead there (+8% / +12% stock).
 - One-card decode: a per-layer expert cache with the fusions kept (the Vulkan D159 shape), estimated at ~2 ms
   per token; the section 3n gap is 2.2 ms (L1) and 0.9 ms (L3).
 - The disk flips of section 3k: verify mode on the Q6 plan, more repetitions.
