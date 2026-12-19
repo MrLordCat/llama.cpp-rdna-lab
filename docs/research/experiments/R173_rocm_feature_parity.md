@@ -865,15 +865,19 @@ KLD was not run again. Answers 4/4 on the RAM and on the disk plan; peak VRAM un
 other experts. `build_logs/r173-rocm/forced_decode.py` therefore forces one text on every arm with a grammar and takes
 the server's time per token. Q4, one card (`ROCm0` = `Vulkan1`, x4), `serve.ps1` plans, one session, decode t/s:
 
-| | grouped | per tensor | Vulkan |
-| --- | ---: | ---: | ---: |
-| 8K, two requests | 47.10 / 47.98 | 45.35 / 45.67 | 47.13 / 47.35 |
-| 64K | 50.13 | 48.27 | 53.13 |
-| median ms per token, 8K / 64K | 18.2-18.3 / 18.67 | 18.8 / 19.15 | 17.0-17.3 / 17.50 |
+| | grouped, 60 slots | per tensor, 60 slots | Vulkan, 64 slots (its plan) | Vulkan, 60 slots |
+| --- | ---: | ---: | ---: | ---: |
+| 8K, two requests | 47.10 / 47.98 | 45.35 / 45.67 | 47.13 / 47.35 | 45.48 / 46.12 |
+| 64K | 50.13 | 48.27 | 53.13 | 50.91 |
+| median ms per token, 8K / 64K | 18.2-18.3 / 18.67 | 18.8 / 19.15 | 17.0-17.3 / 17.50 | 17.9-18.3 / 18.34 |
 
-That is +4% for ~0.8 ms per token, less than the 2 ms estimated. Against Vulkan on the same text decode is level at 8K
-and -6% at 64K; the -12% of section 3n at 8K compared different texts. Vulkan's plan has 64 slots, ROCm's 60. The
+That is +4% for ~0.8 ms per token, less than the 2 ms estimated. Against Vulkan's plan on the same text decode is
+level at 8K and -6% at 64K; the -12% of section 3n at 8K compared different texts. At equal slots ROCm is +4% at 8K
+and -1.5% at 64K, so what is left is the 4 slots ROCm gives up for VRAM on Windows (`DEFERRED.md` section 2). The
 grammar costs every arm some CPU time per token, so these numbers are lower than free-running ones.
+
+With `GGML_CUDA_EXPERT_CACHE_STATS` a layer misses 0.4-2.0 of its 8 experts per token (5-23%), 22-106 MB per token
+over the ~7 GB/s link. The misses are the largest part of the one-card token on either backend.
 
 ## 4. Lane contract
 
@@ -966,8 +970,8 @@ in the exe).
 - `serve.ps1`: the Q6 ROCm plan changes between runs (card order, ngram on or off) when a card's other processes
   cross the 64 MiB threshold; the desktop moves between 17 and 68 MB here.
 - (Moved to `DEFERRED.md` section 2 on 2026-12-19: ROCm's extra VRAM on Windows and the full Q6 two-card plan.)
-- One-card decode at 64K: -6% against Vulkan on the same text, ~1.2 ms per token (section 3o). Compare decode only on
-  a forced text from now on.
+- (Closed 2026-12-19, section 3o: one-card decode. At equal slots ROCm and Vulkan are within +4% / -1.5%.) Compare
+  decode of plans with expert tiers only on a forced text from now on.
 - The disk flips of section 3k: verify mode on the Q6 plan, more repetitions.
 - Q6 prefill: partial disk reads (only the experts not in the decode cache, holes from VRAM).
 - Decode on host tiers: fewer bytes per miss, or misses overlapped with the cached experts' matmuls.
