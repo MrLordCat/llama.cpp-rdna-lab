@@ -187,10 +187,11 @@ The memory lands in `ROCm<N>_Host_Direct`. The kernels' own switches:
 | `GGML_CUDA_KV_PREFETCH=0` | disable (default on) the copy of the next attention layer's host K/V span into VRAM on a second stream during prompts; graphs that stream experts from RAM or disk copy in line anyway |
 | `GGML_CUDA_HOST_STAGE_MIN_TOKENS=N` | batch size from which a node reading host memory runs on a VRAM copy (default 128, `0` = never, disk tensors always) |
 | `GGML_CUDA_EXPERT_CACHE_SLOTS=N` | decode-cache experts per host or disk tensor: a bare number is the default (default 128), `ROCm1=96` sets one device, entries of another backend are ignored, `0` turns the cache off. Unset, the value of `GGML_VK_EXPERT_CACHE_SLOTS` is used, so the plans' setting reaches both builds |
+| `GGML_CUDA_EXPERT_CACHE_GROUP=0` | one decode-cache state per expert tensor, its nodes run unfused; default on: the gate, up and down tensors of a layer share one state and one step per token, and the matmul fusions apply to them as in VRAM (R173 section 3o) |
 | `GGML_CUDA_EXPERT_CACHE_WARM=0` | disable (default on) the warm-up of the decode cache from a large-batch expert node's VRAM copy |
 | `GGML_CUDA_EXPERT_GATHER=0` | copy whole host expert tensors for small batches instead of gathering the routed experts (default on; disk tensors always gather) |
 | `GGML_CUDA_EXPERT_PREFETCH=0` | disable (default on) the copy of the next host expert tensor on a second stream while the current node computes |
-| `GGML_CUDA_EXPERT_CACHE_STATS=N` | diagnostics: hit and miss counts every N calls (synchronizes; run with `GGML_HIP_DISABLE_GRAPHS=1`) |
+| `GGML_CUDA_EXPERT_CACHE_STATS=N` | diagnostics: hit and miss counts every N cache steps, one step per layer with grouped caches and one per tensor without (synchronizes; run with `GGML_HIP_DISABLE_GRAPHS=1`) |
 
 ## ROCm/HIP - observability
 

@@ -8,7 +8,7 @@ Rules: add an entry when you defer something instead of leaving it in a note's "
 the entry when the work lands or is rejected, and say so in the note it points to. Keep the date of
 the last check.
 
-Last reviewed: 2026-12-16.
+Last reviewed: 2026-12-19.
 
 ## 1. Needs hardware that is not here
 
@@ -21,7 +21,11 @@ Last reviewed: 2026-12-16.
 
 ## 2. ROCm and the 12-12...12-15 Vulkan work
 
-Empty: every item was closed on 2026-12-16 in [R173](docs/research/experiments/R173_rocm_feature_parity.md) -
+| What | Why it waits | Read | Closes with |
+| --- | --- | --- | --- |
+| **ROCm VRAM outside the ggml buffers on Windows** - about 230 MB per card more than Vulkan (the HIP runtime, the pool, a block kept by the PAL resource cache), so Vulkan's full Q6 two-card plan does not fit and its 64K prompts stay ~14% behind | user decision of 2026-12-19: this is the Windows allocator, Linux handles it better, so no time goes into chasing Vulkan where it is the cause | [R173](docs/research/experiments/R173_rocm_feature_parity.md) §3l, §3n | the full Q6 plan on a Linux ROCm build, or a HIP runtime that returns freed VRAM |
+
+Everything else was closed on 2026-12-16 in [R173](docs/research/experiments/R173_rocm_feature_parity.md) -
 the D170 router-fusion history dependence (fixed by staging, §3c), the keepalive window (no effect on HIP, §3d),
 the wide verify batches (the default is right on HIP, §3d) and the quality gate (passes, §3e). The ROCm memory
 tiers are active work of R173, not deferred.

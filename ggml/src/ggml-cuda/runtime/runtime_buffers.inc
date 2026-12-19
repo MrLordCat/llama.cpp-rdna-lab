@@ -1515,8 +1515,15 @@ struct ggml_cuda_expert_cache {
     int          n_exp  = 0;
     int          slots  = 0;
     size_t       ebytes = 0;
+    ggml_backend_buffer_t buf = nullptr;  // device buffer holding w
     char *       w      = nullptr;  // slots * ebytes in VRAM; nullptr = allocation failed, do not retry
     int32_t *    meta   = nullptr;  // map[n_exp] owner[S] ref[S] use[S] hdr[4] miss_e[IN] miss_s[IN] ids_out[IN]
+
+    // R173 P6: the expert tensors of one layer (gate, up, down) are routed by the same ids, so their caches form a
+    // group with one state, the lead's meta. A grouped cache is only ever stepped together with its whole group:
+    // a step for one tensor would move the shared map without filling the other tensors' slots.
+    ggml_cuda_expert_cache * lead    = nullptr;  // the lead points to itself; nullptr = not grouped
+    int                      n_group = 0;        // lead only
 
     // R173 P4: a cache of a disk-tier tensor reads its misses from the file: the step's hdr and miss list are
     // copied to host_miss, a host function reads those experts into the device's disk staging buffer (in miss
@@ -1527,6 +1534,8 @@ struct ggml_cuda_expert_cache {
     char *                       stage     = nullptr;  // pinned, mapped: the device's disk staging buffer
 
     size_t meta_ints() const { return (size_t) n_exp + 3 * (size_t) slots + 4 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN; }
+    int32_t * state() const { return lead ? lead->meta : meta; }
+    int32_t * hdr() const { return state() + n_exp + 3 * (size_t) slots; }
 };
 
 static std::mutex                                           ggml_cuda_expert_cache_mutex;
@@ -1535,12 +1544,20 @@ static std::vector<std::unique_ptr<ggml_cuda_expert_cache>> ggml_cuda_expert_cac
 static void ggml_cuda_expert_cache_drop_range(int device, const char * lo, const char * hi) {
     std::lock_guard<std::mutex> lock(ggml_cuda_expert_cache_mutex);
     auto & v = ggml_cuda_expert_caches;
+    // a group goes as a whole: its caches share the lead's state
+    std::vector<const ggml_cuda_expert_cache *> drop;
+    for (const auto & c : v) {
+        const char * k = (const char *) c->key;
+        if (c->device == device && k >= lo && k < hi) {
+            drop.push_back(c->lead ? c->lead : c.get());
+        }
+    }
     for (auto it = v.begin(); it != v.end();) {
-        const char * k = (const char *) (*it)->key;
-        if ((*it)->device == device && k >= lo && k < hi) {
+        const ggml_cuda_expert_cache * root = (*it)->lead ? (*it)->lead : it->get();
+        if (std::find(drop.begin(), drop.end(), root) != drop.end()) {
             ggml_cuda_set_device(device);
-            if ((*it)->w) {
-                CUDA_CHECK(cudaFree((*it)->w));
+            if ((*it)->buf) {
+                ggml_backend_buffer_free((*it)->buf);
             }
             if ((*it)->meta) {
                 CUDA_CHECK(cudaFree((*it)->meta));

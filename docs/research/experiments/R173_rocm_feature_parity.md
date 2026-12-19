@@ -831,6 +831,50 @@ One card after the restore (Q4 serve plan, staging fix, warm answer prompts; ans
 prefill, 49.45 / 49.69 decode; Vulkan1 1668-1675 / 1546, 56.32 / 52.83. ROCm is -2.5% / -5.5% in prefill and
 -12% / -6% in decode; the decode gap is the per-tensor expert cache of section 3k.
 
+## 3o. One expert-cache step per layer, with the fusions (2026-12-19)
+
+The gate, up and down experts of a layer are routed by the same ids, but each tensor had its own cache state: three
+CLOCK steps and three fills per layer and token. A host-staged node also ran alone, so these layers lost the
+gate+up+GLU kernel and the down+weights+sum epilogue (R172 K16 F1). Now the caches of such tensors form a group
+(`ggml_cuda_expert_group_*` in `runtime_graph.inc`, the twin of Vulkan's `expert_groups`):
+
+- The group is linked when its caches are created and keeps one state. The first node of the layer steps it, and one
+  launch copies the missed experts of all RAM tensors. Disk tensors share the miss list and are read one by one
+  through the staging buffer.
+- The nodes of the group read the cached experts until the end of the graph pass. The cache is a regular device
+  buffer now, so to the fusion code they are nodes on VRAM weights.
+- A grouped cache is never stepped for one tensor alone, because that would move the shared map without filling the
+  other tensors' slots. Where a group cannot be stepped, the node takes the gather (RAM) or the whole read (disk).
+- `GGML_CUDA_EXPERT_CACHE_GROUP=0` gives the old path.
+
+**Exactness** (Q4, bench texts 8K / 64K):
+
+| run | hashes |
+| --- | --- |
+| one card, grouped and fused (`serve.ps1` plan) | `58b2f131` / `5d042ede` |
+| the same with experts 0-9 on disk, `GGML_CUDA_DISK_VERIFY=1` | `58b2f131` / `5d042ede`, 100,029 fills checked, 0 bad |
+| two cards, all experts in VRAM, same ubatch and 10 KV layers in RAM | `58b2f131` / `5d042ede` |
+| one card, `GGML_CUDA_EXPERT_CACHE_GROUP=0` | `f013554d` / `a74900e4` |
+| one card, `GGML_CUDA_DISABLE_FUSION=1`, grouped and not | `4083a9b1` / `e4450b97` in both |
+
+So the shared state serves the same weights, and the changed text comes from the fusions alone: the tier now gives the
+text of the all-VRAM run, which it did not before (section 3k). These are the kernels the gate of section 3e passed, so
+KLD was not run again. Answers 4/4 on the RAM and on the disk plan; peak VRAM unchanged (15,233 MB).
+
+**Speed.** The free-running bench is misleading here: +4.8% at 8K and -4.5% at 64K, because the texts split and route
+other experts. `build_logs/r173-rocm/forced_decode.py` therefore forces one text on every arm with a grammar and takes
+the server's time per token. Q4, one card (`ROCm0` = `Vulkan1`, x4), `serve.ps1` plans, one session, decode t/s:
+
+| | grouped | per tensor | Vulkan |
+| --- | ---: | ---: | ---: |
+| 8K, two requests | 47.10 / 47.98 | 45.35 / 45.67 | 47.13 / 47.35 |
+| 64K | 50.13 | 48.27 | 53.13 |
+| median ms per token, 8K / 64K | 18.2-18.3 / 18.67 | 18.8 / 19.15 | 17.0-17.3 / 17.50 |
+
+That is +4% for ~0.8 ms per token, less than the 2 ms estimated. Against Vulkan on the same text decode is level at 8K
+and -6% at 64K; the -12% of section 3n at 8K compared different texts. Vulkan's plan has 64 slots, ROCm's 60. The
+grammar costs every arm some CPU time per token, so these numbers are lower than free-running ones.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -911,6 +955,9 @@ in the exe).
   -3% / 0% decode). HIP now lists the physical VRAM under `GGML_VK_FREE_OS=1`, and `serve.ps1` plans that tier.
   Later the same day: only the first card's KV in RAM (decode 106.35 / 102.50), and a prefetch of that KV on a
   second stream (64K prompts +5% on the usual plan, +11% with the x4 card first, same texts).
+- 2026-12-19, section 3o: the expert tensors of a layer share one decode-cache state and keep their fusions. One-card
+  decode +4% on a fixed text, level with Vulkan at 8K and -6% at 64K. The host and disk tiers now give the same texts
+  as the all-VRAM run. ROCm's VRAM overhead on Windows is no longer pursued (`DEFERRED.md` section 2).
 
 ## Next
 
@@ -918,11 +965,9 @@ in the exe).
   another changed text.
 - `serve.ps1`: the Q6 ROCm plan changes between runs (card order, ngram on or off) when a card's other processes
   cross the 64 MiB threshold; the desktop moves between 17 and 68 MB here.
-- ROCm VRAM outside the ggml buffers (~230 MB more than Vulkan): the legacy pool's growth steps and the block
-  that the re-reserve after a warm-up decode strands in the HIP resource cache. Fitting Vulkan's full Q6 plan
-  would keep ROCm's decode lead there (+8% / +12% stock).
-- One-card decode: a per-layer expert cache with the fusions kept (the Vulkan D159 shape), estimated at ~2 ms
-  per token; the section 3n gap is 2.2 ms (L1) and 0.9 ms (L3).
+- (Moved to `DEFERRED.md` section 2 on 2026-12-19: ROCm's extra VRAM on Windows and the full Q6 two-card plan.)
+- One-card decode at 64K: -6% against Vulkan on the same text, ~1.2 ms per token (section 3o). Compare decode only on
+  a forced text from now on.
 - The disk flips of section 3k: verify mode on the Q6 plan, more repetitions.
 - Q6 prefill: partial disk reads (only the experts not in the decode cache, holes from VRAM).
 - Decode on host tiers: fewer bytes per miss, or misses overlapped with the cached experts' matmuls.
