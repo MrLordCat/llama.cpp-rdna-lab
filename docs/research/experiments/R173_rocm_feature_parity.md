@@ -879,6 +879,19 @@ grammar costs every arm some CPU time per token, so these numbers are lower than
 With `GGML_CUDA_EXPERT_CACHE_STATS` a layer misses 0.4-2.0 of its 8 experts per token (5-23%), 22-106 MB per token
 over the ~7 GB/s link. The misses are the largest part of the one-card token on either backend.
 
+**Q6 on two cards, the same method** (`serve.ps1` plans without ngram: ROCm with the KV of the first card's 5 layers in
+RAM, Vulkan all in VRAM; one server each, every level twice, the first request after the model switch reads the
+embedding table from disk):
+
+| | ROCm, 1st / 2nd | Vulkan, 1st / 2nd | 2nd against 2nd |
+| --- | ---: | ---: | ---: |
+| decode 8K | 85.87 / 89.75 | 81.62 / 85.86 | +4.5% |
+| decode 64K | 79.97 / 82.81 | 81.33 / 85.00 | -2.6% |
+| prompt 8K | 3237 / 4378 | 3120 / 4439 | -1.4% |
+| prompt 64K | 3605 / 4198 | 4468 / 4576 | -8.3% |
+
+Decode is level. The 64K prompt pays for the host KV, which ROCm needs only for its extra VRAM on Windows.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -965,8 +978,8 @@ in the exe).
 
 ## Next
 
-- Repeat the Q6 two-card decode next to Vulkan (98-106 t/s within one session), and watch the in-line KV copy for
-  another changed text.
+- (Closed 2026-12-19, section 3o: the Q6 two-card decode is level with Vulkan on a forced text.) Watch the in-line KV
+  copy for another changed text.
 - `serve.ps1`: the Q6 ROCm plan changes between runs (card order, ngram on or off) when a card's other processes
   cross the 64 MiB threshold; the desktop moves between 17 and 68 MB here.
 - (Moved to `DEFERRED.md` section 2 on 2026-12-19: ROCm's extra VRAM on Windows and the full Q6 two-card plan.)
