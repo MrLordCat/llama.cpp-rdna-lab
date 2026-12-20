@@ -892,6 +892,56 @@ embedding table from disk):
 
 Decode is level. The 64K prompt pays for the host KV, which ROCm needs only for its extra VRAM on Windows.
 
+## 3p. Two crashes, a boot-dependent text, and the GPU undervolt (2026-12-19/20)
+
+**The crashes.** On 2026-12-19 the machine rebooted twice:
+
+- 07:32: a Qwen3.8 two-card ROCm run (GPU undervolt on) stopped with `ROCm error: unspecified launch failure` on the
+  second answer request. The same 8K request had passed a minute earlier. Windows then bugchecked with `0x7E` in
+  `dxgmms2.sys`.
+- ~07:56: the repeat of that run finished cleanly (answers 4/4, server stopped at 07:56:19), and the harness was
+  starting the Vulkan run. After the reboot Windows logged WHEA 18: a fatal machine check in a CPU core (MCA bank 5,
+  `MciStat 0xbea0000000000108`, "cache hierarchy error", APIC 10). The same signature was logged on 2026-12-16 (APIC 6),
+  again a few minutes after a Vulkan run ended, when the next run started.
+
+The new code of section 3o is inert for Qwen3.8: it has no expert tensors and no host KV. A machine check in a CPU
+core is hardware, and these two came at a process change, the moment AGENTS.md already names (driver drops at
+discovery and teardown). The candidates are the CPU's core voltage (AMD Ryzen Master is installed), the memory at
+3933 MT/s with four mixed modules, or the CPU itself, which already lost PCIe lanes 8-15.
+
+**A text that depends on the boot.** The Qwen3.8 bench text at 64K differed between three runs of the same
+binary and plan:
+
+| boot | GPU undervolt | L3 bench text | L1 and the four answers |
+| --- | --- | --- | --- |
+| A (until 12-19 07:32) | on | `4c5a9bb7` | as always (`29e677c3`, `e8f95fda`, `745da65c`) |
+| B (07:33-07:56) | on | `582ef3ad` | as always |
+| C (from 07:57, stock) | off | `c15e5389` in a bench run, and 3 of 3 in one more server process (`build_logs/r173-rocm/repeat_check.py`, logprobs bitwise equal) | as always |
+
+In boot C the text did not depend on the card order either (`ROCm0,ROCm1` in the bench, `ROCm1,ROCm0` in the repeat).
+Qwen4's 64K text did not change between boots: `dfe3e1a4` in every run of 2026-12-18 (undervolt) and in boot C, with
+another card order and split (22,20 against 21,21). No software cause was found. ggml-cuda has no float atomics,
+Qwen3.8 has no unquantized matmul weights that could take hipBLAS, and no kernel is chosen by timing at run time.
+
+What fits: the -90 mV GPU undervolt with raised clocks sometimes computes wrongly under the heaviest load here (the
+dense 27B reading a 64K prompt, ~40 s at full power), and once faulted. This is not proven. The test is
+`python -I build_logs/r173-rocm/repeat_check.py rocm 5 3` with the undervolt on: requests that differ inside one
+process prove it. The two unexplained text changes of this note, the Q6 run in fifteen (section 3n) and the disk-tier
+near-tie flips (section 3k), were all measured with the undervolt on and would fit the same cause. Until the test is
+run, compare 64K texts of Qwen3.8 only within one boot.
+
+**The Qwen3.8 control after sections 3n-3o, stock voltage, one session** (`readme_run.ps1 -Preset qwen38 -NoNgram`,
+answers 4/4 each):
+
+| | prompt 8K / 64K | decode 8K / 64K |
+| --- | ---: | ---: |
+| ROCm | 1962.5 / 1545.0 | 33.32 / 30.14 |
+| Vulkan | 1780.3 / 1431.7 | 32.88 / 28.62 |
+
+ROCm is ahead by 10% / 8% in prompt and 1% / 5% in decode. With the undervolt, ROCm ran at 2021-2042 / 1613-1631 and
+35.2-35.5 / 31.9-32.2, so stock voltage costs it about 4-6%. The Qwen4 Q4 two-card run in boot C (64K, no ngram): 4621
+/ 102.45.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -975,6 +1025,9 @@ in the exe).
 - 2026-12-19, section 3o: the expert tensors of a layer share one decode-cache state and keep their fusions. One-card
   decode +4% on a fixed text, level with Vulkan at 8K and -6% at 64K. The host and disk tiers now give the same texts
   as the all-VRAM run. ROCm's VRAM overhead on Windows is no longer pursued (`DEFERRED.md` section 2).
+- 2026-12-20, section 3p: two reboots on 12-19 (a GPU fault, then a CPU machine check at a process change). The
+  Qwen3.8 64K text changed with each undervolted boot and is stable at stock voltage; the undervolt is the suspect.
+  At stock, ROCm leads Vulkan on Qwen3.8 by 8-10% in prompt and 1-5% in decode.
 
 ## Next
 
@@ -985,7 +1038,8 @@ in the exe).
 - (Moved to `DEFERRED.md` section 2 on 2026-12-19: ROCm's extra VRAM on Windows and the full Q6 two-card plan.)
 - (Closed 2026-12-19, section 3o: one-card decode. At equal slots ROCm and Vulkan are within +4% / -1.5%.) Compare
   decode of plans with expert tiers only on a forced text from now on.
-- The disk flips of section 3k: verify mode on the Q6 plan, more repetitions.
+- The disk flips of section 3k: verify mode on the Q6 plan, more repetitions, now at stock voltage first (section
+  3p). With the undervolt back on: `repeat_check.py rocm 5 3` decides whether it computes wrongly.
 - Q6 prefill: partial disk reads (only the experts not in the decode cache, holes from VRAM).
 - Decode on host tiers: fewer bytes per miss, or misses overlapped with the cached experts' matmuls.
 - P6: RAM expert layers on `ROCm1` in the two-card plans; README and GUI still describe the scripts as Vulkan
