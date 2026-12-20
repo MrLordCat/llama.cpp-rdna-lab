@@ -4742,8 +4742,106 @@ static void r172_ns_report(ggml_backend_cuda_context * ctx, const ggml_cgraph * 
     }
 }
 
+// R173 diagnostics: GGML_CUDA_NODE_HASH=<file prefix> writes a 64-bit hash of the output of every launched node (and of
+// the uploaded inputs it reads) of the graphs that are not captured, to find the first node that differs between two
+// identical requests. Hashed on the GPU in stream order; the host reads the hashes back only at the next captured graph
+// or when the buffer is full, so the timing between graphs stays close to a normal run.
+__global__ static void k_node_hash(const uint32_t * __restrict__ x, const int64_t n, unsigned long long * out) {
+    unsigned long long h = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        unsigned long long v = (unsigned long long) x[i] ^ ((unsigned long long) i << 32);
+        v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+        h += v ^ (v >> 31);
+    }
+    atomicAdd(out, h);
+}
+
+struct ggml_cuda_node_hash_state {
+    static constexpr size_t capacity = 1u << 20;
+    unsigned long long * slots = nullptr;
+    std::vector<std::string> recs;  // one line per used slot, without the hash
+    std::vector<const ggml_tensor *> seen;  // inputs already hashed in this graph
+    uint64_t graph = 0;
+};
+static ggml_cuda_node_hash_state ggml_cuda_node_hash_states[GGML_CUDA_MAX_DEVICES];
+
+static const char * ggml_cuda_node_hash_prefix() {
+    static const char * p = getenv("GGML_CUDA_NODE_HASH");
+    return p;
+}
+
+static void ggml_cuda_node_hash_flush(ggml_backend_cuda_context * ctx) {
+    ggml_cuda_node_hash_state & s = ggml_cuda_node_hash_states[ctx->device];
+    if (s.recs.empty()) {
+        return;
+    }
+    std::vector<unsigned long long> h(s.recs.size());
+    CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+    CUDA_CHECK(cudaMemcpy(h.data(), s.slots, h.size() * sizeof(h[0]), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemset(s.slots, 0, h.size() * sizeof(h[0])));
+    const std::string path = std::string(ggml_cuda_node_hash_prefix()) + ".dev" + std::to_string(ctx->device) + ".txt";
+    if (FILE * f = fopen(path.c_str(), "ab")) {
+        for (size_t k = 0; k < h.size(); ++k) {
+            fprintf(f, "%s\t%016llx\n", s.recs[k].c_str(), h[k]);
+        }
+        fclose(f);
+    }
+    s.recs.clear();
+}
+
+static void ggml_cuda_node_hash_add(ggml_backend_cuda_context * ctx, const ggml_tensor * t, int idx, const char * kind) {
+    ggml_cuda_node_hash_state & s = ggml_cuda_node_hash_states[ctx->device];
+    if (t->data == nullptr || !ggml_is_contiguous(t) || ggml_nbytes(t) < sizeof(uint32_t)) {
+        return;
+    }
+    if (s.slots == nullptr) {
+        CUDA_CHECK(cudaMalloc((void **) &s.slots, s.capacity * sizeof(s.slots[0])));
+        CUDA_CHECK(cudaMemset(s.slots, 0, s.capacity * sizeof(s.slots[0])));
+    }
+    if (s.recs.size() >= s.capacity) {
+        ggml_cuda_node_hash_flush(ctx);
+    }
+    const int64_t n = (int64_t) (ggml_nbytes(t) / sizeof(uint32_t));
+    k_node_hash<<<(int) std::min<int64_t>(512, (n + 255) / 256), 256, 0, ctx->stream()>>>((const uint32_t *) t->data, n, s.slots + s.recs.size());
+    CUDA_CHECK(cudaGetLastError());
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%llu\t%d\t%s\t%s\t%s\t%s\t%lldx%lldx%lldx%lld", (unsigned long long) s.graph, idx, kind, ggml_op_desc(t),
+             t->name, ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
+    s.recs.push_back(buf);
+}
+
+// nodes first..last were launched together: the inputs they read that came from outside the graph, then the last output
+static void ggml_cuda_node_hash_after(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int first, int last) {
+    ggml_cuda_node_hash_state & s = ggml_cuda_node_hash_states[ctx->device];
+    for (int i = first; i <= last; ++i) {
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = cgraph->nodes[i]->src[j];
+            while (src != nullptr && src->view_src != nullptr) {
+                src = src->view_src;
+            }
+            if (src == nullptr || src->op != GGML_OP_NONE || src->buffer == nullptr ||
+                    ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                    src->buffer->buft != ggml_backend_cuda_buffer_type(ctx->device) || strncmp(src->name, "cache_", 6) == 0 ||
+                    std::find(s.seen.begin(), s.seen.end(), src) != s.seen.end()) {
+                continue;
+            }
+            s.seen.push_back(src);
+            ggml_cuda_node_hash_add(ctx, src, i, "in");
+        }
+    }
+    ggml_cuda_node_hash_add(ctx, cgraph->nodes[last], last, first == last ? "out" : "fused");
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    const bool node_hash = ggml_cuda_node_hash_prefix() != nullptr && !use_cuda_graph;
+    if (node_hash) {
+        ggml_cuda_node_hash_states[cuda_ctx->device].graph++;
+        ggml_cuda_node_hash_states[cuda_ctx->device].seen.clear();
+    } else if (use_cuda_graph && !cuda_graph_update_required && ggml_cuda_node_hash_prefix() != nullptr) {
+        ggml_cuda_node_hash_flush(cuda_ctx);  // a replay: the stream is not capturing, so the host may wait for it
+    }
     cuda_ctx->q8_epoch++;  // R172 K8: q8_1 copies of src1 are reused only inside one evaluation
     struct q8_scope_t {
         ggml_backend_cuda_context * c;
@@ -5107,6 +5205,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
 
+                if ((nodes_to_skip != 0 || fused_self) && node_hash) {
+                    ggml_cuda_node_hash_after(cuda_ctx, cgraph, i, i + nodes_to_skip);
+                }
                 if ((nodes_to_skip != 0 || fused_self) && trace_node_events) {
                     cudaEvent_t ev_end = trace_event_get();
                     CUDA_CHECK(cudaEventRecord(ev_end, cuda_ctx->stream()));
@@ -5208,6 +5309,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (node_hash) {
+                    ggml_cuda_node_hash_after(cuda_ctx, cgraph, i, i);
+                }
                 if (ggml_cuda_hc_seg_verify_enabled()) {
                     ggml_cuda_hc_seg_after_node(cuda_ctx, node);
                 }

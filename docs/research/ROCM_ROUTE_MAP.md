@@ -271,7 +271,9 @@ Current RDNA4 selector policy in `ggml_cuda_should_use_mmq(...)`:
 | Type group | RDNA4 non-expert threshold |
 | --- | ---: |
 | `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1` | `ne11 <= 256` |
-| `Q4_K`, `Q5_K` | `ne11 <= GGML_MMQ_RDNA4_Q4K_MAX_NE11`, default `1024` |
+| `Q4_K`, `Q5_K` | `ne11 <= GGML_MMQ_RDNA4_Q4K_MAX_NE11`, default `256` since G08 |
+| `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS` | `ne11 <= GGML_MMQ_RDNA4_IQ_MAX_NE11`, default `128` (R173 section 3t: `1024` is faster, worse KLD) |
+| `Q8_0` | `ne11 <= GGML_MMQ_RDNA4_Q8_0_MAX_NE11`, default `1024` (R172 section 4x) |
 | `Q2_K`, `Q3_K`, `Q6_K` | `ne11 <= 192` |
 | Other supported quant types | `ne11 <= 128` |
 | `n_experts >= 64` | always true for supported quant types |

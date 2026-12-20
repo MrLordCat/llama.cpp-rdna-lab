@@ -338,6 +338,81 @@ static double ggml_cuda_cublas_split_timing_sync_elapsed(
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
 
+// R173 diagnostics: GGML_CUDA_CUBLAS_VERIFY=1 repeats the weight dequantization, the src1 conversion and the GEMM of the
+// f16 path on the same inputs (graphs not captured) and compares the results bit for bit. The counters stay on the
+// device; the host reads them once per 4096 calls.
+// out[0]: differing words, out[1]: ~(lowest index), out[2]: highest index, out[3], out[4]: bits of one of them
+__global__ static void k_words_diff(const uint32_t * __restrict__ a, const uint32_t * __restrict__ b, const int64_t n, unsigned int * out) {
+    unsigned int c = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        if (a[i] != b[i]) {
+            c++;
+            atomicMax(out + 1, ~(unsigned int) i);
+            atomicMax(out + 2, (unsigned int) i);
+            out[3] = a[i];
+            out[4] = b[i];
+        }
+    }
+    if (c != 0) {
+        atomicAdd(out, c);
+    }
+}
+
+struct ggml_cuda_cublas_verify_state {
+    static constexpr size_t calls = 4096, checks = 4, words = 8;
+    unsigned int * d = nullptr;
+    std::vector<std::string> recs;
+    uint64_t total = 0, bad[checks] = {};
+};
+static ggml_cuda_cublas_verify_state ggml_cuda_cublas_verify_states[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_cuda_cublas_verify_enabled() {
+    static const bool v = getenv("GGML_CUDA_CUBLAS_VERIFY") != nullptr && atoi(getenv("GGML_CUDA_CUBLAS_VERIFY")) != 0;
+    return v;
+}
+
+static void ggml_cuda_cublas_verify_cmp(int id, int check, const void * a, const void * b, size_t nbytes, cudaStream_t stream) {
+    ggml_cuda_cublas_verify_state & s = ggml_cuda_cublas_verify_states[id];
+    const int64_t n = (int64_t) (nbytes / sizeof(uint32_t));
+    k_words_diff<<<(int) std::min<int64_t>(512, (n + 255) / 256), 256, 0, stream>>>((const uint32_t *) a, (const uint32_t *) b, n,
+        s.d + ((s.recs.size() - 1) * s.checks + check) * s.words);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static void ggml_cuda_cublas_verify_begin(int id, const ggml_tensor * src0, const ggml_tensor * dst, cudaStream_t stream) {
+    ggml_cuda_cublas_verify_state & s = ggml_cuda_cublas_verify_states[id];
+    const size_t nbytes = s.calls * s.checks * s.words * sizeof(unsigned int);
+    if (s.d == nullptr) {
+        CUDA_CHECK(cudaMalloc((void **) &s.d, nbytes));
+        CUDA_CHECK(cudaMemset(s.d, 0, nbytes));
+    }
+    if (s.recs.size() == s.calls) {
+        static const char * names[s.checks] = { "dequant", "src1", "gemm", "gemm2" };
+        std::vector<unsigned int> h(nbytes / sizeof(unsigned int));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(h.data(), s.d, nbytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemset(s.d, 0, nbytes));
+        for (size_t k = 0; k < s.recs.size(); ++k) {
+            for (size_t c = 0; c < s.checks; ++c) {
+                const unsigned int * e = h.data() + (k * s.checks + c) * s.words;
+                if (e[0] != 0) {
+                    s.bad[c]++;
+                    GGML_LOG_INFO("CUBLAS_VERIFY dev=%d call=%llu check=%s words=%u index=%u..%u a=%08x b=%08x %s\n", id,
+                        (unsigned long long) (s.total + k), names[c], e[0], ~e[1], e[2], e[3], e[4], s.recs[k].c_str());
+                }
+            }
+        }
+        s.total += s.recs.size();
+        s.recs.clear();
+        GGML_LOG_INFO("CUBLAS_VERIFY dev=%d calls=%llu bad: dequant=%llu src1=%llu gemm=%llu gemm2=%llu\n", id, (unsigned long long) s.total,
+            (unsigned long long) s.bad[0], (unsigned long long) s.bad[1], (unsigned long long) s.bad[2], (unsigned long long) s.bad[3]);
+    }
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s %s ne00=%lld rows=%lld cols=%lld", dst->name, ggml_type_name(src0->type), (long long) src0->ne[0],
+        (long long) src0->ne[1], (long long) dst->ne[1]);
+    s.recs.push_back(buf);
+}
+
 static void ggml_cuda_op_mul_mat_cublas(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
@@ -567,6 +642,41 @@ static void ggml_cuda_op_mul_mat_cublas(
                         &beta,   dst_dd_i, CUDA_R_32F, ldc,
                         CUBLAS_COMPUTE_32F,
                         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            bool verify = ggml_cuda_cublas_verify_enabled() && src0->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_F16 &&
+                !use_q3k_padded_dequant && ldc == row_diff;
+#ifdef GGML_USE_HIP
+            if (verify) {
+                hipStreamCaptureStatus capture_status = hipStreamCaptureStatusNone;
+                CUDA_CHECK(hipStreamIsCapturing(stream, &capture_status));
+                verify = capture_status == hipStreamCaptureStatusNone;
+            }
+#endif
+            if (verify) {
+                ggml_cuda_cublas_verify_begin(id, src0, dst, stream);
+                const size_t n0 = row_diff*ne00, n1 = src1_ncols*ne10, nd = row_diff*src1_ncols;
+                {
+                    ggml_cuda_pool_alloc<half> t(ctx.pool(id), n0);
+                    ggml_get_to_fp16_cuda(src0->type)(src0_dd_i, t.get(), n0, stream);
+                    ggml_cuda_cublas_verify_cmp(id, 0, src0_ptr, t.get(), n0*sizeof(half), stream);
+                }
+                {
+                    ggml_cuda_pool_alloc<half> t(ctx.pool(id), n1);
+                    ggml_get_to_fp16_cuda(src1->type)(src1_ddf_i, t.get(), n1, stream);
+                    ggml_cuda_cublas_verify_cmp(id, 1, src1_ptr, t.get(), n1*sizeof(half), stream);
+                }
+                ggml_cuda_pool_alloc<float> t(ctx.pool(id), nd);
+                for (int r = 2; r < 4; ++r) {
+                    CUBLAS_CHECK(
+                        cublasGemmEx(ctx.cublas_handle(id), CUBLAS_OP_T, CUBLAS_OP_N,
+                                row_diff, src1_ncols, ne10,
+                                &alpha, src0_ptr,  CUDA_R_16F, ne00,
+                                        src1_ptr,  CUDA_R_16F, ne10,
+                                &beta,   t.get(),  CUDA_R_32F, ldc,
+                                CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    ggml_cuda_cublas_verify_cmp(id, r, dst_dd_i, t.get(), nd*sizeof(float), stream);
+                }
+            }
             const double gemm_ms = trace_stage_ms(true);
             if (trace_split_timing) {
                 if (split_timing_config.detail) {

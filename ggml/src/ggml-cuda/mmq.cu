@@ -41,6 +41,9 @@ static int ggml_rdna4_stream_k_min_ne11() {
 // ne11 549/919/1024 is 2.8-3.7% faster on dequant+hipBLAS than MMQ
 // (r3 dual L0, byte-identical greedy). MMQ stays for ne11 <= 256;
 // E070's Q4_K_S small-batch path still applies. Env always overrides.
+// R173 section 3t (2026-12-20): on ROCm 10.2, with the dequantization counted, MMQ is 16-21% faster on q4_K/q5_K at
+// ubatch 1024, but its q8_1 activations cost quality (Qwen3.8 Q4_K_M, with the iq types below: mean KLD against
+// upstream 0.0011 -> 0.0051), so the default stays.
 static int ggml_rdna4_q4k_mmq_max_ne11() {
     int max_ne11 = 256;
     if (const char * env = std::getenv("GGML_MMQ_RDNA4_Q4K_MAX_NE11")) {
@@ -49,6 +52,22 @@ static int ggml_rdna4_q4k_mmq_max_ne11() {
             max_ne11 = parsed;
         }
     }
+    return max_ne11;
+}
+
+// R173 section 3t (2026-12-20): iq4_xs/iq4_nl MMQ is 22% faster than dequant+hipBLAS at ubatch 1024 on gfx1201,
+// iq3_s/iq3_xxs are even, but it costs quality (see above). GGML_MMQ_RDNA4_IQ_MAX_NE11=1024 opts in.
+static int ggml_rdna4_iq_mmq_max_ne11() {
+    static const int max_ne11 = [] {
+        int v = 128;
+        if (const char * env = std::getenv("GGML_MMQ_RDNA4_IQ_MAX_NE11")) {
+            const int parsed = std::atoi(env);
+            if (parsed > 0) {
+                v = parsed;
+            }
+        }
+        return v;
+    }();
     return max_ne11;
 }
 
@@ -676,6 +695,11 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                 case GGML_TYPE_Q4_K:
                 case GGML_TYPE_Q5_K:
                     return ne11 <= ggml_rdna4_q4k_mmq_max_ne11();
+                case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_IQ3_S:
+                case GGML_TYPE_IQ3_XXS:
+                    return ne11 <= ggml_rdna4_iq_mmq_max_ne11();
                 case GGML_TYPE_MXFP4:
                     return ne11 <= ggml_rdna4_mxfp4_mmq_max_ne11();
                 case GGML_TYPE_Q2_K:

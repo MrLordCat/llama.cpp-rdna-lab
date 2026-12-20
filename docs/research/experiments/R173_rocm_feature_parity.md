@@ -921,8 +921,9 @@ binary and plan:
 
 In boot C the text did not depend on the card order either (`ROCm0,ROCm1` in the bench, `ROCm1,ROCm0` in the repeat).
 Qwen4's 64K text did not change between boots: `dfe3e1a4` in every run of 2026-12-18 (undervolt) and in boot C, with
-another card order and split (22,20 against 21,21). No software cause was found. ggml-cuda has no float atomics,
-Qwen3.8 has no unquantized matmul weights that could take hipBLAS, and no kernel is chosen by timing at run time.
+another card order and split (22,20 against 21,21). No software cause was found. ggml-cuda has no float atomics, and
+no kernel is chosen by timing at run time. (Corrected in section 3t: Qwen3.8's quantized prompt matmuls did take
+hipBLAS, after dequantization, and that is where the results differ.)
 
 What fits: the -90 mV GPU undervolt with raised clocks sometimes computes wrongly under the heaviest load here (the
 dense 27B reading a 64K prompt, ~40 s at full power), and once faulted. This is not proven. The test is
@@ -1072,6 +1073,77 @@ the same plan did two hours earlier (5275 / 5112, section 3r) while Vulkan did n
 1462), and with four it spilled VRAM (670 t/s at 64K). Staging K/V with a kernel instead of the copy engine: 1487 against
 1486. Both were measured before items 1 and 2 and removed.
 
+## 3t. Qwen3.8 read the same prompt differently: the hipBLAS GEMM (2026-12-20)
+
+All runs of this section have the GPU undervolt on. Stock voltage has not been tested with these tools yet.
+
+**The symptom.** Identical requests to one server process (`build_logs/r173-rocm/repeat_check.py`, no prompt cache)
+gave different logprobs from token 0 on, so the prompt was read differently. ROCm: 2 of 5 requests on two cards
+(Q4_K_M, 64K), 3 of 8 on ROCm0 and 2 of 8 on ROCm1 (IQ4_XS, 31K). Vulkan: 0 of 21 on the same plans. Qwen4's texts did
+not change in any lane.
+
+**Where.** Switching off the native f8 attention, the GDN kernels, the fusions or the graph capture changed nothing:
+each arm differed by its second request. `GGML_CUDA_NODE_HASH` then hashed the output of every launched node. Six of
+eight requests were wrong, and in all six the first node that differed was a `MUL_MAT` with bitwise equal inputs: five
+times `ffn_out`, once the input projection of the linear attention, each time in another layer and ubatch.
+
+These matmuls went through dequantization + hipBLAS (q4_K and q5_K above 256 columns, iq types above 128).
+`GGML_CUDA_CUBLAS_VERIFY=1` repeats each step on the same inputs, 69,632 calls on ROCm0:
+
+| step repeated | calls with another result |
+| --- | ---: |
+| weight dequantization | 0 |
+| src1 conversion | 0 |
+| hipBLAS GEMM, run three times | 15 |
+
+A wrong result touches one block of 8-128 values, usually in the low bits. With every quantized matmul on MMQ
+(`GGML_CUDA_FORCE_MMQ_RUNTIME=1`) 8 of 8 requests were the same, 46,404 node hashes each.
+
+**What this does not say.** Either the undervolt makes this kernel compute wrongly (it is the densest float load
+here), or the hipBLAS kernel itself has a hazard. Only the same test at stock voltage separates the two.
+
+**MMQ as the default: faster, rejected by the quality gate.** MMQ is also faster on ROCm 10.2 once the dequantization
+is counted, unlike in G08 (ROCm 7.2). One card, ubatch 1024, node events:
+
+| type | MMQ against dequant + hipBLAS |
+| --- | ---: |
+| iq4_xs, iq4_nl | -22% |
+| q4_K / q5_K | -21% / -16% |
+| iq3_s / iq3_xxs | +3% / -2% |
+| q3_K / iq2 / q6_K / q2_K | +16% / +46-48% / +90% / +312% |
+
+With all types on MMQ the 31K prompt of the IQ4_XS model went from 1094-1097 to 1214-1217 t/s (+11%, order A B B A, two
+requests per arm), decode unchanged. The quality gate (D171: wikitext-2, 3 x 16384 tokens, KV f16, KLD against upstream)
+with q4_K, q5_K, iq4 and iq3 on MMQ up to 1024 columns:
+
+| model | route | mean KLD | RMS dp | same top p |
+| --- | --- | ---: | ---: | ---: |
+| Qwen3.8 Q4_K_M | hipBLAS | **0.00108** | 1.07% | 99.13% |
+| Qwen3.8 Q4_K_M | MMQ | 0.00506 | 1.95% | 98.15% |
+| Qwen3.8 IQ4_XS | hipBLAS | **0.00698** | 2.23% | 97.38% |
+| Qwen3.8 IQ4_XS | MMQ | 0.01125 | 2.66% | 96.92% |
+
+MMQ rounds the activations to q8_1; that costs far more than the rare hipBLAS fault. The default therefore stays on
+hipBLAS, and `GGML_MMQ_RDNA4_Q4K_MAX_NE11=1024;GGML_MMQ_RDNA4_IQ_MAX_NE11=1024` opts in.
+
+**The r1 lanes with the undervolt** (code of section 3s, `serve.ps1` plans, all 20 answers right, no hardware events):
+
+| lane | prompt 8K / 64K | decode 8K / 64K | texts |
+| --- | ---: | ---: | --- |
+| Qwen4 Q4, two cards, ngram-v2 | 5504 / 5329 | 111.8 / 104.7 | as at stock |
+| Qwen4 Q4, ROCm1 | 2947 / 2762 | 72.4 / 67.6 | as at stock |
+| Qwen4 Q6, two cards | 4844 / 4625 | 107.5 / 102.4 | as always |
+| Qwen4 Q6, ROCm1 | 2150 / 2194 | 51.9 / 54.4 | as at stock |
+| Qwen3.8 Q4_K_M, two cards, ngram-v2 | 2000 / 1582 | 35.3 / 35.9 | 8K as always, 64K new (`6abd9b72`) |
+
+**A crash on the way.** `AMD_SERIALIZE_KERNEL=3;AMD_SERIALIZE_COPY=3` killed the server on its first request with heap
+corruption (`0xc0000374` in `ntdll.dll`). Whether the HIP runtime or this code corrupts the heap is not known.
+
+**The rebuilt default** (hipBLAS again) gave the old logprobs on ROCm0, 4 of 4 requests the same (31K, 1111-1131 t/s).
+Right after that server exited, at ~12:56, the machine rebooted with a CPU machine check: `WHEA-Logger` 18, bank 5, status
+`0xbea0000000000108`, APIC 6, the same record as on 12-16 (APIC 6) and 12-19 (APIC 10), again at a server exit and not
+under load.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -1165,8 +1237,14 @@ in the exe).
 - 2026-12-20, section 3s: the one-card prompt deficit is closed. One mask upload per slice (both backends) and one K/V
   copy per layer (ROCm): Q4 1610 / 1444 -> 1693 / 1704 (Vulkan 1695 / 1667), Q6 1159 / 1179 (Vulkan 1153 / 1155), same
   texts. The VRAM peak of the Q4 plan fell by ~0.8 GB on ROCm and ~0.3 GB on Vulkan.
+- 2026-12-20, section 3t: with the undervolt on, Qwen3.8 reads the same prompt differently in about a third or more of
+  the requests. Located: the hipBLAS GEMM gives another result on equal inputs in about 1 of 14,000 runs. MMQ avoids it
+  and is 11% faster, but fails the quality gate, so the default is unchanged. Open: the same test at stock voltage.
 
 ## Next
+
+- Section 3t at stock voltage: `build_logs/r173-rocm/verify_run.ps1 -NoBuild -Tag stock`. No differing GEMM means the
+  undervolt computes wrongly; differing GEMMs mean a hipBLAS kernel fault, and then a replacement kernel is needed.
 
 - (Closed 2026-12-19, section 3o: the Q6 two-card decode is level with Vulkan on a forced text.) Watch the in-line KV
   copy for another changed text.

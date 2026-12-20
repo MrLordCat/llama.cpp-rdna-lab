@@ -26,7 +26,10 @@ read once at backend init (some cached per pipeline family).
 | Var | Purpose |
 | --- | --- |
 | `GGML_CUDA_FORCE_MMQ_RUNTIME` | force MMQ runtime (no graph) |
-| `GGML_MMQ_RDNA4_Q4K_MAX_NE11` | Q4_K MMQ threshold (max rows) |
+| `GGML_MMQ_RDNA4_Q4K_MAX_NE11` | Q4_K/Q5_K MMQ threshold (max columns of the batch), default 256; `1024` reads prompts faster but costs quality (R173 section 3t) |
+| `GGML_MMQ_RDNA4_IQ_MAX_NE11` | IQ4_XS/IQ4_NL/IQ3 MMQ threshold, default 128; `1024` as above |
+| `GGML_CUDA_NODE_HASH=<prefix>` | diagnostic: hash the output of every launched node of uncaptured graphs into `<prefix>.dev<N>.txt` (R173 section 3t) |
+| `GGML_CUDA_CUBLAS_VERIFY=1` | diagnostic: repeat every dequantization and hipBLAS GEMM of uncaptured graphs and compare the bits (R173 section 3t) |
 | `GGML_MMQ_RDNA4_STREAM_K_MIN_NE11` | stream-K MMQ threshold |
 | `GGML_MMVQ_RDNA4_Q3K_MAX_BATCH` | Q3_K MMVQ max batch |
 | `GGML_RDNA4_Q3K_SMALLN_DP4A` | Q3_K small-N DP4A route: default ON for ncols_max 2-4, `=1` extends to 5, `=0` disables (production escape hatch) |
