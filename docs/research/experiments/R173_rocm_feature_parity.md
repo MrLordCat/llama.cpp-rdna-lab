@@ -1144,6 +1144,12 @@ Right after that server exited, at ~12:56, the machine rebooted with a CPU machi
 `0xbea0000000000108`, APIC 6, the same record as on 12-16 (APIC 6) and 12-19 (APIC 10), again at a server exit and not
 under load.
 
+**The stock-voltage test gave no result.** It was started at 14:25:21, after that reboot had dropped the undervolt (the
+voltage itself was not read back). Its server log is empty, and Windows came back at 14:32 from a bugcheck: `0x7E`
+(`0xC0000005`) in `dxgmms2.sys`, no WHEA record. The faulting address ends in the same `a17c` as in the bugcheck of
+12-19 07:33 (section 3p), so this looks like one fault in the Windows graphics memory manager or the driver below it. That
+one came with the undervolt on, this one most likely without it, so the undervolt is not a sufficient explanation for it.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -1243,7 +1249,8 @@ in the exe).
 
 ## Next
 
-- Section 3t at stock voltage: `build_logs/r173-rocm/verify_run.ps1 -NoBuild -Tag stock`. No differing GEMM means the
+- Section 3t at stock voltage: `build_logs/r173-rocm/verify_run.ps1 -NoBuild -Tag stock`. The first try on 2026-12-20
+  ended in a bugcheck at its start; repeat it only when a reboot can be handled. No differing GEMM means the
   undervolt computes wrongly; differing GEMMs mean a hipBLAS kernel fault, and then a replacement kernel is needed.
 
 - (Closed 2026-12-19, section 3o: the Q6 two-card decode is level with Vulkan on a forced text.) Watch the in-line KV
