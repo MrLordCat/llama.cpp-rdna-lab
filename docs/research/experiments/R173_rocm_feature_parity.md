@@ -1240,6 +1240,55 @@ Same acceptance as before (Qwen3.8 78/144 and 171/479), answers 8 of 8. ROCm wit
   last target layer computes the NextN output for every prompt row whenever the draft is active (`embeddings_nextn`
   unmasked, `qwen35.cpp` / `qwen4exp.cpp`), ~3% of the target time on both backends; the 64K block flush (item 3).
 
+## 3w. The quality gate on the current ROCm build: prompt, decode and both verify widths (2026-12-20)
+
+Build `build-rocm102` with sections 3r-3v (commit `9ce031ae3`), stock voltage, both cards (`-dev ROCm1,ROCm0 -ts 1,1`);
+the Vulkan fork of the same session as control; upstream `59b716523` (Vulkan) writes the base logits with f16 KV.
+Harness `build_logs/r173-rocm/quality_3w.ps1`, `quality_3w_dec.ps1` (`-Ctrl` for the control set),
+`quality_sum.ps1`; logs `build_logs/d171-quality/r173q_*`, `r173d_*`, `r173e_*`. One run per cell (D171).
+
+**Prompt route** (the D171 gate: wikitext-2, 3 x 16384, ub 1024). Mean KLD / top-1 / mean PPL ratio:
+
+| Model | upstream ub512 (D171 noise floor) | Vulkan fork, f16 | **ROCm, f16** | **ROCm, f8** | Vulkan f8 (D171) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 Q4 (PPL 5.8425) | 0.01589 | 0.01829 / 94.62% / +0.07% | 0.01803 / 94.66% / -0.25% | 0.01901 / 94.39% / -0.04% | 0.01884 |
+| Qwen4 Q6 (PPL 5.8261) | 0.01644 | 0.01759 / 94.53% / +0.03% | 0.01668 / 94.89% / +0.11% | 0.01792 / 94.58% / -0.27% | 0.01909 |
+| Qwen3.8 Q4_K_M (PPL 5.4191) | 0.00067 | 0.00123 / 99.14% / +0.30% | 0.00108 / 99.13% / +0.20% | 0.00297 / 98.61% / +0.45% | 0.00303 |
+
+The upstream base (PPL) and the Vulkan control reproduce D171 digit for digit. ROCm is as close to upstream as the
+Vulkan fork or closer on all three models (Q6 was not in section 3e; its f16 run is the closest fork run so far,
+0.0002 above upstream's own noise floor), and f8 KV costs what it costs on Vulkan. The perplexity ratios are inside
+their error bars (+-0.15% Qwen4, +-0.07% Qwen3.8) except Qwen3.8, which sits +0.2% above upstream as the Vulkan fork
+does (+0.3%). Against section 3e (ROCm Q4 0.0197, Qwen3.8 0.0014) the R172 K24/K25 routing moved ROCm closer.
+
+**Decode and verify** (D166 block B, smaller: wikitext-2, 4 x 1024; the base is upstream at ub 1024, so upstream's
+own ub1 is the reference for the writing kernels). ub3 / ub4 are the MTP verify widths of the Q4 and Qwen3.8 plans,
+ub64 is the ngram-v2 verify width:
+
+| Model | upstream ub1 | Vulkan ub1, f16 | **ROCm ub1, f16** | **ROCm ub3/4, f8** | Vulkan ub3/4, f8 | **ROCm ub64, f8** | **ROCm ub64, f16** | Vulkan ub64, f8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 Q4 | 0.0200 | 0.0194 | 0.0182 | 0.0212 | 0.0208 | 0.0224 | 0.0215 | 0.0208 |
+| Qwen3.8 Q4_K_M | 0.00053 | 0.00058 | 0.00057 | 0.00099 | 0.00080 | **0.00242** | **0.00179** | 0.00056 |
+
+Standard errors: Qwen4 +-0.0010-0.0014, Qwen3.8 +-0.00003-0.00013. Top-1: Qwen3.8 ROCm ub1 98.63% against 98.97% (upstream)
+and 99.07% (Vulkan), +-0.26 each, not significant at one run.
+
+- **Decode (ub1) is at upstream's level on both models**, and Qwen4 is level at every width.
+- **Qwen3.8 at the ngram verify width is not:** ROCm ub64 reads 3x upstream's decode at f16 (0.00179) and 4x at f8,
+  while the Vulkan fork reads 0.00056. Isolated in one run: `GGML_MMQ_RDNA4_Q4K_MAX_NE11=32` moves the q4_K/q5_K
+  matmuls of 64 columns from MMQ to dequantization + hipBLAS and the same run reads **0.00041** (top-1 98.48%); the
+  reference arm repeated 0.001789 exactly. q6_K stays on MMQ in that run and shows no excess. q4_K/q5_K carry a min
+  term that q6_K does not have; the suspect (not verified) is how MMQ applies it: `dmin * m` rounded to half times the
+  half sum of the unquantized activations, where MMVQ (ub1, at upstream's level) multiplies by the sum of the
+  quantized ones, so its rounding stays a common factor of the dot product. Section 3t's rejected MMQ prompt route
+  (KLD 0.0011 -> 0.0051 at ub 1024) is likely the same loss.
+- The hipBLAS route is no fix for the verify: it dequantizes every weight to f16 on each call (not timed here).
+- Qwen3.8 at the MTP verify width (ub4, MMVQ) reads 0.00099 against Vulkan's 0.00080, a smaller gap, not followed.
+
+**Verdict.** The prompt route, decode and Qwen4 at every width pass the gate on ROCm. One lane does not: Qwen3.8 (and
+other dense q4_K/q5_K models) through ngram-v2 verify on ROCm, ~1.2e-3 KLD above Vulkan at f16 - less than f8 KV
+costs on the prompt (2e-3), but a real difference of the backend.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -1343,8 +1392,16 @@ in the exe).
   4847 / 4576 -> 5197 / 5005), the capture settings are read once, and the deferred sparse block of Qwen3.8 waits
   until the prompt tail is queued (1717 / 1449 -> 1854 / 1476). Same texts and acceptance; with MTP ROCm now reads
   3-11% faster than Vulkan at 8K, +3% / -2% at 64K.
+- 2026-12-20, section 3w: quality gate on the current ROCm build. Prompt route (Qwen4 Q4/Q6, Qwen3.8) and decode at
+  upstream's level, as close as the Vulkan fork or closer; Qwen4 level at every verify width. Open: Qwen3.8 at the
+  ngram verify width (ub64) reads KLD 0.0018 against Vulkan's 0.0006, from the q4_K/q5_K MMQ.
 
 ## Next
+
+- Quality (section 3w): the q4_K/q5_K MMQ on RDNA4 at 64 columns costs Qwen3.8 ngram verify 3x the KLD of decode.
+  Test the min-term hypothesis (apply `dmin * m` to the sum of the quantized activations, as MMVQ does) with
+  `test-backend-ops -o MUL_MAT` on q4_K at n = 64 and the r173d gate; if it closes, re-measure section 3t's MMQ prompt
+  route (+16-21% on q4_K/q5_K matmuls at ub 1024, rejected for the same quality loss).
 
 - MTP after section 3v: Q4 at `-ts 21,21` with MTP (+3% / +5% prompt on ROCm, 8K decode -4.5%, one run); the
   NextN output of every prompt row on the last target layer (~3% of the target time, both backends); a sparse block

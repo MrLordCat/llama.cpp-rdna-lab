@@ -168,10 +168,12 @@ session on 2026-12-20, both builds at stock voltage, one run per cell, every ans
 - The one-card rows use the x4 card and were measured earlier the same day. ROCm's plan keeps 60 instead of
   64 expert slots and the texts differ, so their writing speeds do not compare. On a fixed text with equal
   slots ROCm is within +4% / -6% of Vulkan (R173 §3o).
-- Quality: the ROCm build is as close to upstream as the Vulkan fork (KLD 0.018 Qwen4 Q4, 0.001 Qwen3.8,
-  [R172](docs/research/experiments/R172_rocm_decode_kernels.md) §4x). At stock voltage its texts are the
-  same across reboots. With the undervolt on, hipBLAS sometimes gave another result for the same Qwen3.8
-  prompt (R173 §3t).
+- Quality: the ROCm build reads prompts as close to upstream as the Vulkan fork or closer (KLD at f16:
+  0.018 Qwen4 Q4, 0.017 Q6, 0.001 Qwen3.8) and decodes at upstream's level (R173 §3w). One exception:
+  Qwen3.8's ngram-v2 verify (64 rows) reads 0.0018 against Vulkan's 0.0006, from the q4_K/q5_K matrix
+  kernel ROCm uses at that width; still less than f8 KV costs. At stock voltage the ROCm texts are the same
+  across reboots. With the undervolt on, hipBLAS sometimes gave another result for the same Qwen3.8 prompt
+  (R173 §3t).
 
 ## Quality
 
@@ -187,6 +189,10 @@ code this README describes ([D171](docs/research/experiments/D171_quality_rechec
 
 "Upstream against itself" changes nothing but upstream's ubatch size or matmul route:
 that is how far correct kernels drift apart.
+
+The ROCm build, same gate on 2026-12-20 ([R173](docs/research/experiments/R173_rocm_feature_parity.md)
+§3w): f16 KV 0.018 / 0.017 / 0.001 and f8 KV 0.019 / 0.018 / 0.003 (Qwen4 Q4 / Q6 / Qwen3.8), the
+Vulkan fork of the same session 0.018 / 0.018 / 0.001 at f16.
 
 - **Qwen4.** The fork stays at that level, and its perplexity is within 0.2% of upstream with both
   signs (+0.07% Q4 and +0.03% Q6 at f16, where upstream against itself reads +0.07%). The two-card
