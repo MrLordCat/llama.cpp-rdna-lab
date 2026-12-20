@@ -229,6 +229,13 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
     # the layer split (and without --devices the card order) that leaves the most room on the tighter card;
     # kvfirst: only the attention KV of the first card goes to RAM
     function find_split(kvram, kram, mtpon, kvfirst,   o, g0, g1, n0, need0, need1, spare, have) {
+        if (mtpon) {
+            # R173 section 3v (see serve.ps1): keep the split without MTP when MTP still fits next to it
+            find_split(kvram, kram, 0, kvfirst)
+            need1 = card_need(best_n0, L, 0, 1, kvram, kram, 1, free[best_g1])
+            spare = min(limit[best_g0] - best_need0, limit[best_g1] - need1)
+            if (spare >= 0) { best_spare = spare; best_need1 = need1; return }
+        }
         have = 0
         for (o = 0; o < (fixed_order ? 1 : 2); o++) {
             g0 = o ? 2 : 1; g1 = o ? 1 : 2

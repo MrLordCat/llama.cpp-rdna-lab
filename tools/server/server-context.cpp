@@ -3400,7 +3400,7 @@ private:
                     }
                 }
 
-                common_speculative_set_process_enabled(spec.get(), process_enabled);
+                common_speculative_set_process_enabled(spec.get(), process_enabled, batch_view.n_tokens);
             }
 
             // D165 H5: read back only the top-k logits when every active slot's sampler chain allows it

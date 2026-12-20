@@ -137,15 +137,15 @@ MTP too ([D169](docs/research/experiments/D169_ngram_v2.md) §14: 146 -> 192 alo
 
 The same `serve` plans built with ROCm 10.2 (`build-rocm102`) and run next to the Vulkan build in one
 session on 2026-12-20, both builds at stock voltage, one run per cell, every answer correct
-([R173](docs/research/experiments/R173_rocm_feature_parity.md) §3u):
+([R173](docs/research/experiments/R173_rocm_feature_parity.md) §3u, the MTP rows §3v):
 
 | Machine | Model | ROCm 8K | ROCm 64K | Vulkan 8K | Vulkan 64K |
 | --- | --- | --- | --- | --- | --- |
 | 2 cards | Qwen4-35B-A3B Q4 | 5301 / 106 | 5162 / 99 | 4794 / 98 | 4905 / 100 |
-| 2 cards | Qwen4-35B-A3B Q4, MTP | 4847 / 132 | 4576 / 134 | 4714 / 116 | 4736 / 135 |
+| 2 cards | Qwen4-35B-A3B Q4, MTP | 5197 / 133 | 5005 / 135 | 4677 / 117 | 4862 / 134 |
 | 2 cards | Qwen4-35B-A3B Q6 | 4730 / 102 | 4481 / 97 | 4682 / 101 | 4909 / 94 |
 | 2 cards | Qwen3.8-27B Q4_K_M | 1908 / 33 | 1509 / 34 | 1782 / 32 | 1431 / 29 |
-| 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1717 / 60 | 1449 / 58 | 1800 / 58 | 1500 / 58 |
+| 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1854 / 60 | 1476 / 58 | 1797 / 57 | 1503 / 58 |
 | 1 card (x4) | Qwen4-35B-A3B Q4 | 1693 / 52 | 1704 / 48 | 1695 / 56 | 1667 / 52 |
 | 1 card (x4) | Qwen4-35B-A3B Q6 | 1159 / 34 | 1179 / 36 | 1153 / 39 | 1155 / 40 |
 | 1 card | Qwen3.8-27B IQ4_XS 48K, MTP | does not fit | | 1056 / 62 | 31K: 866 / 57 |
@@ -153,9 +153,11 @@ session on 2026-12-20, both builds at stock voltage, one run per cell, every ans
 - **Without MTP** ROCm reads prompts 5-11% faster with Qwen4 Q4 and Qwen3.8 on two cards and as fast on
   one card, and writes as fast or faster (Qwen4 Q4 at 8K: 106 against 98). Q6 on two cards is the
   exception at 64K (below).
-- **With MTP** ROCm loses 9-10% of its prompt speed and Vulkan 0-2%, so ROCm reads 3-5% slower there
-  (Qwen4 at 8K excepted). Writing is level or faster (Qwen4 at 8K: 132 against 116). This is the next
-  thing to fix on ROCm.
+- **With MTP** ROCm reads 3-11% faster at 8K and at 64K +3% (Qwen4) / -2% (Qwen3.8), and writes level or
+  faster (Qwen4 at 8K: 133 against 117). Until §3v MTP cost ROCm 9-10% of its prompt speed: the plan gave
+  the last card one layer less for the MTP head (now both scripts keep the split of the plan without MTP,
+  which also lifts Vulkan's Q4 64K prompt by 3%), and Qwen3.8's history capture drained the pipeline
+  before the prompt tail.
 - **Windows VRAM.** On Windows the HIP runtime holds ~230 MB per card more than Vulkan. Qwen4 Q6 on two
   cards therefore does not fit whole on ROCm: its plan keeps the first card's KV in RAM, and a 64K prompt
   reads 9% slower. Qwen3.8 with MTP on one card does not fit at all: the server warns that 0 MiB are left,

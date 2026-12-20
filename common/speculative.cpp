@@ -105,6 +105,12 @@ int32_t common_speculative_prefill_tail::tail_start(int32_t n_prompt) const {
     return start;
 }
 
+int32_t common_speculative_prefill_tail::sparse_row_shift(int32_t n_tokens) const {
+    const bool sparse = window > 0 && n_tokens > window && n_tokens > capture_all && sparse_stride > 0 &&
+            std::min(sparse_stride, sparse_chunk) > 0;
+    return sparse ? capture_all : 0;
+}
+
 common_speculative_prefill_tail common_speculative_prefill_tail_rows(const llama_context * ctx_tgt) {
     common_speculative_prefill_tail res;
 
@@ -265,7 +271,7 @@ struct common_speculative_impl {
 
     virtual bool process(const llama_batch & batch) = 0;
 
-    virtual void set_process_enabled(bool /*enabled*/) {}
+    virtual void set_process_enabled(bool /*enabled*/, int32_t /*n_tokens_next*/) {}
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1047,6 +1053,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool deferred_sparse_prefill = false;
     uint32_t deferred_device_first_row = 0;
 
+    bool flush_deferred_sparse() {
+        if (!deferred_sparse_prefill) {
+            return true;
+        }
+        deferred_sparse_prefill = false;
+        const int32_t rc = decode_hidden_batch(
+                this->params.ctx_dft, this->params.ctx_tgt, deferred_device_first_row);
+        if (rc != 0) {
+            SPC_ERR("failed to flush deferred sparse MTP prefill rc=%d\n", (int) rc);
+            return false;
+        }
+        return true;
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq)
         , params(params.draft)
@@ -1197,14 +1217,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         auto * ctx_dft = this->params.ctx_dft;
 
-        if (deferred_sparse_prefill) {
-            const int32_t rc = decode_hidden_batch(
-                    ctx_dft, this->params.ctx_tgt, deferred_device_first_row);
-            deferred_sparse_prefill = false;
-            if (rc != 0) {
-                SPC_ERR("failed to flush deferred sparse MTP prefill rc=%d\n", (int) rc);
-            }
-        }
+        flush_deferred_sparse();
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
@@ -1217,17 +1230,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    void set_process_enabled(bool enabled) override {
+    void set_process_enabled(bool enabled, int32_t n_tokens_next) override {
         // A sparse block may stay deferred while capture is disabled, but it
         // must be consumed before the next capture overwrites target staging.
         // This also covers adjacent active batches where the gate stays true.
-        if (enabled && deferred_sparse_prefill) {
-            const int32_t rc = decode_hidden_batch(
-                    this->params.ctx_dft, this->params.ctx_tgt, deferred_device_first_row);
-            deferred_sparse_prefill = false;
-            if (rc != 0) {
-                SPC_ERR("failed to flush deferred sparse MTP prefill rc=%d\n", (int) rc);
-            }
+        // R173 section 3v: only a sparse batch stages over the block; a batch
+        // that is not sparse (the prompt tail) is staged below it, so the block
+        // waits for that batch's process() call. Consumed here, the draft decode
+        // drained the target pipeline before the tail was queued (~210 ms of an
+        // 8K Qwen3.8 prompt on two cards).
+        if (enabled && deferred_sparse_prefill &&
+                (n_tokens_next < 0 || prefill_tail.sparse_row_shift(n_tokens_next) > 0)) {
+            flush_deferred_sparse();
         }
 
         if (process_enabled == enabled) {
@@ -1265,6 +1279,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
+        // R173 section 3v: a sparse block left for this batch (set_process_enabled); this reuses `batch`, so before
+        // it is rebuilt below
+        if (!flush_deferred_sparse()) {
+            return false;
+        }
+
         if (batch_in.n_tokens <= 0) {
             return true;
         }
@@ -1275,6 +1295,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.n_tokens;
+        // R173 section 3v: the target stages the rows of a sparse batch this many rows higher
+        const int32_t row_shift = device_handoff ? prefill_tail.sparse_row_shift(n_tokens) : 0;
         std::vector<int32_t> selected_beg(n_seq, -1);
         std::vector<int32_t> selected_end(n_seq, -1);
 
@@ -1349,13 +1371,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (use_prev_row) {
                     if (device_handoff) {
                         // Target rows start at staging row one, so h[k - 1]
-                        // is staging row k.
-                        device_row = k;
+                        // is staging row k (k + row_shift in a sparse batch).
+                        device_row = k + row_shift;
                     } else {
                         h_prev = h_tgt + (size_t) (k - 1) * n_embd;
                     }
                 } else if (pending_ok) {
                     if (device_handoff) {
+                        // Staging row 0 cannot start a sparse batch: the rows
+                        // after it are staged row_shift rows higher (R173 3v).
+                        // It drops one row of history at a block start.
+                        if (row_shift > 0) {
+                            continue;
+                        }
                         device_row = 0;
                     } else {
                         h_prev = pending_h[seq_id].data();
@@ -1479,7 +1507,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             for (int32_t i = 0; i < n_rows; ++i) {
                 const int32_t i_batch = batch_beg + i;
                 if (device_handoff) {
-                    verify_device_rows[seq_id][i] = 1 + i_batch;
+                    verify_device_rows[seq_id][i] = 1 + row_shift + i_batch;
                 } else {
                     const float * h = h_tgt + (size_t) i_batch * n_embd;
                     std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
@@ -2961,13 +2989,13 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
     return result;
 }
 
-void common_speculative_set_process_enabled(common_speculative * spec, bool enabled) {
+void common_speculative_set_process_enabled(common_speculative * spec, bool enabled, int32_t n_tokens_next) {
     if (spec == nullptr) {
         return;
     }
 
     for (auto & impl : spec->impls) {
-        impl->set_process_enabled(enabled);
+        impl->set_process_enabled(enabled, n_tokens_next);
     }
 }
 

@@ -194,6 +194,16 @@ function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [i
 # the layer split (and with no -Devices the card order) that leaves the most room on the tighter card
 # kvFirst: only the first card's attention KV goes to RAM
 function Find-Split([bool]$kvRam, [int]$kRam, [bool]$mtp, [bool]$kvFirst = $false) {
+    if ($mtp) {
+        # R173 section 3v: MTP on the last card moved a layer to the first one (Qwen4 Q4 22,20 -> 23,19), and the prompt
+        # pipeline waited for that card: 64K prompts ROCm 4977 -> 4554, Vulkan 4858 -> 4737 t/s, decode the same. Keep
+        # the split of the plan without MTP when MTP still fits next to it.
+        $s0 = Find-Split $kvRam $kRam $false $kvFirst
+        $g1 = $gpus[$s0.order[1]]
+        $need1 = Card-Need $s0.n0 $p.L $false $true $kvRam $kRam $true $g1.free
+        $spare = [math]::Min($gpus[$s0.order[0]].limit - $s0.need[0], $g1.limitLast - $need1)
+        if ($spare -ge 0) { return [pscustomobject]@{ order = $s0.order; n0 = $s0.n0; need = @($s0.need[0], $need1); spare = $spare } }
+    }
     $best = $null
     $orders = @(@(0, 1), @(1, 0))
     if ($Devices) { $orders = @(, @(0, 1)) }

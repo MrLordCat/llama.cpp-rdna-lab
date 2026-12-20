@@ -60,7 +60,10 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
 
 // Enables/disables expensive target-side hidden extraction for implementations
 // that can tolerate a skipped prefill prefix (currently MTP windowed prefill).
-void common_speculative_set_process_enabled(common_speculative * spec, bool enabled);
+// n_tokens_next: rows of the batch the target decodes next (-1 = unknown). R173 3v: a deferred sparse MTP block
+// waits for the process() call of that batch when the batch is not sparse, so the draft context does not drain the
+// target pipeline before the prompt tail is queued.
+void common_speculative_set_process_enabled(common_speculative * spec, bool enabled, int32_t n_tokens_next = -1);
 
 // D148: rows of the final MTP prompt batch, counted from the prompt end, that the target decodes as a separate
 // batch and the draft captures in full. window (LLAMA_SPEC_PREFILL_WINDOW, default 256) by default; with the tail
@@ -77,6 +80,9 @@ struct common_speculative_prefill_tail {
     int32_t sparse_chunk  = 0;
 
     int32_t tail_start(int32_t n_prompt) const;
+    // R173 3v: rows by which the target stages a sparse batch of n_tokens rows above the tail rows (0 if the batch is
+    // not sparse); must match llama_mtp_sparse_row_shift (src/llama-context.cpp)
+    int32_t sparse_row_shift(int32_t n_tokens) const;
 };
 common_speculative_prefill_tail common_speculative_prefill_tail_rows(const llama_context * ctx_tgt);
 

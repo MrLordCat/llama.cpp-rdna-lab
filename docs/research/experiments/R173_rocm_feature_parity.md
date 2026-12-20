@@ -1187,6 +1187,59 @@ bugcheck record during the series.
   1110-1217 t/s). This is the Windows VRAM case of `DEFERRED.md` section 2, but `serve.ps1` should not plan it.
 - The one-card Qwen4 pairs of section 3s (11:05-11:18, stock, x4 card) stand; they were not repeated.
 
+## 3v. The MTP prompt overhead on ROCm: a split, an environment lookup and a drained pipeline (2026-12-20)
+
+Section 3u: MTP cost ROCm 9-10% of its prompt speed and Vulkan 0-2%. One 8K request per arm through `readme_run.ps1`
+with `LLAMA_UBATCH_TIMING=1` (`build_logs/r173-rocm/mtp_trace.ps1`, `mtp_trace.py`), later with `--log-prefix
+--log-timestamps` (they need `ANSWERS_NO_CARD_CHECK=1`: `answers_generic.py` anchors its `n_ctx` check at the line
+start) and `GGML_SCHED_SPLIT_TIMING=1`. Three causes, all three removed:
+
+1. **Qwen4: the plan moved a layer.** With MTP, `serve.ps1` / `serve.sh` gave the last card one layer less (Q4
+   `-ts 23,19` instead of `22,20`) for the MTP head, and every prompt ubatch waited for the first card: the target
+   ubatches ran 8-12.5% slower. Both planners now keep the split of the plan without MTP when MTP still fits next to
+   it (Q4: peak ~13.4 of 15.0 GB on ROCm1); Q6 still plans no MTP. `-ts 22,20` with MTP: ROCm 4847 / 4576 -> 5197 /
+   5005, Vulkan 4714 / 4736 -> 4677 / 4862, decode unchanged, the same texts (`f6c19ebf`, `54a46eec`).
+2. **Qwen3.8: three `getenv` calls per row.** On HIP the qwen35 draft also captures the first 4096 prompt rows of
+   every 32768 (E315, D138: the history keeps the acceptance of long prompts). The target's staging loop called
+   `llama_mtp_sparse_capture_pos` for every row of each captured ubatch and once more per row of the logical batch
+   for the staging capacity, and each call read three environment variables: ~26,000 `getenv` per captured 1024-row
+   ubatch, ~25 ms each on Windows (the log lines of the captured ubatches were 25-30 ms further apart than without
+   capture, their own timings equal). The settings are now read once (`llama_mtp_env`).
+3. **Qwen3.8: the deferred sparse block drained the pipeline.** The draft context consumed the deferred block just
+   before the prompt tail was queued. Its decode waits on the host for the target's queued work (its stream waits on
+   the staging copy, then the scheduler rebuilds its dropped prompt buffers and synchronizes for the CPU inputs), so
+   the second card finished the last prompt ubatch alone and the first one idled: 226 ms between the scheduler
+   rebuild and the first draft ubatch, which itself took 2 ms. With `LLAMA_TG_DROP_PP_SCHED=0` the same wait moved
+   into the first draft ubatch (`compute_call=213 ms`). Now a sparse batch stages its rows `capture_all` rows higher
+   than the tail (`llama_mtp_sparse_row_shift`, `common_speculative_prefill_tail::sparse_row_shift`), the tail no
+   longer overwrites the block, and the block waits for the `process()` call of the tail, after the tail is queued,
+   where the host waits for the first token anyway. A following sparse batch (64K and longer) still consumes the
+   block before it is queued. The staging buffer grows by `capture_all` rows (5 MiB).
+
+Prompt / decode t/s, 8K | 64K, one run each; ROCm `d162_st20cr_*` and `d162_st20br_*` (Q4 MTP, planner change only;
+the build with the code of items 2 and 3 read 5175 / 133.6 | 4978 / 133.9 in `st20cr`, qwen4exp captures no sparse
+rows), Vulkan `d162_st20bv_*` of the same session (its binary predates the code change; it captures no sparse rows
+either, and rebuilt with the code it read Qwen3.8 MTP at 1805 / 1509 with the same texts, `st20cv`). Without MTP the ROCm texts are unchanged (`st20cr`: Q4 `1146c37b` / `ae813cbc`, Qwen3.8 `29e677c3` /
+`c15e5389`):
+
+| lane | ROCm before (3u) | ROCm now | Vulkan | ROCm hashes |
+| --- | --- | --- | --- | --- |
+| Qwen4 Q4, two cards, MTP | 4847 / 131.7 \| 4576 / 134.5 | 5197 / 133.1 \| 5005 / 134.9 | 4677 / 116.7 \| 4862 / 134.4 | `f6c19ebf`, `54a46eec` (as before) |
+| Qwen3.8 Q4_K_M, two cards, MTP | 1717 / 59.6 \| 1449 / 57.5 | 1854 / 59.7 \| 1476 / 57.7 | 1797 / 57.4 \| 1503 / 58.1 | `1946abda`, `27351727` (as before) |
+
+Same acceptance as before (Qwen3.8 78/144 and 171/479), answers 8 of 8. ROCm with MTP now reads the 8K prompts
++11% (Q4) and +3% (Qwen3.8) faster than Vulkan, 64K +3% and -1.8%; decode +14% / 0% (Q4) and +4% / -0.6%.
+
+- **Sparse capture off was measured and rejected.** `LLAMA_SPEC_PREFILL_SPARSE_STRIDE=0` gave 1860 / 1488 t/s, but
+  other texts (`760fd694`, `46214792`) and decode 52.2 / 64.9 (acceptance 71/166 and 182/447): the 8K text loses 12%,
+  the 64K text gains 13%. With the two fixes sparse capture costs 0.7% of the 8K prompt (1856 against 1869 in adjacent
+  runs), so the E315 default stays.
+- Rejected on the way: `LLAMA_MTP_DEVICE_HANDOFF=0` (Q4 at 23,19: prompt -7% / +1%, decode -6%); `LLAMA_SPEC_PREFILL_TAIL_ALIGN=1`
+  for qwen35 (ROCm prompt +1% with stride 0, Vulkan prompt neutral and 64K decode -11% on its text).
+- Open: Q4 at `-ts 21,21` with MTP read 5355 / 5240 on ROCm (+3% / +5% over 22,20) with 8K decode -4.5%, one run; the
+  last target layer computes the NextN output for every prompt row whenever the draft is active (`embeddings_nextn`
+  unmasked, `qwen35.cpp` / `qwen4exp.cpp`), ~3% of the target time on both backends; the 64K block flush (item 3).
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -1286,12 +1339,16 @@ in the exe).
 - 2026-12-20, section 3u: the README lanes at stock (the undervolt is dropped for good), with MTP. Without MTP ROCm leads
   the prompt by 5-11% (Q6 64K -9%, Windows VRAM), decode level or faster; texts stable across boots. MTP costs ROCm
   9-10% of its prompt speed against 0-2% on Vulkan, and Qwen3.8 with MTP does not fit on one ROCm card.
+- 2026-12-20, section 3v: the MTP prompt overhead is gone. The planners keep the split without MTP (Qwen4 Q4 ROCm
+  4847 / 4576 -> 5197 / 5005), the capture settings are read once, and the deferred sparse block of Qwen3.8 waits
+  until the prompt tail is queued (1717 / 1449 -> 1854 / 1476). Same texts and acceptance; with MTP ROCm now reads
+  3-11% faster than Vulkan at 8K, +3% / -2% at 64K.
 
 ## Next
 
-- MTP prompt overhead on ROCm (section 3u): 1908 -> 1717 t/s for Qwen3.8 at 8K, Vulkan 1782 -> 1800. Trace one 8K
-  prompt with and without `--spec-type draft-mtp` (node events per graph, `GGML_SCHED_SPLIT_TIMING`) and find the
-  extra ~460 ms: a graph that is not reused, an output kept for every token, or a copy between the two cards.
+- MTP after section 3v: Q4 at `-ts 21,21` with MTP (+3% / +5% prompt on ROCm, 8K decode -4.5%, one run); the
+  NextN output of every prompt row on the last target layer (~3% of the target time, both backends); a sparse block
+  that a following sparse batch consumes still drains the pipeline once (64K and longer).
 - `serve.ps1` / `serve.sh`: do not plan Qwen3.8 MTP on one ROCm card at 48K (section 3u); drop MTP or the context
   until the ROCm overhead fits.
 - Section 3t at stock voltage, only if the undervolt is ever used again: `build_logs/r173-rocm/verify_run.ps1 -NoBuild

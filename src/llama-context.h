@@ -304,6 +304,7 @@ private:
         ggml_backend_t backend = nullptr;
         uint32_t rows_capacity = 0;
         uint32_t rows_valid = 0;
+        uint32_t sparse_rows_end = 0; // R173 3v: end of the sparse block staged above the tail rows
     } nextn_device_output;
 
     struct nextn_device_input_state {

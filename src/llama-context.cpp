@@ -186,33 +186,59 @@ static bool llama_env_bool(const char * name, bool fallback) {
     return true;
 }
 
+// R173 section 3v: the MTP capture settings are read from the environment once. llama_mtp_sparse_capture_pos runs
+// for every row of a captured batch and once more per row of the logical batch for the staging capacity; three
+// getenv calls per row cost ~25 ms per captured 1024-row ubatch on Windows (Qwen3.8, 8K prompt: ~110 ms).
+struct llama_mtp_capture_env {
+    uint32_t window;       // LLAMA_SPEC_PREFILL_WINDOW
+    uint32_t stride;       // LLAMA_SPEC_PREFILL_SPARSE_STRIDE, or UINT32_MAX when not set (model default)
+    uint32_t chunk;        // LLAMA_SPEC_PREFILL_SPARSE_CHUNK, unclamped
+    int      align;        // LLAMA_SPEC_PREFILL_TAIL_ALIGN, -1 when not set (model default)
+};
+
+static const llama_mtp_capture_env & llama_mtp_env() {
+    static const llama_mtp_capture_env env = [] {
+        constexpr uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
+        llama_mtp_capture_env e;
+        e.window = llama_env_u32_clamped("LLAMA_SPEC_PREFILL_WINDOW", 256, 0, max_u32);
+        const char * s = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_STRIDE");
+        e.stride = s != nullptr && s[0] != '\0' ? llama_env_u32_clamped("LLAMA_SPEC_PREFILL_SPARSE_STRIDE", 0, 0, max_u32 - 1) : max_u32;
+        e.chunk  = llama_env_u32_clamped("LLAMA_SPEC_PREFILL_SPARSE_CHUNK",
+#if defined(GGML_USE_HIP)
+                4096,
+#else
+                0,
+#endif
+                0, max_u32);
+        const char * a = std::getenv("LLAMA_SPEC_PREFILL_TAIL_ALIGN");
+        e.align = a != nullptr ? (std::atoi(a) != 0 ? 1 : 0) : -1;
+        return e;
+    }();
+    return env;
+}
+
 // D149: sparse prefix capture defaults. HIP: stride 32768 / chunk 4096 (D138, qwen35), but stride 0 for qwen4exp,
 // whose draft rows are cheap: the sparse pass cost ~19% of L1 MTP prefill with no acceptance gain.
 // Must match common_speculative_prefill_tail_rows (common/speculative.cpp).
 static uint32_t llama_mtp_sparse_stride(const llama_model & model) {
-    const uint32_t def =
+    const uint32_t env = llama_mtp_env().stride;
+    if (env != std::numeric_limits<uint32_t>::max()) {
+        return env;
+    }
 #if defined(GGML_USE_HIP)
-            model.arch == LLM_ARCH_QWEN4EXP ? 0 : 32768;
+    return model.arch == LLM_ARCH_QWEN4EXP ? 0 : 32768;
 #else
-            0;
     GGML_UNUSED(model);
+    return 0;
 #endif
-    return llama_env_u32_clamped("LLAMA_SPEC_PREFILL_SPARSE_STRIDE", def, 0, std::numeric_limits<uint32_t>::max());
 }
 
 static uint32_t llama_mtp_sparse_chunk(uint32_t max_value) {
-    const uint32_t def =
-#if defined(GGML_USE_HIP)
-            4096;
-#else
-            0;
-#endif
-    return llama_env_u32_clamped("LLAMA_SPEC_PREFILL_SPARSE_CHUNK", std::min(def, max_value), 0, max_value);
+    return std::min(llama_mtp_env().chunk, max_value);
 }
 
 static bool llama_mtp_sparse_capture_pos(const llama_model & model, llama_pos pos, uint32_t n_tokens) {
-    const uint32_t window = llama_env_u32_clamped(
-            "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, std::numeric_limits<uint32_t>::max());
+    const uint32_t window = llama_mtp_env().window;
     if (window == 0 || n_tokens <= window) {
         return true;
     }
@@ -226,19 +252,26 @@ static bool llama_mtp_sparse_capture_pos(const llama_model & model, llama_pos po
 // common_speculative_prefill_tail_rows (common/speculative.cpp): the window, or with the prompt tail aligned to
 // a ubatch boundary (LLAMA_SPEC_PREFILL_TAIL_ALIGN, default on for qwen4exp) window + n_ubatch - 1
 static uint32_t llama_mtp_capture_all(const llama_model & model, const llama_cparams & cparams) {
-    const uint32_t window = llama_env_u32_clamped(
-            "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, std::numeric_limits<uint32_t>::max());
-    const char * env = std::getenv("LLAMA_SPEC_PREFILL_TAIL_ALIGN");
-    const bool align = env ? std::atoi(env) != 0 : model.arch == LLM_ARCH_QWEN4EXP;
+    const uint32_t window = llama_mtp_env().window;
+    const int      env    = llama_mtp_env().align;
+    const bool align = env >= 0 ? env != 0 : model.arch == LLM_ARCH_QWEN4EXP;
     return window + (align && window > 0 ? cparams.n_ubatch - 1 : 0);
 }
 
 static bool llama_mtp_sparse_capture_active(const llama_model & model, uint32_t n_tokens) {
-    const uint32_t window = llama_env_u32_clamped(
-            "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, std::numeric_limits<uint32_t>::max());
+    const uint32_t window = llama_mtp_env().window;
     const uint32_t stride = llama_mtp_sparse_stride(model);
     const uint32_t chunk  = llama_mtp_sparse_chunk(std::numeric_limits<uint32_t>::max());
     return window > 0 && n_tokens > window && stride > 0 && chunk > 0;
+}
+
+// R173 section 3v: the staging rows of a sparse batch start capture_all rows higher than those of the other batches
+// (row 1 + capture_all + i for batch row i instead of 1 + i). The prompt tail (at most capture_all rows) then does not
+// overwrite a deferred sparse block, so the draft context consumes the block after the tail is queued instead of
+// draining the target pipeline before it (~210 ms on Qwen3.8 at 8K, two cards). Must match
+// common_speculative_sparse_row_shift (common/speculative.cpp).
+static uint32_t llama_mtp_sparse_row_shift(const llama_model & model, const llama_cparams & cparams, uint32_t n_tokens_cap) {
+    return llama_mtp_sparse_capture_active(model, n_tokens_cap) ? llama_mtp_capture_all(model, cparams) : 0;
 }
 
 //
@@ -1617,12 +1650,13 @@ void llama_context::set_embeddings_nextn_device(bool enabled) {
         }
 
         if (backend_output) {
-            const uint32_t window = llama_env_u32_clamped(
-                    "LLAMA_SPEC_PREFILL_WINDOW", 256, 0, cparams.n_batch);
-            // D149: without sparse capture the largest captured batch is the (aligned) prompt tail
+            const uint32_t window = std::min(llama_mtp_env().window, cparams.n_batch);
+            // D149: without sparse capture the largest captured batch is the (aligned) prompt tail. R173 section
+            // 3v: with it, a sparse block sits above the tail rows (llama_mtp_sparse_row_shift)
+            const uint32_t tail_rows = std::min(cparams.n_batch, llama_mtp_capture_all(model, cparams));
             const uint32_t sparse_chunk = llama_mtp_sparse_stride(model) > 0 ?
-                    llama_mtp_sparse_chunk(cparams.n_batch) :
-                    std::min(cparams.n_batch, llama_mtp_capture_all(model, cparams));
+                    tail_rows + llama_mtp_sparse_chunk(cparams.n_batch) :
+                    tail_rows;
             const uint32_t rows = 1 + (window == 0
                     ? cparams.n_batch
                     : std::max<uint32_t>(1, std::max(window, sparse_chunk)));
@@ -2868,10 +2902,18 @@ int llama_context::decode(const llama_batch & batch_inp) {
             std::max<uint32_t>(1, n_outputs_all) : n_tokens_all);
     // D148: a batch up to llama_mtp_capture_all rows is captured in full (0 = every row, no sparse packing)
     const uint32_t n_tokens_cap = n_tokens_all <= llama_mtp_capture_all(model, cparams) ? 0 : n_tokens_all;
+    // R173 section 3v: a sparse batch stages its rows above the tail rows
+    const uint32_t nextn_sparse_shift = llama_mtp_sparse_row_shift(model, cparams, n_tokens_cap);
     if (nextn_device_output.enabled && nextn_device_output.capture_enabled) {
         // Row zero carries the selected hidden state across decode calls. Rows
-        // one and above are replaced by the current logical batch.
-        nextn_device_output.rows_valid = nextn_device_output.tensor ? 1 : 0;
+        // one and above are replaced by the current logical batch; a batch that
+        // is not sparse keeps the sparse block above it, which the draft context
+        // may still have to consume (R173 section 3v).
+        if (nextn_sparse_shift > 0) {
+            nextn_device_output.sparse_rows_end = 0;
+        }
+        nextn_device_output.rows_valid = nextn_device_output.tensor ?
+                std::max<uint32_t>(1, nextn_device_output.sparse_rows_end) : 0;
     }
 
     int64_t n_outputs_prev = 0;
@@ -2985,7 +3027,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
                     auto src_rows = nextn_tensor_row_view(t_h_nextn, run_begin, run_end - run_begin);
                     uint32_t capacity = nextn_device_capacity;
-                    if (llama_mtp_sparse_capture_active(model, n_tokens_cap)) {
+                    if (nextn_sparse_shift > 0) {
                         // Reserve the complete packed range on the first microbatch.
                         // Growing it later would replace the staging buffer and discard
                         // rows captured by earlier microbatches of this logical batch.
@@ -2993,14 +3035,19 @@ int llama_context::decode(const llama_batch & batch_inp) {
                         capacity = 1;
                         for (uint32_t i = 0; i < n_tokens_all; ++i) {
                             if (llama_mtp_sparse_capture_pos(model, logical_pos0 + (llama_pos) i, n_tokens_cap)) {
-                                capacity = 2 + i;
+                                capacity = 2 + nextn_sparse_shift + i;
                             }
                         }
                     }
+                    const uint32_t first_row = 1 + nextn_sparse_shift + (uint32_t) offset + run_begin;
                     if (!store_nextn_device_output(backend_h, &src_rows,
-                                1 + (uint32_t) offset + run_begin, run_end - run_begin, capacity)) {
+                                first_row, run_end - run_begin, capacity)) {
                         LLAMA_LOG_ERROR("%s: failed to stage NextN output on the backend\n", __func__);
                         return -3;
+                    }
+                    if (nextn_sparse_shift > 0) {
+                        nextn_device_output.sparse_rows_end = std::max(
+                                nextn_device_output.sparse_rows_end, first_row + (run_end - run_begin));
                     }
                     run_begin = run_end;
                 }
