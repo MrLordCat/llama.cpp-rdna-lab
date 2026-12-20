@@ -169,6 +169,18 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
 
+    // V174 test hook: GGML_VK_ALLOC_FAIL_MIB=<n> fails device buffers of n MiB or more as if the VRAM were full
+    // (with GGML_VK_ALLOC_FAIL_FILE only while that file exists, see ggml_vk_fail_hook_armed)
+    static const size_t fail_from = [] {
+        const char * e = getenv("GGML_VK_ALLOC_FAIL_MIB");
+        return e != nullptr && e[0] != '\0' ? (size_t) atoll(e) << 20 : SIZE_MAX;
+    }();
+    if (size >= fail_from && ggml_vk_fail_hook_armed()) {
+        GGML_LOG_ERROR("ggml_vulkan: %s: injected allocation failure of %zu bytes (GGML_VK_ALLOC_FAIL_MIB)\n",
+                       ctx->name.c_str(), size);
+        return nullptr;
+    }
+
     vk_buffer dev_buffer = nullptr;
     try {
         dev_buffer = ggml_vk_create_buffer_device_tagged("ggml", ctx->device, size);
@@ -716,6 +728,21 @@ bool ggml_backend_vk_disk_tensor_set_source(const struct ggml_tensor * tensor, c
     }
     f->refs++;
     vk_disk_sources[(uintptr_t) tensor->data] = { path, offset };
+    // V174: decode staging of this tensor's layer (see vk_disk_stage_max); 64 experts in the device block layout
+    if (tensor->ne[2] > 1 && tensor->nb[2] % ggml_type_size(tensor->type) == 0) {
+        int il = -1;
+        if (sscanf(tensor->name, "blk.%d.", &il) != 1) {
+            il = -1;
+        }
+        const size_t eb = (size_t) tensor->nb[2] / ggml_type_size(tensor->type) * ggml_vk_device_type_size(tensor->type);
+        auto & layer = vk_disk_stage_layer[il];
+        layer[tensor->name] = ggml_vk_align_size(GGML_VK_EXPERT_IDS_MAX * eb, 256);
+        size_t sum = 0;
+        for (const auto & it : layer) {
+            sum += it.second;
+        }
+        vk_disk_stage_max = std::max(vk_disk_stage_max, sum);
+    }
     return true;
 }
 

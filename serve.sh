@@ -328,6 +328,8 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
                 # R173 section 3l: a ROCm build keeps freed VRAM in the HIP resource cache and makes its decode
                 # cache of the host KV after the prompt; 60 slots leave the room for it (see serve.ps1)
                 env("GGML_VK_EXPERT_CACHE_SLOTS", dev0 ~ /^ROCm/ ? "60" : "64")
+                # V174: keep the prompt compute buffer between prompts (Vulkan only; see serve.ps1)
+                if (dev0 !~ /^ROCm/) env("LLAMA_TG_DROP_PP_SCHED", "0")
                 dense = W - L * E
                 # V174: +14 MiB per 1K of context above 128K (compute buffer and lazy KV stages; see serve.ps1)
                 fixed = dense + L * S + 37 + ctxK * idx + 2950 + 14 * max(0, ctxK - 128) + mtpCost

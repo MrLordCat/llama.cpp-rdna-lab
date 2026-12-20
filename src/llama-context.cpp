@@ -21,6 +21,12 @@
 #include <limits>
 #include <stdexcept>
 
+// V174: a scheduler compute buffer could not be allocated. At load this still fails the context; during
+// decode the batch is refused with -2 and the reserve is retried on the next call, so a server keeps running.
+struct llama_sched_alloc_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 static bool llama_d143_batch_guard_enabled() {
     static const bool enabled = [] {
         const char * value = std::getenv("GGML_HIP_D143_FP8_GUARD");
@@ -1068,7 +1074,7 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp_reserve, mctx.get());
             }
             if (!gf) {
-                throw std::runtime_error("failed to allocate compute pp buffers");
+                throw llama_sched_alloc_error("failed to allocate compute pp buffers");
             }
         }
 
@@ -1080,7 +1086,7 @@ void llama_context::sched_reserve() {
     {
         auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.hparams.no_alloc);
         if (!gf) {
-            throw std::runtime_error("failed to allocate compute tg buffers");
+            throw llama_sched_alloc_error("failed to allocate compute tg buffers");
         }
 
         n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
@@ -1095,7 +1101,7 @@ void llama_context::sched_reserve() {
         //
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp_reserve, mctx.get(), model.hparams.no_alloc);
         if (!gf) {
-            throw std::runtime_error("failed to allocate compute pp buffers");
+            throw llama_sched_alloc_error("failed to allocate compute pp buffers");
         }
     }
 
@@ -2248,7 +2254,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         if (!want_tg && sched_is_tg && !sched_tg) {
             sched_need_reserve = true;
-            sched_reserve();
+            try {
+                sched_reserve();
+            } catch (const llama_sched_alloc_error & err) {
+                LLAMA_LOG_ERROR("%s: %s; ubatch of %u tokens not run, the reserve is retried on the next batch\n",
+                        __func__, err.what(), ubatch.n_tokens);
+                sched_need_reserve = true;
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
         } else if (want_tg != sched_is_tg) {
             // Flush any pending async work on both schedulers before switching
             if (sched_tg) { ggml_backend_sched_synchronize(sched_tg.get()); }
@@ -2452,7 +2466,14 @@ int llama_context::encode(const llama_batch & batch_inp) {
         sched_need_reserve = true;
     }
 
-    sched_reserve();
+    try {
+        sched_reserve();
+    } catch (const llama_sched_alloc_error & err) {
+        LLAMA_LOG_ERROR("%s: %s; batch of %u tokens not run, the reserve is retried on the next call\n",
+                __func__, err.what(), n_tokens);
+        sched_need_reserve = true;
+        return -2;
+    }
 
     n_queued_tokens += n_tokens;
 
@@ -2829,7 +2850,16 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     }
 
-    sched_reserve();
+    try {
+        sched_reserve();
+    } catch (const llama_sched_alloc_error & err) {
+        // V174: the PP scheduler is rebuilt for a long batch after the decode scheduler ran alone; when that
+        // allocation fails, refuse this batch (-2) and keep the context usable instead of a compute error (-3)
+        LLAMA_LOG_ERROR("%s: %s; batch of %u tokens not run, the reserve is retried on the next call\n",
+                __func__, err.what(), n_tokens_all);
+        sched_need_reserve = true;
+        return -2;
+    }
 
     bool did_optimize = false;
 

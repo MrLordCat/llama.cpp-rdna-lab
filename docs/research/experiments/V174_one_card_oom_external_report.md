@@ -4,9 +4,14 @@ Backend: Vulkan. Opened 2026-12-17 from
 [Discussion #2](https://github.com/MrLordCat/llama.cpp-rdna-lab/discussions/2)
 (`guilhermeotb`, "Field report: RX 9070 XT Vulkan benchmarks with Nail-Qwen4-35B-A3B").
 
-Status: **closed 2026-12-17. §3 and §5 confirmed on the GPU; six fixes (§7.3, §7.6):
-Vulkan backend, ggml-alloc, server error, one-card plan. Pushed (§7.7); the two
-items left open are in [DEFERRED.md](../../../DEFERRED.md) §3.**
+Status: **second round done 2026-12-20 (§9): both failures of the retest reproduced
+with test hooks; fixes 1-3 of §8.4 made (one-card plan keeps the prompt buffer, disk
+staging sized once and no abort, a failed reserve returns the out-of-memory error).
+Fixes 4-7 of §8.4 are open.** Reopened 2026-12-19: the reporter's retest passed the old OOM but hit two
+other allocation failures in a long agent session (§8: analysis and fix candidates).
+First round, closed 2026-12-17: §3 and §5 confirmed on the GPU; six fixes (§7.3,
+§7.6): Vulkan backend, ggml-alloc, server error, one-card plan. Pushed (§7.7); the
+two items left open are in [DEFERRED.md](../../../DEFERRED.md) §3.
 §1-§6 are the first analysis (no GPU, no code), kept as written. On 2026-12-17 the
 user asked the main agent to work the report: §7 has the runs and the fixes. The
 reporter got a short thank-you reply first; the reply with the results was written
@@ -395,3 +400,284 @@ Still open (moved to [DEFERRED.md](../../../DEFERRED.md) §3):
   to update and rerun f8 b/ub 4096 at 131K, and the §6.4 points: decode against link
   speed (a reading, not measured), ub 512 costing prefill, q4_0 KV quality not
   measured for Qwen4.
+
+## 8. Second report (2026-12-19): analysis and fix candidates
+
+Code reading and arithmetic only. The GPUs were busy with the R173 lane, so nothing
+here has been run. Each point says whether it is read from the code, a size match,
+or a guess. Line numbers are those of the local `master` on 2026-12-19.
+
+### 8.1 What he ran
+
+`.\serve.ps1 q4 -Ctx 131072 -Devices Vulkan0` with the Nail file, plus `-Extra` with
+f8 KV and b/ub 4096 (both are already the plan's values). So `serve.ps1` made the
+plan, which §1 did not know. The link is PCIe 5.0 x16 (CPU-Z).
+
+| Run | Result |
+| --- | --- |
+| one 71,530-token prompt | **ok**, 2636 t/s, peak VRAM 13,070 MiB, 16 tokens |
+| agent session, 1 h 36 min | contexts up to 112,801 tokens; a 48,909-token prefill at 2605 t/s, decode 71.84 t/s |
+| **failure A**, a prompt of ~61.6K in an agent session | `failed to allocate compute pp buffers`, 2,006,541,572 bytes, HTTP 500. 33 failed tasks: the first at 61,608 tokens, the retries at 4,096. `/health` stayed 200 |
+| **failure B**, after a restart, a 438-token prompt | the prompt finished; the pinned import failed, 322.8 MiB fell back to VRAM, a 116 MiB disk-tier staging buffer failed, the process ended |
+
+The §3 allocation is gone: 71.5K and 112K contexts passed.
+
+### 8.2 Failure A: the prompt buffer is given back and cannot be taken again
+
+**The size is expected** (size match). 2,006,541,572 bytes are 1913.6 MiB, the
+1914 MiB that §7.6 measured for 131K at ub 4096.
+
+**Why it is allocated in mid-session** (code):
+
+- `LLAMA_TG_DROP_PP_SCHED` is on by default with `-np 1`. After a prompt,
+  `sched_release_inactive_pp()` frees the PP scheduler with its buffers.
+- The first batch wider than the decode scheduler calls `sched_reserve()` again
+  (`llama-context.cpp` ~L2790). Every agent turn therefore asks for 1.9 GB anew.
+- During decode that memory belongs to nobody. A desktop, a browser or the driver can
+  take it, and the next prompt then fails.
+- The reserve always uses `min(n_ctx, n_ubatch)` tokens over the full KV (~L821),
+  whatever the batch holds. A 438-token turn also needs 1.9 GB.
+
+**61,608 and then 4,096** (code; answers his question). Both are the first batch of
+their request. The first request resumed a cached prefix and only added a suffix.
+After the error the server clears the slot (`slot.prompt_clear`), so each retry starts
+from zero and fails on its first 4,096 tokens. It did not get further.
+
+**Fix 5 (§7.6) does not cover this path** (code). `sched_reserve()` throws
+`std::runtime_error`, and `llama_decode` turns that into -3. The client gets "Compute
+error.", not the out-of-memory text. That text also says "shorter requests can still
+run", which is wrong here: anything wider than the decode scheduler needs the full
+buffer.
+
+**What took the memory is unknown.** The peak of 13,070 MiB suggests 5-6 expert layers
+in VRAM (plan peaks 12,857 / 13,204), so about 13.3-13.9 GB were free at the start,
+against 15.4 here. That would put ~1.5-2 GB of other processes on the card. The plan
+keeps a fixed 400 MiB for their growth. The two-card branch already scales its margin
+with `others`; the one-card branch does not. Two more candidates:
+
+- the driver keeps about one freed cycle mapped (+230 MiB in D169 §10, two cards; the
+  one-card plan was not measured, and its cycle is 1.9 GB);
+- fix 4 made the buffer a single 1.9 GB allocation, where it used to be ~1 GiB pieces.
+  `GGML_VK_COMPUTE_SINGLE_CHUNK=0` tests that.
+
+### 8.3 Failure B: GPU-visible system memory runs out, and the disk tier aborts
+
+**The 116 MiB buffer** (size match) is the decode staging of the disk tier: 64 experts
+(`GGML_VK_EXPERT_IDS_MAX`) of 256 in a 464 MiB layer. Layers 8-31 have that size. From
+layer 32 on it is 140.5 MiB, and the old buffer lives until the next synchronize, so
+growth briefly holds 257 MiB.
+
+**Why the process ends** (code). `ggml_vk_disk_create_buffer` calls `GGML_ABORT` when
+the allocation fails (`vk_disk.inc` ~L754). Fix 5 cannot catch an abort. The buffer is
+created on the first decode step with a disk layer, which is why the prompt finished and
+generation never started.
+
+**The 322.8 MiB** are most likely the host compute buffer of the PP scheduler: the pool
+mask `[32768, 4096]` f16 is 256 MiB, the token and PLE embeddings are 32 + 32 MiB, and
+the rest is small inputs. It is freed and imported again on every turn, like the VRAM
+buffer. When the import fails, `ggml_vk_host_malloc` takes the BAR window, so a host
+buffer uses VRAM on a card that is already short.
+
+**The budget.** Windows gives the GPU about half of the RAM (D160: 14.4 of 29.7 GB). The
+plan pins `0.44 * RAM`, counting experts and KV only:
+
+| On 32 GB (31,900 MiB visible assumed) | MiB |
+| --- | --- |
+| 27 expert layers + KV at 131K (the plan) | 13,673 |
+| host compute buffer | 323 |
+| disk ring, 2 x 192 or 2 x 224 | 384-448 |
+| disk decode staging | 116-257 |
+| **sum** | **14,496-14,701** |
+| limit, scaled from D160 | ~15,470 |
+
+820-1030 MiB are not in the plan. The sum still fits on paper with ~0.8-1.0 GB to
+spare, so something else was using the budget too: other processes, little free RAM, or
+memory of the old process. **This note does not explain that part.**
+
+### 8.4 Fix candidates
+
+Nothing is chosen. The order is value against risk.
+
+| # | Change | Where | Fixes | Risk, what to measure |
+| --- | --- | --- | --- | --- |
+| 1 | One-card plan sets `LLAMA_TG_DROP_PP_SCHED=0` | `serve.ps1`, `serve.sh` | A, and the re-import in B | PP and TG schedulers already coexist during a prompt, so the peak should not rise. Decode speed with the buffer held. ROCm got much slower with it (R173), so Vulkan only |
+| 2 | Disk staging: allocate the largest size at load; on failure throw `vk::OutOfDeviceMemoryError` instead of `GGML_ABORT` | `vk_disk.inc`, `vk_dispatch.inc` ~L2266 | B: the server survives, or fails at start with a clear message | Check that fix 5 catches it and that no disk job stays queued |
+| 3 | A failed PP reserve returns -2 and leaves the context usable | `llama-context.cpp` `decode()`, server text | A: the right message | `sched_need_reserve` is cleared before the throw; set it again. Correct the "shorter requests" sentence |
+| 4 | Reserve ladder: on failure retry at ub 2048, 1024, 512 and run the batch at that size | `sched_reserve()` ~L821, `init_batch` ~L2808 | A: a slower prompt instead of an error | Use a separate effective ubatch; `llama_n_ubatch()` is also read by the server and the drafter. The QSA slice stays at 1024 rows, so the buffer does not halve. Measure the sizes |
+| 5 | Host part of the plan: subtract the host compute buffer, ring and staging from `pinCap` when layers go to disk | `serve.ps1`, `serve.sh` | B | Costs 2-3 RAM layers on 32 GB, which then read from disk |
+| 6 | One-card VRAM margin grows with `others` | `serve.ps1`, `serve.sh` | A on a card with a desktop | Up to 1-2 VRAM layers |
+| 7 | Host compute buffer: after a failed import use plain RAM, not the BAR window | `vk_transfer.inc`, `vk_backend_buffers.inc` L251 | B | Slower uploads. KV and experts must keep a GPU-visible type, so only for the shared host type |
+
+Suggested first batch: 1, 2, 3. Then 5 and 6 with measured numbers, and 4 as the safety
+net. Retiring the pool mask (DEFERRED §3) would take 256 MiB off both buffers.
+
+### 8.5 Runs for the main agent
+
+When the cards are free, one card, `serve.ps1 q4 -Ctx 131072 -Devices Vulkan0`,
+`GGML_VK_MEM_REPORT=1`:
+
+1. **Agent shape:** long prompt, 200 tokens of decode, short turn, repeated 5-10 times.
+   §7 used one or a few requests. Record the device-local peak of each turn and the OS
+   dedicated counter (memory counters only, no engine counters).
+2. **Reproduce A:** occupy VRAM during decode, then send a 400-token turn. Expect the
+   1.9 GB request and HTTP 500. This PC may spill instead (§7.1). In that case add a
+   test hook for the compute buffer like `GGML_VK_PREALLOC_FAIL_MIB`, which only covers
+   the lazy scratch.
+3. **Candidate 1:** the same loop with `LLAMA_TG_DROP_PP_SCHED=0`, two pairs: peak,
+   prompt and decode t/s, time to first token of the short turn.
+4. **Reproduce B:** force a 32 GB plan (27 RAM layers, 7 on disk) through
+   `LLAMA_VK_EXPERTS_HOST` / `_DISK` and log the host allocations. The abort itself
+   needs a fail hook in `ggml_vk_disk_create_buffer`.
+
+### 8.6 What to ask the reporter
+
+- The server log from the `serve.ps1` plan lines to the first error, for both failures.
+- Task Manager, GPU page, at the failure: dedicated and shared GPU memory. Also free RAM
+  and what else runs on the card (monitor, browser).
+- A run with `$env:LLAMA_TG_DROP_PP_SCHED='0'` and `$env:GGML_VK_MEM_REPORT='1'` set
+  before `serve.ps1`; the script leaves both alone. It tests candidate 1 on his machine.
+  It has not been tried here on one card, so offer it as an experiment, not as the fix.
+- If that fails too: `-Ctx 98304`, which lowers the compute buffer to about 1.5 GB
+  (§7.6) and the pinned KV by 320 MiB.
+
+## 9. Second round: runs and fixes (main agent, 2026-12-20)
+
+One card (Vulkan0, RX 9070 XT, 104 MiB held by other processes), stock clocks,
+`serve.ps1 q4 -Ctx 131072 -Devices Vulkan0` with the Nail file. The plan: experts of 11
+layers in VRAM and 29 in RAM, f8 KV with 10 KV layers in RAM, ngram off, b/ub 4096.
+`GGML_VK_MEM_REPORT=1`.
+
+Harness in `build_logs/nail-report`:
+
+- `repro.py` has an agent mode: one conversation with `cache_prompt`, so each turn
+  prefills only its new part.
+- `agent_sum.py` prints one row per request: TTFT, prefill and decode t/s, the OS
+  dedicated peak, and the backend's own count from the request's part of the log.
+- `memwatch_epoch.ps1` samples the OS memory counters (memory only) with epoch times.
+- `hashes.py` hashes the answers.
+
+### 9.1 Agent loop (§8.5 run 1, candidate 1 A/B)
+
+The loop: a 58K-token first prompt, then seven turns (six of 453 tokens, one of 7.7K).
+Every request answers in up to 200 tokens. The runs went base 1, keep 1, keep 2,
+base 2 ("keep" = `LLAMA_TG_DROP_PP_SCHED=0`):
+
+| | base 1 | base 2 | keep 1 | keep 2 |
+| --- | ---: | ---: | ---: | ---: |
+| 58K prompt, t/s | 2576 | 2688 | 2704 | 2699 |
+| 453-token turns, time to first token, ms | 1274-1291 | 1255-1276 | 1152-1160 | 1139-1147 |
+| 7.7K turn, t/s | 2339 | 2345 | 2447 | 2448 |
+| decode, mean of the 8 answers, t/s | 68.66 | 69.91 | 69.81 | 69.94 |
+| OS dedicated peak, MB | 14,586 | 14,586 | 14,585 | 14,585 |
+| OS dedicated before the first request, MB | 9,660 | 9,660 | 10,970 | 10,972 |
+| prompt buffer allocations (+1306 MiB device / +323 MiB host import) | 9 / 9 | | 1 / 1 | |
+
+- **The 131K prompt buffer is 1306 MiB on the current master**; the report had 1914. The
+  likely cause is c28352c95 (R173 §3s), where the Qwen4 QSA slices of all layers share
+  one view of the pool mask. Not bisected.
+- **By default the buffer is allocated again on every turn.** The host compute buffer
+  (323 MiB, imported) is too; it is the one that fell back to the BAR in failure B.
+  With the buffer kept, both are allocated once, at load.
+- **Keeping it costs no peak.** A prompt holds both schedulers either way. The difference
+  shows only between turns: 1.3 GB more held during decode.
+- **A turn starts 0.12 s sooner** (−9%; the re-reserve). The 7.7K turn is 4.5% faster,
+  decode is equal (base 1, the first run after the build, was the slowest in
+  everything), and the 8 answers are the same in all four runs (`5b61ec0f` …
+  `4bf05989`).
+
+### 9.2 Failure A with a test hook
+
+This PC spills instead of failing (§7.1), so I added a test hook:
+
+- `GGML_VK_ALLOC_FAIL_MIB=<n>` makes ggml device buffers of n MiB or more fail.
+- `GGML_VK_ALLOC_FAIL_FILE=<path>` arms it only while that file exists. The `repro.py`
+  items `failon` / `failoff` create and remove the file.
+- n = 1200 hits only the 1306 MiB prompt buffer. The weights are 1 GiB buffers, and
+  the file does not exist at load anyway.
+
+Sequence: 58K, turn, `failon`, turn, retry, `failoff`, retry, turn, `/health`.
+
+| Step | default (buffer freed) | `LLAMA_TG_DROP_PP_SCHED=0` |
+| --- | --- | --- |
+| first turn while armed | HTTP 500 "Out of device memory ..." after 0.14 s | 200 (and two more turns plus a 7.7K one while armed, all 200) |
+| retry while armed | 500 again on its first 4,096 tokens (the slot was cleared, the report's 61,608 then 4,096) | |
+| after `failoff` | retry 200 (the whole 59K again, 21.6 s), next turn 200 | turn 200 |
+| `/health` | 200 | 200 |
+
+The log of the failed turn has `injected allocation failure of 1369735172 bytes`, then
+`failed to allocate compute pp buffers; batch of 450 tokens not run, the reserve is
+retried on the next call` (fix 3 below). Before fix 3 the same throw came out of
+`llama_decode` as -3, "Compute error." (§8.2). That part is read from the code; the old
+binary was not rerun.
+
+**With the buffer kept, the hook never fires.** Nothing allocates the prompt buffer after
+load, so failure A cannot happen on this path.
+
+**The failed request loses its prompt cache** (`prompt_clear`). A reserve failure happens
+before anything is written to the KV, so the server could keep the cache for this case.
+It cannot tell this -2 from one in the middle of a batch, so this is left as is.
+
+### 9.3 Failure B with a test hook
+
+A forced disk plan: experts of layers 0-25 in RAM, 26-32 on disk and 33-39 in VRAM. The
+decode staging of layers 26-31 is 116 MiB, and layer 32 needs 140.5. Two hooks were
+armed from the start: `GGML_VK_DISK_STAGE_FAIL=1` (new) and the flag file.
+
+- **First request, 1950-token prompt.** The prompt ran, but the first graph narrow enough
+  for the decode path failed. That graph is the prompt's last 4 tokens, which the server
+  sends as their own batch after it checkpoints the context at 1946 tokens. The log:
+  `disk tier decode staging: injected allocation failure of 141.0 MiB`, then
+  `out of memory while recording a graph of 5708 nodes`, then
+  `removing memory module entries for seq_id = 0, pos = [1946, +inf)`. The request got
+  HTTP 500 with the out-of-memory text, and **the process stayed up**. Before, this was
+  `GGML_ABORT`.
+- **Retry while armed:** the same.
+- **After `failoff`:** the retry gave 200. `disk tier decode staging: 141.0 MiB` was
+  logged once, at the size of the largest disk layer, and no growth followed. Two more
+  turns gave 200 (decode 62-67 t/s).
+
+### 9.4 Fixes
+
+1. **The one-card plan keeps the prompt buffer** (`serve.ps1`, `serve.sh`, Vulkan only):
+   `LLAMA_TG_DROP_PP_SCHED=0`. Measured in §9.1 and §9.2.
+   - The one-card ROCm plan is unchanged: not measured, and ROCm keeps freed VRAM in its
+     resource cache (R173 §3l).
+   - `test_serve_awk_env.sh` checks that `serve.sh` sets it for Vulkan0 and not for ROCm0.
+     `serve.ps1` prints the same plan.
+   - §8.6 suggested that the reporter set it himself. The script now does that.
+2. **Disk staging is sized once and no longer aborts** (`vk_disk.inc`,
+   `vk_backend_buffers.inc`).
+   - When the loader registers the disk tensors, the staging each layer needs (64
+     experts of each tensor in the device layout) is summed per layer.
+   - The staging is created once, at the largest layer's size. Before, it grew at the
+     first larger layer and briefly held both buffers (257 MiB).
+   - An out-of-memory failure of the creation throws `vk::OutOfDeviceMemoryError`.
+     Fix 5 (§7.6) turns that into -2. Other failures still abort.
+   - The old buffer is retired only after the new one exists.
+3. **A failed reserve returns -2** (`llama-context.cpp`).
+   - A compute-buffer failure in `sched_reserve()` throws `llama_sched_alloc_error`.
+   - `decode()`, `encode()` and the scheduler switch in `process_ubatch()` catch it.
+     They return -2 (or `GGML_STATUS_ALLOC_FAILED`), set `sched_need_reserve` again and
+     log the batch size. The next call retries the reserve.
+   - At load, the context still fails as before.
+   - Server text (`server-context.cpp`): "shorter requests can still run" is gone. It
+     now says the server keeps running and the request can be retried; if it fails
+     again, free GPU memory or restart with a smaller `-c` or `-ub`.
+4. **Test hooks:** `GGML_VK_ALLOC_FAIL_MIB`, `GGML_VK_DISK_STAGE_FAIL` and
+   `GGML_VK_ALLOC_FAIL_FILE`, listed in `docs/research/ENV_VARS.md`.
+
+Builds: Vulkan and ROCm `llama-server` both exit 0 (the ROCm build compiles the shared
+files of fix 3).
+
+**Open from §8.4** (moved to [DEFERRED.md](../../../DEFERRED.md) §3):
+
+- 4, the reserve ladder.
+- 5, the host part of `pinCap`.
+- 6, a one-card VRAM margin that grows with `others`.
+- 7, the host compute buffer in plain RAM instead of the BAR.
+
+With fixes 1-3, neither failure stops the session or the process any more. The
+underlying shortage in B (GPU-visible system memory on 32 GB) is not fixed. Fix 1 only
+removes the per-turn re-import of the 323 MiB host buffer. If B comes back, the next step
+is fix 5: subtract the host compute buffer, the ring and the staging (~0.8-1.0 GB, §8.3)
+from `pinCap`.

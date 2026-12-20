@@ -298,6 +298,12 @@ if ($p.moe) {
         # decode ran 2.2x slower, 60 slots leave room (+9% decode against 64 without P2c). The ROCm build reads
         # this Vulkan name too (GGML_CUDA_EXPERT_CACHE_SLOTS takes precedence).
         $env_.GGML_VK_EXPERT_CACHE_SLOTS = $(if ($gpus[0].dev -like 'ROCm*') { '60' } else { '64' })
+        # V174: by default the prompt (PP) compute buffer (1.3 GB at 131K) is freed after each prompt and allocated
+        # again for the next one. In an agent session on a card with a desktop that allocation failed mid-session.
+        # Kept, it costs no peak (a prompt holds both schedulers anyway): Q4 at 131K, 400-token agent turns 1.14 s
+        # instead of 1.27 s to the first token, decode and texts unchanged. Vulkan only: not measured on ROCm, which
+        # keeps freed VRAM in its resource cache (R173 section 3l).
+        if ($gpus[0].dev -notlike 'ROCm*') { $env_.LLAMA_TG_DROP_PP_SCHED = '0' }
         $dense = $p.W - $p.L * $p.E
         # V174: the compute buffer (the QSA slice mask and scores, the pool mask of the ubatch) and the lazy KV stages
         # grow ~14 MiB per 1K of context beyond the indexer cache. Measured peak minus this plan (Q4, Vulkan0):

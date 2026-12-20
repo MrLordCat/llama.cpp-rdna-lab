@@ -3444,12 +3444,13 @@ private:
                     }
 
                     if (ret == -2) {
-                        // V174: a buffer for this batch could not be allocated (a compute buffer, or a backend
-                        // scratch buffer that grows with the context). The server stays usable; the same request
-                        // fails again until memory is freed, so say what to change instead of a bare compute error.
+                        // V174: a buffer for this batch could not be allocated (the prompt compute buffer, or a
+                        // backend scratch buffer that grows with the context). The server keeps running and every
+                        // later batch retries the allocation, so requests work again once memory is free.
                         err = "Out of device memory while processing this batch: the backend could not allocate a "
-                              "buffer for it. Free GPU memory, or restart with a smaller context (-c) or ubatch (-ub); "
-                              "shorter requests can still run.";
+                              "buffer for it. The server keeps running and the request can be retried; if it fails "
+                              "again, free GPU memory (close other programs that use the GPU) or restart with a "
+                              "smaller context (-c) or ubatch (-ub).";
                     }
 
                     // TODO: handle ret == 2 (abort) when we start aborting

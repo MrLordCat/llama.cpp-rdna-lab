@@ -56,6 +56,27 @@ static long ggml_vk_disk_env_clamp(const char * name, long def, long lo, long hi
 static std::mutex vk_disk_mutex;
 static std::map<uintptr_t, vk_disk_source> vk_disk_sources; // tensor data address -> source
 static std::map<std::string, std::unique_ptr<vk_disk_file>> vk_disk_files;
+// V174: decode staging per layer (GGML_VK_EXPERT_IDS_MAX experts of each disk tensor of the layer, the layout of
+// ggml_vk_expert_disk_fetch), summed when the loader registers the tensors, and the largest layer. The staging
+// buffer is created at that size once, so it never grows in the middle of a graph. Under vk_disk_mutex.
+static std::map<int, std::map<std::string, size_t>> vk_disk_stage_layer; // layer -> tensor name -> bytes
+static size_t vk_disk_stage_max = 0;
+
+// V174 test hooks (GGML_VK_ALLOC_FAIL_MIB, GGML_VK_DISK_STAGE_FAIL): with GGML_VK_ALLOC_FAIL_FILE=<path> they fail
+// allocations only while that file exists, so a running server can be failed and recovered without a restart.
+// Without it they are armed for the whole run.
+static bool ggml_vk_fail_hook_armed() {
+    static const char * path = getenv("GGML_VK_ALLOC_FAIL_FILE");
+    if (path == nullptr || path[0] == '\0') {
+        return true;
+    }
+    FILE * f = fopen(path, "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    fclose(f);
+    return true;
+}
 
 static const char * ggml_backend_vk_disk_buffer_type_name(ggml_backend_buffer_type_t buft);
 
@@ -708,6 +729,8 @@ static void ggml_vk_disk_push(vk_disk_io * io, vk_disk_job && job) {
 // System memory of an explicit kind (ggml_vk_create_buffer matches supersets): the channel and the decode staging
 // use AMD device-coherent, device-uncached memory without HOST_CACHED and not VRAM through the BAR, as the
 // channel probe did. In the host-cached variant the GPU did not see the reply (1M polls took ~1 ms).
+// V174: out of device or host memory throws vk::OutOfDeviceMemoryError (the graph then fails with
+// GGML_STATUS_ALLOC_FAILED and the server answers that request with an error); any other failure aborts.
 static vk_buffer ggml_vk_disk_create_buffer(const char * tag, vk_device & device, size_t size) {
     const vk::MemoryPropertyFlags want = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
                                          vk::MemoryPropertyFlagBits::eDeviceCoherentAMD | vk::MemoryPropertyFlagBits::eDeviceUncachedAMD;
@@ -751,6 +774,13 @@ static vk_buffer ggml_vk_disk_create_buffer(const char * tag, vk_device & device
             buf->buffer = nullptr;
         }
         buf->size = 0; // nothing left to free
+        const vk::SystemError * se = dynamic_cast<const vk::SystemError *>(&e);
+        if (se != nullptr && (se->code() == vk::make_error_code(vk::Result::eErrorOutOfDeviceMemory) ||
+                              se->code() == vk::make_error_code(vk::Result::eErrorOutOfHostMemory))) {
+            GGML_LOG_ERROR("ggml_vulkan: %s: disk tier buffer (%s, %.1f MiB) allocation failed: %s; this graph fails\n",
+                           device->name.c_str(), tag, size / 1048576.0, e.what());
+            throw vk::OutOfDeviceMemoryError(e.what());
+        }
         GGML_ABORT("ggml_vulkan: %s: disk tier buffer (%s) allocation failed: %s", device->name.c_str(), tag, e.what());
     }
     return buf;
@@ -803,13 +833,34 @@ static void ggml_vk_disk_stage_retired_clear(vk_disk_io * io) {
 }
 
 // Decode staging: room for `bytes`, device-uncached so no GPU cache keeps an older layer's experts.
+// V174: created once at the size of the largest disk layer (at the first decode step that reads a disk layer; the
+// warm-up routes all experts and takes the prefill path), so it no longer grows at the first larger layer while
+// the old buffer waits for the next synchronize. If the creation
+// fails, the old buffer stays and the error goes up (ggml_vk_disk_create_buffer). GGML_VK_DISK_STAGE_FAIL=1 fails
+// the creation as out of device memory (a test hook, see ggml_vk_fail_hook_armed).
 static vk_buffer ggml_vk_disk_stage(ggml_backend_vk_context * ctx, vk_disk_io * io, size_t bytes) {
     if (!io->stage || io->stage->size < bytes) {
+        static const bool fail_hook = [] {
+            const char * e = getenv("GGML_VK_DISK_STAGE_FAIL");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        size_t want = bytes;
+        {
+            std::lock_guard<std::mutex> lock(vk_disk_mutex);
+            want = std::max(want, vk_disk_stage_max);
+        }
+        want = ggml_vk_align_size(want, 1u << 20);
+        if (fail_hook && ggml_vk_fail_hook_armed()) {
+            GGML_LOG_ERROR("ggml_vulkan: %s: disk tier decode staging: injected allocation failure of %.1f MiB "
+                           "(GGML_VK_DISK_STAGE_FAIL)\n", ctx->name.c_str(), want / 1048576.0);
+            throw vk::OutOfDeviceMemoryError("injected by GGML_VK_DISK_STAGE_FAIL");
+        }
+        vk_buffer st = ggml_vk_disk_create_buffer("disk_stage", ctx->device, want);
         if (io->stage) {
             std::lock_guard<std::mutex> lock(io->m);
             io->stage_retired.push_back(io->stage);
         }
-        io->stage = ggml_vk_disk_create_buffer("disk_stage", ctx->device, ggml_vk_align_size(bytes, 1u << 20));
+        io->stage = std::move(st);
         GGML_LOG_INFO("ggml_vulkan: %s: disk tier decode staging: %.1f MiB, memory flags %s\n", ctx->name.c_str(),
                       io->stage->size / 1048576.0, vk::to_string(io->stage->memory_property_flags).c_str());
     }
