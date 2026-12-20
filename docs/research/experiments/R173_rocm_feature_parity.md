@@ -658,8 +658,9 @@ few verifies. It is the HIP launch cost of R172 (about 3500 direct launches), no
    made both cards go direct, capture, replay in step, but measured neutral: edits +0.4% / +0.2% (327.6 against
    328.9 and 328.4), L3 decode 102.68 / 102.44 against 103.17 / 102.93, same hashes. Not kept.
 
-Open: a coarser KV padding for the TG graphs (fewer rebuilds on both backends) would change the FA tiling; it
-needs a KLD gate and is in `DEFERRED.md`.
+(The coarser KV padding for the TG graphs that this paragraph suggested was measured on 2026-12-20 and rejected:
+the step after a verify costs the same with a pad of 1024, so the rebuild every 256 cells is not its cause. Section
+3q.)
 
 **The two-card lanes in one session** (evening of 2026-12-18; the machine ran ~6% slower than in the morning on
 both backends, so only same-session pairs count):
@@ -942,6 +943,33 @@ ROCm is ahead by 10% / 8% in prompt and 1% / 5% in decode. With the undervolt, R
 35.2-35.5 / 31.9-32.2, so stock voltage costs it about 4-6%. The Qwen4 Q4 two-card run in boot C (64K, no ngram): 4621
 / 102.45.
 
+## 3q. ngram-v2 edits at stock voltage, and the TG KV pad rejected (2026-12-20)
+
+The Qwen4 Q4 two-card `serve.ps1` lane with ngram-v2 (answers 4/4 each, hashes as on 2026-12-18: ROCm `1146c37b` /
+`563b48df`, Vulkan `53427b32` at 64K): ROCm 5276 / 106.19 and 5155 / 98.99, Vulkan 4754 / 98.58 and 4851 / 99.96.
+Prompt +11% / +6%; decode is level, each side had one rejected 63-token draft (ROCm at 64K, Vulkan at 8K).
+
+**The edit set** (D169 S1, 98K, three graph slots, `build_logs/r173-rocm/slots_mem.ps1`): ROCm 341.3 t/s, Vulkan
+345.8. The total mixes texts that differ between the backends (`c_comment`, `ps_param`, `turn2_code`). On the five
+tasks with the same text ROCm leads on four (`py_hints` +2.3%, `py_rename` +0.9%, `json_add` +1.0%, `md_fix` +7.5%) and
+trails on `ru_edit` (-4.4%, 132 of 343 drafted tokens accepted on both). On 2026-12-18 (undervolt on) the set was
+-5% for ROCm (section 3m).
+
+**A coarser KV pad for decode-sized batches, rejected.** Section 3m blamed the extra cost of the step after a verify
+on the TG graphs being rebuilt every 256 KV cells. A switch gave batches of up to 128 tokens a pad of 1024 (prompt
+batches kept 256). Same session, one run each:
+
+| | pad 256 | pad 1024 |
+| --- | ---: | ---: |
+| ROCm, step after a verify (mean, 39 steps) | 13.43 ms | 13.23 ms |
+| ROCm, other plain steps (median) | 9.10 ms | 9.07 ms |
+| Vulkan, step after a verify (mean, 45 steps) | 11.81 ms | 11.78 ms |
+| tasks with unchanged text | - | ROCm +0.0..0.9%, Vulkan -0.3..+1.5% |
+
+The step after a verify did not get cheaper, and only 39 of 90 verifies are followed by a plain step, so all of that
+cost is ~1% of the set. The pad changed the texts of the two near-tie tasks (`ps_param`, `turn2_code`) on both
+backends. The switch was removed; the entry left `DEFERRED.md`.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -1028,6 +1056,8 @@ in the exe).
 - 2026-12-20, section 3p: two reboots on 12-19 (a GPU fault, then a CPU machine check at a process change). The
   Qwen3.8 64K text changed with each undervolted boot and is stable at stock voltage; the undervolt is the suspect.
   At stock, ROCm leads Vulkan on Qwen3.8 by 8-10% in prompt and 1-5% in decode.
+- 2026-12-20, section 3q: Qwen4 Q4 two cards with ngram-v2 at stock: ROCm +11% / +6% prompt, decode level. On the edit
+  set ROCm leads on 4 of 5 same-text tasks; the coarser TG KV pad was measured and rejected.
 
 ## Next
 

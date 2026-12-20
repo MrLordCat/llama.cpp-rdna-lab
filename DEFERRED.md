@@ -8,7 +8,7 @@ Rules: add an entry when you defer something instead of leaving it in a note's "
 the entry when the work lands or is rejected, and say so in the note it points to. Keep the date of
 the last check.
 
-Last reviewed: 2026-12-19.
+Last reviewed: 2026-12-20 (the coarser TG KV pad was measured and rejected, R173 §3q).
 
 ## 1. Needs hardware that is not here
 
@@ -17,7 +17,7 @@ Last reviewed: 2026-12-19.
 | **R1: the README tables on the second machine** (one card, 32 GB, where the one-card MTP rule was measured) | that machine is not set up | [D165](docs/research/experiments/D165_decode_research_plan.md) §4 phase 5 | `build_logs/d165-decode/readme_run.ps1` on it, plain and MTP |
 | **R2: RPC over 2.5 GbE** - round trips and bytes per decode token, MTP over RPC, and what upstream changed in `ggml-rpc` since the fork's rpc-vulkan work | needs both machines | [D165](docs/research/experiments/D165_decode_research_plan.md) §4 phase 5, [rpc-vulkan/](docs/research/rpc-vulkan/) | a paired run with the second machine as the RPC server |
 | **Prefill without the x4 lane** | one card is stuck at PCIe 4.0 x4 until the CPU or the board is replaced; the README keeps the old x8 numbers in brackets | [README](README.md) machine section | re-run the README lanes after the swap |
-| **Undervolt A/B for Qwen4** | only the Qwen3.8 pair exists (about +5%); resetting the curve needs a reboot, and Windows drops the setting there anyway | [D168](docs/research/experiments/D168_two_card_planner.md) | one L3 pair with the stock curve, then restore |
+| **The GPU undervolt: speed for Qwen4, and whether it computes correctly** | only the Qwen3.8 speed pair exists (about +5%). Since 2026-12-19 it is also suspected of rare wrong results: the Qwen3.8 64K text changed with each undervolted boot and is stable at stock, and a GPU fault ended one such run. The stock half was measured on 2026-12-20 (R173 §3p, §3q); the setting has to be restored by hand | [D168](docs/research/experiments/D168_two_card_planner.md), [R173](docs/research/experiments/R173_rocm_feature_parity.md) §3p | with the undervolt back on: `python -I build_logs/r173-rocm/repeat_check.py rocm 5 3` (texts that differ inside one process prove it), then the §3q lane once more |
 
 ## 2. ROCm and the 12-12...12-15 Vulkan work
 
@@ -43,7 +43,6 @@ tiers are active work of R173, not deferred.
 | **`-ts 22,20` at 4658 t/s** | an old number from before the planner; never reproduced on the current build | [D168](docs/research/experiments/D168_two_card_planner.md) | one L3 run with the fixed split |
 | **The QSA pool mask in the compute buffer** - `[n_pool, n_ubatch]` f16, alive for the whole graph: 256 MiB at 131K, 320 MiB at 160K (ub 4096) | the one-card plan now prices it (V174 fix 6); removing it needs a per-token visible-pool count in the indexer op on CPU, Vulkan and ROCm | [V174](docs/research/experiments/V174_one_card_oom_external_report.md) §7.6 | the op change plus `test-backend-ops` and the answers check, then drop the 128K term of the plan |
 | **Compute buffers past ~2 GiB split again** (160K at ub 4096: 1852 + 480 MiB) | this driver allows about 2 GiB per allocation; below that V174 fix 4 keeps one chunk | [V174](docs/research/experiments/V174_one_card_oom_external_report.md) §7.6 | measure the fragmentation at 160K-200K with `GGML_ALLOC_TRACE_MIB`; act only if it costs VRAM |
-| **Coarser KV padding for the TG graphs** - every 256 KV cells the KQ mask grows a tile and every TG graph is rebuilt; ngram commits 30-60 tokens per verify, so the graph after a verify seldom replays (ROCm +6.6 ms on that step, Vulkan +2.8) | it changes the FA tiling on both backends (not bit-exact) and the indexer scans the padding; the gain is at most ~2% on ngram edit tasks | [R173](docs/research/experiments/R173_rocm_feature_parity.md) §3m | a TG-only pad of 1024 with the D163 KLD gate and the S1 edit set on both backends |
 
 ## 4. Quality questions left open
 
