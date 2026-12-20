@@ -190,7 +190,9 @@ The memory lands in `ROCm<N>_Host_Direct`. The kernels' own switches:
 | `GGML_CUDA_EXPERT_CACHE_GROUP=0` | one decode-cache state per expert tensor, its nodes run unfused; default on: the gate, up and down tensors of a layer share one state and one step per token, and the matmul fusions apply to them as in VRAM (R173 section 3o) |
 | `GGML_CUDA_EXPERT_CACHE_WARM=0` | disable (default on) the warm-up of the decode cache from a large-batch expert node's VRAM copy |
 | `GGML_CUDA_EXPERT_GATHER=0` | copy whole host expert tensors for small batches instead of gathering the routed experts (default on; disk tensors always gather) |
-| `GGML_CUDA_EXPERT_PREFETCH=0` | disable (default on) the copy of the next host expert tensor on a second stream while the current node computes |
+| `GGML_CUDA_KV_STAGE_REUSE=0` | copy the host K/V span for every flash attention node; default on: the attention slices of one layer (ubatch above `LLAMA_QSA_CHUNK`) share one VRAM copy (R173 section 3s) |
+| `GGML_CUDA_EXPERT_PREFETCH=0` | disable (default on) the copy of the next host expert tensors on a second stream while the current node computes |
+| `GGML_CUDA_EXPERT_PREFETCH_DEPTH=N` | VRAM slots of that prefetch, each the size of the largest expert tensor (default 3, clamped to 2..8; a card short of VRAM keeps fewer, at least two) |
 | `GGML_CUDA_EXPERT_CACHE_STATS=N` | diagnostics: hit and miss counts every N cache steps, one step per layer with grouped caches and one per tensor without (synchronizes; run with `GGML_HIP_DISABLE_GRAPHS=1`) |
 | `GGML_CUDA_MM_SLICE_ROWS=N` | dense matmuls of 9..64 columns (ngram verify batches) whose weight has at most N rows run on the decode kernels, 8 columns per channel of one MMVQ/MMVF call, instead of MMQ with one block per 128-row tile or hipBLAS (default 384, `0` = off; R173 section 3r) |
 | `GGML_CUDA_MM_SLICE_COLS=N` | largest batch for `GGML_CUDA_MM_SLICE_ROWS` (default 64) |

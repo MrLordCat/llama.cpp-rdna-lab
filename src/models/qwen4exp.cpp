@@ -938,6 +938,18 @@ public:
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]         cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]       M-RoPE position of each new pool's first member
 
+    // R173 section 3s: the row slices of pool_mask and tail_idxs that build_attn_qsa_chunked reads, one view per
+    // slice for all QSA layers. Each view of a host input is a separate scheduler input and a separate upload: with
+    // a view per layer the scheduler copied the whole pool mask once per layer (1.2 GB per 4096-token ubatch at
+    // 57K on the one-card Q4 plan), and the 30-input limit cut the graph into three GPU splits.
+    struct slice_views {
+        int64_t       t0;
+        int64_t       nt;
+        ggml_tensor * pool_mask;
+        ggml_tensor * tail_idxs;
+    };
+    std::vector<slice_views> slices;
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
@@ -1096,9 +1108,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_range(
     ggml_tensor * weights   = p.weights;
     if (t0 != 0 || nt != n_tokens) {
         q         = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], t0*q->nb[2]);
-        pool_mask = ggml_view_2d(ctx0, pool_mask, pool_mask->ne[0], nt, pool_mask->nb[1], t0*pool_mask->nb[1]);
-        tail_idxs = ggml_view_2d(ctx0, tail_idxs, tail_idxs->ne[0], nt, tail_idxs->nb[1], t0*tail_idxs->nb[1]);
         weights   = ggml_view_2d(ctx0, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
+        // the host inputs: the views of this slice made by the first QSA layer
+        const llm_graph_input_kpool::slice_views * sv = nullptr;
+        for (const auto & s : inp_kpool->slices) {
+            if (s.t0 == t0 && s.nt == nt) {
+                sv = &s;
+                break;
+            }
+        }
+        if (sv == nullptr) {
+            inp_kpool->slices.push_back({ t0, nt,
+                ggml_view_2d(ctx0, pool_mask, pool_mask->ne[0], nt, pool_mask->nb[1], t0*pool_mask->nb[1]),
+                ggml_view_2d(ctx0, tail_idxs, tail_idxs->ne[0], nt, tail_idxs->nb[1], t0*tail_idxs->nb[1]) });
+            sv = &inp_kpool->slices.back();
+        }
+        pool_mask = sv->pool_mask;
+        tail_idxs = sv->tail_idxs;
     }
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, p.pooled, weights, pool_mask); // [n_pool, nt]
     cb(score, "indexer_score", il);

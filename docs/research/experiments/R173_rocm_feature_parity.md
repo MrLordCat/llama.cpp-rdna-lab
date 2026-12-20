@@ -1019,6 +1019,59 @@ their first 333 characters and part at that step on a near-tie ("a structured lo
 log/telemetry dump", sampled at temperature 0.2). Prompt batches (>= 512 rows) do not take this path, so the KLD gate
 of section 3e is not affected.
 
+## 3s. The one-card prompt: one mask upload and one K/V copy per layer (2026-12-20)
+
+**Where it lost.** One-card Q4 plan (experts of 11 layers in VRAM and 29 in RAM, KV of 10 layers in RAM, 98K, ub 4096,
+x4 card). Per ubatch (`LLAMA_UBATCH_TIMING_SYNC`, a ring of four slots) ROCm was 55 ms behind Vulkan at position 0 and
+116 ms at 57K, so part of the loss grew with the prompt. On two cards with everything in VRAM at the same ubatch the two
+backends' node times agree within 2% (`build_logs/r173-rocm/prompt_ops.py`), so it was not the kernels.
+
+1. **The pool mask was uploaded once per QSA layer, on both backends** (`src/models/qwen4exp.cpp`). Above 1024 tokens
+   the attention runs in slices (D159), and each layer made its own views of the two host inputs. The scheduler
+   copies every view as a separate input: ~1.2 GB per ubatch at 57K, and its limit of 30 inputs cut the graph into three
+   GPU splits, each waiting for the previous one (`GGML_SCHED_SPLIT_TIMING`). All layers now share one view per slice:
+   5 -> 2 splits on ROCm, 6-7 -> 4 on Vulkan.
+2. **Every slice copied the layer's K/V span from RAM again, on ROCm only.** Four copies of 59 MB per layer at 57K, in
+   line and behind the expert copies queued on the link; the node time line (`prefetch_timeline.py`) shows the GPU idle
+   for 20-26 ms before each `FLASH_ATTN_EXT`. Vulkan has kept the first copy since D159 (`kv_stage_valid`); this is the
+   HIP twin (`ggml_cuda_kv_stage_keep`). The copy is kept only while the next flash attention of the graph reads the same
+   spans and no node before it writes host memory. `GGML_CUDA_KV_STAGE_REUSE=0` turns it off.
+3. **The expert prefetch ring has three slots instead of two** (`GGML_CUDA_EXPERT_PREFETCH_DEPTH`, 176 MiB each on Q4),
+   as on Vulkan.
+
+Prompt t/s at 8K / 64K and the VRAM peak, same session, stock voltage:
+
+| step | ROCm0 | peak, MB | Vulkan1 | peak, MB |
+| --- | --- | ---: | --- | ---: |
+| before | 1610 / 1444 | 15,233 | 1643 / 1531 | 14,583 |
+| ring of 3 | 1615 / 1462 | 15,410 | - | |
+| + one mask upload | 1653 / 1551 | 14,458 | 1693 / 1668 | 14,294 |
+| + one K/V copy per layer (default) | **1693 / 1704** | 14,458 | 1695 / 1667 | 14,294 |
+| the same with a ring of 2 | 1693 / 1655 | 14,246 | - | |
+| the same with a ring of 4, of 6 | 1693 / 1705, 1693 / 1704 | 14,770, 15,396 | - | |
+
+ROCm went from -2% / -6% to level / +2%. The texts of both backends are unchanged at every step (ROCm `58b2f131`,
+`5d042ede`; Vulkan `14fde5b0`, `e07ff077`), answers 4/4 on both.
+
+| other tiers on one card | before items 2 and 3 | after | Vulkan1 |
+| --- | --- | --- | --- |
+| Q6, 6 layers in VRAM and 34 in RAM (the 64 GB plan) | 1053 / 1083 | 1159 / 1179 | 1153 / 1155 |
+| Q6, 6 / 19 / 15 on disk, 8K | - | 793 | - |
+
+The Q6 texts are the same before and after and between the RAM and disk tiers (`f22af148`, `a3e8574f`), answers 4/4 and
+2/2. Decode did not change: 52.2 / 47.5 on Q4 against 56.1 / 52.3 on Vulkan, with 60 slots against 64 and other texts
+(level at equal slots on a forced text, section 3o).
+
+**Two cards are not affected** (ubatch 1024: no attention slices, no expert ring). Q4 `serve.ps1` plan with ngram-v2,
+the commit before this section and this one in the order A B B A: prompt 5118, 5045 against 5046, 5112 at 8K and 5038,
+5001 against 5017, 4992 at 64K, decode 105.5 / 98.5 on both, the same texts. Both builds read prompts 2-4% slower than
+the same plan did two hours earlier (5275 / 5112, section 3r) while Vulkan did not move (4742 / 4833 against 4754 /
+4851), so ROCm prompt speeds of different hours are not comparable on this machine; the cause is not known.
+
+**Rejected on the way.** The KV prefetch of section 3n next to the expert ring: no gain with three slots (1464 against
+1462), and with four it spilled VRAM (670 t/s at 64K). Staging K/V with a kernel instead of the copy engine: 1487 against
+1486. Both were measured before items 1 and 2 and removed.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -1109,6 +1162,9 @@ in the exe).
   set ROCm leads on 4 of 5 same-text tasks; the coarser TG KV pad was measured and rejected.
 - 2026-12-20, section 3r: narrow matmuls of the ngram verify batches run on the decode kernels. 32-row verify
   46.1 -> 38.5 ms (Vulkan 43.3); `ru_edit` +7.9% (now +4.4% against Vulkan), the edit set 342 -> 363-367 (Vulkan 345).
+- 2026-12-20, section 3s: the one-card prompt deficit is closed. One mask upload per slice (both backends) and one K/V
+  copy per layer (ROCm): Q4 1610 / 1444 -> 1693 / 1704 (Vulkan 1695 / 1667), Q6 1159 / 1179 (Vulkan 1153 / 1155), same
+  texts. The VRAM peak of the Q4 plan fell by ~0.8 GB on ROCm and ~0.3 GB on Vulkan.
 
 ## Next
 
@@ -1121,6 +1177,11 @@ in the exe).
   decode of plans with expert tiers only on a forced text from now on.
 - The disk flips of section 3k: verify mode on the Q6 plan, more repetitions, now at stock voltage first (section
   3p). With the undervolt back on: `repeat_check.py rocm 5 3` decides whether it computes wrongly.
+- `serve.ps1` / `serve.sh`, one card: the fixed 2950 MiB of the plan predates section 3s, and the peaks at 98K are now
+  0.3-0.8 GB lower. Recalibrate at 98K, 131K and 160K on both backends (V174 was about OOM at 131K, so not by guess);
+  one more Q4 expert layer in VRAM takes ~450 MiB.
+- Vulkan, one card: `GGML_VK_KV_HOST_PREFETCH=0` read the 64K prompt 2% faster than the default (1547 against 1517,
+  with `LLAMA_UBATCH_TIMING_SYNC`, before section 3s). Repeat on the current code.
 - Q6 prefill: partial disk reads (only the experts not in the decode cache, holes from VRAM).
 - Decode on host tiers: fewer bytes per miss, or misses overlapped with the cached experts' matmuls.
 - P6: RAM expert layers on `ROCm1` in the two-card plans; README and GUI still describe the scripts as Vulkan

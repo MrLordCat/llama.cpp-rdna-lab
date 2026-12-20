@@ -3832,20 +3832,39 @@ static void ggml_cuda_host_stage_warm(ggml_backend_cuda_context & ctx, ggml_tens
 }
 
 // R173: prefetch of the expert tensors of large batches. P2b copied a host/disk expert tensor and only then ran
-// the node, so on a plan with most experts outside VRAM the prompt paid copy + compute in sequence. Here the copy
-// of the next such node of the graph runs on a second stream into the other slot of a two-slot VRAM ring while
-// the current node computes; disk reads (host functions) move to that stream too. GGML_CUDA_EXPERT_PREFETCH=0: off.
+// the node, so on a plan with most experts outside VRAM the prompt paid copy + compute in sequence. Here the copies
+// of the next such nodes of the graph run on a second stream into a VRAM ring while the current node computes; disk
+// reads (host functions) move to that stream too. GGML_CUDA_EXPERT_PREFETCH=0: off.
+// R173 section 3s: GGML_CUDA_EXPERT_PREFETCH_DEPTH=N slots (default 3, as Vulkan's D159 ring; 2..8), N-1 copies
+// ahead. With two slots only the next tensor is in flight, so the link can idle through the attention and GDN work
+// between one layer's down and the next layer's gate. On the one-card Q4 plan the third slot reads the 64K prompt 3%
+// faster (1655 -> 1704 t/s); a fourth and a sixth add nothing.
+constexpr int GGML_CUDA_EXPERT_PREFETCH_MAX = 8;
+
 struct ggml_cuda_expert_prefetch {
-    bool         failed       = false;
-    cudaStream_t stream       = nullptr;
-    char *       slot[2]      = {};
-    size_t       size         = 0;
-    cudaEvent_t  ready[2]     = {};
-    cudaEvent_t  freed[2]     = {};
-    bool         freed_rec[2] = {};
-    const void * pending_key  = nullptr;  // src0->data of the tensor whose copy is enqueued into pending_slot
-    int          pending_slot = -1;
+    bool         failed    = false;
+    cudaStream_t stream    = nullptr;
+    int          n_slots   = 0;
+    char *       slot[GGML_CUDA_EXPERT_PREFETCH_MAX]      = {};
+    size_t       size      = 0;
+    cudaEvent_t  ready[GGML_CUDA_EXPERT_PREFETCH_MAX]     = {};
+    cudaEvent_t  freed[GGML_CUDA_EXPERT_PREFETCH_MAX]     = {};
+    bool         freed_rec[GGML_CUDA_EXPERT_PREFETCH_MAX] = {};
+    // copies enqueued ahead of their nodes, in graph order: src0->data and slot
+    const void * pending_key[GGML_CUDA_EXPERT_PREFETCH_MAX]  = {};
+    int          pending_slot[GGML_CUDA_EXPERT_PREFETCH_MAX] = {};
+    int          n_pending = 0;
+    int          next_slot = 0;  // round robin: a slot comes back after the N-1 copies that follow it
 };
+
+static int ggml_cuda_expert_prefetch_depth() {
+    static const int depth = [] {
+        const char * v = getenv("GGML_CUDA_EXPERT_PREFETCH_DEPTH");
+        const int d = v ? atoi(v) : 3;
+        return std::max(2, std::min(GGML_CUDA_EXPERT_PREFETCH_MAX, d));
+    }();
+    return depth;
+}
 
 static ggml_cuda_expert_prefetch ggml_cuda_expert_prefetches[GGML_CUDA_MAX_DEVICES];
 
@@ -3866,14 +3885,15 @@ static bool ggml_cuda_prefetch_candidate(const ggml_tensor * node, int64_t min_t
     return true;
 }
 
-// stream, events and a ring of two slots of at least `bytes`; false when the device cannot have them
+// stream, events and a ring of 2..N slots of at least `bytes`; false when the device cannot have two
 static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, size_t bytes) {
     if (pf.failed) {
         return false;
     }
+    const int depth = ggml_cuda_expert_prefetch_depth();
     if (pf.stream == nullptr) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&pf.stream, cudaStreamNonBlocking));
-        for (int s = 0; s < 2; s++) {
+        for (int s = 0; s < depth; s++) {
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.ready[s], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.freed[s], cudaEventDisableTiming));
         }
@@ -3884,33 +3904,45 @@ static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cud
     // grow: nothing may still use the old slots
     CUDA_CHECK(cudaStreamSynchronize(pf.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < GGML_CUDA_EXPERT_PREFETCH_MAX; s++) {
         if (pf.slot[s]) {
             CUDA_CHECK(cudaFree(pf.slot[s]));
             pf.slot[s] = nullptr;
         }
         pf.freed_rec[s] = false;
     }
-    pf.size         = 0;
-    pf.pending_slot = -1;
-    pf.pending_key  = nullptr;
+    pf.size      = 0;
+    pf.n_slots   = 0;
+    pf.n_pending = 0;
+    pf.next_slot = 0;
     const size_t sz = GGML_PAD(bytes, 1 << 20);
-    if (cudaMalloc((void **) &pf.slot[0], sz) != cudaSuccess || cudaMalloc((void **) &pf.slot[1], sz) != cudaSuccess) {
-        (void) cudaGetLastError();
-        for (int s = 0; s < 2; s++) {
-            if (pf.slot[s]) {
-                CUDA_CHECK(cudaFree(pf.slot[s]));
-                pf.slot[s] = nullptr;
-            }
+    // two slots are needed; slots beyond two only deepen the prefetch, so a card short of VRAM keeps fewer
+    int n = 0;
+    while (n < depth && cudaMalloc((void **) &pf.slot[n], sz) == cudaSuccess) {
+        n++;
+    }
+    (void) cudaGetLastError();
+    if (n < 2) {
+        for (int s = 0; s < n; s++) {
+            CUDA_CHECK(cudaFree(pf.slot[s]));
+            pf.slot[s] = nullptr;
         }
         pf.failed = true;
         GGML_LOG_WARN("%s: device %d: no VRAM for the expert prefetch ring (2 x %.1f MiB), copies stay synchronous\n",
                 __func__, ctx.device, sz / 1024.0 / 1024.0);
         return false;
     }
-    pf.size = sz;
-    GGML_LOG_INFO("%s: device %d: expert prefetch ring 2 x %.1f MiB\n", __func__, ctx.device, sz / 1024.0 / 1024.0);
+    pf.n_slots = n;
+    pf.size    = sz;
+    GGML_LOG_INFO("%s: device %d: expert prefetch ring %d x %.1f MiB%s\n", __func__, ctx.device, n, sz / 1024.0 / 1024.0,
+            n < depth ? " (fewer slots than GGML_CUDA_EXPERT_PREFETCH_DEPTH: no VRAM)" : "");
     return true;
+}
+
+static int ggml_cuda_prefetch_take_slot(ggml_cuda_expert_prefetch & pf) {
+    const int s = pf.next_slot;
+    pf.next_slot = (s + 1) % pf.n_slots;
+    return s;
 }
 
 static void ggml_cuda_prefetch_enqueue(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, const ggml_tensor * src0, int s) {
@@ -3952,27 +3984,46 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
         return false;
     }
     int s;
-    if (pf.pending_slot >= 0 && pf.pending_key == src0->data) {
-        s = pf.pending_slot;
+    if (pf.n_pending > 0 && pf.pending_key[0] == src0->data) {
+        s = pf.pending_slot[0];
+        for (int k = 1; k < pf.n_pending; k++) {
+            pf.pending_key[k - 1]  = pf.pending_key[k];
+            pf.pending_slot[k - 1] = pf.pending_slot[k];
+        }
+        pf.n_pending--;
     } else {
-        s = pf.pending_slot >= 0 ? 1 - pf.pending_slot : 0;
+        // first node of a graph, or not the order of the copies: copy this one now. Pending copies are dropped; a
+        // later copy into their slots runs after them on the same stream, and every refill waits for the slot's reader.
+        pf.n_pending = 0;
+        s = ggml_cuda_prefetch_take_slot(pf);
         ggml_cuda_prefetch_enqueue(ctx, pf, src0, s);
     }
     CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[s], 0));
-    pf.pending_slot = -1;
-    pf.pending_key  = nullptr;
 
-    // the next node of this graph that will want a copy goes into the other slot now
-    for (int j = i + 1; j < cgraph->n_nodes; j++) {
-        if (ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
-            const ggml_tensor * nx = cgraph->nodes[j]->src[0];
-            if (ggml_nbytes(nx) <= pf.size) {
-                ggml_cuda_prefetch_enqueue(ctx, pf, nx, 1 - s);
-                pf.pending_slot = 1 - s;
-                pf.pending_key  = nx->data;
-            }
-            break;
+    // keep the next n_slots - 1 nodes of this graph that will want a copy in flight; the slot of this node is the one
+    // round robin hands out last, after them
+    int ahead = 0;
+    for (int j = i + 1; j < cgraph->n_nodes && ahead < pf.n_slots - 1; j++) {
+        if (!ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
+            continue;
         }
+        const ggml_tensor * nx = cgraph->nodes[j]->src[0];
+        if (ahead < pf.n_pending) {
+            if (pf.pending_key[ahead] != nx->data) {
+                break;
+            }
+        } else {
+            if (ggml_nbytes(nx) > pf.size) {
+                break;
+            }
+            const int t = ggml_cuda_prefetch_take_slot(pf);
+            GGML_ASSERT(t != s);
+            ggml_cuda_prefetch_enqueue(ctx, pf, nx, t);
+            pf.pending_key[pf.n_pending]  = nx->data;
+            pf.pending_slot[pf.n_pending] = t;
+            pf.n_pending++;
+        }
+        ahead++;
     }
 
     st.copy[0]      = *src0;
@@ -4065,6 +4116,7 @@ static void ggml_cuda_kv_prefetch_plan(ggml_backend_cuda_context & ctx, const gg
     pf.cur = 0;
     const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
     // an expert ring on this device: part of a split graph may hold no expert node, the link is busy all the same
+    // (R173 section 3s: next to a ring of three slots it gave nothing either, and next to four it spilled VRAM)
     if (!enabled || pf.failed || min_tokens <= 0 || ggml_cuda_expert_prefetches[ctx.device].size > 0) {
         return;
     }
@@ -4232,8 +4284,65 @@ static bool ggml_cuda_kv_prefetch_take(ggml_backend_cuda_context & ctx, ggml_ten
     return true;
 }
 
+// R173 section 3s: a staged K/V span kept for the next flash attention node that reads the same one (the twin of
+// D159's kv_stage_valid on Vulkan). With ubatch 4096 the QSA attention of a layer runs as four 1024-query slices over
+// the same K and V, and each slice copied the whole span from RAM again, in line and behind the expert copies queued
+// on the link: 4 x 59 MB per layer at 57K, and the GPU idle for 20-26 ms before every slice. The owner lives for one
+// pass over the graph. GGML_CUDA_KV_STAGE_REUSE=0: every node copies.
+struct ggml_cuda_kv_stage_keep {
+    ggml_cuda_pool_alloc<char> buf;
+    cudaStream_t stream = nullptr;
+    const void * k      = nullptr;
+    const void * v      = nullptr;
+    size_t       k_size = 0;
+    size_t       v_size = 0;
+    size_t       v_off  = 0;
+
+    void release() {
+        if (buf.ptr != nullptr) {
+            buf.pool->free(buf.ptr, buf.actual_size);
+            buf.ptr = nullptr;
+        }
+    }
+};
+
+// K and V are the only sources of this node in host or disk memory
+static bool ggml_cuda_kv_stage_only_kv(const ggml_tensor * node) {
+    if (node->op != GGML_OP_FLASH_ATTN_EXT || !ggml_cuda_tensor_is_host_direct(node->src[1]) ||
+            !ggml_cuda_tensor_is_host_direct(node->src[2])) {
+        return false;
+    }
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        const ggml_tensor * s = node->src[j];
+        if (j != 1 && j != 2 && s != nullptr && (ggml_cuda_tensor_is_host_direct(s) || ggml_cuda_tensor_is_disk(s))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the next flash attention of the graph reads the K/V spans of node i, and nothing writes host memory before it
+static bool ggml_cuda_kv_stage_next_same(const ggml_cgraph * cgraph, int i, const ggml_tensor * k, const ggml_tensor * v) {
+    for (int j = i + 1; j < cgraph->n_nodes; j++) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_FLASH_ATTN_EXT) {
+            return (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && ggml_cuda_kv_stage_only_kv(n) &&
+                   n->src[1]->data == k->data && ggml_nbytes(n->src[1]) == ggml_nbytes(k) &&
+                   n->src[2]->data == v->data && ggml_nbytes(n->src[2]) == ggml_nbytes(v);
+        }
+        if (n->op == GGML_OP_NONE || n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_PERMUTE ||
+                n->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (ggml_cuda_tensor_is_host_direct(n)) {
+            return false;
+        }
+    }
+    return false;
+}
+
 static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st,
-        const ggml_cgraph * cgraph = nullptr, int node_idx = -1) {
+        const ggml_cgraph * cgraph = nullptr, int node_idx = -1, ggml_cuda_kv_stage_keep * keep = nullptr) {
     const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
     // R173 P4: a node reading a disk-tier tensor is always staged, whatever the settings: its address is not readable
     const bool disk = ggml_cuda_node_reads_disk(node);
@@ -4260,6 +4369,37 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
     }
     if (ggml_cuda_host_stage_prefetched(ctx, cgraph, node_idx, node, st, min_tokens)) {
         return true;
+    }
+
+    static const bool kv_reuse = [] {
+        const char * v = getenv("GGML_CUDA_KV_STAGE_REUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    const bool keepable = kv_reuse && keep != nullptr && cgraph != nullptr && ggml_cuda_kv_stage_only_kv(node);
+    if (keepable) {
+        const ggml_tensor * k = node->src[1];
+        const ggml_tensor * v = node->src[2];
+        if (keep->buf.ptr != nullptr && keep->stream == ctx.stream() && keep->k == k->data && keep->v == v->data &&
+                keep->k_size == ggml_nbytes(k) && keep->v_size == ggml_nbytes(v)) {
+            for (int j = 1; j <= 2; j++) {
+                st.copy[j]      = *node->src[j];
+                st.copy[j].data = keep->buf.ptr + (j == 2 ? keep->v_off : 0);
+                st.orig[j]      = node->src[j];
+            }
+            if (!ggml_cuda_kv_stage_next_same(cgraph, node_idx, k, v)) {
+                // last reader: the copy goes back to the pool with this node
+                st.buf.pool        = keep->buf.pool;
+                st.buf.ptr         = keep->buf.ptr;
+                st.buf.actual_size = keep->buf.actual_size;
+                keep->buf.ptr      = nullptr;
+            }
+            node->src[1] = &st.copy[1];
+            node->src[2] = &st.copy[2];
+            st.node      = node;
+            st.active    = true;
+            return true;
+        }
+        keep->release();
     }
 
     // R173 P6: the pool is asked for the most a source can span, not for this node's span. The K and V views of
@@ -4313,6 +4453,18 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
         st.orig[j]      = src;
         node->src[j]    = &st.copy[j];
         off += GGML_PAD(n, align);
+    }
+    if (keepable && ggml_cuda_kv_stage_next_same(cgraph, node_idx, st.orig[1], st.orig[2])) {
+        keep->stream          = ctx.stream();
+        keep->k               = st.orig[1]->data;
+        keep->v               = st.orig[2]->data;
+        keep->k_size          = ggml_nbytes(st.orig[1]);
+        keep->v_size          = ggml_nbytes(st.orig[2]);
+        keep->v_off           = (size_t) ((const char *) st.copy[2].data - base);
+        keep->buf.pool        = st.buf.pool;
+        keep->buf.ptr         = st.buf.ptr;
+        keep->buf.actual_size = st.buf.actual_size;
+        st.buf.ptr            = nullptr;
     }
     st.node   = node;
     st.active = true;
@@ -4720,6 +4872,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
             ggml_cuda_expert_group_patch expert_patch;  // R173 P6: restores the nodes' sources when the pass is done
+            ggml_cuda_kv_stage_keep kv_keep;            // R173 3s: staged K/V shared by the attention slices of a layer
 
             if (gdn_verify && gdn_bad[cuda_ctx->device] == nullptr && !use_cuda_graph) {
                 CUDA_CHECK(cudaMalloc((void **) &gdn_bad[cuda_ctx->device], 8 * sizeof(unsigned int)));
@@ -4914,7 +5067,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 // R173 P2b: a staged node runs alone, so no fusion reads the host copy behind its back
                 ggml_cuda_host_stage host_stage;
-                const bool host_staged = ggml_cuda_host_stage_begin(*cuda_ctx, node, host_stage, cgraph, i);
+                const bool host_staged = ggml_cuda_host_stage_begin(*cuda_ctx, node, host_stage, cgraph, i, &kv_keep);
                 // R172 K8: matmuls of this node (or of its fused group) may reuse the q8_1 copy of a graph src1
                 cuda_ctx->q8_cgraph = host_staged ? nullptr : cgraph;
                 cuda_ctx->q8_node   = i;
@@ -5135,11 +5288,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     CUDA_CHECK(cudaEventSynchronize(r.ev_end));
                     float ms = 0.0f;
                     CUDA_CHECK(cudaEventElapsedTime(&ms, r.ev_start, r.ev_end));
+                    float t0_ms = 0.0f;  // start of the node from the start of the graph
+                    CUDA_CHECK(cudaEventElapsedTime(&t0_ms, trace_event_recs.front().ev_start, r.ev_start));
                     graph_sum_ms += ms;
                     if (ms >= trace_node_timing_min_ms) {
                         const ggml_tensor * n = r.node;
                         GGML_LOG_INFO(
-                            "GGML_TRACE_CUDA_NODE_EVENT: graph_idx=%llu dev=%d idx=%d skip=%d op=%s name=%s stream=%d type=%s src0_type=%s src1_type=%s ne=(%lld,%lld,%lld,%lld) src0_ne=(%lld,%lld,%lld,%lld) src1_ne=(%lld,%lld,%lld,%lld) gpu_ms=%.4f\n",
+                            "GGML_TRACE_CUDA_NODE_EVENT: graph_idx=%llu dev=%d idx=%d skip=%d op=%s name=%s stream=%d type=%s src0_type=%s src1_type=%s ne=(%lld,%lld,%lld,%lld) src0_ne=(%lld,%lld,%lld,%lld) src1_ne=(%lld,%lld,%lld,%lld) gpu_ms=%.4f t0_ms=%.4f\n",
                             (unsigned long long) trace_node_timing_graph_idx, cuda_ctx->device, r.idx, r.skip,
                             ggml_op_name(n->op), n->name, r.stream_no,
                             ggml_cuda_trace_tensor_type_name(n),
@@ -5150,7 +5305,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             (long long) (n->src[0] ? n->src[0]->ne[2] : 0), (long long) (n->src[0] ? n->src[0]->ne[3] : 0),
                             (long long) (n->src[1] ? n->src[1]->ne[0] : 0), (long long) (n->src[1] ? n->src[1]->ne[1] : 0),
                             (long long) (n->src[1] ? n->src[1]->ne[2] : 0), (long long) (n->src[1] ? n->src[1]->ne[3] : 0),
-                            ms);
+                            ms, t0_ms);
                     }
                 }
                 float span_ms = 0.0f;
