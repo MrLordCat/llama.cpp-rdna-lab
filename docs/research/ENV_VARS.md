@@ -26,7 +26,8 @@ read once at backend init (some cached per pipeline family).
 | Var | Purpose |
 | --- | --- |
 | `GGML_CUDA_FORCE_MMQ_RUNTIME` | force MMQ runtime (no graph) |
-| `GGML_MMQ_RDNA4_Q4K_MAX_NE11` | Q4_K/Q5_K MMQ threshold (max columns of the batch), default 256; `1024` reads prompts faster but costs quality (R173 section 3t) |
+| `GGML_MMQ_RDNA4_Q4K_MAX_NE11` | Q4_K/Q5_K MMQ threshold (max columns of the batch), default 256; `1024` reads prompts faster but costs quality (R173 section 3t; after 3x Qwen3.8 KLD 0.0016 against 0.0011) |
+| `GGML_CUDA_MMQ_SUM_UNQUANTIZED=1` | rollback: the MMQ q8_1 partial sums (DS4/D2S6 layouts: q4_0/q4_1/q5_1/q4_K/q5_K/q2_K/iq1_s) hold the sum of the unquantized activations as upstream; default `d * sum(q)` (R173 section 3x: Qwen3.8 ub64 KLD 0.0018 -> 0.00056) |
 | `GGML_MMQ_RDNA4_IQ_MAX_NE11` | IQ4_XS/IQ4_NL/IQ3 MMQ threshold, default 128; `1024` as above |
 | `GGML_CUDA_NODE_HASH=<prefix>` | diagnostic: hash the output of every launched node of uncaptured graphs into `<prefix>.dev<N>.txt` (R173 section 3t) |
 | `GGML_CUDA_CUBLAS_VERIFY=1` | diagnostic: repeat every dequantization and hipBLAS GEMM of uncaptured graphs and compare the bits (R173 section 3t) |

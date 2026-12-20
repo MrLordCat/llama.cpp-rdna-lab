@@ -277,11 +277,18 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
     }
 }
 
+// R173 section 3x: sum_x selects the partial sums of the DS4 / D2S6 layouts. They feed the constant term of the
+// types with an offset (q4_K/q5_K: dmin*m, q4_1/q5_1: m, q4_0: -8d, q2_K, iq1_s), and the main term of the same dot
+// product sees the quantized activations. With the sum of the unquantized values (upstream, sum_x = true) the
+// offset term misses the q8_1 rounding the main term carries: per 32 values it adds offset * sum(d*q - x), and the
+// offset is ~half the weight range, so the activation rounding costs several times what MMVQ pays (its q4_K dot
+// sums the quantized values, vecdotq.cuh dot2). Qwen3.8 Q4_K_M at ub 64: KLD 0.0018 against 0.0006 for MMVQ at ub 1.
+// Default: d * sum(q), the sum of the values the main term multiplies. GGML_CUDA_MMQ_SUM_UNQUANTIZED=1 restores sum_x.
 template <mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int ne1, const int ne2) {
+        const int64_t ne0, const int ne1, const int ne2, const bool sum_x) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
@@ -322,23 +329,29 @@ static __global__ void quantize_mmq_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
-    float sum;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-
-        // Calculate sums across vals_per_sum/4 threads.
-#pragma unroll
-        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-        }
-    }
-
     const float d_inv = 127.0f / amax;
     char4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
+
+    float sum;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        // integer sums of up to 64 int8 values are exact in float
+        sum = sum_x ? xi.x + xi.y + xi.z + xi.w : (float) ((int) q.x + (int) q.y + (int) q.z + (int) q.w);
+
+        // Calculate sums across vals_per_sum/4 threads.
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+        }
+
+        if (!sum_x) {
+            // the scale as stored (half), so both terms of the dot product use the same one
+            sum *= __half2float(__float2half(1.0f / d_inv));
+        }
+    }
 
     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
     char4 * yqs4 = (char4 *) y[ib].qs;
@@ -428,18 +441,23 @@ void quantize_mmq_q8_1_cuda(
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    // R173 section 3x: see quantize_mmq_q8_1
+    static const bool sum_x = [] {
+        const char * env = getenv("GGML_CUDA_MMQ_SUM_UNQUANTIZED");
+        return env != nullptr && atoi(env) != 0;
+    }();
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, sum_x);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, sum_x);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, sum_x);
             break;
         default:
             GGML_ABORT("fatal error");

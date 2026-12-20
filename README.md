@@ -137,31 +137,35 @@ MTP too ([D169](docs/research/experiments/D169_ngram_v2.md) §14: 146 -> 192 alo
 
 The same `serve` plans built with ROCm 10.2 (`build-rocm102`) and run next to the Vulkan build in one
 session on 2026-12-20, both builds at stock voltage, one run per cell, every answer correct
-([R173](docs/research/experiments/R173_rocm_feature_parity.md) §3u, the MTP rows §3v):
+([R173](docs/research/experiments/R173_rocm_feature_parity.md) §3u, the MTP rows §3v; the ROCm cells of the
+Qwen4 Q4 and Qwen3.8 rows again after §3x):
 
 | Machine | Model | ROCm 8K | ROCm 64K | Vulkan 8K | Vulkan 64K |
 | --- | --- | --- | --- | --- | --- |
-| 2 cards | Qwen4-35B-A3B Q4 | 5301 / 106 | 5162 / 99 | 4794 / 98 | 4905 / 100 |
-| 2 cards | Qwen4-35B-A3B Q4, MTP | 5197 / 133 | 5005 / 135 | 4677 / 117 | 4862 / 134 |
+| 2 cards | Qwen4-35B-A3B Q4 | 5310 / 101 | 5132 / 100 | 4794 / 98 | 4905 / 100 |
+| 2 cards | Qwen4-35B-A3B Q4, MTP | 5174 / 117 | 4976 / 131 | 4677 / 117 | 4862 / 134 |
 | 2 cards | Qwen4-35B-A3B Q6 | 4730 / 102 | 4481 / 97 | 4682 / 101 | 4909 / 94 |
-| 2 cards | Qwen3.8-27B Q4_K_M | 1908 / 33 | 1509 / 34 | 1782 / 32 | 1431 / 29 |
-| 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1854 / 60 | 1476 / 58 | 1797 / 57 | 1503 / 58 |
+| 2 cards | Qwen3.8-27B Q4_K_M | 1916 / 33 | 1512 / 34 | 1782 / 32 | 1431 / 29 |
+| 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1855 / 55 | 1473 / 61 | 1797 / 57 | 1503 / 58 |
 | 1 card (x4) | Qwen4-35B-A3B Q4 | 1693 / 52 | 1704 / 48 | 1695 / 56 | 1667 / 52 |
 | 1 card (x4) | Qwen4-35B-A3B Q6 | 1159 / 34 | 1179 / 36 | 1153 / 39 | 1155 / 40 |
 | 1 card | Qwen3.8-27B IQ4_XS 48K, MTP | does not fit | | 1056 / 62 | 31K: 866 / 57 |
 
 - **Without MTP** ROCm reads prompts 5-11% faster with Qwen4 Q4 and Qwen3.8 on two cards and as fast on
-  one card, and writes as fast or faster (Qwen4 Q4 at 8K: 106 against 98). Q6 on two cards is the
+  one card, and writes as fast or faster (Qwen4 Q4 at 8K: 101 against 98). Q6 on two cards is the
   exception at 64K (below).
-- **With MTP** ROCm reads 3-11% faster at 8K and at 64K +3% (Qwen4) / -2% (Qwen3.8), and writes level or
-  faster (Qwen4 at 8K: 133 against 117). Until §3v MTP cost ROCm 9-10% of its prompt speed: the plan gave
-  the last card one layer less for the MTP head (now both scripts keep the split of the plan without MTP,
-  which also lifts Vulkan's Q4 64K prompt by 3%), and Qwen3.8's history capture drained the pipeline
-  before the prompt tail.
+- **With MTP** ROCm reads 3-11% faster at 8K and at 64K +2% (Qwen4) / -2% (Qwen3.8), and writes within
+  -4% / +5% of Vulkan; how many drafts are accepted depends on the text. Until §3v MTP cost ROCm 9-10% of
+  its prompt speed: the plan gave the last card one layer less for the MTP head (now both scripts keep the
+  split of the plan without MTP, which also lifts Vulkan's Q4 64K prompt by 3%), and Qwen3.8's history
+  capture drained the pipeline before the prompt tail.
 - **Windows VRAM.** On Windows the HIP runtime holds ~230 MB per card more than Vulkan. Qwen4 Q6 on two
   cards therefore does not fit whole on ROCm: its plan keeps the first card's KV in RAM, and a 64K prompt
   reads 9% slower. Qwen3.8 with MTP on one card does not fit at all: the server warns that 0 MiB are left,
   and prompts read at ~110 t/s. Without MTP it fits.
+- §3x (below, Quality) changed ROCm's Qwen4 texts and Qwen3.8's at 64K and with MTP. On the new Qwen4 8K
+  text the ngram drafter tries one 63-token draft and loses it: 101 t/s, against 106 on the old text with
+  the same kernels.
 - Qwen3.8 at 64K writes 34 against 29 because the ngram drafts found text to copy only in ROCm's answer:
   the two builds round differently and write different near-tie texts. Without drafts, earlier the same
   day: 30.1 against 28.6.
@@ -169,10 +173,10 @@ session on 2026-12-20, both builds at stock voltage, one run per cell, every ans
   64 expert slots and the texts differ, so their writing speeds do not compare. On a fixed text with equal
   slots ROCm is within +4% / -6% of Vulkan (R173 §3o).
 - Quality: the ROCm build reads prompts as close to upstream as the Vulkan fork or closer (KLD at f16:
-  0.018 Qwen4 Q4, 0.017 Q6, 0.001 Qwen3.8) and decodes at upstream's level (R173 §3w). One exception:
-  Qwen3.8's ngram-v2 verify (64 rows) reads 0.0018 against Vulkan's 0.0006, from the q4_K/q5_K matrix
-  kernel ROCm uses at that width; still less than f8 KV costs. At stock voltage the ROCm texts are the same
-  across reboots. With the undervolt on, hipBLAS sometimes gave another result for the same Qwen3.8 prompt
+  0.016 Qwen4 Q4, 0.017 Q6, 0.001 Qwen3.8), and decodes and checks drafts at upstream's level (R173 §3w,
+  §3x). Until §3x Qwen3.8's ngram-v2 check (64 rows) read 3x that: the q8_1 matrix kernel applied the
+  q4_K/q5_K block offset to the sum of the activations before rounding, while the rest of the dot product
+  used the rounded ones. At stock voltage the ROCm texts are the same across reboots. With the undervolt on, hipBLAS sometimes gave another result for the same Qwen3.8 prompt
   (R173 §3t).
 
 ## Quality
@@ -191,8 +195,10 @@ code this README describes ([D171](docs/research/experiments/D171_quality_rechec
 that is how far correct kernels drift apart.
 
 The ROCm build, same gate on 2026-12-20 ([R173](docs/research/experiments/R173_rocm_feature_parity.md)
-§3w): f16 KV 0.018 / 0.017 / 0.001 and f8 KV 0.019 / 0.018 / 0.003 (Qwen4 Q4 / Q6 / Qwen3.8), the
-Vulkan fork of the same session 0.018 / 0.018 / 0.001 at f16.
+§3w, §3x): f16 KV 0.016 / 0.017 / 0.001 and f8 KV 0.017 / 0.018 / 0.003 (Qwen4 Q4 / Q6 / Qwen3.8), the
+Vulkan fork of the same session 0.018 / 0.018 / 0.001 at f16. Qwen4 Q4 on ROCm is the closest fork run so
+far: its expert matmuls run on the q8_1 matrix kernel at every prompt size, and that kernel now applies
+the q4_K/q5_K block offset to the rounded activations (§3x); it reads 0.0004 above upstream against itself.
 
 - **Qwen4.** The fork stays at that level, and its perplexity is within 0.2% of upstream with both
   signs (+0.07% Q4 and +0.03% Q6 at f16, where upstream against itself reads +0.07%). The two-card

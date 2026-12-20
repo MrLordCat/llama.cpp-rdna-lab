@@ -1287,7 +1287,54 @@ and 99.07% (Vulkan), +-0.26 each, not significant at one run.
 
 **Verdict.** The prompt route, decode and Qwen4 at every width pass the gate on ROCm. One lane does not: Qwen3.8 (and
 other dense q4_K/q5_K models) through ngram-v2 verify on ROCm, ~1.2e-3 KLD above Vulkan at f16 - less than f8 KV
-costs on the prompt (2e-3), but a real difference of the backend.
+costs on the prompt (2e-3), but a real difference of the backend. Fixed in section 3x.
+
+## 3x. The MMQ partial sums: the offset term on the quantized activations (2026-12-20)
+
+**Cause.** Next to the q8_1 scale of every 32 activations, `quantize_mmq_q8_1` (`quantize.cu`) stored the sum of the
+*unquantized* values (layout DS4: q4_0, q4_1, q5_1, q4_K, q5_K, iq1_s; D2S6, per 16 values: q2_K). The MMQ dot product
+multiplies that sum by the offset of the type (q4_K: `dmin * m`) and the quantized activations by the scaled weights,
+so per 32 values it computed `sum((a*qx) * (d*q)) - b*sum(x)` instead of `sum((a*qx - b) * (d*q))`. The offset term
+misses the q8_1 rounding of the activations, and the result carries an extra `b * sum(d*q - x)`. `b` is about half
+the weight range of the block, so the activation rounding costs ~4-5x the variance MMVQ pays: its q4_K dot sums the
+quantized values (`vec_dot_q4_K_q8_1_impl_vmmq`, `dot2`). This is upstream's code.
+
+**Fix.** The quantizer writes `d * sum(q)`: the scale as stored (half) times the exact integer sum, the same kernel
+work. `GGML_CUDA_MMQ_SUM_UNQUANTIZED=1` restores the sum of `x`. Only MMQ changes (prompt and verify batches of the
+types above, the Qwen4 experts at every MMQ width); MMVQ (decode, MTP verify up to 8 rows) does not.
+`test-backend-ops` MUL_MAT and MUL_MAT_ID on q4_0, q4_1, q5_1, q4_K, q5_K, q2_K, iq1_s, ROCm0: 422 of 422 pass
+(`build_logs/r173-rocm/tbo_ds4.ps1`).
+
+**Quality**, the gates of section 3w, A/B in one binary (`quality_3x.ps1`, logs `r173x_*`, `r173y_*`), mean KLD / top-1:
+
+| run | sum of x (old) | **d * sum(q)** | Vulkan fork | upstream |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.8, 4 x 1024, ub64 f16 | 0.00179 / 98.09% | **0.00056 / 98.92%** | - | ub1 0.00053 |
+| Qwen3.8, ub64 f8 | 0.00242 / 98.09% | **0.00094 / 98.58%** | 0.00056 | |
+| Qwen4 Q4, 4 x 1024, ub64 f16 | 0.02155 / 93.74% | **0.01804 / 94.81%** | - | ub1 0.0200 |
+| Qwen4 Q4, ub64 f8 | 0.02244 / 93.59% | **0.02063 / 94.42%** | 0.0208 | |
+| Qwen4 Q4, prompt gate 3 x 16K, f16 | 0.01803 / 94.66% | **0.01628 / 94.74%** | 0.01829 | noise floor (ub512) 0.01589 |
+| Qwen4 Q4, prompt gate 3 x 16K, f8 | 0.01901 / 94.39% | **0.01700 / 94.76%** | 0.01884 (D171) | |
+| Qwen3.8 prompt gate, q4_K/q5_K MMQ to 1024 (3t route) | 0.00501 / 98.23% | 0.00164 / 98.93% | 0.00123 / 99.14% | ROCm default (hipBLAS) 0.00108 |
+
+Qwen4 Q6_K_XL holds only q8_0 and q6_K, so it does not change. Qwen3.8 at the ngram verify width is now at Vulkan's
+and upstream's decode level, and Qwen4 Q4's prompt gate is the closest fork run so far (0.0004 above upstream's own
+noise floor).
+
+**Speed and texts** (README lanes, ROCm two cards, `d162_st20dr_*`, answers 16 of 16). Prompt unchanged: Q4 5310 /
+5132, with MTP 5174 / 4976; Qwen3.8 1916 / 1512, with MTP 1855 / 1473. The texts changed where MMQ runs: Qwen4
+everywhere, Qwen3.8 at 64K and with MTP (its 8K text without MTP is unchanged, `29e677c3`). Decode moved with them:
+on the new Qwen4 8K text ngram-v2 tries one 63-token draft and loses it (100.6 against 106.7 t/s). The same binary
+with the switch on wrote the old texts (`1146c37b`, `ae813cbc`) at 106.7 (`d162_xor_*` / `d162_xnr_*`), so the kernels
+are as fast as before. MTP acceptance on the new texts: Q4 67/117 and 149/273 (was 74/104, 149/210), Qwen3.8 74/156
+and 168/259 (was 78/144, 171/479).
+
+Still open:
+- The q4_K/q5_K MMQ prompt route of section 3t (+16-21% on those matmuls at ub 1024): 0.0016 against 0.0011 on
+  hipBLAS and 0.0012 on Vulkan (top-1 98.93% against 99.13%). The rest is the int8 activations themselves, so it
+  stays off.
+- f8 KV at narrow widths on Qwen3.8: ROCm ub4 0.00099 and ub64 0.00094 against Vulkan 0.00080 and 0.00056; equal at
+  f16 and at the 16K prompt gate with f8 (0.0030).
 
 ## 4. Lane contract
 
@@ -1395,13 +1442,17 @@ in the exe).
 - 2026-12-20, section 3w: quality gate on the current ROCm build. Prompt route (Qwen4 Q4/Q6, Qwen3.8) and decode at
   upstream's level, as close as the Vulkan fork or closer; Qwen4 level at every verify width. Open: Qwen3.8 at the
   ngram verify width (ub64) reads KLD 0.0018 against Vulkan's 0.0006, from the q4_K/q5_K MMQ.
+- 2026-12-20, section 3x: fixed. The MMQ quantizer stores the sum of the quantized activations for the offset term
+  (`d * sum(q)`); Qwen3.8 ub64 0.0018 -> 0.00056 (= Vulkan, = upstream decode), Qwen4 Q4 prompt gate 0.0180 -> 0.0163.
+  Prompt speed unchanged, answers 16/16; Qwen4 texts and Qwen3.8 64K/MTP texts changed.
 
 ## Next
 
-- Quality (section 3w): the q4_K/q5_K MMQ on RDNA4 at 64 columns costs Qwen3.8 ngram verify 3x the KLD of decode.
-  Test the min-term hypothesis (apply `dmin * m` to the sum of the quantized activations, as MMVQ does) with
-  `test-backend-ops -o MUL_MAT` on q4_K at n = 64 and the r173d gate; if it closes, re-measure section 3t's MMQ prompt
-  route (+16-21% on q4_K/q5_K matmuls at ub 1024, rejected for the same quality loss).
+- Quality after section 3x: f8 KV at narrow widths on Qwen3.8 (ROCm ub4 / ub64 0.00099 / 0.00094 against Vulkan
+  0.00080 / 0.00056; equal at f16). The q4_K/q5_K MMQ prompt route of section 3t now reads 0.0016 against 0.0011
+  (hipBLAS): off until the int8 activations cost nothing measurable.
+- The same sum of the unquantized activations is read by MMVQ for q4_0/q4_1/q5_0/q5_1 (`quantize_q8_1`, `ds8.y` in
+  `vecdotq.cuh`); none of the current models holds those types, so it was not changed.
 
 - MTP after section 3v: Q4 at `-ts 21,21` with MTP (+3% / +5% prompt on ROCm, 8K decode -4.5%, one run); the
   NextN output of every prompt row on the last target layer (~3% of the target time, both backends); a sparse block
