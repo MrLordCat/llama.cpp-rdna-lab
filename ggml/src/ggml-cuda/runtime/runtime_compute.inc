@@ -1478,6 +1478,81 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
+// R173 section 3r: an ngram verify batch (9..64 columns) of a dense matmul whose weight has few rows. MMQ runs one
+// block per 128-row output tile and each block walks all of K: the 260 x 8192 HC projections are 3 blocks on the
+// whole GPU (~130 us at 32 columns, 80 calls per verify), ssm_beta_alpha 1 block. The f32 router and shared-expert
+// gate, and the f16 indexer projections, take hipBLAS at ~30-40 us per call. Vulkan splits K for such shapes. Here
+// the batch runs as slices of 8 columns on the decode kernels (MMVQ for quantized weights, MMVF for float), which
+// give every weight row its own block. GGML_CUDA_MM_SLICE_ROWS=N: largest weight row count that is sliced (default
+// 384, three MMQ row tiles; 512 was 1 ms slower per 64-row verify, 0 = off); GGML_CUDA_MM_SLICE_COLS=N: largest
+// batch (default 64).
+static bool ggml_cuda_mul_mat_slices(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const bool bad_padding_clear) {
+    static const int64_t max_rows = [] {
+        const char * v = getenv("GGML_CUDA_MM_SLICE_ROWS");
+        return v ? (int64_t) atoll(v) : (int64_t) 384;
+    }();
+    static const int64_t max_cols = [] {
+        const char * v = getenv("GGML_CUDA_MM_SLICE_COLS");
+        return v ? (int64_t) atoll(v) : (int64_t) 64;
+    }();
+    constexpr int64_t w = MMVQ_MAX_BATCH_SIZE;
+    static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+    const int64_t ncols = src1->ne[1];
+    if (max_rows <= 0 || ncols <= w || ncols > max_cols || src0->ne[1] > max_rows ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            dst->ne[2] != 1 || dst->ne[3] != 1 || dst->ne[1] != ncols ||
+            ggml_is_transposed(src0) || ggml_is_transposed(src1) ||
+            src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    bool quantized;
+    if (ggml_is_quantized(src0->type)) {
+        if (bad_padding_clear || !ggml_cuda_should_use_mmvq(src0->type, cc, w) || src0->ne[0] % QK8_1 != 0) {
+            return false;
+        }
+        quantized = true;
+    } else if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
+        // the alignment checks only: the batch limits of this function are for whole batches
+        if (!ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, 1)) {
+            return false;
+        }
+        quantized = false;
+    } else {
+        return false;
+    }
+    // the groups of w columns are the channels of one call, the weight (one channel) is broadcast over them: one
+    // quantize and one matmul launch, as for MMQ (the batch runs uncaptured, every launch costs host time)
+    const int64_t groups = ncols / w;
+    const int64_t tail   = ncols - groups*w;
+    ggml_tensor s1 = *src1;
+    ggml_tensor d  = *dst;
+    const auto run = [&](const int64_t n, const int64_t g, const int64_t j0) {
+        s1.ne[1] = n;
+        s1.ne[2] = g;
+        s1.data  = (char *) src1->data + j0*src1->nb[1];
+        s1.nb[2] = n*src1->nb[1];
+        s1.nb[3] = g*s1.nb[2];
+        d.ne[1]  = n;
+        d.ne[2]  = g;
+        d.data   = (char *) dst->data + j0*dst->nb[1];
+        d.nb[2]  = n*dst->nb[1];
+        d.nb[3]  = g*d.nb[2];
+        if (quantized) {
+            ggml_cuda_mul_mat_vec_q(ctx, src0, &s1, nullptr, &d);
+        } else {
+            ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
+        }
+    };
+    run(w, groups, 0);
+    if (tail > 0) {
+        run(tail, 1, groups*w);
+    }
+    return true;
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const bool split = ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 
@@ -1587,7 +1662,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             (unsigned long long) ((uintptr_t) dst->data  & 127));
     };
 
-    if (!split && use_mul_mat_vec_f) {
+    if (!split && !use_mul_mat_vec_f && !use_mul_mat_vec_q && ggml_cuda_mul_mat_slices(ctx, src0, src1, dst, bad_padding_clear)) {
+        log_mul_mat_route("mul_mat_vec_slices");
+    } else if (!split && use_mul_mat_vec_f) {
         // the custom F16 vector kernel can be used over batched cuBLAS GEMM
         // but this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         log_mul_mat_route("mul_mat_vec_f_direct");

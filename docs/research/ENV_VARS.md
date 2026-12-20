@@ -192,6 +192,8 @@ The memory lands in `ROCm<N>_Host_Direct`. The kernels' own switches:
 | `GGML_CUDA_EXPERT_GATHER=0` | copy whole host expert tensors for small batches instead of gathering the routed experts (default on; disk tensors always gather) |
 | `GGML_CUDA_EXPERT_PREFETCH=0` | disable (default on) the copy of the next host expert tensor on a second stream while the current node computes |
 | `GGML_CUDA_EXPERT_CACHE_STATS=N` | diagnostics: hit and miss counts every N cache steps, one step per layer with grouped caches and one per tensor without (synchronizes; run with `GGML_HIP_DISABLE_GRAPHS=1`) |
+| `GGML_CUDA_MM_SLICE_ROWS=N` | dense matmuls of 9..64 columns (ngram verify batches) whose weight has at most N rows run on the decode kernels, 8 columns per channel of one MMVQ/MMVF call, instead of MMQ with one block per 128-row tile or hipBLAS (default 384, `0` = off; R173 section 3r) |
+| `GGML_CUDA_MM_SLICE_COLS=N` | largest batch for `GGML_CUDA_MM_SLICE_ROWS` (default 64) |
 
 ## ROCm/HIP - observability
 

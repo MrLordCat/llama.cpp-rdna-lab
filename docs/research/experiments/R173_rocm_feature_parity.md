@@ -970,6 +970,55 @@ The step after a verify did not get cheaper, and only 39 of 90 verifies are foll
 cost is ~1% of the set. The pad changed the texts of the two near-tie tasks (`ps_param`, `turn2_code`) on both
 backends. The switch was removed; the entry left `DEFERRED.md`.
 
+## 3r. ngram verify batches of narrow matmuls on the decode kernels (2026-12-20)
+
+**Where `ru_edit` lost.** Both backends write the same text, so the step logs line up step for step
+(`build_logs/r173-rocm/step_pair.py`, the 3q runs). Of the 32 ms ROCm lost on that task, 30.7 ms were its seven
+32-row verifies (43.8 against 39.4 ms each); the two 64-row verifies were 8 ms faster each on ROCm, plain steps level.
+`ru_edit` re-anchors often (v2.3), so most of its drafts are 32-row ones.
+
+**Which nodes.** Per-node GPU time of the verify graphs (ROCm `GGML_TRACE_CUDA_NODE_TIMING_EVENTS`, Vulkan
+`GGML_VK_PERF_LOGGER`, `build_logs/r173-rocm/verify_ops.py`) and the routes (`GGML_TRACE_CUDA_MUL_MAT_ROUTE`):
+
+| Matmul (per verify, both cards) | rows x K | ROCm route | ROCm, 32 rows | Vulkan |
+| --- | --- | --- | ---: | ---: |
+| `hc_attn_down_inject`, `hc_ffn_down_inject` (80) | 260 x 8192 q8_0 | MMQ, 3 tiles | 10.2 ms (~130 us each) | 1.5 ms |
+| `ffn_gate_inp_shexp` (40) | 1 x 2048 f32 | hipBLAS sgemm | 1.5 ms (~38 us each) | 0.2 ms |
+| `ffn_gate_inp` router (40) | 256 x 2048 f32 | hipBLAS sgemm | 1.25 ms | 0.4 ms |
+| `ssm_beta_alpha` (30) | 64 x 2048 q8_0 | MMQ, 1 tile | 1.3 ms | - |
+
+MMQ runs one block per 128-row output tile and each block walks all of K, so a 260-row weight keeps 3 of the
+GPU's 32 WGPs busy; on HIP the MMQ kernel has no stream-k for RDNA (it is compiled out), and at 64 rows the same
+node took 77 us. Vulkan splits K for such shapes. The hipBLAS calls cost ~30-40 us each whatever their size. ROCm
+wins the rest of the graph (the expert matmuls), which is why the 64-row verify was faster than Vulkan's anyway.
+
+**The change** (`ggml_cuda_mul_mat_slices`, `runtime_compute.inc`): a dense matmul of 9..64 columns whose weight
+has at most 384 rows (three MMQ row tiles) runs on the decode kernels, MMVQ for quantized weights and MMVF for
+f32/f16/bf16. The columns go in groups of 8 as the channels of one call with the weight broadcast over them, so it
+is one quantize and one matmul launch, as with MMQ, and every weight row gets its own block. Slicing into one call
+per 8 columns first cost 16 launches per matmul; the uncaptured verify graphs pay ~4.5 us of host time per launch,
+and the 64-row verify got 5-9 ms slower. `GGML_CUDA_MM_SLICE_ROWS=0` turns it off. `test-backend-ops -o MUL_MAT`
+against the CPU, with the route traced: 37/37 at n = 9 (one group and a tail column) and n = 16, all types.
+
+Edit set, Q4, two cards, 98K, three slots, one session (step medians):
+
+| | off | rows <= 512 | rows <= 260 | Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| verify, 32 rows | 46.05 ms | 38.50 ms | 38.48 ms | 43.29 ms |
+| verify, 64 rows | 66.06 ms | 66.49 ms | 65.35 ms | 70.86 ms |
+| `ru_edit` | 232.4 t/s | 250.8 | 250.7 | 240.3 |
+| `py_hints` / `py_rename` / `md_fix` | 435 / 433 / 788 | 449 / 450 / 794 | 451 / 456 / 798 | 421 / 432 / 733 |
+| set | 342.3 | 363.4 | 367.3 | 345.4 |
+
+The default of 384 rows slices the same Qwen4 matmuls as 260. `ru_edit` went from -4.4% to +4.4% against Vulkan,
+the whole set from -1% to +6%. Five of the eight texts are unchanged; `ps_param` and `turn2_code` (the near-tie
+tasks of section 3q) and, at 260, `json_add` (one token) changed. On the L1/L3 lane with ngram-v2 (answers 4/4,
+5275 / 105.90 and 5112 / 99.13) the 8K text is unchanged (`1146c37b`); the 64K text changed (`563b48df` ->
+`ae813cbc`) at its one 64-row verify: all three ROCm texts (no ngram `dfe3e1a4`, the old and the new ngram one) share
+their first 333 characters and part at that step on a near-tie ("a structured log/index dump" against "a generated
+log/telemetry dump", sampled at temperature 0.2). Prompt batches (>= 512 rows) do not take this path, so the KLD gate
+of section 3e is not affected.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -1058,6 +1107,8 @@ in the exe).
   At stock, ROCm leads Vulkan on Qwen3.8 by 8-10% in prompt and 1-5% in decode.
 - 2026-12-20, section 3q: Qwen4 Q4 two cards with ngram-v2 at stock: ROCm +11% / +6% prompt, decode level. On the edit
   set ROCm leads on 4 of 5 same-text tasks; the coarser TG KV pad was measured and rejected.
+- 2026-12-20, section 3r: narrow matmuls of the ngram verify batches run on the decode kernels. 32-row verify
+  46.1 -> 38.5 ms (Vulkan 43.3); `ru_edit` +7.9% (now +4.4% against Vulkan), the edit set 342 -> 363-367 (Vulkan 345).
 
 ## Next
 
