@@ -51,12 +51,14 @@ about its prompt correctly.
   [D170](docs/research/experiments/D170_qwen4_vulkan_precision.md), the ngram-v2 drafter of
   [D169](docs/research/experiments/D169_ngram_v2.md), and the current model files (Qwen4 with
   the 2026-12-07 MTP update, the November Qwen3.8).
-  - **Both cards are tuned in Radeon Software**: -90 mV on the voltage curve and a raised clock
-    limit. That is not a code change, and part of the gain over the earlier numbers comes from it:
-    the one A/B we have (Qwen3.8 Q4_K_M, 2 cards, 64K) read 1541 t/s and wrote 27.4 with the tuning
-    against ~1460 / 26.2 without it, about +5%
-    ([D168](docs/research/experiments/D168_two_card_planner.md)). Windows drops the setting on
-    every reboot, so a stock card is a few percent below these tables.
+  - **These Vulkan tables were measured with both cards tuned in Radeon Software**: -90 mV on the
+    voltage curve and a raised clock limit. That is not a code change, and part of the gain over the
+    earlier numbers comes from it: the one A/B we have (Qwen3.8 Q4_K_M, 2 cards, 64K) read 1541 t/s
+    and wrote 27.4 with the tuning against ~1460 / 26.2 without it, about +5%
+    ([D168](docs/research/experiments/D168_two_card_planner.md)). Since 2026-12-20 the cards run at
+    stock: with the tuning the hot spot reached ~100 °C, and it is suspected of rare wrong results
+    ([R173](docs/research/experiments/R173_rocm_feature_parity.md) §3t). A stock card is a few percent
+    below these tables; the ROCm comparison below is at stock on both builds.
 - **(Before)**, 2026-12-11: Ryzen 7 7700, 32 GB RAM, the same cards in PCIe 5.0 x8 and x4
   slots, before D165. With 32 GB, Q6 on one card read 15 expert layers from NVMe.
 - ngram-v2 drafts (on by default) find almost nothing to copy in these synthetic prompts, so
@@ -130,6 +132,44 @@ MTP too ([D169](docs/research/experiments/D169_ngram_v2.md) §14: 146 -> 192 alo
 - `-NoNgram` / `--no-ngram` turns the drafts off. The scripts also turn them off themselves when expert
   layers sit in RAM and MTP is not on: a long draft is checked in one pass that reads every RAM-resident
   expert over PCIe.
+
+### ROCm (HIP) against Vulkan
+
+The same `serve` plans built with ROCm 10.2 (`build-rocm102`) and run next to the Vulkan build in one
+session on 2026-12-20, both builds at stock voltage, one run per cell, every answer correct
+([R173](docs/research/experiments/R173_rocm_feature_parity.md) §3u):
+
+| Machine | Model | ROCm 8K | ROCm 64K | Vulkan 8K | Vulkan 64K |
+| --- | --- | --- | --- | --- | --- |
+| 2 cards | Qwen4-35B-A3B Q4 | 5301 / 106 | 5162 / 99 | 4794 / 98 | 4905 / 100 |
+| 2 cards | Qwen4-35B-A3B Q4, MTP | 4847 / 132 | 4576 / 134 | 4714 / 116 | 4736 / 135 |
+| 2 cards | Qwen4-35B-A3B Q6 | 4730 / 102 | 4481 / 97 | 4682 / 101 | 4909 / 94 |
+| 2 cards | Qwen3.8-27B Q4_K_M | 1908 / 33 | 1509 / 34 | 1782 / 32 | 1431 / 29 |
+| 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1717 / 60 | 1449 / 58 | 1800 / 58 | 1500 / 58 |
+| 1 card (x4) | Qwen4-35B-A3B Q4 | 1693 / 52 | 1704 / 48 | 1695 / 56 | 1667 / 52 |
+| 1 card (x4) | Qwen4-35B-A3B Q6 | 1159 / 34 | 1179 / 36 | 1153 / 39 | 1155 / 40 |
+| 1 card | Qwen3.8-27B IQ4_XS 48K, MTP | does not fit | | 1056 / 62 | 31K: 866 / 57 |
+
+- **Without MTP** ROCm reads prompts 5-11% faster with Qwen4 Q4 and Qwen3.8 on two cards and as fast on
+  one card, and writes as fast or faster (Qwen4 Q4 at 8K: 106 against 98). Q6 on two cards is the
+  exception at 64K (below).
+- **With MTP** ROCm loses 9-10% of its prompt speed and Vulkan 0-2%, so ROCm reads 3-5% slower there
+  (Qwen4 at 8K excepted). Writing is level or faster (Qwen4 at 8K: 132 against 116). This is the next
+  thing to fix on ROCm.
+- **Windows VRAM.** On Windows the HIP runtime holds ~230 MB per card more than Vulkan. Qwen4 Q6 on two
+  cards therefore does not fit whole on ROCm: its plan keeps the first card's KV in RAM, and a 64K prompt
+  reads 9% slower. Qwen3.8 with MTP on one card does not fit at all: the server warns that 0 MiB are left,
+  and prompts read at ~110 t/s. Without MTP it fits.
+- Qwen3.8 at 64K writes 34 against 29 because the ngram drafts found text to copy only in ROCm's answer:
+  the two builds round differently and write different near-tie texts. Without drafts, earlier the same
+  day: 30.1 against 28.6.
+- The one-card rows use the x4 card and were measured earlier the same day. ROCm's plan keeps 60 instead of
+  64 expert slots and the texts differ, so their writing speeds do not compare. On a fixed text with equal
+  slots ROCm is within +4% / -6% of Vulkan (R173 §3o).
+- Quality: the ROCm build is as close to upstream as the Vulkan fork (KLD 0.018 Qwen4 Q4, 0.001 Qwen3.8,
+  [R172](docs/research/experiments/R172_rocm_decode_kernels.md) §4x). At stock voltage its texts are the
+  same across reboots. With the undervolt on, hipBLAS sometimes gave another result for the same Qwen3.8
+  prompt (R173 §3t).
 
 ## Quality
 
@@ -269,8 +309,11 @@ Tips:
 - To run your own command, start from the one the script prints. Every switch is listed in
   [docs/research/ENV_VARS.md](docs/research/ENV_VARS.md). Do not add `--no-mmap`.
 
-**ROCm/HIP** builds work too (Qwen4 Q6, two cards: 3475-3782 / 70-73): see
-[docs/build.md](docs/build.md). The scripts and the defaults above are for Vulkan.
+**ROCm/HIP** builds work too, and on most two-card plans they are faster
+([ROCm against Vulkan](#rocm-hip-against-vulkan)). Build as in [docs/build.md](docs/build.md), put the SDK `bin`
+on `PATH`, then pass the binary to the script: `.\serve.ps1 q4 -Bin build-rocm102\bin\llama-server.exe`
+(`./serve.sh q4 --bin <path>`). The plans are the Vulkan ones with ROCm's extra VRAM counted where it was
+measured.
 
 **GUI (optional):** `python -m pip install -r gui2/requirements.txt` and `python run.py`
 start a local web UI for building, launching and benchmarking ([GUI2.md](GUI2.md)).

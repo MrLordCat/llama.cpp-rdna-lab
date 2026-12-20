@@ -1150,6 +1150,43 @@ voltage itself was not read back). Its server log is empty, and Windows came bac
 12-19 07:33 (section 3p), so this looks like one fault in the Windows graphics memory manager or the driver below it. That
 one came with the undervolt on, this one most likely without it, so the undervolt is not a sufficient explanation for it.
 
+## 3u. The stock-voltage series before the push (2026-12-20)
+
+The user dropped the undervolt for good on 2026-12-20 (the hot spot reached ~100 C with it), so the README lanes were
+measured once more at stock, with the MTP lanes ROCm had not had yet. `build_logs/r173-rocm/stock_series.ps1`: the
+`serve.ps1` plan of each binary through `readme_run.ps1`, ROCm and then Vulkan in each lane, one run each, 15 s between
+runs, the Qwen4 PLE shard read into the OS cache before its first lane. Binaries: ROCm of 12:54 (HEAD sources), Vulkan
+of 11:31 (section 3s). Tags `d162_st20r_*` / `d162_st20v_*`. Prompt / decode t/s, 8K | 64K:
+
+| lane | ROCm | Vulkan | ROCm hashes |
+| --- | --- | --- | --- |
+| Qwen4 Q4, two cards | 5301 / 106.2 \| 5162 / 99.3 | 4794 / 98.2 \| 4905 / 99.9 | `1146c37b`, `ae813cbc` (as before) |
+| Qwen4 Q4, two cards, MTP | 4847 / 131.7 \| 4576 / 134.5 | 4714 / 116.1 \| 4736 / 134.6 | `f6c19ebf`, `54a46eec` |
+| Qwen4 Q6, two cards | 4730 / 101.8 \| 4481 / 97.3 | 4682 / 101.2 \| 4909 / 93.9 | `68efea75`, `93f7093a` (as with the undervolt) |
+| Qwen3.8 Q4_K_M, two cards | 1908 / 33.3 \| 1509 / 33.9 | 1782 / 32.1 \| 1431 / 28.5 | `29e677c3`, `c15e5389` (as at stock in the morning) |
+| Qwen3.8 Q4_K_M, two cards, MTP | 1717 / 59.6 \| 1449 / 57.5 | 1800 / 57.5 \| 1500 / 58.1 | `1946abda`, `27351727` |
+| Qwen3.8 IQ4_XS, one card, 48K, MTP | 111 / 24.6 \| 31K: 106 / 49.4 | 1056 / 61.9 \| 31K: 866 / 57.0 | - |
+
+Answers 46 of 46 (the ROCm one-card MTP run timed out in its 31K answer requests, its 8K answers were right). No WHEA or
+bugcheck record during the series.
+
+- **Texts.** At stock the Qwen3.8 ROCm 64K text is `c15e5389` again, on a third boot (section 3p: 4 of 4 in two
+  processes). The Qwen4 and Q6 ROCm texts are the same as with the undervolt on. So the section 3t fault does not show at
+  stock in these runs; whether hipBLAS alone can produce it stays unmeasured (the verify run, section Next).
+- **Without MTP** ROCm leads the prompt by +10.6% / +5.2% (Qwen4 Q4) and +7.1% / +5.5% (Qwen3.8); Q6 is +1.0% / -8.7%
+  because ROCm's plan keeps the first card's KV in RAM (`DEFERRED.md` section 2). Decode +8.2% / -0.6% (Q4), +0.6% /
+  +3.6% (Q6), +3.7% at 8K (Qwen3.8). The Qwen3.8 64K decode is not comparable: the ngram drafts accepted 47 tokens in
+  ROCm's text and none in Vulkan's.
+- **MTP costs ROCm 9-10% of its prompt speed, Vulkan 0-2%.** Qwen3.8 8K: ROCm 1908 -> 1717 (+460 ms on 7901 tokens),
+  Vulkan 1782 -> 1800; Qwen4 Q4 8K: ROCm 5301 -> 4847, Vulkan 4794 -> 4714. Both servers log the same windowed MTP
+  draft prefill, so the extra time is in what ROCm does around it, not in the window. With MTP ROCm reads 3-5% slower
+  than Vulkan except Qwen4 at 8K; decode is level or faster (Qwen4 8K +13%).
+- **Qwen3.8 with MTP does not fit on one ROCm card.** The plan (IQ4_XS 13.2 GiB, q4_0 KV 864 + 192 MiB, 48K) is sized
+  with the Vulkan headroom; the ROCm server logs `only 0 MiB of the 15419 MiB of ROCm1 are free after loading` and
+  reads prompts at ~110 t/s from shared memory. The same model without MTP fits (section 3t ran it at 31K prompts,
+  1110-1217 t/s). This is the Windows VRAM case of `DEFERRED.md` section 2, but `serve.ps1` should not plan it.
+- The one-card Qwen4 pairs of section 3s (11:05-11:18, stock, x4 card) stand; they were not repeated.
+
 ## 4. Lane contract
 
 - Qwen4-35B-A3B UD-Q4_K_M is the subject, Qwen3.8-27B the control; both cards,
@@ -1246,12 +1283,20 @@ in the exe).
 - 2026-12-20, section 3t: with the undervolt on, Qwen3.8 reads the same prompt differently in about a third or more of
   the requests. Located: the hipBLAS GEMM gives another result on equal inputs in about 1 of 14,000 runs. MMQ avoids it
   and is 11% faster, but fails the quality gate, so the default is unchanged. Open: the same test at stock voltage.
+- 2026-12-20, section 3u: the README lanes at stock (the undervolt is dropped for good), with MTP. Without MTP ROCm leads
+  the prompt by 5-11% (Q6 64K -9%, Windows VRAM), decode level or faster; texts stable across boots. MTP costs ROCm
+  9-10% of its prompt speed against 0-2% on Vulkan, and Qwen3.8 with MTP does not fit on one ROCm card.
 
 ## Next
 
-- Section 3t at stock voltage: `build_logs/r173-rocm/verify_run.ps1 -NoBuild -Tag stock`. The first try on 2026-12-20
-  ended in a bugcheck at its start; repeat it only when a reboot can be handled. No differing GEMM means the
-  undervolt computes wrongly; differing GEMMs mean a hipBLAS kernel fault, and then a replacement kernel is needed.
+- MTP prompt overhead on ROCm (section 3u): 1908 -> 1717 t/s for Qwen3.8 at 8K, Vulkan 1782 -> 1800. Trace one 8K
+  prompt with and without `--spec-type draft-mtp` (node events per graph, `GGML_SCHED_SPLIT_TIMING`) and find the
+  extra ~460 ms: a graph that is not reused, an output kept for every token, or a copy between the two cards.
+- `serve.ps1` / `serve.sh`: do not plan Qwen3.8 MTP on one ROCm card at 48K (section 3u); drop MTP or the context
+  until the ROCm overhead fits.
+- Section 3t at stock voltage, only if the undervolt is ever used again: `build_logs/r173-rocm/verify_run.ps1 -NoBuild
+  -Tag stock`. The first try on 2026-12-20 ended in a bugcheck at its start. No differing GEMM means the undervolt
+  computes wrongly; differing GEMMs mean a hipBLAS kernel fault, and then a replacement kernel is needed.
 
 - (Closed 2026-12-19, section 3o: the Q6 two-card decode is level with Vulkan on a forced text.) Watch the in-line KV
   copy for another changed text.

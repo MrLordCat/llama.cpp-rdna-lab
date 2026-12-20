@@ -8,7 +8,7 @@ Rules: add an entry when you defer something instead of leaving it in a note's "
 the entry when the work lands or is rejected, and say so in the note it points to. Keep the date of
 the last check.
 
-Last reviewed: 2026-12-20 (the undervolt row: the differing Qwen3.8 texts are located in the hipBLAS GEMM, R173 §3t).
+Last reviewed: 2026-12-20 (the undervolt row removed: the user dropped the undervolt, and at stock the Qwen3.8 ROCm texts are stable, R173 §3u).
 
 ## 1. Needs hardware that is not here
 
@@ -17,7 +17,6 @@ Last reviewed: 2026-12-20 (the undervolt row: the differing Qwen3.8 texts are lo
 | **R1: the README tables on the second machine** (one card, 32 GB, where the one-card MTP rule was measured) | that machine is not set up | [D165](docs/research/experiments/D165_decode_research_plan.md) §4 phase 5 | `build_logs/d165-decode/readme_run.ps1` on it, plain and MTP |
 | **R2: RPC over 2.5 GbE** - round trips and bytes per decode token, MTP over RPC, and what upstream changed in `ggml-rpc` since the fork's rpc-vulkan work | needs both machines | [D165](docs/research/experiments/D165_decode_research_plan.md) §4 phase 5, [rpc-vulkan/](docs/research/rpc-vulkan/) | a paired run with the second machine as the RPC server |
 | **Prefill without the x4 lane** | one card is stuck at PCIe 4.0 x4 until the CPU or the board is replaced; the README keeps the old x8 numbers in brackets | [README](README.md) machine section | re-run the README lanes after the swap |
-| **The GPU undervolt: speed for Qwen4, and whether it computes correctly** | the speeds are measured (R173 §3q at stock, §3t with the undervolt). With it on, Qwen3.8 on ROCm reads the same prompt differently in a third or more of the requests: the hipBLAS GEMM gives another result on equal inputs in about 1 of 14,000 runs (R173 §3t). Vulkan and Qwen4 are clean. Undervolt or a hipBLAS fault is open; the setting can only be changed by hand | [D168](docs/research/experiments/D168_two_card_planner.md), [R173](docs/research/experiments/R173_rocm_feature_parity.md) §3p, §3t | at stock voltage: `build_logs/r173-rocm/verify_run.ps1 -NoBuild -Tag stock` (~8 min). No differing GEMM: the undervolt computes wrongly. Differing GEMMs: a hipBLAS fault |
 
 ## 2. ROCm and the 12-12...12-15 Vulkan work
 
