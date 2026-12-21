@@ -292,6 +292,34 @@ Re-run of the two prompts with 40 seeds in each mode (D3): no loop in 80 plain a
 answers. Total: 2 of 296 against 0 of 296, which is chance (Fisher, one-sided p = 0.25). CJK answers in the same runs:
 29 of 296 against 24 of 296.
 
+## Block E: per-token language check against upstream (2026-12-20)
+
+An item of [DEFERRED.md](../../../DEFERRED.md) §4: Block D counted whole answers with a CJK word. Users report
+single foreign words, so this block looks at every sampled token and at the probability the model gave to
+foreign-script tokens there. The same 24 Russian prompts and sampling as Block D (temperature 0.7, top-p 0.8,
+top-k 20, 400 tokens, no thinking), with logprobs: for each position the top 10 candidates before sampling,
+classified by script (Cyrillic, Latin, CJK, other; digits and punctuation neutral; code blocks skipped).
+Fork: the two-card plans of the current build (Vulkan, f8 KV, the serve defaults); upstream as in Block D.
+Tool: `build_logs/deferred-1220/lang_tok.py` (a paired bootstrap over the matched answers, 2000 resamples).
+
+| Model, answers | CJK tokens sampled: fork / upstream | CJK mass per token (x1e-4): fork / upstream | positions with CJK mass >= 1%: fork / upstream | Latin tokens sampled |
+| --- | --- | --- | --- | --- |
+| Qwen4 Q4, 96 (seeds 1-4) | 13 in 11 answers / 13 in 12 | 8.76 / 9.86 | 1.64% / 1.84% | 1.38% / 1.48% |
+| Qwen3.8 Q4_K_M, 48 (seeds 1-2) | 0 / 0 | 0.86 / 0.84 | 0.18% / 0.19% | 1.16% / 1.13% |
+
+- **Qwen4 Q4: at upstream's level.** The fork puts 11% less probability on CJK tokens than upstream; the paired
+  difference is -1.10 x1e-4 per token, 95% CI [-2.74, +0.50]: no difference. Other scripts: none sampled, mass
+  0.24 / 0.23 x1e-4.
+- **Qwen3.8: at upstream's level, and ten times cleaner than Qwen4.** Paired difference +0.02 x1e-4 per token,
+  95% CI [-0.25, +0.31]. No CJK token was sampled in 96 answers of both builds. The one "other" token of the
+  fork is the variation selector of an emoji (`🏃‍♂️` in a heading), not a foreign word.
+- The CJK words come from the model: it gives them at least 1% probability at about 2% of the positions in
+  both builds, and sampling at temperature 0.7 picks one in about one answer of nine. Not measured here: a
+  `logit_bias` against the CJK tokens of the vocabulary would make them impossible to sample.
+
+Artifacts: `build_logs/deferred-1220/lang_tok/` (answers with logprobs, server logs), `lang_tok_q4.txt`,
+`lang_tok_q38.txt`.
+
 ## Verdict
 
 - **One quality bug, fixed:** D165 G5 broke prompt reading with ubatch > 1024, that is, every
@@ -302,7 +330,7 @@ answers. Total: 2 of 296 against 0 of 296, which is chance (Fisher, one-sided p 
   - f16, f8, q8_0 and the f16 tail.
 - ngram-mod changes no text.
 - MTP changes the greedy text, not its quality.
-- Language mixing is at upstream's level.
+- Language mixing is at upstream's level, per answer (Block D) and per token (Block E, 2026-12-20).
 - Qwen3.8 read +0.5% PPL above upstream through the fork's coopmat matmul, since before D165.
   D167 gives the output layer f32 accumulators: +0.34%, KLD 0.0023 -> 0.0010.
 

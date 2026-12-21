@@ -59,3 +59,23 @@ log ratio) and by 4 sigma on Qwen3.8 at f16 - the 0.3% the README quotes, unchan
   between models (the disk had 522 GiB free, so the three runs never overlapped).
 - Wall time: 44-61 s per upstream run, 37-121 s per fork run; the whole matrix is ~12 min.
 - Logs: `build_logs/d171-quality/*.log` (gitignored).
+
+## 5. q8_0 and q4_0 KV on the dense model (2026-12-20)
+
+An item of [DEFERRED.md](../../../DEFERRED.md) §4: the one-card + MTP plan of Qwen3.8 falls back to
+`-ctk/-ctv q4_0` at 49K, and that KV type was never measured. Same method and base as §1 (upstream base
+written again, PPL 5.4191 as above), fork `build-vulkan-gcc16` of 2026-12-20, two cards;
+`build_logs/deferred-1220/queue_q38.ps1`.
+
+| Qwen3.8 Q4_K_M, fork | mean KLD | top-1 | mean ln(PPL ratio) | 99% KLD |
+| --- | --- | --- | --- | --- |
+| f16 KV | 0.001228 | 99.137% | +0.30% | - |
+| q8_0 KV | 0.001355 | 99.129% | +0.30% | - |
+| f8 KV | 0.003034 | 98.673% | +0.68% | - |
+| q4_0 KV | 0.005673 | 97.745% | +0.47% | 0.0295 |
+
+- f16 and f8 repeat §2 to the last digit.
+- **q8_0** costs almost nothing over f16 (+0.00013, top-1 the same).
+- **q4_0** costs about twice f8 in KLD (+0.0044 over f16, top-1 -1.4pp), but its perplexity moves less than
+  f8's. It is a fallback for a context that would not fit otherwise, and stays one: the plans prefer f8
+  and use q4_0 only where f8 does not fit.

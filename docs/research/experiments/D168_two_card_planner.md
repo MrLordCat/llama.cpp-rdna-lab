@@ -177,3 +177,22 @@ Details of the investigation, in the order measured:
 - During the 12-14 runs a Palworld dedicated server ran on the CPU (0.1-0.5 cores, bursts of 3.5-7.3
   cores when an instance starts, two instances at 11:51), and Radeon Software started its services
   (`AMDRSServ`, `AMDRSSrcExt`) the second llama-server started.
+
+## 2026-12-20: ubatch 4096 on Q6 and `-ts 22,20`, under the current plan
+
+Two items of [DEFERRED.md](../../../DEFERRED.md) §3, both closed. Stock voltage, two cards, the answers
+harness of D162 at L3 (64K prompt, 98K context), `build_logs/d165-decode/readme_run.ps1`.
+
+| Run | `-ub` | `-ts` | prompt t/s | decode t/s | VRAM peak, MiB per card | answers |
+| --- | ---: | --- | ---: | ---: | --- | --- |
+| Q6, plan | 1024 | plan | 4867 | 94.0 | 15933 / 15085 | 2/2 |
+| Q6, plan with ub 4096 | 4096 | plan | 1085 | 57.0 | 16074 | 2/2 |
+| Q4 + MTP, plan | 1024 | 22,20 (the plan's own pick) | 4905 | 131.1 | 13046 / 12934 | 2/2 |
+| Q4 + MTP, fixed | 1024 | 23,19 | 4724 | 131.9 | - | 2/2 |
+
+- **ub 4096 on Q6: rejected.** The Q6 plan fills the cards at ub 1024. The bigger prompt buffer pushes
+  one card past its VRAM (peak 16074 MiB): the driver pages and the prompt reads 4.5 times slower. The
+  plan stays at ub 1024.
+- **`-ts 22,20`: no longer a separate question.** The current Q4 + MTP plan picks 22,20 itself and reads
+  4905 t/s at 64K, above the old one-run 4658 (D169 §9). The fixed 23,19 is 4% slower on the prompt and
+  equal on decode.

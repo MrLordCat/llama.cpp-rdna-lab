@@ -82,6 +82,8 @@ With MTP (`-Mtp`: the model drafts 2-3 tokens ahead and checks them in one pass)
 | 2 cards | Qwen3.8-27B Q4_K_M | 1856 / 57 (1784 / 45) | 1549 / 62 (1536 / 47) |
 | 2 cards | Qwen4-35B-A3B Q6 | the script leaves MTP off (below) | |
 | 1 card | Qwen3.8-27B IQ4_XS, 48K context, q4_0 KV | 1119 / 61 (1095 / 54) | 31K: 921 / 61 (894 / 58) |
+| 1 card | Qwen4-35B-A3B Q4, 8 expert layers in VRAM (2026-12-20, stock) | 2934 / 77 | 2734 / 79 |
+| 1 card | Qwen4-35B-A3B Q6, 3 expert layers in VRAM (2026-12-20, stock) | 1843 / 54 | 1982 / 60 |
 
 How many drafts these synthetic prompts accept depends on how the layers are split between the
 cards: the last bits of a sum differ at the card boundary and flip near ties. So a row moves by
@@ -93,12 +95,13 @@ fit next to the whole model (its block and buffers take ~1.7 GB on the last card
 layers in RAM it read 1613-1632 and wrote 84-86 t/s, against 4856 / 107 without MTP. Squeezed
 into VRAM regardless it ran once at 4470 / 132, but with one layer more on the other card a 64K
 prompt dropped to 427 t/s, so the script does not plan it.
-On one card the scripts leave MTP off for Qwen4: on the 32 GB machine before D165, Q4 at a 64K
-prompt wrote 52 t/s with MTP and 56 without (its layer takes VRAM from the experts), and
-Qwen3.8 at a 98K context 20 against 32 (the KV moves to RAM)
-([D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md)). On this 64 GB machine
-after D165, one card with MTP writes as fast at 8K and faster at 64K (Q4 79 against 72, Q6 64
-against 60), with 2-3% slower prompt reading at 64K.
+On one card `-Mtp` is kept for Qwen4 where its block puts no expert layer on disk (64 GB RAM),
+and turned off where it would: on the 32 GB machine before D165, Q4 at a 64K prompt wrote 52 t/s
+with MTP and 56 without, and Qwen3.8 at a 98K context 20 against 32 (the KV moves to RAM)
+([D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md)). On this 64 GB machine one card
+with `-Mtp` gives up 3 expert layers of VRAM and writes faster: file edits Q4 88 against 65 t/s,
+Q6 65 against 51; prose Q4 85 against 76, Q6 69 against 66; Q6 reads prompts 2-3% slower
+([D169](docs/research/experiments/D169_ngram_v2.md) §16).
 Since D165 M1, Qwen4 MTP keeps the whole KV in f8; the earlier MTP rows held the attention KV
 in f16.
 More tables, ROCm and the upstream comparison: [docs/RESULTS.md](docs/RESULTS.md).
@@ -204,7 +207,9 @@ the q4_K/q5_K block offset to the rounded activations (§3x); it reads 0.0004 ab
   signs (+0.07% Q4 and +0.03% Q6 at f16, where upstream against itself reads +0.07%). The two-card
   plans are bit-identical to the f8 column, and 32K prompts on one card read the same.
 - **Qwen3.8.** f8 costs a little (98.7% of tokens keep the same top-1, 99.1% with f16, 99.2% for
-  upstream against itself), and q8_0 KV matches f16. Perplexity reads 0.3% above upstream.
+  upstream against itself), and q8_0 KV matches f16. q4_0 KV, the one-card plan's fallback when f8 does
+  not fit, costs about twice f8 (KLD 0.006, 97.7% same top-1; D171 §5). Perplexity reads 0.3% above
+  upstream.
   - It was 0.5% before D167, which gave the output layer f32 accumulators at no cost.
   - The rest came from the f16 accumulators of the other matmuls. Since D170 they are f32 too
     (+0.2% above upstream in D167's run; `GGML_VK_MM_F32ACC=0` brings f16 back for the dense models,
@@ -232,7 +237,9 @@ llama-perplexity gives the same digits as without it.
   found 6 of 10: its 24K answer continues the prompt instead of answering, and that first token is a near
   tie on every route, upstream included
   ([D166](docs/research/experiments/D166_quality_all_modes.md)).
-- Sampled Russian answers mix in Chinese words as often as upstream's.
+- Sampled Russian answers mix in Chinese words as often as upstream's, checked per token as well: Qwen4
+  samples a Chinese token in about one answer of nine in both builds, Qwen3.8 in none of 96
+  ([D166](docs/research/experiments/D166_quality_all_modes.md) Block E).
 
 Fixed on 2026-12-14: the one-card plans read prompts at twice this distance (KLD 0.036). A D165 change
 broke ubatches above 1024. ([D166](docs/research/experiments/D166_quality_all_modes.md) and
@@ -318,6 +325,9 @@ Tips:
 - The first request is slow (the GPU warms up); the next ones run at full speed.
 - If the server warns `only N MiB ... are free`, lower `-Ctx` or close apps: a full card
   spills into shared RAM and runs 5-15x slower.
+- Long contexts on one card: `q4` with `-Ctx 163840` or `-Ctx 204800` keeps 11 and 10 expert
+  layers in VRAM. A 94K and a 189K prompt read at 2611 and 2394 t/s and write at 68 and 65 t/s,
+  answers correct ([V174](docs/research/experiments/V174_one_card_oom_external_report.md) §10.2).
 - One card with `q6`: the first start writes a padded copy of the disk-resident experts
   (~10 GB, `.vkpad`) next to the model.
 - To run your own command, start from the one the script prints. Every switch is listed in
