@@ -670,8 +670,6 @@ Returns a JSON object with a field `prompt` containing a string of the input mes
 >
 > This endpoint is **not** OAI-compatible. For OAI-compatible client, use `/v1/embeddings` instead.
 
-The same as [the embedding example](../../examples/embedding) does.
-
 This endpoint also supports multimodal embeddings. See the documentation for the `/completions` endpoint for details on how to send a multimodal prompt.
 
 *Options:*
@@ -1815,7 +1813,7 @@ You can specify default preferences for the web UI using `--webui-config <JSON c
 ./llama-server -m model.gguf --webui-config '{"pasteLongTextToFileLen": 0, "renderUserContentAsMarkdown": true}'
 ```
 
-You may find available preferences in [settings-config.ts](webui/src/lib/constants/settings-config.ts).
+You may find available preferences in `settings-config.ts` of the upstream WebUI sources ([ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/webui/src/lib/constants/settings-config.ts)); this fork ships only the built bundle.
 
 ### Legacy completion web UI
 

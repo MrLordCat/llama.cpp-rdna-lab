@@ -22,38 +22,18 @@
             "problemMatcher": []
         },
         {
-            "label": "workspace: perf readiness snapshot",
+            "label": "checks: python compile",
             "type": "shell",
-            "command": "bash",
-            "args": [
-                "-lc",
-                "git status --short --branch; python --version; cmake --version | head -n 1; printf \"ninja \"; ninja --version; git --version; rg --version | head -n 1; printf \"VULKAN_SDK=%s\\n\" \"${VULKAN_SDK:-}\"; printf \"HIP_PATH=%s\\n\" \"${HIP_PATH:-}\"; for exe in glslc vulkaninfo spirv-dis spirv-val spirv-opt gfxrecon.py gfxrecon-capture-vulkan.py vkconfig; do if command -v \"$exe\" >/dev/null 2>&1; then printf \"%s=OK %s\\n\" \"$exe\" \"$(command -v \"$exe\")\"; else printf \"%s=MISSING\\n\" \"$exe\"; fi; done; for f in build-vulkan/bin/llama-server.exe build-vulkan/bin/llama-bench.exe build-rocm-vec/bin/llama-server.exe models/Qwen3.6-27B-Q3_K_S.gguf scripts/agent_workload_bench.py; do if [[ -e \"$f\" ]]; then printf \"path:%s=OK\\n\" \"$f\"; else printf \"path:%s=MISSING\\n\" \"$f\"; fi; done"
-            ],
+            "command": "python",
+            "args": ["-m", "compileall", "-q", "gui2", "scripts", "run.py"],
             "group": "test",
             "problemMatcher": []
         },
         {
-            "label": "checks: gui py_compile",
+            "label": "checks: gui2 tests",
             "type": "shell",
-            "command": "python",
-            "args": [
-                "-m",
-                "py_compile",
-                "run.py",
-                "gui/main_window.py",
-                "gui/server_tab.py",
-                "gui/inference_tab.py",
-                "gui/download_tab.py",
-                "gui/build_tab.py",
-                "gui/benchmark_tab.py",
-                "gui/builds_info_tab.py",
-                "gui/hardware_tab.py",
-                "gui/gui_api.py",
-                "gui/threads.py",
-                "gui/build_manager.py",
-                "gui/dependency_checker.py",
-                "gui/hardware_detector.py"
-            ],
+            "command": "uv",
+            "args": ["run", "--no-project", "--with-requirements", "gui2/requirements.txt", "python", "-m", "pytest", "gui2/tests", "-q"],
             "group": "test",
             "problemMatcher": []
         },
@@ -69,7 +49,7 @@
             "label": "checks: precommit quick",
             "dependsOrder": "sequence",
             "dependsOn": [
-                "checks: gui py_compile",
+                "checks: python compile",
                 "checks: diff check"
             ],
             "problemMatcher": [],
@@ -81,30 +61,13 @@
             "command": "cmake",
             "args": [
                 "--build",
-                "build-vulkan",
+                "build-vulkan-gcc16",
+                "-j",
+                "4",
                 "--target",
                 "llama-server",
                 "llama-bench",
-                "--config",
-                "Release",
-                "-j",
-                "8"
-            ],
-            "group": "build",
-            "problemMatcher": []
-        },
-        {
-            "label": "configure: rocm gfx1201",
-            "type": "shell",
-            "command": "cmake",
-            "args": [
-                "-B",
-                "build-rocm",
-                "-G",
-                "Ninja",
-                "-DGGML_HIP=ON",
-                "-DAMDGPU_TARGETS=gfx1201",
-                "-DCMAKE_BUILD_TYPE=Release"
+                "rpc-server"
             ],
             "group": "build",
             "problemMatcher": []
@@ -118,14 +81,6 @@
             "problemMatcher": []
         },
         {
-            "label": "research: vulkan q3 prebuild gate",
-            "type": "shell",
-            "command": "python",
-            "args": ["scripts/research/vulkan_q3k_prebuild_gate.py"],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
             "label": "research: vulkan feature snapshot",
             "type": "shell",
             "command": "python",
@@ -134,124 +89,10 @@
             "problemMatcher": []
         },
         {
-            "label": "research: vulkan q3 spirv summary",
-            "type": "shell",
-            "command": "python",
-            "args": [
-                "scripts/research/spirv_op_summary.py",
-                "build-vulkan/ggml/src/ggml-vulkan/vulkan-shaders.spv/matmul_q3_k_f32_aligned_f16acc_cm1.spv",
-                "build-vulkan/ggml/src/ggml-vulkan/vulkan-shaders.spv/matmul_q3_k_f32_aligned_f16acc.spv",
-                "--top",
-                "35"
-            ],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
             "label": "bench: refresh canonical history",
             "type": "shell",
             "command": "python",
             "args": ["scripts/agent_workload_bench.py", "--refresh-canonical-history"],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
-            "label": "bench: primary q4 49k control",
-            "type": "shell",
-            "command": "bash",
-            "args": [
-                "-lc",
-                "unset HSA_OVERRIDE_GFX_VERSION GGML_TRACE_FATTN_SELECTED GGML_TRACE_FATTN_TIMING GGML_TRACE_FATTN_TIMING_SYNC GGML_TRACE_FATTN_TIMING_PRE_SYNC GGML_TRACE_CUBLAS_SPLIT_TIMING GGML_TRACE_CUBLAS_Q3K_ROUTE GGML_TRACE_MMVQ_TIMING GGML_TRACE_MMVQ_RESOURCES GGML_VK_PIPELINE_STATS GGML_VK_FA_ROUTE_TRACE GGML_VK_FFN_ROUTE_TRACE GGML_CUDA_FORCE_MMQ_RUNTIME; python scripts/agent_workload_bench.py --server-bin build-rocm-full/bin/llama-server.exe --model models/Qwen3.8-27B-Q4_K_M.gguf --label vscode-primary-q4km-rocm49k-none-r1 --ctx-size 49152 --batch-size 8192 --ubatch-size 1024 --gpu-layers 999 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn --parallel 1 --max-tokens 128 --tasks quick --task-ids triage_diff --real-context-mode repo-snapshot --real-context-chars 96000 --no-disable-thinking --no-reuse --no-v2-prime-pass --runs 1 --request-timeout 300 --startup-timeout 900 --task-hard-timeout 300 --background-server-policy fail --server-extra \"-dev ROCm1,ROCm0 -sm layer -ts 1,1 --cache-ram 0 --ctx-checkpoints 0 --spec-type none -fit off\" --write-diagnostics"
-            ],
-            "dependsOn": ["bench: check no llama-server"],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
-            "label": "bench: primary q4 49k mtp3",
-            "type": "shell",
-            "command": "bash",
-            "args": [
-                "-lc",
-                "unset HSA_OVERRIDE_GFX_VERSION GGML_TRACE_FATTN_SELECTED GGML_TRACE_FATTN_TIMING GGML_TRACE_FATTN_TIMING_SYNC GGML_TRACE_FATTN_TIMING_PRE_SYNC GGML_TRACE_CUBLAS_SPLIT_TIMING GGML_TRACE_CUBLAS_Q3K_ROUTE GGML_TRACE_MMVQ_TIMING GGML_TRACE_MMVQ_RESOURCES GGML_VK_PIPELINE_STATS GGML_VK_FA_ROUTE_TRACE GGML_VK_FFN_ROUTE_TRACE GGML_CUDA_FORCE_MMQ_RUNTIME; python scripts/agent_workload_bench.py --server-bin build-rocm-full/bin/llama-server.exe --model models/Qwen3.8-27B-Q4_K_M.gguf --label vscode-primary-q4km-rocm49k-mtp3-r1 --ctx-size 49152 --batch-size 8192 --ubatch-size 1024 --gpu-layers 999 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn --parallel 1 --max-tokens 128 --tasks quick --task-ids triage_diff --real-context-mode repo-snapshot --real-context-chars 96000 --no-disable-thinking --no-reuse --no-v2-prime-pass --runs 1 --request-timeout 300 --startup-timeout 900 --task-hard-timeout 300 --background-server-policy fail --server-extra \"-dev ROCm1,ROCm0 -sm layer -ts 1,1 --cache-ram 0 --ctx-checkpoints 0 --spec-type draft-mtp --spec-draft-n-max 3 -fit off\" --write-diagnostics"
-            ],
-            "dependsOn": ["bench: check no llama-server"],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
-            "label": "bench: vulkan q3 130k baseline",
-            "type": "shell",
-            "command": "bash",
-            "args": [
-                "-lc",
-                "unset HSA_OVERRIDE_GFX_VERSION GGML_TRACE_FATTN_SELECTED GGML_TRACE_FATTN_TIMING GGML_TRACE_FATTN_TIMING_SYNC GGML_TRACE_FATTN_TIMING_PRE_SYNC GGML_TRACE_CUBLAS_SPLIT_TIMING GGML_TRACE_CUBLAS_Q3K_ROUTE GGML_TRACE_MMVQ_TIMING GGML_TRACE_MMVQ_RESOURCES GGML_VK_PIPELINE_STATS GGML_VK_FA_ROUTE_TRACE GGML_VK_FFN_ROUTE_TRACE GGML_CUDA_FORCE_MMQ_RUNTIME; PATH=\"/c/Strawberry/c/bin:$PATH\" GGML_VK_ALLOW_GRAPHICS_QUEUE=1 python scripts/agent_workload_bench.py --server-bin build-vulkan/bin/llama-server.exe --model models/Qwen3.6-27B-Q3_K_S.gguf --label vscode-vulkan130k-quick-c24k-b512-ub256-r1 --ctx-size 131072 --batch-size 512 --ubatch-size 256 --gpu-layers 999 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn --parallel 1 --max-tokens 16 --tasks quick --task-ids triage_diff --real-context-mode repo-snapshot --real-context-chars 24576 --no-disable-thinking --no-reuse --no-v2-prime-pass --runs 1 --request-timeout 180 --startup-timeout 900 --task-hard-timeout 120 --background-server-policy fail --server-extra \"--spec-type none --no-mmap\" --write-diagnostics"
-            ],
-            "dependsOn": ["bench: check no llama-server"],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
-            "label": "bench: vulkan q3 130k big prompt baseline",
-            "type": "shell",
-            "command": "bash",
-            "args": [
-                "-lc",
-                "unset HSA_OVERRIDE_GFX_VERSION GGML_TRACE_FATTN_SELECTED GGML_TRACE_FATTN_TIMING GGML_TRACE_FATTN_TIMING_SYNC GGML_TRACE_FATTN_TIMING_PRE_SYNC GGML_TRACE_CUBLAS_SPLIT_TIMING GGML_TRACE_CUBLAS_Q3K_ROUTE GGML_TRACE_MMVQ_TIMING GGML_TRACE_MMVQ_RESOURCES GGML_VK_PIPELINE_STATS GGML_VK_FA_ROUTE_TRACE GGML_VK_FFN_ROUTE_TRACE GGML_CUDA_FORCE_MMQ_RUNTIME; PATH=\"/c/Strawberry/c/bin:$PATH\" GGML_VK_ALLOW_GRAPHICS_QUEUE=1 python scripts/agent_workload_bench.py --server-bin build-vulkan/bin/llama-server.exe --model models/Qwen3.6-27B-Q3_K_S.gguf --label vscode-vulkan130k-big-c152k-b512-ub256-r1 --ctx-size 131072 --batch-size 512 --ubatch-size 256 --gpu-layers 999 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn --parallel 1 --max-tokens 16 --tasks quick --task-ids triage_diff --real-context-mode repo-snapshot --real-context-chars 152000 --no-disable-thinking --reuse --no-v2-prime-pass --runs 1 --request-timeout 900 --startup-timeout 900 --task-hard-timeout 900 --background-server-policy fail --server-extra \"--spec-type none --no-mmap\" --write-diagnostics"
-            ],
-            "dependsOn": ["bench: check no llama-server"],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
-            "label": "bench: rocm q3 130k baseline",
-            "type": "shell",
-            "command": "bash",
-            "args": [
-                "-lc",
-                "unset HSA_OVERRIDE_GFX_VERSION GGML_TRACE_FATTN_SELECTED GGML_TRACE_FATTN_TIMING GGML_TRACE_FATTN_TIMING_SYNC GGML_TRACE_FATTN_TIMING_PRE_SYNC GGML_TRACE_CUBLAS_SPLIT_TIMING GGML_TRACE_CUBLAS_Q3K_ROUTE GGML_TRACE_MMVQ_TIMING GGML_TRACE_MMVQ_RESOURCES GGML_VK_PIPELINE_STATS GGML_VK_FA_ROUTE_TRACE GGML_VK_FFN_ROUTE_TRACE GGML_CUDA_FORCE_MMQ_RUNTIME; python scripts/agent_workload_bench.py --server-bin build-rocm-vec/bin/llama-server.exe --model models/Qwen3.6-27B-Q3_K_S.gguf --label vscode-rocm130k-quick-c24k-b512-ub128-r1 --ctx-size 131072 --batch-size 512 --ubatch-size 128 --gpu-layers 999 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn --parallel 1 --max-tokens 16 --tasks quick --task-ids triage_diff --real-context-mode repo-snapshot --real-context-chars 24576 --no-disable-thinking --no-reuse --no-v2-prime-pass --runs 1 --request-timeout 180 --startup-timeout 900 --task-hard-timeout 45 --background-server-policy fail --server-extra \"--spec-type none\" --write-diagnostics"
-            ],
-            "dependsOn": ["bench: check no llama-server"],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
-            "label": "bench: vulkan q3 130k route trace",
-            "type": "shell",
-            "command": "bash",
-            "args": [
-                "-lc",
-                "unset HSA_OVERRIDE_GFX_VERSION GGML_TRACE_FATTN_SELECTED GGML_TRACE_FATTN_TIMING GGML_TRACE_FATTN_TIMING_SYNC GGML_TRACE_FATTN_TIMING_PRE_SYNC GGML_TRACE_CUBLAS_SPLIT_TIMING GGML_TRACE_CUBLAS_Q3K_ROUTE GGML_TRACE_MMVQ_TIMING GGML_TRACE_MMVQ_RESOURCES GGML_VK_PIPELINE_STATS GGML_CUDA_FORCE_MMQ_RUNTIME; PATH=\"/c/Strawberry/c/bin:$PATH\" GGML_VK_ALLOW_GRAPHICS_QUEUE=1 python scripts/agent_workload_bench.py --server-bin build-vulkan/bin/llama-server.exe --model models/Qwen3.6-27B-Q3_K_S.gguf --label vscode-vulkan130k-routepack-r1 --ctx-size 131072 --batch-size 512 --ubatch-size 256 --gpu-layers 999 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn --parallel 1 --max-tokens 1 --tasks quick --task-ids triage_diff --real-context-mode repo-snapshot --real-context-chars 24576 --no-disable-thinking --no-reuse --no-v2-prime-pass --runs 1 --request-timeout 180 --startup-timeout 900 --task-hard-timeout 90 --background-server-policy fail --server-extra \"--spec-type none --no-mmap\" --trace-preset vulkan-perf --write-diagnostics"
-            ],
-            "dependsOn": ["bench: check no llama-server"],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
-            "label": "research: vulkan evidence pack",
-            "type": "shell",
-            "command": "python",
-            "args": [
-                "scripts/research/vulkan_evidence_pack.py",
-                "--label",
-                "vscode-vulkan130k-routepack-r1",
-                "--extra-log",
-                "build_logs/agent-workload/vscode-vulkan130k-q3stats-r1.server.log",
-                "--baseline-tps",
-                "1.6249"
-            ],
-            "group": "test",
-            "problemMatcher": []
-        },
-        {
-            "label": "bench: vulkan q3 130k q3 stats",
-            "type": "shell",
-            "command": "bash",
-            "args": [
-                "-lc",
-                "unset HSA_OVERRIDE_GFX_VERSION GGML_TRACE_FATTN_SELECTED GGML_TRACE_FATTN_TIMING GGML_TRACE_FATTN_TIMING_SYNC GGML_TRACE_FATTN_TIMING_PRE_SYNC GGML_TRACE_CUBLAS_SPLIT_TIMING GGML_TRACE_CUBLAS_Q3K_ROUTE GGML_TRACE_MMVQ_TIMING GGML_TRACE_MMVQ_RESOURCES GGML_VK_PERF_LOGGER GGML_VK_PIPELINE_STATS GGML_CUDA_FORCE_MMQ_RUNTIME; PATH=\"/c/Strawberry/c/bin:$PATH\" GGML_VK_ALLOW_GRAPHICS_QUEUE=1 python scripts/agent_workload_bench.py --server-bin build-vulkan/bin/llama-server.exe --model models/Qwen3.6-27B-Q3_K_S.gguf --label vscode-vulkan130k-q3stats-r1 --ctx-size 131072 --batch-size 512 --ubatch-size 256 --gpu-layers 999 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn --parallel 1 --max-tokens 1 --tasks quick --task-ids triage_diff --real-context-mode repo-snapshot --real-context-chars 24576 --no-disable-thinking --no-reuse --no-v2-prime-pass --runs 1 --request-timeout 180 --startup-timeout 900 --task-hard-timeout 90 --background-server-policy fail --server-extra \"--spec-type none --no-mmap\" --trace-preset vulkan-q3-stats --write-diagnostics"
-            ],
-            "dependsOn": ["bench: check no llama-server"],
             "group": "test",
             "problemMatcher": []
         },

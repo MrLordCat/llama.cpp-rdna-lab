@@ -6,7 +6,6 @@
 специализированные материалы в `docs/local/`:
 
 - `README.md` — обзор форка.
-- `PROJECT_PROFILE.md` — железо, окружение, модели и локальные правила.
 - `AGENTS.md` — инструкции для AI-агентов.
 - `UPSTREAM_SYNC.md` — как догонять upstream без импорта чужих docs/actions.
 - `MTP.md` — заметки по Multi-Token Prediction.

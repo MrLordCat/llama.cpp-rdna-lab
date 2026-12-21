@@ -128,7 +128,6 @@ def choose_prompt_files(root: Path) -> list[Path]:
     seed_files = [
         root / "AGENTS.md",
         root / "BENCHMARKS.md",
-        root / "PROJECT_PROFILE.md",
         root / "QWEN_SPEED_RESEARCH.md",
         root / "CMakeLists.txt",
     ]

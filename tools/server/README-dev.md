@@ -234,31 +234,11 @@ Routes → Components → Hooks → Stores → Services → Storage/API
 -   **Services** - stateless API/database communication (`ChatService`, `ModelsService`, `PropsService`, `DatabaseService`)
 -   **Hooks** - reusable logic (`useModelChangeValidation`, `useProcessingState`)
 
-For detailed architecture diagrams, see [`tools/server/webui/docs/`](webui/docs/):
+### In this fork
 
--   `high-level-architecture.mmd` - full architecture with all modules
--   `high-level-architecture-simplified.mmd` - simplified overview
--   `data-flow-simplified-model-mode.mmd` - data flow for single-model mode
--   `data-flow-simplified-router-mode.mmd` - data flow for multi-model mode
--   `flows/*.mmd` - detailed per-domain flows (chat, conversations, models, etc.)
-
-### Development
-
-```sh
-# make sure you have Node.js installed
-cd tools/server/webui
-npm i
-
-# run dev server (with hot reload)
-npm run dev
-
-# run tests
-npm run test
-
-# build production bundle
-npm run build
-```
-
-After `public/index.html` has been generated, rebuild `llama-server` as described in the [build](#build) section to include the updated UI.
-
-**Note:** The Vite dev server automatically proxies API requests to `http://localhost:8080`. Make sure `llama-server` is running on that port during development.
+This fork ships only the built bundle in `tools/server/public/` (`bundle.js`, `bundle.css`, `index.html`,
+`loading.html`); `LLAMA_BUILD_WEBUI=ON` embeds it into `llama-server`. The SvelteKit sources, their architecture
+diagrams and their tests were removed on 2026-12-21 (`docs/local/CLEANUP_2026-12-21.md`): the fork never changed
+them. To change the UI, take `tools/server/webui/` from upstream
+[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/tree/master/tools/server/webui), run `npm i` and
+`npm run build` there, copy the generated files into `tools/server/public/` and rebuild `llama-server`.

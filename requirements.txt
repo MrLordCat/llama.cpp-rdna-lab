@@ -1,2 +1,0 @@
-# Dependencies for the remaining top-level Python tooling.
--r ./requirements/requirements-tool_bench.txt

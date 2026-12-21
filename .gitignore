@@ -100,10 +100,6 @@
 !/examples/*/*.kts
 !/examples/*/*/*.kts
 
-# Server Web UI temporary files
-
-/tools/server/webui/node_modules
-/tools/server/webui/dist
 # we no longer use gz for index.html
 /tools/server/public/index.html.gz
 
@@ -187,7 +183,6 @@ a.out.*
 subProject_q4/
 AGENTS.local.md
 .pi/SYSTEM.md
-docs/research/rdna4-architecture/isa/
 NUL
 build-vulkan/bin/*.dll
 

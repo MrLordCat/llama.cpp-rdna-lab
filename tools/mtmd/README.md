@@ -42,7 +42,7 @@ Built upon `clip.cpp` (similar to `llava.cpp`), `libmtmd` offers several advanta
 Multimodal projector (`mmproj`) files are specific to each model architecture.
 
 For the following models, use the converter from a separate upstream llama.cpp checkout with the `--mmproj` flag to get the `mmproj` file:
-- [Gemma 3](https://huggingface.co/collections/google/gemma-3-release-67c6c6f89c4f76621268bb6d) ; See the guide [here](../../docs/multimodal/gemma3.md) - Note: 1B variant does not have vision support
+- [Gemma 3](https://huggingface.co/collections/google/gemma-3-release-67c6c6f89c4f76621268bb6d) - Note: 1B variant does not have vision support
 - SmolVLM (from [HuggingFaceTB](https://huggingface.co/HuggingFaceTB))
 - SmolVLM2 (from [HuggingFaceTB](https://huggingface.co/HuggingFaceTB))
 - [Pixtral 12B](https://huggingface.co/mistral-community/pixtral-12b) - only works with `transformers`-compatible checkpoint
@@ -54,10 +54,5 @@ For older models, please refer to the relevant guide for instructions on how to 
 
 NOTE: legacy conversion scripts are not shipped by this fork; use them from a separate upstream llama.cpp checkout.
 
-- [LLaVA](../../docs/multimodal/llava.md)
-- [MobileVLM](../../docs/multimodal/MobileVLM.md)
-- [GLM-Edge](../../docs/multimodal/glmedge.md)
-- [MiniCPM-V 2.5](../../docs/multimodal/minicpmv2.5.md)
-- [MiniCPM-V 2.6](../../docs/multimodal/minicpmv2.6.md)
-- [MiniCPM-o 2.6](../../docs/multimodal/minicpmo2.6.md)
-- [IBM Granite Vision](../../docs/multimodal/granitevision.md)
+- LLaVA, MobileVLM, GLM-Edge, MiniCPM-V 2.5/2.6, MiniCPM-o 2.6, IBM Granite Vision: the guides are in upstream
+  [`docs/multimodal/`](https://github.com/ggml-org/llama.cpp/tree/master/docs/multimodal); this fork runs Qwen models only.
