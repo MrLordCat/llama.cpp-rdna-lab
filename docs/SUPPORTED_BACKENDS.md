@@ -2,13 +2,14 @@
 
 This fork intentionally supports only CPU, Vulkan and ROCm/HIP as local
 compute backends. RPC remains supported as a Vulkan-profile transport.
+The optional CPU BLAS backend was removed on 2026-12-20: it was not built in
+this fork's profiles and is not needed for GPU inference.
 
 ## Build targets
 
 | CMake option | Target | Notes |
 | --- | --- | --- |
 | `GGML_CPU=ON` | `ggml-cpu` | Always enabled by default |
-| `GGML_BLAS=ON` | `ggml-blas` | Optional CPU acceleration |
 | `GGML_VULKAN=ON` | `ggml-vulkan` | Primary AMD prompt-eval path |
 | `GGML_HIP=ON` | `ggml-hip` | ROCm runtime and AMD kernel path |
 | `GGML_RPC=ON` | `ggml-rpc` / `rpc-server` | Remote-device transport used by the Vulkan profile; disabled in ROCm builds |

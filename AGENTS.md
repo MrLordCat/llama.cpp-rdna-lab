@@ -26,10 +26,12 @@ path. Models, builds, logs, scripts and GUI launches are all resolved from the
 
 Only these local compute backends are supported:
 
-- CPU, including the retained optional BLAS path (BLAS is disabled in the
-  current build profiles and is pending a separate review);
+- CPU;
 - Vulkan;
 - ROCm/HIP.
+
+The optional CPU BLAS backend was removed on 2026-12-20: it was not built in
+this fork's profiles and is not needed for GPU inference.
 
 RPC is an active transport, not a fourth local compute backend. It is compiled
 only in the Vulkan profile and is used by GUI 2.0 to expose remote devices as
@@ -155,10 +157,12 @@ scripts/bench2.py
 
 - The primary production and performance model is Qwen3.8-27B Q4_K_M
   (rebased from Qwen3.6 2026-08-14; same qwen35 architecture family). The
-  safe baseline is the dual-ROCm 49K lane from D089; Q3_K_S remains a
-  secondary headroom and model-specific kernel-research lane.
-- Preserve model-scoped targets. The Q3 `2000 prompt tok/s` objective remains
-  historical/open for that lane and is not a Q4 baseline claim.
+  safe baseline is the dual-ROCm 49K lane from D089. Qwen4-35B-A3B runs next
+  to it on Vulkan (README). The Q3_K_S lane and its `2000 prompt tok/s`
+  objective were closed on 2026-12-20 by user decision
+  (`QWEN_SPEED_RESEARCH.md`).
+- Preserve model-scoped targets: a number measured on one model or quant is
+  not a claim for another.
 - MTP performance is measured against an adjacent `spec=none` decode baseline.
 - MTP is expected to accelerate decode, not prompt evaluation.
 - Compare only equal backend, model, context, batch/ubatch, KV, split, cache
