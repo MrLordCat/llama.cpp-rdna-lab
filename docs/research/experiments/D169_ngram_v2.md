@@ -425,7 +425,8 @@ rollback depth (Qwen4 2 tokens, Qwen3.8 3), and v2.2 is not used: the rollback s
 - Qwen4 needed a fixed split for a fair pair. The plan depends on the free VRAM at start, and in the first pair
   it gave ngram-mod 22,20 and ngram-v2 23,19 (one layer, 512 MiB, on the other card).
 - Side finding, one run, not followed up: with 22,20 Qwen4 read 4658 t/s at 141.9 decode, with a peak of
-  13070 / 12905 MiB.
+  13070 / 12905 MiB. (2026-12-20: the current plan picks 22,20 itself and reads 4905 t/s at L3, D168, last
+  section.)
 
 **Conclusion.** Next to MTP, ngram-v2 costs nothing on prose, writes the MTP text, uses the same VRAM, and
 beats ngram-mod on edits (+2.3% Qwen4, +3.5% Qwen3.8). Its long drafts stay capped there, though: Qwen4 edits
@@ -553,6 +554,32 @@ happened with MTP, and no other prose task was affected.
   - Qwen3.8 S1 MTP n3: 82.3 / 81.2, prose 65.0 (before 81.9 / 80.8 / 64.6), texts 14 of 14.
 - **ROCm** has the same 50 ms window (`GGML_HIP_KEEPALIVE_WINDOW_MS`); it is not changed because nothing was
   measured there.
+- **The clock trace (2026-12-20, DEFERRED §4): the output card drops its graphics clock.** A small ADLX tool
+  (`build_logs/deferred-1220/clocktrace/`, built against the AMD ADLX SDK) reads the graphics and VRAM clock
+  and the usage of both cards from the driver, every 100 ms, in its own process. ADLX is started before the
+  server and stopped after it exits (`clock_enm.ps1`). The loop above with the old 50 ms window, stock voltage:
+
+  | Run | prose t/s, median | slow en_math out of 20 |
+  | --- | ---: | --- |
+  | with the trace | 108.4 | 2 (102.9, 102.2 against 107.6) |
+  | without the trace | 108.4 | 0 (lowest 104.6 against 107.8) |
+
+  - The trace costs nothing: the prose medians are equal.
+  - **Only the slow requests show a low clock, and only on the output card.** In both slow en_math requests
+    the card with the head (the one with the higher usage, gpu1) reported 2148 and 2126 MHz. The first card
+    kept 2604-2668 MHz. In the 18 normal en_math requests and all prose after the warm-up, both cards stayed at
+    2600-2710 MHz (`clock_minclk.py`, `clock_timeline.py`).
+  - **The limit of this view:** the driver refreshes these values about once a second, so one sample covers
+    most of a 1.1 s request. It shows that the clock fell, not when within the request or for how long.
+  - So the slowdown of section 10 is a power-state decision of the driver. After the keepalive restart, the
+    output card ran its decode at a lower clock, while the first card did not. Why the driver treats the two
+    cards differently stays open: the output card's share of each token differs (the head, the sampling
+    readback), and that is as far as the trace can see. The 2000 ms window, the default since section 10,
+    leaves no restart in continuous use. The effect is milder now: -5% for the whole request, against
+    10.8 instead of 8.45 ms per step over part of it on 2026-12-15.
+
+  Artifacts: `build_logs/deferred-1220/` `clock_enm.ps1`, `clock_ana.py`, `clock_minclk.py`,
+  `clock_timeline.py`, `clock/clk50.csv`, `clock/list.txt`; `build_logs/d169-ngram/enm_clk50*`.
 - **Side observation, followed up on 2026-12-15 (not a leak).** In the same loop the dedicated memory of the
   process grew by about 2.4 MiB per request on one card and 1.3 MiB on the other (+184 / +100 MiB over 80
   requests; `gpumem_ss3.csv`). With `GGML_VK_MEM_REPORT` the backend's own accounting is flat: every request
@@ -827,6 +854,24 @@ So a flipped near tie early in an answer can cost 14% on a copy-heavy task, beca
 matching what the drafter can copy. D167 recorded one divergent run in four on two-card decode without
 finding the cause; this is the second instance and the first with a price attached.
 
+**Not reproduced on the build of 2026-12-20 (DEFERRED §4).** `build_logs/deferred-1220/tie_capture.py` starts the
+server again and again with the same command (Qwen4 Q4, two cards, f8 KV, 64K, `-np 1`) and sends the eight edit
+tasks greedy:
+- 8 instances of plain decode with the logprobs of every token (top 5): the same tokens and the same logprobs to
+  the last bit in all 64 answers. Two-card decode computes the same numbers in every instance.
+- 8 instances of the command of the divergent run (ngram-v2 next to MTP n2, `LLAMA_NGRAM_V2_TRACE=1`): the same
+  text in all 64 answers, and the same speed within 1% (py_hints 461-465 t/s, ru_edit 260-264).
+
+Against one divergent run in four (D167) and one in three (above), 16 clean instances put the rate below about
+one in ten if it still exists at all. Between those runs and this build, two sources of history-dependent
+numbers were fixed: the prompt logits that depended on how the prompt was batched (section 7) and the MoE
+router fusion that was dropped or kept depending on where the allocator put its tensors (D170 §2). Either fits a divergence that came and went between instances; neither is proven
+to be its cause. The row left DEFERRED; if a divergent run shows up again, `tie_capture.py --compare-only`
+over its JSON finds the first token that differs and the top-2 gap there.
+
+Artifacts: `build_logs/deferred-1220/` `tie_capture.py`, `tie_none_*.json`, `tie_v2both_*.json` and their server
+logs, `tie_none.txt`, `tie_v2both.txt`.
+
 Artifacts: `np2.py` (the multi-slot harness), `np2*.log`, `np2_*.json`, `cmp2.py`, `trc_*`, `trcall_*`,
 `rep1_*` (the repeat that reproduced the reference), `np1chk_*` (the divergent run).
 
@@ -843,7 +888,9 @@ of it: the conv history at an offset of the replay row, and the gdn op with the 
 offset, which is why the helper takes `row_offset` and a window; the dense model passes offset 0.
 Three call sites follow the arch list: `llama-context.cpp` (`can_replay`), `llama-model.cpp` (the plain
 `llama_memory_hybrid` now forwards `cparams.rs_replay` instead of a hard `false`) and the k-head repeat that
-the fused op does itself. qwen35moe is not enabled: its MoE graph was not measured here.
+the fused op does itself. qwen35moe is not enabled: its MoE graph was not measured here. (2026-12-20: closed
+without a run. The fork has no qwen35moe model and does not plan one; the DEFERRED.md row was deleted. A
+qwen35moe model without replay keeps the host checkpoint, as before.)
 
 **Numerics are the same.** llama-perplexity, Qwen3.8 Q4_K_M, 3 x 16K wikitext-2 chunks, two cards, KV f16:
 `PPL = 5.4320 +/- 0.08184` with and without `LLAMA_RS_SEQ_REPLAY=63` - the same digits, as for Qwen4 in
@@ -880,6 +927,79 @@ host checkpoint.
 Artifacts: `build_logs/d169-ngram/` tags `q38rep_`, `q38ref_`, `q38mrep_`, `q38mref_`, `q38ri_`, `q38pl_`,
 `q38mtprep_`, `q38mtpsnap_`, `d171q4_` (the Qwen4 re-check: identical to `rep1_` token for token);
 `build_logs/d171-quality/q38_norep.log`, `q38_rep63.log`.
+
+## 15. Two slots on the dense model (2026-12-20)
+
+Section 13 ran `-np 2` on Qwen4 only. The same `np2.py` on Qwen3.8 Q4_K_M (`D169_MODEL`), two cards, 64K
+context over the two slots, f8 KV, the eight S1 edit tasks. The one-slot references are new runs of the same
+build (`run.py`, tags `q38np1_`; `D169_REF_PREFIX=q38np1_`). MTP drafts 3 tokens on this model (D165 M7).
+
+| Variant | answered | texts = one slot, concurrent / one at a time | t/s per request, one slot -> two slots | wall, concurrent / one at a time |
+| --- | --- | --- | --- | --- |
+| ngram-v2 | 16/16 | 8/8 / 7/8 | 76-418 -> 59-331 | 36.0 / 36.2 s |
+| ngram-v2 + MTP n3 | 16/16 | 7/8 / 8/8 | 143-435 -> 95-111 | 39.7 / 44.9 s |
+| MTP n3 | 16/16 | 8/8 / 8/8 | 77-88 -> 77-87 | 56.3 / 57.0 s |
+
+- **No failures.** The fix of section 13 holds on the dense model: every request answered, and the texts
+  that differ are single near ties.
+- **ngram-v2 drafts less well with two slots, by design.** With more than one slot it keeps the host
+  checkpoint (section 13), so each rollback pays the state save and restore of section 14: per request about
+  25% slower than one slot. Next to MTP the long drafts need the one-slot replay; with two slots the drafts
+  are short again and the copy-heavy tasks fall from up to 435 to about 100 t/s.
+- **The second slot buys little on this model.** The dense 27B decode is bound by the weight reads, which
+  two slots share: the wall time of the eight tasks is the same for ngram-v2 and MTP, and 12% shorter for
+  ngram-v2 + MTP.
+- For one user, `-np 1` stays the default of `serve.ps1` and `serve.sh`.
+
+Artifacts: `build_logs/d169-ngram/` `np2_v2*`, `np2_v2both3*`, `np2_mtp3*` (`.json`, `.server.log`),
+`q38np1_*`; the terminal log `build_logs/deferred-1220/queue_q38.txt`.
+
+## 16. One card with experts in RAM: the drafters, and `-Mtp` kept (2026-12-20)
+
+The DEFERRED item of section 12: on one card the plans hold most expert layers in RAM, and the drafts were set
+there from older measurements. `serve.ps1 q6|q4 -Devices Vulkan0` on this PC (64 GB RAM, 98K, f8 KV, KV in RAM),
+the eight edit and six prose tasks of S1 (`build_logs/deferred-1220/onecard_s1.ps1`: the plan's env vars and
+ubatch from `-DryRun`, the drafter from `run.py`). Mean t/s:
+
+| Q6, plan without MTP (6 VRAM layers) | edits | prose | texts |
+| --- | ---: | ---: | --- |
+| plain (the plan) | 51.2 | 65.7 | reference |
+| ngram-v2 | 26.0 | 61.6 | 10/14 = plain |
+| MTP n2 | 66.0 | 72.3 | reference for MTP |
+| ngram-v2 capped at 2 + MTP | 68.2 | 73.3 | 13/14 = MTP |
+| ngram-v2 uncapped + MTP | 26.9 | 63.1 | 11/14 = MTP |
+
+- **Both rules of the scripts hold.** Without MTP, ngram-v2 halves edits even at 97% acceptance (c_comment
+  611/630 drafted, 40.3 against 47.3): a 63-row verify reads every RAM expert layer over PCIe. Next to MTP the
+  cap at the MTP depth is what makes it pay (68.2 against 26.9). The texts that differ part late in the answer
+  (c_comment at character 2456 of 2512, ru_list at 830 of 851), near ties.
+- **MTP itself pays on one card here, which the scripts did not allow.** `serve.ps1 -Mtp` turned MTP off on one
+  card (D164: on the 32 GB machine its layer pushed experts from RAM to disk, 53.6 against 62.2 t/s). The MTP rows
+  above ran with MTP added to the plan without it, so the plan did not price its block.
+
+**Change** (`serve.ps1`, `serve.sh`): on one card with `-Mtp` the plan prices the MTP block, its draft context and
+its KV (`mtpw + 673 + 0.27 * ctxK` MiB, the KV in RAM) and keeps MTP when that plan puts no expert layer on disk;
+otherwise MTP is off as before, with the note. On 64 GB at 98K: Q4 11 -> 8 VRAM layers, Q6 6 -> 3 (at 160K and
+200K Q4 7 and 6, Q6 2). On 32 GB every `-Mtp` plan of Q4 and Q6 would put layers on disk, so nothing changes there
+(`test_serve_plan.sh`, the awk plan of `serve.sh`, 40 cases).
+
+| One card, 64 GB, priced plans | S1 edits | S1 prose | L1 prompt / decode | L3 prompt / decode | peak, OS | answers |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Q6, plain (6 layers) | 51.2 | 65.7 | 1893 / 56.6 | 2027 / 57.3 | 14,430 MB | 4/4 |
+| Q6, `-Mtp` (3 layers, v2 capped) | 64.7 | 69.2 | 1843 / 53.9 | 1982 / 59.9 | 14,752 MB | 4/4 |
+| Q4, plain (11 layers) | 64.6 | 76.4 | 2585 / 73.1 | 2620 / 69.1 | 14,279 MB | 4/4 |
+| Q4, `-Mtp` (8 layers, v2 capped) | 88.1 | 85.3 | 2934 / 77.1 | 2734 / 79.3 | 14,600 MB | 4/4 |
+
+- With MTP priced, Q6 gives up 3 VRAM layers and still writes edits 26% and prose 5% faster. Its synthetic L1
+  answer is 5% slower (MTP accepts 60% of its drafts there) and the prompts read 2-3% slower. Q4 is faster
+  everywhere: edits +36%, prose +12%.
+- The Q6 texts of the priced plan are those of the unpriced MTP run, 14 of 14: the layer placement does not change
+  the numbers.
+- The default stays without MTP; `-Mtp` is the user's choice and now does what it says where it pays.
+
+Artifacts: `build_logs/d169-ngram/` `oc1_*` (Q6, the plan without MTP), `oc1m_*` (the priced plans; Q4 `plain`
+too); `build_logs/d147-iq4xs/d162_oc1q6_*`, `d162_oc1m_*`; terminal logs `build_logs/deferred-1220/onecard_s1_q6.txt`,
+`onecard_mtp.txt`.
 
 Artifacts: `build_logs/d169-ngram/`:
 - tags `re2_` (S1 Qwen4) and `q38re2_` (Qwen3.8, edits only);

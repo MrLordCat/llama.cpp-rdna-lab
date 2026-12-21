@@ -162,11 +162,7 @@ $notes = @()
 # recurrent inputs of 64 pending tokens and the decode scheduler is reserved for 64 rows: L3 peaks +102 / +55 MiB
 # per card without MTP, +108 / +136 with it. Planned as 140 MiB per card.
 $ngramMiB = if ($NoNgram) { 0 } else { 140 }
-if ($Mtp -and $p.moe -and $n -lt 2) {
-    # D164: its layer (0.5-0.8 GB), KV and draft buffers push expert layers to RAM and disk; Qwen4 Q4 wrote 53.6 t/s with MTP, 62.2 without
-    $Mtp = $false
-    $notes += 'MTP is off: on one card its layer takes VRAM from the experts, and Qwen4 wrote slower with it than without'
-}
+# one card with Qwen4 and -Mtp: decided in the one-card plan below (MTP only where it puts no expert layer on disk)
 
 # D168: peak VRAM of the process (MiB) on a card that holds layers a..b-1 of a two-card Qwen4 at ub 1024. Calibrated
 # on Q6, 2x RX 9070 XT, 98K (measured peak, the model's value in brackets): 21 layers 15745 (15754); 19 layers and
@@ -305,19 +301,51 @@ if ($p.moe) {
         # keeps freed VRAM in its resource cache (R173 section 3l).
         if ($gpus[0].dev -notlike 'ROCm*') { $env_.LLAMA_TG_DROP_PP_SCHED = '0' }
         $dense = $p.W - $p.L * $p.E
-        # V174: the compute buffer (the QSA slice mask and scores, the pool mask of the ubatch) and the lazy KV stages
-        # grow ~14 MiB per 1K of context beyond the indexer cache. Measured peak minus this plan (Q4, Vulkan0):
-        # 98K -412, 131K -39..+45, 160K +448 MiB; up to 128K the 2950 covers it.
-        $fixed = $dense + $p.L * $p.S + 37 + $ctxK * $p.idx + 2950 + 14 * [math]::Max(0, $ctxK - 128) + $mtpCost
-        $kv = [math]::Floor(($gpus[0].free - 400 - $fixed) / ($p.E - $p.S))
-        if ($kv -lt 0) { throw "this card has $($gpus[0].free) MiB free; $($p.name) needs at least $([int]($fixed + 400)) MiB" }
-        $kv = [math]::Min($kv, $p.L)
+        # V174 fix 6: what other processes hold on this card (a desktop, a browser) can grow during a session. The
+        # two-card limit keeps a quarter of it free (D168: a desktop card spilled under its budget); so does this.
+        $margin = 400 + $(if ($gpus[0].others -ge 64) { [int]($gpus[0].others / 4) } else { 0 })
         $hostKv = $ctxK * $p.kv
-        # Windows lets a GPU pin about half of the RAM; the disk layers also need free RAM as file cache
-        # (D160: 19 Q6 layers 1714 t/s prefill, 20 layers 1058 t/s with 0.7 GB RAM left on 32 GB)
-        $pinCap = 0.44 * $ramMiB - $hostKv
-        $kr = [math]::Max(0, [math]::Min($p.L - $kv, [math]::Floor($pinCap / $p.E)))
-        $kd = $p.L - $kv - $kr
+        # V174: the compute buffer (the QSA slice mask and scores) and the lazy KV stages grow with the context beyond
+        # the indexer cache. 2026-12-20, with the pool mask gone (DEFERRED): the PP compute buffer is 952 / 1114 /
+        # 1236 MiB at 131K / 160K / 200K (one chunk each; it was 1306 at 131K with the mask, 1914 before R173 3s),
+        # 3.9 MiB per 1K past 128K instead of 14, and the 131K peak fell 202 MiB (1.5 per 1K of context). The real
+        # graphs can need 150-190 MiB more than that reserve (131K at a 64K prompt, 200K at 189K); the measured peaks
+        # this term was fitted to include it, and the plan at 200K was run with a 189K prompt.
+        $planOne = {
+            param([double]$mtpC)
+            $fixed = $dense + $p.L * $p.S + 37 + $ctxK * $p.idx + 2950 - 1.5 * $ctxK + 4 * [math]::Max(0, $ctxK - 128) + $mtpC
+            $kv = [math]::Floor(($gpus[0].free - $margin - $fixed) / ($p.E - $p.S))
+            if ($kv -lt 0) { return @{ kv = -1; need = [int]($fixed + $margin) } }
+            $kv = [math]::Min($kv, $p.L)
+            # Windows lets a GPU pin about half of the RAM; the disk layers also need free RAM as file cache
+            # (D160: 19 Q6 layers 1714 t/s prefill, 20 layers 1058 t/s with 0.7 GB RAM left on 32 GB).
+            # V174 fix 5: the same GPU-visible memory holds the host compute buffer (66 MiB at ub 4096 since the
+            # pool mask is gone, 323 before) and, with layers on disk, the pinned disk ring (2 x 224 MiB) and the
+            # decode staging (64 of 256 experts of the largest layer, ~0.31 E). On 32 GB that moves one RAM layer
+            # to disk.
+            $pinCap = 0.44 * $ramMiB - $hostKv - 70
+            $kr = [math]::Max(0, [math]::Min($p.L - $kv, [math]::Floor($pinCap / $p.E)))
+            if ($p.L - $kv - $kr -gt 0) {
+                $pinCap -= 448 + [math]::Ceiling(0.31 * $p.E)
+                $kr = [math]::Max(0, [math]::Min($p.L - $kv, [math]::Floor($pinCap / $p.E)))
+            }
+            @{ kv = $kv; kr = $kr; kd = $p.L - $kv - $kr; need = [int]($fixed + $margin) }
+        }
+        $one = & $planOne 0
+        if ($one.kv -lt 0) { throw "this card has $($gpus[0].free) MiB free; $($p.name) needs at least $($one.need) MiB" }
+        if ($Mtp) {
+            # D164 (32 GB): the MTP block, its draft context and KV (the KV in RAM: 0.27 MiB per 1K) take VRAM from
+            # the experts, and where that put layers on disk Qwen4 Q4 wrote 53.6 t/s with MTP, 62.2 without. With no
+            # layer on disk MTP pays on 64 GB (D169 section 16).
+            $oneM = & $planOne ($p.mtpw + 673 + 0.27 * $ctxK)
+            if ($oneM.kv -ge 0 -and $oneM.kd -eq 0) {
+                $one = $oneM
+            } else {
+                $Mtp = $false
+                $notes += 'MTP is off: on this card its block would move expert layers to disk, and Qwen4 wrote slower with it than without (D164)'
+            }
+        }
+        $kv = $one.kv; $kr = $one.kr; $kd = $one.kd
         if ($kr -gt 0) { $env_.LLAMA_VK_EXPERTS_HOST = 'blk[.](' + ((0..($kr - 1)) -join '|') + ')[.]ffn_.*_exps' }
         if ($kd -gt 0) {
             $env_.LLAMA_VK_EXPERTS_DISK = 'blk[.](' + (($kr..($kr + $kd - 1)) -join '|') + ')[.]ffn_.*_exps'

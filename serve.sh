@@ -263,6 +263,24 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
         for (k = 1; k <= L / 2; k++) { plan_k = k; find_split(1, k, mtpon, 0); if (best_spare >= 0) return }
         plan_rank = 3
     }
+    # one card: expert layers in VRAM, then RAM up to the pinned cap, the rest on disk; mtpC = what MTP takes
+    function one_plan(mtpC,   fixed, pinCap) {
+        # V174 / 2026-12-20: -1.5 MiB per 1K for the retired pool mask, +4 per 1K above 128K (see serve.ps1)
+        fixed = dense + L * S + 37 + ctxK * idx + 2950 - 1.5 * ctxK + 4 * max(0, ctxK - 128) + mtpC
+        one_need = fixed + 400
+        vram_layers = floor_num((free[1] - 400 - fixed) / (E - S))
+        if (vram_layers < 0) return
+        vram_layers = min(vram_layers, L)
+        # V174 fix 5: the host compute buffer (66 MiB at ub 4096) and, with layers on disk, the
+        # pinned disk ring (2 x 224 MiB) and the decode staging (~0.31 E) share the pinned budget
+        pinCap = 0.44 * ram - ctxK * kv - 70
+        ram_layers = max(0, min(L - vram_layers, floor_num(pinCap / E)))
+        if (L - vram_layers - ram_layers > 0) {
+            pinCap -= 448 + ceil_num(0.31 * E)
+            ram_layers = max(0, min(L - vram_layers, floor_num(pinCap / E)))
+        }
+        disk_layers = L - vram_layers - ram_layers
+    }
     # Linux reports what is really free, so both cards get the same allowance. On Windows serve.ps1 lets the
     # first card go past the WDDM budget (measured safe) and keeps the last one, which holds the output layer,
     # inside it.
@@ -272,11 +290,6 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
         batch = 8192; ubatch = 1024
         env("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM", "1")
         if (moe) {
-            if (mtp && n < 2) {
-                # D164: its layer, KV and draft buffers push expert layers to RAM and disk; slower than without MTP
-                mtp = 0; print "NOMTP\t1"
-                print "NOTE\tMTP is off: on one card its layer takes VRAM from the experts, and Qwen4 wrote slower with it than without"
-            }
             mtpCost = 0
             if (n > 2) {
                 print "ERROR\tQwen4 plans cover one or two cards; pick two with --devices"
@@ -331,16 +344,21 @@ plan=$(printf '%s\n' "${gpu_free[@]}" | LC_ALL=C awk \
                 # V174: keep the prompt compute buffer between prompts (Vulkan only; see serve.ps1)
                 if (dev0 !~ /^ROCm/) env("LLAMA_TG_DROP_PP_SCHED", "0")
                 dense = W - L * E
-                # V174: +14 MiB per 1K of context above 128K (compute buffer and lazy KV stages; see serve.ps1)
-                fixed = dense + L * S + 37 + ctxK * idx + 2950 + 14 * max(0, ctxK - 128) + mtpCost
-                vram_layers = floor_num((free[1] - 400 - fixed) / (E - S))
+                one_plan(0)
                 if (vram_layers < 0) {
-                    printf "TOO_SMALL\t%.0f\n", round_even(fixed + 400)
+                    printf "TOO_SMALL\t%.0f\n", round_even(one_need)
                 } else {
-                    vram_layers = min(vram_layers, L)
-                    pinCap = 0.44 * ram - ctxK * kv
-                    ram_layers = max(0, min(L - vram_layers, floor_num(pinCap / E)))
-                    disk_layers = L - vram_layers - ram_layers
+                    if (mtp) {
+                        # D164 (32 GB): where the MTP block (the KV in RAM: 0.27 MiB per 1K) puts expert layers on
+                        # disk, Qwen4 wrote slower with MTP than without; with none on disk it pays (D169 section 16)
+                        v0 = vram_layers; r0 = ram_layers; d0 = disk_layers
+                        one_plan(mtpw + 673 + 0.27 * ctxK)
+                        if (vram_layers < 0 || disk_layers > 0) {
+                            vram_layers = v0; ram_layers = r0; disk_layers = d0
+                            mtp = 0; print "NOMTP\t1"
+                            print "NOTE\tMTP is off: on this card its block would move expert layers to disk, and Qwen4 wrote slower with it than without (D164)"
+                        }
+                    }
                     if (ram_layers > 0) env("LLAMA_VK_EXPERTS_HOST", expert_regex(0, ram_layers - 1))
                     if (disk_layers > 0) {
                         env("LLAMA_VK_EXPERTS_DISK", expert_regex(ram_layers, ram_layers + disk_layers - 1))
