@@ -931,7 +931,7 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]        cell caching each pool's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool] member cells per pool, n_kv sentinel when padded
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // I32 [2, n_tokens] visible pools (begin, count); F16 [n_pool, n_tokens] with LLAMA_QSA_POOL_MASK_F16=1
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]  members of the pools to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]   view of new_pool_idxs, shared by the QSA layers
@@ -969,7 +969,15 @@ llama_model_qwen4exp::graph::llm_graph_input_kpool * llama_model_qwen4exp::graph
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // V174 follow-up: a token sees a contiguous run of pools, so the indexer takes that run per token instead of an
+    // f16 [n_pool, n_tokens] mask (256 MiB at 131K context and ubatch 4096, in the host and the GPU compute buffer,
+    // filled and uploaded every ubatch). The scores are the same. LLAMA_QSA_POOL_MASK_F16=1 builds the old mask.
+    static const bool mask_f16 = [] {
+        const char * e = getenv("LLAMA_QSA_POOL_MASK_F16");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    inp->pool_mask  = mask_f16 ? ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens)
+                               : ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);

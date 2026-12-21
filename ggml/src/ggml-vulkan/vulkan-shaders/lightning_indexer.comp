@@ -34,6 +34,8 @@ layout(binding = 1) readonly buffer KBuf { A_TYPE_PACKED16 k_q[]; };
 #endif
 layout(binding = 2) readonly buffer WBuf { float weights[]; };
 layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+// the same binding read as an i32 [2, n_tokens] visible range per token (m_range)
+layout(binding = 3) readonly buffer MBufR { int mask_range[]; };
 layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
 // D165 G5: the rows of the keys in the cache view when the GET_ROWS that gathered them is fused (use_idx)
 layout(binding = 5) readonly buffer IdxBuf { int row_idx[]; };
@@ -57,6 +59,7 @@ layout(push_constant) uniform PushConstants {
     uint k_off;   // bytes
     uint use_idx;
     uint idx_off;
+    uint m_range;
 };
 
 #if defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
@@ -218,8 +221,17 @@ void main() {
     [[unroll]] for (uint j = 0; j < TPI; ++j) {
         const uint t = t0 + tl + j * TS;
         if (t < n_tokens) {
-            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
-            dst[ik + t * d_nb1 + s * d_nb3] = score[j] + float(mask[mask_offset]);
+            float v;
+            if (m_range != 0) {
+                // the token scores the keys [begin, begin + count), -inf elsewhere (as an f16 mask of 0 / -inf)
+                const uint r = t * m_nb1 + (s % n_masks) * m_nb3;
+                const int  b = mask_range[r];
+                v = int(ik) >= b && int(ik) < b + mask_range[r + 1] ? score[j] : uintBitsToFloat(0xFF800000u);
+            } else {
+                const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+                v = score[j] + float(mask[mask_offset]);
+            }
+            dst[ik + t * d_nb1 + s * d_nb3] = v;
         }
     }
 }

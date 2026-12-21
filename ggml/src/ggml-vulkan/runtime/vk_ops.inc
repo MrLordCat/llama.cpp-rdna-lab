@@ -678,16 +678,18 @@ static void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context&
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
     const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
 
-    // q, w and dst are f32 and m is f16, so their strides are passed in elements;
+    // q, w and dst are f32 and m is f16 (or an i32 range), so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
+    const size_t m_es = ggml_type_size(m->type);
     vk_op_lightning_indexer_push_constants pc = {
         n_kv, n_heads, n_tokens, n_masks,
         (uint32_t)(q->nb[1] / sizeof(float)), (uint32_t)(q->nb[2] / sizeof(float)), (uint32_t)(q->nb[3] / sizeof(float)),
         (uint32_t)k->nb[2], (uint32_t)k->nb[3],
         (uint32_t)(w->nb[1] / sizeof(float)), (uint32_t)(w->nb[3] / sizeof(float)),
-        (uint32_t)(m->nb[1] / sizeof(ggml_fp16_t)), (uint32_t)(m->nb[3] / sizeof(ggml_fp16_t)),
+        (uint32_t)(m->nb[1] / m_es), (uint32_t)(m->nb[3] / m_es),
         (uint32_t)(dst->nb[1] / sizeof(float)), (uint32_t)(dst->nb[3] / sizeof(float)),
         0, 0, 0,
+        m->type == GGML_TYPE_I32 ? 1u : 0u,
     };
 
     const vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, q);

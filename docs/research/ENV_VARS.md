@@ -186,6 +186,7 @@ Out-of-memory test hooks (V174; off unless set):
 | `GGML_VK_ALLOC_FAIL_MIB=<n>` | a ggml device buffer (weights, KV, compute buffers) of n MiB or more fails to allocate, as when the VRAM is full |
 | `GGML_VK_DISK_STAGE_FAIL=1` | the disk tier's decode staging buffer fails to allocate (out of device memory) |
 | `GGML_VK_ALLOC_FAIL_FILE=<path>` | the two hooks above fail only while this file exists, so a running server can be failed and recovered (`build_logs/nail-report/repro.py` items `failon` / `failoff`) |
+| `GGML_VK_HOST_PIN_FAIL=1` | the shared host buffer type (the scheduler's host compute buffer, the output buffer) gets no pinned memory, as when the import fails and only the BAR window is left; it falls back to plain RAM (V174 fix 7) |
 
 ## ROCm/HIP - host KV cache and MoE experts (R173)
 
@@ -254,6 +255,8 @@ These are diagnostic-only and have no effect on results.
 | `LLAMA_PIN_CPU_EXPERTS` | `1` = CPU-resident `_exps` tensors go to the pinned host buffer even with mmap (fast prefill upload, D153/D156), `0` = they stay file-mapped; unset = follows `LLAMA_PLE_STREAM` |
 | `LLAMA_KEEP_MMAPPED_WEIGHTS` | keep whole model file mappings after load (disables the default release of ranges copied to device buffers) |
 | `LLAMA_QSA_CHUNK=N` | qwen4exp QSA prefill selects and attends in slices of N tokens (default 1024; a positive value rounds down to a multiple of 256, `0` = whole ubatch, non-numeric warns and uses 1024); bounds the `[n_kv, n_tokens]` mask and `[n_pool, n_tokens]` indexer scores of a long prefill ubatch (D159: ~18% less 98K prefill at ub 4096 when the unchunked graph fits) |
+| `LLAMA_QSA_POOL_MASK_F16=1` | 2026-12-20 (DEFERRED, V174 follow-up): qwen4exp builds the old f16 `[n_pool, n_tokens]` pool mask for the lightning indexer instead of the i32 `[2, n_tokens]` visible range per token (a token sees a contiguous run of pools). The range is the default: the same scores and texts, and the mask no longer takes 256 MiB of the host and of the GPU compute buffer at 131K and ub 4096. For A/B and as a fallback |
+| `LLAMA_RESERVE_LADDER` | V174 fix 4, on by default: when the prompt (PP) compute buffers cannot be allocated in `decode()`, the reserve is retried at half the ubatch, down to 512, and that batch runs in the smaller ubatches (a slower prompt instead of an "out of device memory" error). A later fresh reserve tries the full ubatch again. `0`: refuse the batch with -2 at once |
 
 ## Bench harness (`scripts/agent_workload_bench.py`)
 

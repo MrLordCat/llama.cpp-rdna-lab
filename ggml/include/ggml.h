@@ -2588,6 +2588,8 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    //   or:    [2,          n_batch,    1,       ne33] !! i32 !! visible range: key i of token t is scored when
+    //          mask[0,t] <= i < mask[0,t] + mask[1,t], else -inf (the same result as an f16 mask of 0 / -inf)
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:

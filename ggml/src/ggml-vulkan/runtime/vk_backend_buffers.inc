@@ -266,9 +266,11 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     size += 32;  // Behave like the CPU buffer type
     void * ptr = nullptr;
     try {
-        ptr = ggml_vk_host_malloc(vk_instance.devices[0], size, /*share_with_devices =*/ true);
+        // V174 fix 7: plain RAM rather than the BAR window when the pinned import fails
+        ptr = ggml_vk_host_malloc(vk_instance.devices[0], size, /*share_with_devices =*/ true, /*no_vram =*/ true);
     } catch (vk::SystemError& e) {
-        GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory (%s)\n", e.what());
+        GGML_LOG_WARN("ggml_vulkan: %.1f MiB of pinned host memory not available (%s); using plain RAM\n",
+                      size / 1048576.0, e.what());
         // fallback to cpu buffer
         return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
     }

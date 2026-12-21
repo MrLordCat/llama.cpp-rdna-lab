@@ -1914,6 +1914,8 @@ struct vk_op_lightning_indexer_push_constants {
     uint32_t k_off;
     uint32_t use_idx;
     uint32_t idx_off;
+    // the mask is an i32 [2, n_tokens] visible range per token (m_nb1/m_nb3 in int32 elements), not an f16 row
+    uint32_t m_range;
 };
 
 static_assert(sizeof(vk_op_top_k_mask_push_constants) <= 128);

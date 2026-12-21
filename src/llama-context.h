@@ -376,6 +376,9 @@ private:
     bool sched_need_reserve = true;
     uint32_t sched_reserve_pp_outputs = 1;
     uint32_t sched_reserved_pp_outputs = 0;
+    // V174 fix 4 (reserve ladder): the ubatch the PP scheduler is reserved for and decode() splits batches into;
+    // cparams.n_ubatch unless a prompt reserve failed and decode() retried it at a smaller size
+    uint32_t n_ubatch_run = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

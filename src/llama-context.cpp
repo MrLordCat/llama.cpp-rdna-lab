@@ -592,7 +592,7 @@ llama_context::llama_context(
             backends.emplace_back(backend);
         }
 
-        // add ACCEL backends (such as BLAS)
+        // add ACCEL backends
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
@@ -857,7 +857,11 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    // V174 fix 4: n_ubatch_run is cparams.n_ubatch unless decode() stepped it down after a failed reserve
+    if (n_ubatch_run == 0 || n_ubatch_run > cparams.n_ubatch) {
+        n_ubatch_run = cparams.n_ubatch;
+    }
+    const uint32_t n_tokens = std::min(cparams.n_ctx, n_ubatch_run);
 
     const size_t max_nodes = this->graph_max_nodes(n_tokens);
 
@@ -1383,7 +1387,7 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = std::min(cparams.n_ctx, n_ubatch_run > 0 ? n_ubatch_run : cparams.n_ubatch);
         const uint32_t n_outputs_pp_requested = sched_reserve_pp_outputs == 0 ? n_seqs : sched_reserve_pp_outputs;
         const uint32_t n_outputs_pp_reserve = n_outputs_pp_requested == uint32_t(-1) ?
             n_tokens : std::min(n_tokens, std::max(n_seqs, n_outputs_pp_requested));
@@ -2465,6 +2469,11 @@ int llama_context::encode(const llama_batch & batch_inp) {
     if (sched_reserved_pp_outputs != sched_reserve_pp_outputs) {
         sched_need_reserve = true;
     }
+    // the encoder takes the whole batch in one ubatch: no reserve ladder here (V174 fix 4 is decode() only)
+    if (n_ubatch_run != 0 && n_ubatch_run < n_tokens) {
+        n_ubatch_run = cparams.n_ubatch;
+        sched_need_reserve = true;
+    }
 
     try {
         sched_reserve();
@@ -2850,15 +2859,36 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     }
 
-    try {
-        sched_reserve();
-    } catch (const llama_sched_alloc_error & err) {
-        // V174: the PP scheduler is rebuilt for a long batch after the decode scheduler ran alone; when that
-        // allocation fails, refuse this batch (-2) and keep the context usable instead of a compute error (-3)
-        LLAMA_LOG_ERROR("%s: %s; batch of %u tokens not run, the reserve is retried on the next call\n",
-                __func__, err.what(), n_tokens_all);
-        sched_need_reserve = true;
-        return -2;
+    // V174 fix 4 (reserve ladder, LLAMA_RESERVE_LADDER=0 turns it off): a fresh reserve tries the full ubatch
+    // again; when its compute buffers cannot be allocated, the reserve is retried at half the ubatch, down to 512
+    // tokens, and this batch runs in ubatches of that size: a slower prompt instead of an error. The results
+    // match the full ubatch up to rounding (the ubatch boundaries move).
+    static const bool reserve_ladder = [] {
+        const char * e = getenv("LLAMA_RESERVE_LADDER");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (sched_need_reserve && !uses_tg_scheduler) {
+        n_ubatch_run = cparams.n_ubatch;
+    }
+    while (true) {
+        try {
+            sched_reserve();
+            break;
+        } catch (const llama_sched_alloc_error & err) {
+            sched_need_reserve = true;
+            const uint32_t next = n_ubatch_run / 2;
+            if (reserve_ladder && !uses_tg_scheduler && next >= 512 && next > sched_tg_max_seq_tokens) {
+                LLAMA_LOG_WARN("%s: %s at ubatch %u; retrying at ubatch %u (slower prompt)\n",
+                        __func__, err.what(), n_ubatch_run, next);
+                n_ubatch_run = next;
+                continue;
+            }
+            // V174: the PP scheduler is rebuilt for a long batch after the decode scheduler ran alone; when that
+            // allocation fails, refuse this batch (-2) and keep the context usable instead of a compute error (-3)
+            LLAMA_LOG_ERROR("%s: %s; batch of %u tokens not run, the reserve is retried on the next call\n",
+                    __func__, err.what(), n_tokens_all);
+            return -2;
+        }
     }
 
     bool did_optimize = false;
@@ -2869,7 +2899,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
+        // V174 fix 4: the ubatch the PP scheduler was reserved for (smaller after a failed reserve)
+        mctx = memory->init_batch(*balloc, n_ubatch_run > 0 ? std::min(n_ubatch_run, cparams.n_ubatch) : cparams.n_ubatch, output_all);
         if (!mctx) {
             return -2;
         }

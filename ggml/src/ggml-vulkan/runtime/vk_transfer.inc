@@ -465,9 +465,17 @@ static vk_buffer ggml_vk_import_host(vk_device & device, void * ptr, size_t size
     return {};
 }
 
-static void * ggml_vk_host_malloc(vk_device& device, size_t size, bool share_with_devices = false) {
+// no_vram (V174 fix 7): a buffer the CPU fills and the GPU only copies from, such as the scheduler's host compute
+// buffer, must not take the BAR window when the pinned import fails: that is VRAM on a card already short of it.
+// It throws vk::OutOfHostMemoryError instead, and the caller falls back to plain RAM (uploads then use staging).
+static void * ggml_vk_host_malloc(vk_device& device, size_t size, bool share_with_devices = false, bool no_vram = false) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
     static const bool no_import = ggml_vk_getenv("GGML_VK_NO_PINNED_IMPORT") != nullptr;
+    // test hook: a no_vram buffer behaves as if the import failed and only the BAR window were left
+    static const bool pin_fail = ggml_vk_getenv("GGML_VK_HOST_PIN_FAIL") != nullptr;
+    if (no_vram && pin_fail) {
+        throw vk::OutOfHostMemoryError("GGML_VK_HOST_PIN_FAIL");
+    }
     if (share_with_devices && !no_import && device->external_memory_host) {
         const size_t padded = (size + GGML_VK_HOST_MALLOC_ALIGN - 1) / GGML_VK_HOST_MALLOC_ALIGN * GGML_VK_HOST_MALLOC_ALIGN;
         void * ptr = ggml_vk_os_pinned_alloc(padded);
@@ -500,6 +508,11 @@ static void * ggml_vk_host_malloc(vk_device& device, size_t size, bool share_wit
         device->device.freeMemory(buf->device_memory);
         device->device.destroyBuffer(buf->buffer);
         return nullptr;
+    }
+
+    if (no_vram && (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+        buf.reset();
+        throw vk::OutOfHostMemoryError("pinned import failed and only device-local host-visible memory is left");
     }
 
     if (share_with_devices && (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
