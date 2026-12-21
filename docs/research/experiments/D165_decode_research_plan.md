@@ -3,7 +3,8 @@
 Status: plan from 2026-12-11. H1, H2, M1, M2, H5, G1 steps 1-2, G5 steps 1-2, H4 steps 1-2 and M6 steps 1-2
 are on by default (section 8); M3 was rejected and removed; H3 (spinning) gave nothing and found the logits
 readback instead (8.6). Closed: G1 (8.9), G5 (8.10, 8.11), H4 (8.12, 8.13), G3 (8.14), M6 (8.15, 8.16), G4, M4,
-M7 (8.17), M5 and S1 (8.19). G2 is deferred (8.17), S2 stays watch-only. The README tables were measured again
+M7 (8.17), M5 and S1 (8.19). G2 was ported on 2026-12-20 (8.17: bit-exact here, no speed change); S2 (DFlash2)
+was rejected on 2026-12-20. The README tables were measured again
 on this machine on 2026-12-13 (8.20); that run fixed H4 for small graphs (Qwen3.8 MTP on two cards +16-18%) and
 turned ngram-mod off in the serve plans with experts in RAM and no MTP. Open: the same tables on the second
 machine (one card, 32 GB, where the one-card MTP rule was measured), R2 (RPC), which needs both machines.
@@ -329,10 +330,12 @@ How each lever lands:
   - Earlier result (E028-E030, ROCm, Qwen3.6): 30.1 -> 45.2 tok/s on repeated tasks, neutral
     on cold ones.
   - Run it on the agentic benches, alone and together with MTP if the code allows both.
-- **S2. DFlash2: watch only.**
+- **S2. DFlash2: rejected (user decision, 2026-12-20).**
   - Upstream #33695: 1.35x overall on Qwen4; code went from 199 to 428 tok/s, prose got
     slightly slower.
-  - The fork removed DFlash on 2026-09-24 (the drafter is 1.06 GiB).
+  - The fork removed DFlash on 2026-09-24 (the drafter is 1.06 GiB). A drafter needs VRAM
+    that 2x16 GB does not have next to MTP, so DFlash will not come back; the DEFERRED.md
+    row was deleted. ngram-v2 (D169) is the drafting that costs no VRAM.
 
 ### Phase 5: after the move
 
@@ -1376,6 +1379,20 @@ Qwen4 one, hence the larger gain. VRAM peaks do not change beyond run-to-run noi
   Q5_K hc tensors. What it would cover here is `ffn_down_exps` (K = 512: Q5_K x33 and Q6_K x8 layers in Q4,
   Q6_K x40 in Q6), about 0.67 of 9.7 ms GPU per token at about 340 GB/s against 395 GB/s for gate/up. The
   ceiling is about +1%, and the reduction order changes (not bit-exact, needs the KLD gate). Deferred.
+
+  **Ported on 2026-12-20** (upstream `f83830fd0`; the shaders as they are, the tests ported by hand into
+  `test-backend-ops`: Q2_K-Q6_K, K = 256/512/768, `MUL_MAT` n = 1/2/8 and `MUL_MAT_ID`). Gate
+  (`build_logs/deferred-1220/g2_gate.ps1`, the binary before the port kept in `build-vulkan-nog2/`):
+  - `test-backend-ops`: `MUL_MAT` 118/118 and `MUL_MAT_ID` 97/97 on both cards.
+  - Decode KLD (wikitext-2, ctx 1024, 4 chunks, ub 1, against an upstream base at ub 1024): with and without
+    G2 the same digits, Q4 0.019438 (top-1 94.031%) and Q6 0.019930 (94.129%); upstream's own ub 1 reads
+    0.019968 and 0.019706. At K = 512 a wave64 workgroup has 4 groups of 16 threads for 2 blocks per row; G2
+    gives the idle half the second row, so each row's partial sums only move to other lanes of the same
+    subgroup reduction, next to zeros. On these models it is bit-exact.
+  - Speed (two cards, L1, ABBA, texts identical in all runs): Q4 98.57 / 98.87 with G2 against 98.64 without
+    (the other run without it was disturbed: 3272 / 86.1); Q6 101.09 / 101.39 against 101.11 / 101.55. No
+    change: `ffn_down_exps` is bound by its memory reads, not by the idle threads.
+  - Kept: it is upstream's code, bit-exact here, and keeps the next upstream sync smaller.
 
 **Artifacts:** `build_logs/d165-decode/m4_L1.txt`, `m7_agree_1.txt`, `g2_shapes.py`, `g3_conc.py`,
 `build_logs/qwen38-update/q4_agree_n3.txt`.
