@@ -1,0 +1,32 @@
+{
+  "matrix": "r173-rocm-quality",
+  "description": "R173 P5: the D171 quality gate on build-rocm102. Per model upstream writes the KLD base, upstream at -ub 512 is the noise floor, the Vulkan fork at f16 is the same-session control, then the ROCm fork at KV f16 and f8_e4m3 (build_logs/d171-quality/rocm_matrix.ps1).",
+  "data": "build_logs/d155-ple-kld/dl/wikitext-2-raw/wiki.test.raw",
+  "base_dir": "build_logs/kld-base",
+  "out_dir": "build_logs/lab/matrix/r173-rocm-quality",
+  "upstream_commit": "59b716523",
+  "defaults": {
+    "ctx": 16384,
+    "chunks": 3,
+    "dev": "Vulkan1,Vulkan0",
+    "ts": "1,1",
+    "kv": "f16",
+    "b": 2048,
+    "ub": 1024,
+    "threads": 8
+  },
+  "models": {
+    "q4": "models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "qwen38": "models/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "q6": "models/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+  },
+  "base_name": "{model}.kld",
+  "cells": [
+    {"name": "{model}_up_base", "impl": "upstream", "mode": "base"},
+    {"name": "{model}_up_ub512", "impl": "upstream", "mode": "kld", "ub": 512},
+    {"name": "{model}_vk_f16", "impl": "fork", "mode": "kld"},
+    {"name": "{model}_rocm_f16", "impl": "rocm", "mode": "kld"},
+    {"name": "{model}_rocm_f8", "impl": "rocm", "mode": "kld", "kv": "f8_e4m3"}
+  ],
+  "keep_base": false
+}

@@ -1,0 +1,92 @@
+{
+  "gate": "rocm",
+  "backend": "rocm",
+  "server_binary": "build-rocm102/bin/llama-server.exe",
+  "perplexity_impl": "rocm",
+  "devices": "ROCm1,ROCm0",
+  "fusion": {
+    "disable_env": "GGML_CUDA_DISABLE_FUSION",
+    "skip_env": "GGML_CUDA_FUSION_SKIP"
+  },
+  "server_args": [
+    "-c", "16384",
+    "-fa", "on",
+    "-ngl", "999",
+    "-sm", "layer",
+    "-ts", "5,5",
+    "-b", "8192",
+    "-ub", "512",
+    "-t", "8",
+    "-np", "1",
+    "-fit", "off",
+    "--jinja",
+    "--cache-ram", "0",
+    "--no-warmup",
+    "--seed", "42"
+  ],
+  "prompts": "zero-draft",
+  "upstream_commit": "59b716523",
+  "kld_data": "build_logs/d155-ple-kld/dl/wikitext-2-raw/wiki.test.raw",
+  "models": {
+    "q38": {
+      "path": "models/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "fusion_not_bitwise": ["SILU_MUL", "MMVQ_GLU"],
+      "kld": {
+        "prompt": {
+          "ctx": 1024,
+          "chunks": 4,
+          "ub": 64,
+          "max_mean_kld": 0.001,
+          "min_same_top_p": null
+        },
+        "decode": {
+          "ctx": 512,
+          "chunks": 2,
+          "ub": 1,
+          "max_mean_kld": 0.001
+        }
+      }
+    },
+    "q4": {
+      "path": "models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+      "fusion_not_bitwise": ["MMVQ_GLU", "TOPK_MOE"],
+      "kld": {
+        "prompt": {
+          "ctx": 1024,
+          "chunks": 4,
+          "ub": 64,
+          "max_mean_kld": 0.025,
+          "min_same_top_p": null
+        },
+        "decode": {
+          "ctx": 512,
+          "chunks": 2,
+          "ub": 1,
+          "max_mean_kld": 0.025
+        }
+      }
+    }
+  },
+  "arms": [
+    {"name": "default"},
+    {
+      "name": "zero_draft",
+      "args": ["--spec-type", "ngram-v2", "--spec-ngram-v2-n-match", "256"]
+    },
+    {"name": "fusion_skip", "env": {"{skip_env}": "{fusion_not_bitwise}"}},
+    {"name": "unfused", "env": {"{disable_env}": "1"}},
+    {
+      "name": "v2_ub32",
+      "args": ["--spec-type", "ngram-v2"],
+      "set": {"-ub": "32"}
+    }
+  ],
+  "checks": [
+    {"name": "zero-draft", "kind": "bitwise", "a": "default", "b": "zero_draft"},
+    {"name": "fusion", "kind": "bitwise", "a": "fusion_skip", "b": "unfused"},
+    {"name": "golden", "kind": "golden", "arm": "default"},
+    {"name": "ngram-v2 ub32", "kind": "no_error", "arm": "v2_ub32", "min_drafts": 1},
+    {"name": "prompt KLD", "kind": "kld", "which": "prompt"},
+    {"name": "decode KLD", "kind": "kld", "which": "decode"}
+  ]
+}

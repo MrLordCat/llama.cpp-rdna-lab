@@ -4,10 +4,11 @@ Agreed with the user on 2026-12-21, after the D169 section 17 fix and the reposi
 to make research, testing and benchmarking cheaper: fewer one-off scripts, one way to build and run,
 quality checks that catch a bug before a commit instead of weeks later.
 
-**Status (2026-12-21):** stages 0, 1 and 2 done (PowerShell 7.7.1 in the chat terminals, toolchains on the
+**Status (2026-12-21):** stages 0 to 3 done (PowerShell 7.7.1 in the chat terminals, toolchains on the
 user PATH, `scripts/lab/env.ps1` + `build.ps1`, `run_checks` with 8 checks; `scripts/lab/lab.py` runs the
 README lanes, A/B pairs and the D171 KLD matrix, and every run lands in `build_logs/lab/runs.sqlite`).
-Next: stage 3, the quality gate.
+Stage 3 done: `lab gate vulkan|rocm` (8 min per backend) catches the four fixed bugs brought back, and
+its first run found V175. Next: stage 4, notes and outside changes.
 
 How to use this file:
 
@@ -171,29 +172,64 @@ harness difference; the four answer texts are equal in all four runs. KLD: `lab 
 --only q4` gives the upstream base PPL 5.8425 and ub512 KLD 0.015889 exactly as D171 did, and the old
 `ppl.ps1` on the same base reproduces `lab`'s fork f16 cell to the last digit (mean KLD 0.018053,
 99.9% 0.656800, same top p 94.649%). The fork cells are a little lower than D171's (f16 0.018286 ->
-0.018053, f8 0.018835 -> 0.018530); the README rounds both to 0.018 / 0.019. The old scripts stay in
-`build_logs/` (git-ignored) as references; new runs use `lab`.
+0.018053, f8 0.018835 -> 0.018530); the README rounds both to 0.018 / 0.019. The replaced scripts were
+deleted on the user's word (list in [HARNESS_INVENTORY.md](docs/local/HARNESS_INVENTORY.md)); the ROCm
+quality matrix of R173 is now `configs/lab/matrices/r173-rocm-quality.json`.
 
 ## Stage 3. A quality gate before every kernel commit
 
 Size: two or three sessions. Target: 5-10 minutes.
 
-- [ ] 3.1 Fused vs unfused, bitwise: generalize `umb.cpp` into a `test-backend-ops` mode or a test target
+- [x] 3.1 Fused vs unfused, bitwise: generalize `umb.cpp` into a `test-backend-ops` mode or a test target
       that runs every fusion a backend has against the same ops unfused on the same device (Vulkan has
       `GGML_VK_FUSION_SKIP`; ROCm needs the same switch).
-- [ ] 3.2 Server invariants. Bitwise: speculative decoding with zero drafts equals `--spec-type none`
+      Done differently: the gate runs the real model graph twice on the server, fused with the model's
+      `fusion_not_bitwise` list skipped against fusion off, so every fusion the model applies is checked
+      on its real shapes. ROCm got `GGML_CUDA_FUSION_SKIP=NAME,...` and `GGML_CUDA_FUSION_TRACE=1`
+      (`runtime_graph.inc`, every fusion site named; output bitwise unchanged). Lists, each confirmed
+      by "skip the list == fusion off": Vulkan q38 `ADD_RMS`, q4 `TOPK_MOE`; ROCm q38 `SILU_MUL`,
+      `MMVQ_GLU`, q4 `MMVQ_GLU`, `TOPK_MOE`. They round differently, they do not lose quality (ROCm q38
+      prompt KLD 0.000470 fused, 0.000544 unfused). Narrow ops still run through the `tbo` check.
+- [x] 3.2 Server invariants. Bitwise: speculative decoding with zero drafts equals `--spec-type none`
       (`zero_draft.py`). Bounded by KLD, not bitwise: another ubatch size, one card vs two, Vulkan vs ROCm.
       Write down which invariant is which.
-- [ ] 3.3 Golden greedy hashes in git (`configs/lab/golden/<model>_<backend>.json`); updated on purpose,
+      Done: the table "Invariants" in [configs/lab/gate/README.md](configs/lab/gate/README.md); the gate
+      checks zero-draft, fusion and golden bitwise, ubatch and backend by KLD, and ngram-v2 at `-ub 32`
+      for errors. One card vs two stays outside the gate.
+- [x] 3.3 Golden greedy hashes in git (`configs/lab/golden/<model>_<backend>.json`); updated on purpose,
       with the note that explains the change.
-- [ ] 3.4 Cached KLD bases: upstream writes the base once per model at a recorded upstream commit
+      Done: four files (q38/q4 x vulkan/rocm), written by `--update-golden --note` after V175; an update
+      refuses unless the other checks pass and keeps the previous date/commit/note in `history`.
+- [x] 3.4 Cached KLD bases: upstream writes the base once per model at a recorded upstream commit
       (D171 used `59b716523`), kept in `build_logs/kld-base/` with the model hash; a one-chunk short
       check for the gate, the three-chunk D171 run for final numbers.
-- [ ] 3.5 `lab gate`: narrow `test-backend-ops` on the touched ops, 3.1, 3.2 bitwise part, 3.3, short KLD.
+      Done: `build_logs/kld-base/gate/<model>-c<ctx>-n<chunks>-u<ub>.kld` with a sidecar (model sha256,
+      shard sizes, data sha256, upstream HEAD); prompt c1024 x 4 chunks at ub64, decode c512 x 2 at ub1.
+      The base runs at the check's own ubatch: upstream moves ~0.02 on Qwen4 between ub1 and ub64.
+      `lab kld-bases` lists and deletes them.
+- [x] 3.5 `lab gate`: narrow `test-backend-ops` on the touched ops, 3.1, 3.2 bitwise part, 3.3, short KLD.
+      Done: `lab gate vulkan|rocm` in 467 s / 502 s for both models. Thresholds: q38 KLD <= 0.001, q4 <= 0.025.
+      A NaN logprob fails the bitwise, golden and no_error checks; the gate refuses a KLD check when the
+      fork `llama-perplexity` is older than `llama-server` (the Vulkan build links llama statically, and
+      the vulkan/rocm build profiles now build `llama-perplexity` too).
 
 Done when the gate catches the bugs we already fixed, each brought back on purpose:
 the `SILU_MUL` shader before `c851dd694`, the MMQ partial sums (`GGML_CUDA_MMQ_SUM_UNQUANTIZED=1`),
 the D149 mask NaN at `-ub 1..4`, ngram-v2 at `-ub 32` before the replay-depth clamp.
+
+Checked on 2026-12-21, each bug brought back, the gate run, the fix restored:
+
+| Bug | Caught by |
+| --- | --- |
+| Vulkan `SILU_MUL` shader | Vulkan q38 `fusion`: 0/4 prompts equal |
+| MMQ partial sums | ROCm q38 `prompt KLD`: 0.001806 > 0.001 (0.000470 without) |
+| D149 mask NaN | ROCm q38 `zero-draft`: NaN logprobs in 71/128 tokens of one prompt |
+| ngram-v2 `-ub 32` | `ngram-v2 ub32` on both models: HTTP 500 "Invalid input batch" |
+
+The first calibration run found a live bug as well:
+[V175](docs/research/experiments/V175_qwen4_ple_multi_sequence.md), the Qwen4 PLE n-gram hash read
+the wrong history for every sequence but the first of a ubatch (a server with `-np > 1`; perplexity
+with two chunks per batch). Fixed: decode KLD 0.394 -> 0.019 (Vulkan), 0.395 -> 0.014 (ROCm).
 
 ## Stage 4. Notes and outside changes
 

@@ -1,9 +1,10 @@
 # Quality matrices
 
 Each `<id>.json` here is a list of perplexity/KLD runs (`llama-perplexity` on wikitext-2) that
-`lab matrix <id>` runs in order, one record per cell. The D171 quality table is
-[d171-quality.json](d171-quality.json); the old harnesses it replaces are
-`build_logs/d171-quality/matrix.ps1` and `ppl.ps1`.
+`lab matrix <id>` runs in order, one record per cell. The README quality table (D171) is
+[d171-quality.json](d171-quality.json), the ROCm gate of R173 P5 is
+[r173-rocm-quality.json](r173-rocm-quality.json). They replace `build_logs/d171-quality/matrix.ps1`,
+`rocm_matrix.ps1` and `ppl.ps1`, which reproduced the same numbers and were deleted on 2026-12-21.
 
 ## Schema
 

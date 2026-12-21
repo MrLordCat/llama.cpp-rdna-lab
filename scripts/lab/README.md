@@ -18,8 +18,10 @@ module path itself).
 | `lanes` | lists the lanes in `configs/lab/lanes/` |
 | `lane <id> [--levels 1,3] [--devices X] [--tag T] [--dry-run]` | one lane: preflight, plan (`serve.ps1 -Json`), server, bench2 levels, answer checks, graceful stop, record |
 | `ab <lane> --arm a:bin=X --arm b:bin=Y [--r2]` | two arms in the order A B (or A B B A), the same plan for both; refuses a delta when anything but the arm differs |
-| `kld --name N --impl fork\|upstream\|rocm --model M --mode base\|kld\|ppl ...` | one `llama-perplexity` run, the `build_logs/d171-quality/ppl.ps1` equivalent |
+| `kld --name N --impl fork\|upstream\|rocm --model M --mode base\|kld\|ppl ...` | one `llama-perplexity` run (replaced the deleted `build_logs/d171-quality/ppl.ps1`) |
 | `matrix <id> [--only q4] [--list] [--dry-run]` | a resumable KLD matrix from `configs/lab/matrices/` (the D171 README table: `d171-quality`) |
+| `gate <vulkan\|rocm> [--models q38,q4] [--only ...] [--ops OP,...] [--update-golden --note T [--force]] [--report-only] [--ignore-events] [--dry-run]` | quality gate from `configs/lab/gate/`: bitwise arms, golden hashes, ngram-v2 ub32 no-error, short KLD against cached upstream bases, optional `test-backend-ops` ops |
+| `kld-bases [--list\|--delete NAME]` | cached gate KLD bases in `build_logs/kld-base/gate/` with sizes |
 | `runs`, `run-show <uid>`, `report --lane L` | the run record (`build_logs/lab/runs.sqlite`) and tables made from it |
 | `events [--days N]`, `tuning [show\|set STATE]` | WHEA / Kernel-Power / BugCheck / Display events; the GPU tuning state of this machine |
 | `env <binary>`, `preflight`, `compare a.json b.json` | the child environment of a build, the idle check, two saved answers side by side |
@@ -67,6 +69,11 @@ The default job count is the logical processor count.
     .\scripts\lab\build.ps1 -Profile vulkan -Targets llama-server,rpc-server -Jobs 8
     .\scripts\lab\build.ps1 -Profile rocm -BuildDir build-rocm-new -DryRun
     .\scripts\lab\build.ps1 -Profile rocm -Reconfigure
+
+The vulkan and rocm defaults include `llama-perplexity`, which `lab kld` and
+`lab gate` run: the Vulkan executables link llama statically, so a target that is
+not built keeps the old code (ROCm uses `llama.dll`). With `-Targets`, list it
+yourself when it matters.
 
 `-DryRun` prints both commands without executing them. `-Reconfigure` explicitly
 configures an existing cache. A build stops if a listed server or benchmark

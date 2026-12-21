@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any
 
 
@@ -41,6 +42,15 @@ def logprob_seq(resp: dict[str, Any]) -> list[tuple[str, float]]:
     return [(entry["token"], entry["logprob"]) for entry in content]
 
 
+def _finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def nonfinite_logprobs(seq: list[tuple[str, Any]]) -> int:
+    """Entries whose logprob is not a finite number (llama-server writes a NaN logprob as null)."""
+    return sum(1 for _, logprob in seq if not _finite(logprob))
+
+
 def logprob_sha256(seq: list[tuple[str, float]]) -> str:
     """Hash of the logprob sequence; json writes floats by repr, so 1e-7 changes it."""
     return hashlib.sha256(json.dumps(seq).encode("utf-8")).hexdigest()
@@ -62,7 +72,11 @@ def compare_logprobs(
         b_token, b_lp = b_seq[index]
         first_diff = (index, a_token, b_token, a_lp, b_lp)
     max_abs_dlogprob = max(
-        (abs(left[1] - right[1]) for left, right in zip(a_seq, b_seq) if left[0] == right[0]),
+        (
+            abs(left[1] - right[1])
+            for left, right in zip(a_seq, b_seq)
+            if left[0] == right[0] and _finite(left[1]) and _finite(right[1])
+        ),
         default=0.0,
     )
     return {

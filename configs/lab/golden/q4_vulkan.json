@@ -1,0 +1,68 @@
+{
+  "model": "q4",
+  "backend": "vulkan",
+  "model_file": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "model_path": "models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "model_bytes": 35184587040,
+  "binary_combined_sha256": "5ed521e2ca4e0ce58ed682d65f62d5d0dc069729b7305c2faa7e2ed33a49fcbf",
+  "commit": "84a0a7313-dirty",
+  "dirty": true,
+  "date": "2026-12-21",
+  "note": "stage 3 first golden, after V175 PLE fix",
+  "server_argv": [
+    "build-vulkan-gcc16/bin/llama-server.exe",
+    "-c",
+    "16384",
+    "-fa",
+    "on",
+    "-ngl",
+    "999",
+    "-sm",
+    "layer",
+    "-ts",
+    "5,5",
+    "-b",
+    "8192",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "-np",
+    "1",
+    "-fit",
+    "off",
+    "--jinja",
+    "--cache-ram",
+    "0",
+    "--no-warmup",
+    "--seed",
+    "42",
+    "-m",
+    "models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "-dev",
+    "Vulkan1,Vulkan0"
+  ],
+  "prompts": {
+    "ru_list": {
+      "text_sha256": "d0a574a19ffdd06f384df6393cb2640453d901350b89c63a122ec9b62e04e410",
+      "logprob_sha256": "6fdb3c2a118d67c5dcbb4f71fc87ee2ac8b2111512e9d79a6b73b532db9a44c8",
+      "n_tokens": 128
+    },
+    "en_math": {
+      "text_sha256": "45a9b446e2bf719c668166662f212aaba9e8c9145ba51f30083000480be48324",
+      "logprob_sha256": "f3d0924c6e96a8f74db65cf354f7bc3fd111b9a7f0f2505116b38578cca07945",
+      "n_tokens": 128
+    },
+    "py_hints": {
+      "text_sha256": "db6862d7692793f38027204884a96fd1c5890741663a9e302a4b9dbbc494cbd7",
+      "logprob_sha256": "f2c122329f36585784d84cc72f3ce7b2cbbee6181426112661c6a8438492a4bb",
+      "n_tokens": 128
+    },
+    "ru_edit": {
+      "text_sha256": "a28ef007eb4a1f279093e4de937eb1319fa7dafef5d3b4f14219025f8cd23043",
+      "logprob_sha256": "16e57aa68a4434087aa94d2674ecb243a4d86b30d9cc885fce07e96bf15902e7",
+      "n_tokens": 128
+    }
+  },
+  "history": []
+}

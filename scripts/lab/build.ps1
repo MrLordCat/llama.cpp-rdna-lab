@@ -35,10 +35,12 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $start = Get-Date
 $repo = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+# llama-perplexity is a default GPU target because lab kld and lab gate run it: the Vulkan executables
+# link llama statically, so a target left out keeps the old code (a fix looked like no change in V175)
 $defaults = @{
     cpu = @{ Dir = 'build-cpu'; Targets = @('llama-server', 'llama-cli', 'llama-bench') }
-    vulkan = @{ Dir = 'build-vulkan-gcc16'; Targets = @('llama-server', 'llama-bench', 'rpc-server') }
-    rocm = @{ Dir = 'build-rocm102'; Targets = @('llama-server', 'llama-bench') }
+    vulkan = @{ Dir = 'build-vulkan-gcc16'; Targets = @('llama-server', 'llama-bench', 'llama-perplexity', 'rpc-server') }
+    rocm = @{ Dir = 'build-rocm102'; Targets = @('llama-server', 'llama-bench', 'llama-perplexity') }
 }
 if (-not $BuildDir) { $BuildDir = $defaults[$Profile].Dir }
 if ($AdditionalTargets) {

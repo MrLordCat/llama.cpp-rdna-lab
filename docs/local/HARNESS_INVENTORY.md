@@ -17,7 +17,11 @@ or gates. Other scripts found in the notes and folders are listed by path only i
 **Superseded (end of stage 2, 2026-12-21):** the README lane chain (`readme_run.ps1` -> `d162-easy/run.ps1` ->
 `answers_generic.py`) is replaced by `lab lane <id>`, and `d171-quality/ppl.ps1` + `matrix.ps1` by `lab kld` /
 `lab matrix d171-quality`; both reproduced the old numbers on adjacent runs (TOOLING_PLAN stage 2, the check at
-its end). The old files stay in `build_logs/` as references. The remaining "merge" rows below are still open
+its end). Deleted on 2026-12-21 at the user's word: `readme_run.ps1`, `d162-easy/run.ps1`,
+`answers_generic.py`, `d171-quality/ppl.ps1`, `matrix.ps1`, `rocm_matrix.ps1` (now
+`configs/lab/matrices/r173-rocm-quality.json`), `r172-rocm/run1.ps1`, `d164-fp8/ab.ps1`, `d160-single-gpu/run.ps1`.
+About 60 one-off scripts in `build_logs/` still call them; they are historical and no longer run. The
+remaining "merge" rows below are still open
 and move into `scripts/lab/` when a task needs them (stage 3 takes `zero_draft.py` and `umb.cpp`).
 
 ## Index

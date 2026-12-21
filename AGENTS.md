@@ -262,6 +262,14 @@ checks, `lab ab` for an A/B pair, `lab matrix d171-quality` for the KLD table,
 `lab runs` / `lab report` for the run history. They preflight (no other GPU
 program, free port and RAM), stop the server gracefully, and record every run.
 
+Before committing a kernel, fusion, graph or speculative-decoding change, run the
+quality gate of the backend it touches: `python -I scripts/lab/lab.py gate vulkan`
+or `gate rocm` (about 8 minutes, both models: zero-draft and fusion bitwise,
+golden hashes, ngram-v2 at `-ub 32`, short KLD against cached upstream bases;
+see `configs/lab/gate/README.md`). Build the profile first: the gate refuses a
+`llama-perplexity` older than `llama-server`. A golden change is made on purpose
+with `--update-golden --note "why"`.
+
 Always finish with `git diff --check`. Do not run GPU server probes merely to
 print version/help output.
 
