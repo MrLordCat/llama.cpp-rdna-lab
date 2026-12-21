@@ -18,6 +18,7 @@
   .\serve.ps1 q4 -Mtp       # Qwen4 Q4 with MTP (ngram-v2 drafts are on by default; -NoNgram turns them off)
   .\serve.ps1 qwen38 -DryRun
   .\serve.ps1 q6 -Devices Vulkan2 -Ctx 65536
+  .\serve.ps1 q4 -Json      # the plan as one JSON object (for scripts), nothing started
 #>
 param(
     [Parameter(Position = 0)][ValidateSet('q6', 'q4', 'qwen38')][string]$Model = 'q6',
@@ -31,6 +32,9 @@ param(
     [int]$Port = 8080,
     [int]$Threads = 0,
     [switch]$DryRun,
+    # print the plan as one JSON object on stdout instead of the text report and exit (implies -DryRun);
+    # scripts/lab reads it, so the scripts no longer parse the text with their own regexes
+    [switch]$Json,
     [string[]]$Extra = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -432,6 +436,17 @@ if ($Mtp) {
 $args_ += $Extra
 
 # --------------------------------------------------------------------------- report
+if ($Json) {
+    $gpuList = @($gpus | ForEach-Object {
+        [ordered]@{ dev = $_.dev; name = $_.name; total_mib = $_.total; free_mib = $_.free; others_mib = $_.others } })
+    $plan = [ordered]@{
+        preset = $Model; name = $p.name; model = $file; bin = $Bin; tier = $tier; ctx = $Ctx; kv = $kvType
+        mtp = [bool]$Mtp; ngram = [bool]$ngram; threads = $Threads; ram_mib = $ramMiB
+        gpus = $gpuList; split = @($cardLines); notes = @($notes); env = $env_; args = @($args_)
+    }
+    ConvertTo-Json -InputObject $plan -Depth 6 -Compress
+    exit 0
+}
 Write-Host "model : $($p.name)  ($file)"
 foreach ($g in $gpus) {
     $held = if ($g.others -ge 64) { ", other processes hold $($g.others) MiB" } else { '' }

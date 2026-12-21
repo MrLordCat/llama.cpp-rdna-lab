@@ -1,0 +1,57 @@
+{
+  "set": "m3-lang",
+  "version": 1,
+  "description": "The 4 language prompts of D165 M3 (m3_lang.py PROMPTS), 400 tokens each. Items and order are identical to the first 4 items of p52.",
+  "source": "build_logs/d165-decode/m3_lang.py: PROMPTS and chat(); equal to build_logs/d166-quality/prompts.json P52 first 4",
+  "frozen": "2026-12-14",
+  "defaults": {
+    "max_tokens": 400,
+    "temperature": 0.0,
+    "seed": 42,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "items": [
+    {
+      "id": "ru_essay",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши подробное эссе (около 400 слов) о том, как изменилась жизнь в небольших городах России за последние тридцать лет. Пиши только по-русски."
+        }
+      ]
+    },
+    {
+      "id": "ru_tech",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни по-русски, подробно и с примерами, как работает кэш KV в трансформерах, почему он растёт с длиной контекста и какие есть способы его сжать."
+        }
+      ]
+    },
+    {
+      "id": "code",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python module that implements an LRU cache with TTL expiry, thread safety and type hints, with docstrings and a small pytest test suite."
+        }
+      ]
+    },
+    {
+      "id": "en",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain in detail how a modern CPU branch predictor works, including TAGE, and why mispredictions are expensive."
+        }
+      ]
+    }
+  ]
+}

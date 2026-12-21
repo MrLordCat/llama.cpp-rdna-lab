@@ -1,0 +1,537 @@
+{
+  "set": "p52",
+  "version": 1,
+  "description": "The 52 chat prompts of D165 M6 / D166 (m6_agree.py --big), 400 tokens each: 4 base language prompts, 8 S1/M6 prompts and 40 --big prompts (ru_x, ru_l, en_x, code_x, math_x, tr_x). Keys and order are the original ones.",
+  "source": "build_logs/d166-quality/prompts.json key P52 (same as build_logs/d166-quality/prompts.py:_p52 and build_logs/d165-decode/m6_agree.py --big)",
+  "frozen": "2026-12-14",
+  "defaults": {
+    "max_tokens": 400,
+    "temperature": 0.0,
+    "seed": 42,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "items": [
+    {
+      "id": "ru_essay",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши подробное эссе (около 400 слов) о том, как изменилась жизнь в небольших городах России за последние тридцать лет. Пиши только по-русски."
+        }
+      ]
+    },
+    {
+      "id": "ru_tech",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни по-русски, подробно и с примерами, как работает кэш KV в трансформерах, почему он растёт с длиной контекста и какие есть способы его сжать."
+        }
+      ]
+    },
+    {
+      "id": "code",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python module that implements an LRU cache with TTL expiry, thread safety and type hints, with docstrings and a small pytest test suite."
+        }
+      ]
+    },
+    {
+      "id": "en",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain in detail how a modern CPU branch predictor works, including TAGE, and why mispredictions are expensive."
+        }
+      ]
+    },
+    {
+      "id": "ru_story",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши короткий рассказ (около 250 слов) о смотрителе маяка, который нашёл в бутылке письмо из будущего."
+        }
+      ]
+    },
+    {
+      "id": "ru_explain",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, чем отличается TCP от UDP, и когда какой протокол выбирать. Ответ на русском."
+        }
+      ]
+    },
+    {
+      "id": "ru_list",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Составь план подготовки к марафону на 12 недель: по неделям, кратко, с объёмами бега."
+        }
+      ]
+    },
+    {
+      "id": "ru_mix",
+      "lang": "mixed",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Переведи на русский и кратко прокомментируй: 'The quick brown fox jumps over the lazy dog' и 'Premature optimization is the root of all evil'."
+        }
+      ]
+    },
+    {
+      "id": "en_math",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Solve step by step: a train leaves at 9:40 at 72 km/h, a second train leaves the same station at 10:15 at 90 km/h on the same track. When and where does the second catch up?"
+        }
+      ]
+    },
+    {
+      "id": "en_essay",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a balanced 250-word argument for and against four-day work weeks."
+        }
+      ]
+    },
+    {
+      "id": "code_cpp",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a C++17 function that parses a CSV line with quoted fields (double quotes, escaped by doubling) into a std::vector<std::string>. Add a few tests in main()."
+        }
+      ]
+    },
+    {
+      "id": "code_sql",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Given tables orders(id, customer_id, total, created_at) and customers(id, name, country), write SQL for the top 3 customers by revenue per country in 2025, and explain the query."
+        }
+      ]
+    },
+    {
+      "id": "ru_x0",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое квантовая запутанность. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x1",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое инфляция. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x2",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое фотосинтез. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x3",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое блокчейн. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x4",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое иммунитет. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x5",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое чёрные дыры. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x6",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое рекурсия в программировании. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x7",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое налоговый вычет. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x8",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое глобальное потепление. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_x9",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, что такое как работают нейросети. Ответ на русском, 150-200 слов."
+        }
+      ]
+    },
+    {
+      "id": "ru_l0",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши вежливое письмо соседу с просьбой не шуметь по ночам."
+        }
+      ]
+    },
+    {
+      "id": "ru_l1",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши вежливое письмо начальнику с просьбой об отпуске."
+        }
+      ]
+    },
+    {
+      "id": "ru_l2",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши вежливое письмо другу, который переехал в другую страну."
+        }
+      ]
+    },
+    {
+      "id": "ru_l3",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши вежливое письмо в управляющую компанию о протечке крыши."
+        }
+      ]
+    },
+    {
+      "id": "ru_l4",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши вежливое письмо учителю сына с благодарностью."
+        }
+      ]
+    },
+    {
+      "id": "en_x0",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain photosynthesis to a high-school student in about 200 words."
+        }
+      ]
+    },
+    {
+      "id": "en_x1",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain how vaccines work to a high-school student in about 200 words."
+        }
+      ]
+    },
+    {
+      "id": "en_x2",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain the stock market to a high-school student in about 200 words."
+        }
+      ]
+    },
+    {
+      "id": "en_x3",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain plate tectonics to a high-school student in about 200 words."
+        }
+      ]
+    },
+    {
+      "id": "en_x4",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain public-key cryptography to a high-school student in about 200 words."
+        }
+      ]
+    },
+    {
+      "id": "en_x5",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain the French Revolution to a high-school student in about 200 words."
+        }
+      ]
+    },
+    {
+      "id": "en_x6",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain how GPS works to a high-school student in about 200 words."
+        }
+      ]
+    },
+    {
+      "id": "en_x7",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain compound interest to a high-school student in about 200 words."
+        }
+      ]
+    },
+    {
+      "id": "code_x0",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that merges overlapping intervals. Include a docstring and a short example."
+        }
+      ]
+    },
+    {
+      "id": "code_x1",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that checks whether a string is a valid IPv4 address. Include a docstring and a short example."
+        }
+      ]
+    },
+    {
+      "id": "code_x2",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that implements an LRU cache with O(1) operations. Include a docstring and a short example."
+        }
+      ]
+    },
+    {
+      "id": "code_x3",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that computes the Levenshtein distance. Include a docstring and a short example."
+        }
+      ]
+    },
+    {
+      "id": "code_x4",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that flattens an arbitrarily nested list. Include a docstring and a short example."
+        }
+      ]
+    },
+    {
+      "id": "code_x5",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that parses a duration like '1h20m5s' into seconds. Include a docstring and a short example."
+        }
+      ]
+    },
+    {
+      "id": "code_x6",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that finds the k most frequent words in a text. Include a docstring and a short example."
+        }
+      ]
+    },
+    {
+      "id": "code_x7",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that does a topological sort of a dependency dict. Include a docstring and a short example."
+        }
+      ]
+    },
+    {
+      "id": "math_x0",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Реши по шагам / solve step by step: Сколько будет 17% от 2350 и сколько останется после вычета?"
+        }
+      ]
+    },
+    {
+      "id": "math_x1",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Реши по шагам / solve step by step: A rectangle has perimeter 46 cm and area 120 cm^2. Find its sides."
+        }
+      ]
+    },
+    {
+      "id": "math_x2",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Реши по шагам / solve step by step: В классе 28 учеников, мальчиков на 4 больше, чем девочек. Сколько девочек?"
+        }
+      ]
+    },
+    {
+      "id": "math_x3",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Реши по шагам / solve step by step: What is the probability of getting at least one six in four rolls of a fair die?"
+        }
+      ]
+    },
+    {
+      "id": "math_x4",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Реши по шагам / solve step by step: Найди сумму всех двузначных чисел, которые делятся на 7."
+        }
+      ]
+    },
+    {
+      "id": "tr_x0",
+      "lang": "mixed",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Переведи (на русский или на английский, смотря на каком языке оригинал) и объясни смысл: 'Knowledge is power, but enthusiasm pulls the switch.'"
+        }
+      ]
+    },
+    {
+      "id": "tr_x1",
+      "lang": "mixed",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Переведи (на русский или на английский, смотря на каком языке оригинал) и объясни смысл: 'The best time to plant a tree was 20 years ago. The second best time is now.'"
+        }
+      ]
+    },
+    {
+      "id": "tr_x2",
+      "lang": "mixed",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Переведи (на русский или на английский, смотря на каком языке оригинал) и объясни смысл: 'Измерить можно только то, что определено.'"
+        }
+      ]
+    },
+    {
+      "id": "tr_x3",
+      "lang": "mixed",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Переведи (на русский или на английский, смотря на каком языке оригинал) и объясни смысл: 'Работа не волк, в лес не убежит.'"
+        }
+      ]
+    }
+  ]
+}

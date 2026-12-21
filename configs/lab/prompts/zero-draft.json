@@ -1,0 +1,64 @@
+{
+  "set": "zero-draft",
+  "version": 1,
+  "description": "The 4 prompts of the zero-draft bitwise invariant (rdna-boosts-pr/zero_draft.py KEYS): plain/ru_list, plain/en_math, edit/py_hints, edit/ru_edit; 128 tokens with top-1 logprobs and no thinking.",
+  "source": "build_logs/rdna-boosts-pr/zero_draft.py: KEYS and msgs(); messages from build_logs/d165-decode/s1_ngram.py EDIT/PLAIN (exec of the text()..S1_MODEL slice)",
+  "frozen": "2026-12-21",
+  "defaults": {
+    "max_tokens": 128,
+    "temperature": 0.0,
+    "seed": 42,
+    "logprobs": true,
+    "top_logprobs": 1,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "items": [
+    {
+      "id": "ru_list",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Составь план подготовки к марафону на 12 недель: по неделям, кратко, с объёмами бега."
+        }
+      ],
+      "notes": "S1 plain/ru_list; live s1_ngram.py on 2026-12-21 equals frozen p52/ru_list."
+    },
+    {
+      "id": "en_math",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Solve step by step: a train leaves at 9:40 at 72 km/h, a second train leaves the same station at 10:15 at 90 km/h on the same track. When and where does the second catch up?"
+        }
+      ],
+      "notes": "S1 plain/en_math; live s1_ngram.py on 2026-12-21 equals frozen p52/en_math."
+    },
+    {
+      "id": "py_hints",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add type hints to every function in this file. Output the complete file and nothing else.\n\n```python\n\"\"\"D165 H1: compare generated text of two answers_generic runs (greedy, so exact changes must match token for token).\n\nusage: python h1_compare.py <series_a> <series_b>   (series names under build_logs/d147-iq4xs, e.g. d162_d165_h1_off_a)\n\"\"\"\nimport hashlib\nimport json\nimport sys\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parents[1] / \"d147-iq4xs\"\n\n\ndef run_dir(series):\n    dirs = sorted((p for p in (ROOT / series).iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)\n    return dirs[-1]\n\n\ndef texts(d):\n    out = {}\n    for f in sorted(d.glob(\"*.json\")):\n        if f.name == \"run.json\":\n            continue\n        data = json.loads(f.read_text(encoding=\"utf-8\"))\n        # bench-lN.json: bench2 completion; lN-*-record.json: answer checks with a fingerprint\n        if \"response_sha256\" in data:\n            out[f.stem] = data[\"response_sha256\"]\n        else:\n            s = json.dumps(data.get(\"content\", data.get(\"response\", data)), ensure_ascii=False, sort_keys=True)\n            out[f.stem] = hashlib.sha256(s.encode(\"utf-8\")).hexdigest()\n    return out\n\n\ndef h1_lines(d):\n    log = (d / \"server.log\").read_text(encoding=\"utf-8\", errors=\"replace\")\n    return [l for l in log.splitlines() if \"async host inputs\" in l or \"D165 H2\" in l]\n\n\na, b = run_dir(sys.argv[1]), run_dir(sys.argv[2])\nta, tb = texts(a), texts(b)\nprint(f\"A: {a.name}\\n   H1 log: {h1_lines(a) or 'none'}\")\nprint(f\"B: {b.name}\\n   H1 log: {h1_lines(b) or 'none'}\")\nsame = True\nfor k in sorted(set(ta) | set(tb)):\n    eq = ta.get(k) == tb.get(k)\n    same &= eq\n    print(f\"  {k:28s} {'same' if eq else 'DIFFERENT'}\")\nprint(\"ALL SAME\" if same else \"MISMATCH\")\n```"
+        }
+      ],
+      "notes": "S1 edit/py_hints; live s1_ngram.py on 2026-12-21 equals frozen s1-edit/py_hints (E8)."
+    },
+    {
+      "id": "ru_edit",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Исправь в этом тексте только опечатки и верни его целиком:\n\nСегодня мы проверили, как работает сервер с двумя видеокартами. Скорость генерации состовляет около 150 токенов в секунду, а скорость обработки промпта - почти 5000. При этом память используеться почти полностью: на первой карте занято 12 ГБ, на второй - 14. Если увеличить контекст до 128 тысяч, то кеш перестанет помещатся и часть слоёв уйдёт в оперативную память. Это снизит скорость в несколько раз, поэтому для длиного контекста лучше включать квантованый кеш. Мы также сравнили новую версию модели со старой: новая отвечает чуть точнее, а скорость осталась прежней. В следующий раз проверим работу с одной картой и сравним результаты."
+        }
+      ],
+      "notes": "S1 edit/ru_edit; live s1_ngram.py on 2026-12-21 equals frozen s1-edit/ru_edit (E8)."
+    }
+  ],
+  "notes": "zero_draft.py builds its messages live from s1_ngram.py EDIT/PLAIN; on 2026-12-21 the two edit items equal the frozen E8 copies and the two plain items equal frozen P52."
+}

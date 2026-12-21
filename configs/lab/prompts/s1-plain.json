@@ -1,0 +1,77 @@
+{
+  "set": "s1-plain",
+  "version": 1,
+  "description": "The 6 plain chat prompts of D165 S1 (s1_ngram.py PLAIN), 400 tokens each: Russian story, explanation and running plan, English math and essay, C++ code.",
+  "source": "build_logs/d165-decode/s1_ngram.py: PLAIN and chat()",
+  "frozen": "2026-12-21",
+  "defaults": {
+    "max_tokens": 400,
+    "temperature": 0.0,
+    "seed": 42,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "items": [
+    {
+      "id": "ru_story",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Напиши короткий рассказ (около 250 слов) о смотрителе маяка, который нашёл в бутылке письмо из будущего."
+        }
+      ]
+    },
+    {
+      "id": "ru_explain",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Объясни простыми словами, чем отличается TCP от UDP, и когда какой протокол выбирать. Ответ на русском."
+        }
+      ]
+    },
+    {
+      "id": "ru_list",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Составь план подготовки к марафону на 12 недель: по неделям, кратко, с объёмами бега."
+        }
+      ]
+    },
+    {
+      "id": "en_math",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Solve step by step: a train leaves at 9:40 at 72 km/h, a second train leaves the same station at 10:15 at 90 km/h on the same track. When and where does the second catch up?"
+        }
+      ]
+    },
+    {
+      "id": "en_essay",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a balanced 250-word argument for and against four-day work weeks."
+        }
+      ]
+    },
+    {
+      "id": "code_cpp",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a C++17 function that parses a CSV line with quoted fields (double quotes, escaped by doubling) into a std::vector<std::string>. Add a few tests in main()."
+        }
+      ]
+    }
+  ]
+}

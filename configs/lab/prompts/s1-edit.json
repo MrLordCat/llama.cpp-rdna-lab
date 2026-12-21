@@ -1,0 +1,114 @@
+{
+  "set": "s1-edit",
+  "version": 1,
+  "description": "The 8 S1 file-edit tasks (E8): complete a Python file, rename variables in a Python file, comment a C function, extend a JSON config, add a PowerShell parameter, fix a Markdown section, a two-turn code edit and a Russian typo fix; 1500 tokens each.",
+  "source": "build_logs/d166-quality/prompts.json key E8 (frozen 2026-12-14); original build_logs/d165-decode/s1_ngram.py EDIT",
+  "frozen": "2026-12-14",
+  "defaults": {
+    "max_tokens": 1500,
+    "temperature": 0.0,
+    "seed": 42,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "items": [
+    {
+      "id": "py_hints",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add type hints to every function in this file. Output the complete file and nothing else.\n\n```python\n\"\"\"D165 H1: compare generated text of two answers_generic runs (greedy, so exact changes must match token for token).\n\nusage: python h1_compare.py <series_a> <series_b>   (series names under build_logs/d147-iq4xs, e.g. d162_d165_h1_off_a)\n\"\"\"\nimport hashlib\nimport json\nimport sys\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parents[1] / \"d147-iq4xs\"\n\n\ndef run_dir(series):\n    dirs = sorted((p for p in (ROOT / series).iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)\n    return dirs[-1]\n\n\ndef texts(d):\n    out = {}\n    for f in sorted(d.glob(\"*.json\")):\n        if f.name == \"run.json\":\n            continue\n        data = json.loads(f.read_text(encoding=\"utf-8\"))\n        # bench-lN.json: bench2 completion; lN-*-record.json: answer checks with a fingerprint\n        if \"response_sha256\" in data:\n            out[f.stem] = data[\"response_sha256\"]\n        else:\n            s = json.dumps(data.get(\"content\", data.get(\"response\", data)), ensure_ascii=False, sort_keys=True)\n            out[f.stem] = hashlib.sha256(s.encode(\"utf-8\")).hexdigest()\n    return out\n\n\ndef h1_lines(d):\n    log = (d / \"server.log\").read_text(encoding=\"utf-8\", errors=\"replace\")\n    return [l for l in log.splitlines() if \"async host inputs\" in l or \"D165 H2\" in l]\n\n\na, b = run_dir(sys.argv[1]), run_dir(sys.argv[2])\nta, tb = texts(a), texts(b)\nprint(f\"A: {a.name}\\n   H1 log: {h1_lines(a) or 'none'}\")\nprint(f\"B: {b.name}\\n   H1 log: {h1_lines(b) or 'none'}\")\nsame = True\nfor k in sorted(set(ta) | set(tb)):\n    eq = ta.get(k) == tb.get(k)\n    same &= eq\n    print(f\"  {k:28s} {'same' if eq else 'DIFFERENT'}\")\nprint(\"ALL SAME\" if same else \"MISMATCH\")\n```"
+        }
+      ],
+      "notes": "Frozen E8 copy; live s1_ngram.py EDIT matches on 2026-12-21."
+    },
+    {
+      "id": "py_rename",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Rename the variables a_n and b_n to name_a and name_b everywhere. Output the complete file only.\n\n```python\n\"\"\"D165: compare two m6_agree_<variant>.json files prompt by prompt (texts, accepted/drafted, tok/s).\n\nusage: python -I agree_pair.py <variant_a> <variant_b>\n\"\"\"\nimport json\nimport sys\nfrom pathlib import Path\n\nD = Path(__file__).parent\na_n, b_n = sys.argv[1], sys.argv[2]\na = json.loads((D / f\"m6_agree_{a_n}.json\").read_text(encoding=\"utf-8\"))\nb = json.loads((D / f\"m6_agree_{b_n}.json\").read_text(encoding=\"utf-8\"))\nsame_text = same_acc = 0\nfor k in a:\n    x, y = a[k], b[k]\n    st, sa = x[\"text\"] == y[\"text\"], (x[\"acc\"], x[\"draft\"]) == (y[\"acc\"], y[\"draft\"])\n    same_text += st\n    same_acc += sa\n    if not (st and sa):\n        print(f\"  {k:10} text {'same' if st else 'DIFF'}  acc {x['acc']}/{x['draft']} vs {y['acc']}/{y['draft']}\")\nn = len(a)\nta = sum(v[\"tps\"] for v in a.values()) / n\ntb = sum(v[\"tps\"] for v in b.values()) / n\naa = sum(v[\"acc\"] for v in a.values()), sum(v[\"draft\"] for v in a.values())\nab = sum(v[\"acc\"] for v in b.values()), sum(v[\"draft\"] for v in b.values())\nprint(f\"texts identical {same_text}/{n}, acceptance identical {same_acc}/{n}\")\nprint(f\"acc {a_n} {aa[0]}/{aa[1]}, {b_n} {ab[0]}/{ab[1]}\")\nprint(f\"mean tok/s {a_n} {ta:.1f}, {b_n} {tb:.1f} ({100 * (tb / ta - 1):+.1f}%)\")\n\n# language in the Russian answers (code blocks dropped), as in m6_agree.py\nimport re  # noqa: E402\nfor name, r in ((a_n, a), (b_n, b)):\n    cjk = lat = 0\n    for k, v in r.items():\n        if not (k.startswith(\"ru_\") or k in (\"math_x0\", \"math_x2\", \"math_x4\")):\n            continue\n        t = re.sub(r\"```.*?```\", \"\", v[\"text\"], flags=re.S)\n        cjk += len(re.findall(r\"[぀-ヿ㐀-鿿가-힯]\", t))\n        lat += len(re.findall(r\"\\b[A-Za-z]{3,}\\b\", t))\n    print(f\"  {name:14} Russian answers: CJK {cjk}, Latin words {lat}\")\n```"
+        }
+      ],
+      "notes": "Frozen E8 copy; live s1_ngram.py EDIT matches on 2026-12-21."
+    },
+    {
+      "id": "c_comment",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add a one-line comment above each for loop in this C function. Output the complete function only.\n\n```c\nstatic bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {\n    if (galloc->n_nodes != graph->n_nodes) {\n#ifndef NDEBUG\n        GGML_LOG_DEBUG(\"%s: graph has different number of nodes\\n\", __func__);\n#endif\n        return true;\n    }\n\n    if (galloc->n_leafs != graph->n_leafs) {\n#ifndef NDEBUG\n        GGML_LOG_DEBUG(\"%s: graph has different number of leafs\\n\", __func__);\n#endif\n        return true;\n    }\n\n    // D165 M6 step 2: a leaf that no node reads (an input kept allocated for set_input) is not\n    // covered by the src checks below, so a grown one would be placed past its slot\n    for (int i = 0; i < graph->n_leafs; i++) {\n        struct ggml_tensor * leaf = graph->leafs[i];\n        if (!ggml_gallocr_node_needs_realloc(galloc, leaf, &galloc->leaf_allocs[i].leaf)) {\n#ifndef NDEBUG\n            GGML_LOG_DEBUG(\"%s: leaf %s is not valid\\n\", __func__, leaf->name);\n#endif\n            return true;\n        }\n    }\n\n    for (int i = 0; i < graph->n_nodes; i++) {\n        struct ggml_tensor * node = graph->nodes[i];\n        struct node_alloc * node_alloc = &galloc->node_allocs[i];\n\n        if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {\n#ifndef NDEBUG\n            GGML_LOG_DEBUG(\"%s: node %s is not valid\\n\", __func__, node->name);\n#endif\n            return true;\n        }\n\n        for (int j = 0; j < GGML_MAX_SRC; j++) {\n            struct ggml_tensor * src = node->src[j];\n            if (src == NULL) {\n                continue;\n            }\n            if (!ggml_gallocr_node_needs_realloc(galloc, src, &node_alloc->src[j])) {\n#ifndef NDEBUG\n                GGML_LOG_DEBUG(\"%s: src %d (%s) of node %s is not valid\\n\", __func__, j, src->name, node->name);\n#endif\n                return true;\n            }\n        }\n    }\n\n    return false;\n}\n```"
+        }
+      ],
+      "notes": "Frozen E8 copy. Live s1_ngram.py EDIT drifted by 2026-12-21: ggml/src/ggml-alloc.c lines 1043-1097 changed (frozen 1923 chars, live 2379 chars)."
+    },
+    {
+      "id": "json_add",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add a session \"4\" named \"extreme\" with ctx 200704, 10 turns, input_tokens 8192 and decode_tokens 1024. Output the complete JSON only.\n\n```json\n{\n  \"$doc\": \"Агентные сессии: 10 ходов, контекст растёт, KV переиспользуется (cache_prompt). input_tokens - входная часть каждого хода (текст 'запроса агента'), decode_tokens - генерация на ход.\",\n  \"sessions\": {\n    \"1\": {\n      \"name\": \"light\",\n      \"ctx\": 32768,\n      \"turns\": 10,\n      \"input_tokens\": 1024,\n      \"decode_tokens\": 128\n    },\n    \"2\": {\n      \"name\": \"medium\",\n      \"ctx\": 98304,\n      \"turns\": 10,\n      \"input_tokens\": 2048,\n      \"decode_tokens\": 256\n    },\n    \"3\": {\n      \"name\": \"heavy\",\n      \"ctx\": 131072,\n      \"turns\": 10,\n      \"input_tokens\": 4096,\n      \"decode_tokens\": 512\n    }\n  },\n  \"omit_meta_length\": true\n}\n```"
+        }
+      ],
+      "notes": "Frozen E8 copy; live s1_ngram.py EDIT matches on 2026-12-21."
+    },
+    {
+      "id": "ps_param",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add a -Runs parameter (default 1) that repeats the whole -Order list that many times. Output the complete script only.\n\n```powershell\n# D165: env A/B in one binary on Qwen4 Q4 (two cards, f8 KV), through the answers harness (speed, answers, VRAM peaks).\n# -Variants 'A=ENV;ENV|B=ENV' ; each name gets its env on top of GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1. -Order 'A,B,B,A'.\nparam([string]$Variants, [string]$Order = 'A,B', [string]$Levels = '1', [string]$Spec = 'mtp', [string]$SpecN = '2',\n      [string]$Tag = 'envab', [string]$Model = 'models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf',\n      [string]$Dev = 'Vulkan1,Vulkan0', [string]$Ts = '5,5', [string]$Extra = '--jinja -fit off')\nSet-Location (Resolve-Path \"$PSScriptRoot\\..\\..\").Path\n$envs = @{}\nforeach ($v in ($Variants -split '\\|')) { $k, $e = $v -split '=', 2; $envs[$k] = ('GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1;' + $e).TrimEnd(';') }\n$i = 0\nforeach ($v in ($Order -split ',')) {\n  $i++\n  $n = \"d165_${Tag}_${Spec}${SpecN}_L$($Levels -replace ',','')_$v$i\"\n  & build_logs/d162-easy/run.ps1 -Name $n -Dev $Dev -Ts $Ts -Model $Model -Levels $Levels -Spec $Spec -SpecN $SpecN -Env $envs[$v] -Extra $Extra *> \"build_logs/d165-decode/$n.txt\"\n  Select-String -Path \"build_logs/d165-decode/$n.txt\" -Pattern ' L\\d prompt=|Traceback|abort' | ForEach-Object { $_.Line }\n  Select-String -Path \"build_logs/d165-decode/$n.txt\" -Pattern 'dedicated idle' | ForEach-Object { '    ' + $_.Line }\n}\n```"
+        }
+      ],
+      "notes": "Frozen E8 copy; live s1_ngram.py EDIT matches on 2026-12-21."
+    },
+    {
+      "id": "md_fix",
+      "lang": "en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Fix any grammar or spelling problems in this Markdown section and keep everything else as is. Output the complete section.\n\n`tl_bubble.py`, `tl_seq.py`, `runs/d165-tl_h4r_*`, `ppl/q4_h4r_forced2.log`.\n\n### 8.14 G3: MoE expert kernels (2026-12-13, closed without a code change)\n\n**Census.** `GGML_VK_PERF_LOGGER_CONCURRENT=1` times every group of nodes between two real barriers, so\nkernels that run side by side are timed together (`build_logs/d165-decode/g3_conc.py`). Plain L1, Q4, two\ncards: 9.70 ms GPU per token in 1383 groups.\n\n| Class | ms per token | share |\n| --- | ---: | ---: |\n| dense mat-vec (q8_0 projections, hc) | 3.94 | 40.6% |\n| everything else (norms, hc mixing, GDN, small ops) | 2.88 | 29.7% |\n| MoE gate/up (two MUL_MAT_ID in one group) | 0.87 | 8.9% |\n| LM head | 0.81 | 8.3% |\n| MoE down (+ shared expert in the same group) | 0.62 | 6.4% |\n| attention/QSA | 0.58 | 6.0% |\n\n**What was tried (all exact or checked for exactness):**\n\n- **#33704 / #31022, dequantize once per row:** already in the fork (D146: column-inner loop in\n  `mul_mat_vec.comp` for 8-value quants and in `mul_mat_vecq.comp` for K-quants). Nothing to port.\n- **Rows per workgroup of the MoE mat-vec** (each row is still summed by the same threads, so results do not\n  change): integer-dot rows 2/4/8 made gate/up 0.867 -> 0.882/0.930/1.030 ms; K-quant rows 1 or 4 slower; IQ\n  rows 8 made gate/up 0.776 ms but the rest grew, total 9.78 against 9.70. Rejected\n  (`g3_mmvid_rows_rejected.patch`).\n- **Wider graph reorder** (`ggml_vk_graph_optimize` looks 40 nodes ahead instead of 20, so the shared expert\n  joins the routed experts' groups; the UNARY_MUL pairs were kept identical because that fusion is not exact):\n  groups 1383 -> 1241 and logger GPU sum 9.71 -> 9.30 ms, but the wall clock did not follow: plain L1\n  112.1/112.4 -> 111.8/110.7 tok/s, MTP L1 132.0/132.2 -> 125.4/125.5 (acceptance 69/115 -> 67/119), and the\n  answers changed (the last GDN layer fused its state copy, other nodes moved). Rejected\n  (`g3_graph_window_rejected.patch`). The concurrent logger's sum is not the wall clock for small groups."
+        }
+      ],
+      "notes": "Frozen E8 copy. Live s1_ngram.py EDIT drifted by 2026-12-21: docs/research/experiments/D165_decode_research_plan.md lines 1144-1175 changed (frozen 2113 chars, live 1748 chars)."
+    },
+    {
+      "id": "turn2_code",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python script that prints the size of every tensor of one GGUF block by type."
+        },
+        {
+          "role": "assistant",
+          "content": "```python\n\"\"\"D165 M5: size of the MTP block by tensor and type, in one or more GGUF shards.\n\nusage: python -I m5_sizes.py PREFIX FILE.gguf [FILE.gguf ...]   (PREFIX e.g. blk.40.)\n\"\"\"\nimport os\nimport sys\nfrom collections import defaultdict\n\nsys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), \"..\", \"qwen38-update\"))\nfrom gguf_diff import TYPE_NAME, load  # noqa: E402\n\nprefix = sys.argv[1]\nby_type = defaultdict(int)\ntotal = 0\nfor path in sys.argv[2:]:\n    g = load(path)\n    for n in g[\"order\"]:\n        if not n.startswith(prefix):\n            continue\n        t, dims, _ = g[\"tensors\"][n]\n        b = g[\"lengths\"][n]\n        total += b\n        by_type[TYPE_NAME.get(t, str(t))] += b\n        print(f\"  {n:44} {TYPE_NAME.get(t, t)!s:8} {str(dims):28} {b / 2**20:9.2f} MiB\")\nprint(\"by type:\", \", \".join(f\"{k} {v / 2**20:.1f} MiB\" for k, v in sorted(by_type.items(), key=lambda x: -x[1])))\nprint(f\"total {total / 2**20:.1f} MiB\")\n```"
+        },
+        {
+          "role": "user",
+          "content": "Add a --sort option that sorts the tensor lines by size, largest first. Give me the full script again."
+        }
+      ],
+      "notes": "Frozen E8 copy; live s1_ngram.py EDIT matches on 2026-12-21."
+    },
+    {
+      "id": "ru_edit",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Исправь в этом тексте только опечатки и верни его целиком:\n\nСегодня мы проверили, как работает сервер с двумя видеокартами. Скорость генерации состовляет около 150 токенов в секунду, а скорость обработки промпта - почти 5000. При этом память используеться почти полностью: на первой карте занято 12 ГБ, на второй - 14. Если увеличить контекст до 128 тысяч, то кеш перестанет помещатся и часть слоёв уйдёт в оперативную память. Это снизит скорость в несколько раз, поэтому для длиного контекста лучше включать квантованый кеш. Мы также сравнили новую версию модели со старой: новая отвечает чуть точнее, а скорость осталась прежней. В следующий раз проверим работу с одной картой и сравним результаты."
+        }
+      ],
+      "notes": "Frozen E8 copy; live s1_ngram.py EDIT matches on 2026-12-21."
+    }
+  ],
+  "notes": "Frozen copies of the edit tasks; the repo files they embed changed since the freeze. Live s1_ngram.py EDIT on 2026-12-21: 6 of 8 items equal, drifted: c_comment, md_fix."
+}

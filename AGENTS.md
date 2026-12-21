@@ -240,6 +240,7 @@ in PowerShell 7. None of them starts a GPU program.
 | `python-compile` | `python -m compileall -q gui2 scripts run.py` | Python and GUI changes |
 | `gui2-tests` | `uv run --no-project --with-requirements gui2/requirements.txt python -m pytest gui2/tests -q` | GUI 2.0 changes |
 | `lab-selftest` | `pwsh -NoProfile -File scripts/lab/selftest.ps1` | changes to `scripts/lab/` |
+| `lab-unit` | `python -I -m unittest discover -s scripts/lab/tests -t scripts/lab` | changes to `scripts/lab/`, `configs/lab/`, `scripts/bench2.py`, `serve.ps1` |
 | `build-cpu` | `pwsh -NoProfile -File scripts/lab/build.ps1 -Profile cpu` | CPU and build-system changes |
 | `build-vulkan` | `pwsh -NoProfile -File scripts/lab/build.ps1 -Profile vulkan` | Vulkan changes |
 | `build-rocm` | `pwsh -NoProfile -File scripts/lab/build.ps1 -Profile rocm` | ROCm changes |
@@ -254,6 +255,12 @@ while a `llama-server`, `llama-bench` or `test-backend-ops` runs. Other targets:
 `-Targets llama-server,test-backend-ops`. To run a built binary from a shell,
 dot-source the environment first: `. .\scripts\lab\env.ps1 -Profile rocm`.
 The manual recipes behind it are in `docs/build.md`.
+
+Benchmarks and quality runs go through `scripts/lab/lab.py` (see
+`scripts/lab/README.md`): `lab lane <id>` for the README speed lanes with answer
+checks, `lab ab` for an A/B pair, `lab matrix d171-quality` for the KLD table,
+`lab runs` / `lab report` for the run history. They preflight (no other GPU
+program, free port and RAM), stop the server gracefully, and record every run.
 
 Always finish with `git diff --check`. Do not run GPU server probes merely to
 print version/help output.

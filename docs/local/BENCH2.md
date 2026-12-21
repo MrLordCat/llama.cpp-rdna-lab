@@ -50,12 +50,23 @@ reused; per-turn metrics + decode degradation slope (tok/s per turn).
 ## 2. What is automated
 
 - Server lookup: `--server-bin` or **auto-search** by backend
-  (`build-rocm|build-vulkan|build-cpu/bin/llama-server.exe`);
-  runtime PATH is prepended automatically (ROCm 7.1 bin / Strawberry MinGW).
+  (`build-rocm102|build-rocm|build-vulkan|build-vulkan-gcc16|build-cpu/bin/llama-server.exe`).
+- Runtime PATH (2026-12-21): taken from `scripts/lab/labkit/runenv.py`, the same
+  resolution as `scripts/lab/env.ps1` — for a ROCm build the SDK `bin` that belongs
+  to the compiler in the build's `CMakeCache.txt` (plus `HIP_PATH`/`ROCM_PATH`), then
+  winlibs; winlibs for Vulkan and CPU builds. No other variable is changed. Without
+  `labkit` the fallback derives the same SDK `bin` from the cache (the old ROCm 7.1 /
+  Strawberry fallbacks are gone).
 - Model lookup: `--model` or **auto** (falls back to
-  `models/Qwen3.8-27B-Q4_K_M.gguf`, otherwise first `models/*.gguf`).
-- Run name (if not set), free port, server start/graceful stop, preflight:
-  rejects if a live `llama-server.exe` exists.
+  `models/Qwen3.8-27B-UD-Q4_K_M.gguf`, otherwise the first `models/*.gguf` that is
+  not an `mmproj` file).
+- Run name (if not set), free port, server start/graceful stop (120 s window before
+  the last-resort kill), preflight: rejects if a live `llama-server.exe` exists.
+- Run record: a run with its own server writes a row to `build_logs/lab/runs.sqlite`
+  (`--no-record` skips it; `--attach` never records, the caller does).
+  `--save-exchanges` writes each prompt and response to `exchange-l<level>-s<shot>.json`.
+- For the README lanes, A/B pairs and answer checks use `scripts/lab/lab.py lane` /
+  `lab ab` (they run bench2 with `--attach` against a server they start themselves).
 - **Live log by default**: prefill progress (parsed from `server.log`) and
   every level/turn result printed to console.
 

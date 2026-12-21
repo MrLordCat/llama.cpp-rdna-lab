@@ -1,0 +1,27 @@
+{
+  "set": "atlas-long",
+  "kind": "template",
+  "version": 1,
+  "description": "The D144 long Atlas question: text slots injected around a long bench2 context split on '## CONTEXT\\n' and '\\n## RESPONSE'; expected JSON answer. Not an item list.",
+  "source": "build_logs/d144-answer-check/check.py: long_question() and EXPECTED_LONG",
+  "frozen": "2026-12-21",
+  "preamble": "The text below contains unrelated repository notes and two authoritative Atlas records. Use only the APPROVED ATLAS RECORD and ATLAS LEDGER. A draft record at the end is unapproved.",
+  "record": "APPROVED ATLAS RECORD: ticket AL-719. The approved limit consists of a base allocation of 240 and a signed supplement of 35.",
+  "ledger": "ATLAS LEDGER: Total posted spending against AL-719 is 191. There are no pending charges to include.",
+  "draft": "UNAPPROVED ATLAS DRAFT: ticket AL-917, proposed limit 300, draft spending estimate 42.",
+  "question": "What are the approved Atlas ticket, the total approved limit, and the remaining balance after posted spending? Output only a JSON object with keys ticket, approved_limit and remaining.",
+  "expected": {
+    "ticket": "AL-719",
+    "approved_limit": 275,
+    "remaining": 84
+  },
+  "defaults": {
+    "max_tokens": 100,
+    "temperature": 0,
+    "seed": 43,
+    "cache_prompt": false,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  }
+}

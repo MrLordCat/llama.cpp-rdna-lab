@@ -4,10 +4,10 @@ Agreed with the user on 2026-12-21, after the D169 section 17 fix and the reposi
 to make research, testing and benchmarking cheaper: fewer one-off scripts, one way to build and run,
 quality checks that catch a bug before a commit instead of weeks later.
 
-**Status (2026-12-21):** stages 0 and 1 done (PowerShell 7.7.1 in the chat terminals, toolchains on the
-user PATH, `scripts/lab/env.ps1` + `build.ps1`, `run_checks` with 7 checks). Next: stage 2, starting with
-the harness inventory (2.1). Noted for 2.1: `docs/local/BENCH2.md` says bench2 prepends a ROCm 7.1 /
-Strawberry runtime PATH by itself; check bench2 against the current toolchains.
+**Status (2026-12-21):** stages 0, 1 and 2 done (PowerShell 7.7.1 in the chat terminals, toolchains on the
+user PATH, `scripts/lab/env.ps1` + `build.ps1`, `run_checks` with 8 checks; `scripts/lab/lab.py` runs the
+README lanes, A/B pairs and the D171 KLD matrix, and every run lands in `build_logs/lab/runs.sqlite`).
+Next: stage 3, the quality gate.
 
 How to use this file:
 
@@ -93,33 +93,86 @@ Done when a new agent session builds all three profiles and runs the checks with
 
 Size: several sessions. The foundation for stage 3.
 
-- [ ] 2.1 Inventory of the harnesses still in use, each marked keep / merge / drop. Known ones:
+- [x] 2.1 Inventory of the harnesses still in use, each marked keep / merge / drop. Known ones:
       `scripts/bench2.py`, `build_logs/d165-decode/readme_run.ps1`, `build_logs/r172-rocm/run1.ps1`,
       `build_logs/d171-quality/ppl.ps1` + `matrix.ps1`, `build_logs/d169-ngram/run.py` + `np2.py`,
       `build_logs/d147-iq4xs/answers_generic.py`, `build_logs/deferred-1220/lang_tok.py`,
       `build_logs/rdna-boosts-pr/zero_draft.py`, `build_logs/silu-mul-bitwise/umb.cpp`,
       `build_logs/r172-rocm/ub1_matrix.ps1`, `build_logs/d165-decode/m6_agree.py`.
-- [ ] 2.2 `scripts/lab/` in git, built from the shared parts of those harnesses:
+      Done: [docs/local/HARNESS_INVENTORY.md](docs/local/HARNESS_INVENTORY.md), 35 files with their
+      fate, the shared blocks and the best existing code for each, the prompt sets, 25 traps to keep.
+      bench2 against today's toolchains: for a ROCm build it puts the compiler's `lib/llvm/bin` on PATH,
+      not the SDK `bin` (it works only because `build.ps1` stages the three runtime DLLs next to the
+      binary); its fallbacks `ROCm\7.1\bin` and `C:\Strawberry\c\bin` do not exist; `resolve_server_bin`
+      does not know `build-rocm102`; the default model `Qwen3.8-27B-Q4_K_M.gguf` is gone (the first sorted
+      `models/*.gguf` is then `mmproj-F16.gguf`); its 15 s stop grace ends in a kill. The S1 tasks reach
+      three harnesses through an `exec` of a text slice of `s1_ngram.py`; four scripts parse the text
+      output of `serve.ps1 -DryRun` with their own regexes.
+- [x] 2.2 `scripts/lab/` in git, built from the shared parts of those harnesses:
       - server start, readiness and graceful stop (from bench2), with a leftover-process check;
       - prompt sets as data files (`configs/lab/prompts/`), not code cut out of another script;
       - an A/B runner that interleaves the arms and keeps to two runs per configuration;
       - output comparison: text hash, logprob hash, first diverging token, max |dlogprob|;
       - the KLD wrapper of D171.
-- [ ] 2.3 Lanes as config files (`configs/lab/lanes/`): model, backend, devices, split, ctx, batch/ubatch,
+      Done: `scripts/lab/lab.py` + package `labkit` (stdlib only), commands in
+      [scripts/lab/README.md](scripts/lab/README.md); `lab ab <lane> --arm a:bin=X --arm b:bin=Y --r2`
+      runs A B B A on one plan; `lab kld` / `lab matrix` replace `ppl.ps1` / `matrix.ps1`. Unit tests
+      (158, no GPU, ~30 s) are the `lab-unit` check. Found on the way: `ppl.ps1 -Bin` never worked
+      (PowerShell names are case-insensitive, the `switch` sets `$bin` and overwrites `-Bin`).
+- [x] 2.3 Lanes as config files (`configs/lab/lanes/`): model, backend, devices, split, ctx, batch/ubatch,
       KV type, speculative mode, extra env. One command runs a lane and gives speed, answers and hashes.
-- [ ] 2.4 One run record (`build_logs/lab/runs.sqlite` or CSV) written by every run, bench2 included:
+      Done: 12 lanes (the README tables; one-card lanes require `--devices`), `lab lane <id>`. The plan
+      comes from `serve.ps1 -Json` (new: the plan as one JSON object) instead of regexes over `-DryRun`
+      text; the server argv has no duplicate flag (`labkit/argv.py`). Against the old commands: the same
+      effective arguments, except that the MTP lanes no longer pass `draft-mtp` twice in `--spec-type`.
+      bench2: `--save-exchanges`, `--attach` with `--backend` from the binary, its PATH from
+      `labkit.runenv` (the ROCm SDK `bin`, no ROCm 7.1 / Strawberry), `build-rocm102`, the current
+      default model without `mmproj`, a 120 s graceful stop.
+- [x] 2.4 One run record (`build_logs/lab/runs.sqlite` or CSV) written by every run, bench2 included:
       time, commit + dirty flag + diff hash, binary hash, driver version, model file + size, lane, env,
       the GPU tuning state (stock or not), clocks and temperatures read before the start, and WHEA /
       Kernel-Power / BugCheck events since the previous run. Sensors are read only before a run, never
       during one.
-- [ ] 2.5 Compare and report: the compare command refuses an A/B whose conditions differ; tables for the
+      Done: `labkit/record.py` + `sysinfo.py` (sqlite; binary hash = exe + DLLs, cached; driver from the
+      registry; events through `wevtutil`; only GGML/LLAMA/HIP/ROCm/HSA/AMD/VK variables are stored).
+      The tuning state is `build_logs/lab/tuning.json` (`lab tuning set stock`; set to stock since
+      2026-12-20). Clocks and temperatures: no reader without GPU access yet, so `LAB_SENSOR_CMD` names an
+      external one (read once before the run); until then the record says "not available".
+- [x] 2.5 Compare and report: the compare command refuses an A/B whose conditions differ; tables for the
       research notes are generated from the record, not copied by hand.
-- [ ] 2.6 Robust long runs: a matrix resumes and skips finished cells; a preflight refuses to start with
+      Done: `lab ab` refuses a delta when anything but the arm differs (argv, env, model, binary, driver,
+      tuning, commit); `lab runs`, `lab report --lane L` write the tables.
+- [x] 2.6 Robust long runs: a matrix resumes and skips finished cells; a preflight refuses to start with
       another `llama-server` / `llama-bench` alive, a busy port or low free RAM; a run stops at the first
       device-lost / HIP error line or a new WHEA event, and marks the cell as interrupted.
+      Done: a new WHEA / Kernel-Power 41 / BugCheck / Display 4101 / amdkmdag event stops a lane after the
+      current request (graceful stop) and a matrix before the next cell; `--ignore-events` turns it off.
+      Found in the GPU check: a console that cannot print `Δ` (Windows code page in a pipe) stopped
+      `lab matrix` and left `llama-perplexity` running without its parent; now `lab.py` prints UTF-8 and
+      the KLD runner keeps reading the child's output and waits for it whatever fails.
 
 Done when the README L1/L3 lanes and the D171 quality matrix run from `scripts/lab/` with one command
 each and match the old harnesses.
+
+Checked on 2026-12-21 (stock, two cards, Vulkan, Qwen4 Q4, the `readme-q4` lane, L1 + L3 with answers),
+old chain (`readme_run.ps1` -> `answers_generic.py` -> bench2) against `lab lane readme-q4`, A B B A:
+
+| Run | L1 pp / tg | L3 pp / tg | answers | bench text vs A1 |
+| --- | --- | --- | --- | --- |
+| A1 old | 4869 / 98.7 | 5079 / 100.1 | 4/4 | - |
+| B1 new | 4830 / 99.0 | 5014 / 100.2 | 4/4 | equal (L1, L3) |
+| B2 new | 4803 / 98.8 | 5000 / 100.2 | 4/4 | equal (L1, L3) |
+| A2 old | 4822 / 104.8 | 5005 / 100.1 | 4/4 | differs (L1, L3) |
+
+The means differ by 0.6% (L1) and 0.7% (L3) prompt speed, less than the spread inside the old arm (1.0%
+and 1.5%); decode is the same. The A2 texts differ from the second token on (sampling at temperature
+0.2, seed 42): the old harness itself, not the new one, so a rare near-tie of the sampler, not a
+harness difference; the four answer texts are equal in all four runs. KLD: `lab matrix d171-quality
+--only q4` gives the upstream base PPL 5.8425 and ub512 KLD 0.015889 exactly as D171 did, and the old
+`ppl.ps1` on the same base reproduces `lab`'s fork f16 cell to the last digit (mean KLD 0.018053,
+99.9% 0.656800, same top p 94.649%). The fork cells are a little lower than D171's (f16 0.018286 ->
+0.018053, f8 0.018835 -> 0.018530); the README rounds both to 0.018 / 0.019. The old scripts stay in
+`build_logs/` (git-ignored) as references; new runs use `lab`.
 
 ## Stage 3. A quality gate before every kernel commit
 

@@ -1,6 +1,45 @@
-# Lab build scripts
+# Lab toolkit
 
-Use PowerShell 7 or later. These scripts do not run the built executables.
+Two halves:
+
+- PowerShell 7 scripts that set up the toolchains and build (`env.ps1`, `build.ps1`,
+  `selftest.ps1`); they do not run the built executables;
+- `lab.py` with the Python package `labkit` (stdlib only): lanes, KLD runs and matrices,
+  A/B runs, one run record for every run, comparisons and reports.
+
+## lab.py
+
+Run it from the repository root with `python -I scripts/lab/lab.py <command>` (`-I`
+keeps the interpreter isolated; the script puts `scripts/lab` and `scripts` on the
+module path itself).
+
+| Command | What it does |
+| --- | --- |
+| `lanes` | lists the lanes in `configs/lab/lanes/` |
+| `lane <id> [--levels 1,3] [--devices X] [--tag T] [--dry-run]` | one lane: preflight, plan (`serve.ps1 -Json`), server, bench2 levels, answer checks, graceful stop, record |
+| `ab <lane> --arm a:bin=X --arm b:bin=Y [--r2]` | two arms in the order A B (or A B B A), the same plan for both; refuses a delta when anything but the arm differs |
+| `kld --name N --impl fork\|upstream\|rocm --model M --mode base\|kld\|ppl ...` | one `llama-perplexity` run, the `build_logs/d171-quality/ppl.ps1` equivalent |
+| `matrix <id> [--only q4] [--list] [--dry-run]` | a resumable KLD matrix from `configs/lab/matrices/` (the D171 README table: `d171-quality`) |
+| `runs`, `run-show <uid>`, `report --lane L` | the run record (`build_logs/lab/runs.sqlite`) and tables made from it |
+| `events [--days N]`, `tuning [show\|set STATE]` | WHEA / Kernel-Power / BugCheck / Display events; the GPU tuning state of this machine |
+| `env <binary>`, `preflight`, `compare a.json b.json` | the child environment of a build, the idle check, two saved answers side by side |
+
+Every lane, KLD cell, A/B pair and bench2 run (its own server; not with `--attach`)
+writes a record: time, commit + dirty flag + diff hash, binary and DLL hashes, driver,
+model files and sizes, server arguments, the GGML/LLAMA/HIP/ROCm/VK variables, the
+tuning state (`build_logs/lab/tuning.json`, set with `lab tuning set`), sensors if
+`LAB_SENSOR_CMD` names a reader (read once before the run, never during it) and the
+system events before and during the run. A new WHEA / BugCheck / Display 4101 /
+amdkmdag event stops a lane or a matrix at the next safe point (after the current
+request; the server is stopped gracefully), as does a device-lost / HIP error line
+in the server log. `--ignore-events` turns the event stop off.
+
+Prompt sets are data files in `configs/lab/prompts/`, lanes in `configs/lab/lanes/`,
+matrices in `configs/lab/matrices/`; each folder has a README with the schema.
+
+Unit tests (no GPU, no server; part of `run_checks` as `lab-unit`):
+
+    python -I -m unittest discover -s scripts/lab/tests -t scripts/lab
 
 ## Environment
 

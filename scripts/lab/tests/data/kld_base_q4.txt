@@ -1,0 +1,5 @@
+0.13.587.486 I perplexity: saving all logits to build_logs/d171-quality/q4.kld
+0.13.587.498 I perplexity: tokenizing the input ..
+0.13.687.731 I perplexity: tokenization took 100.213 ms
+0.13.688.021 I perplexity: calculating perplexity over 3 chunks, n_ctx=16384, batch_size=2048, n_seq=1
+0.22.411.425 I perplexity: 8.64 seconds per pass - ETA 0.40.885.831 I Final estimate: PPL = 5.8425 +/- 0.09110

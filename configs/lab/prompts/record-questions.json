@@ -1,0 +1,37 @@
+{
+  "set": "record-questions",
+  "kind": "template",
+  "version": 1,
+  "description": "The 2 D144 record questions, injected into a long bench2 context at run time: early-record at the start, middle-record at the middle line break. Not an item list.",
+  "source": "build_logs/d144-answer-check/close_split_k.py: QUESTIONS and task(); request options from build_logs/d144-answer-check/check.py ask(thinking=False)",
+  "frozen": "2026-12-21",
+  "preamble": "Read the archival text. Use the confirmed record, ignoring drafts and canceled requests. Return just the requested value.",
+  "reply_suffix": "Reply with the value only.",
+  "defaults": {
+    "max_tokens": 100,
+    "temperature": 0,
+    "seed": 43,
+    "cache_prompt": false,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "items": [
+    {
+      "id": "early-record",
+      "fact": "SEALED ORION REGISTER: the approved fallback channel is vega-472.",
+      "decoy": "ORION DRAFT (rejected): the fallback channel would have been rigel-829.",
+      "question": "What is the approved Orion fallback channel in the sealed register?",
+      "expected": "vega-472",
+      "position": "start"
+    },
+    {
+      "id": "middle-record",
+      "fact": "NORTH QUAY DISPATCH CONFIRMED: the transfer is assigned to bay 41.",
+      "decoy": "NORTH QUAY CANCELED REQUEST: an earlier draft asked for bay 17.",
+      "question": "Which bay was assigned in the confirmed North Quay dispatch?",
+      "expected": "41",
+      "position": "middle"
+    }
+  ]
+}

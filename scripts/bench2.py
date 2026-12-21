@@ -64,10 +64,10 @@ def _build_roots() -> tuple[Path, ...]:
 
 def _load_fallbacks() -> list[Path]:
     """GGUFs to try when --model is not given: this checkout, then the sibling lab."""
-    candidates = [ROOT / "models" / "Qwen3.8-27B-Q4_K_M.gguf"]
+    candidates = [ROOT / "models" / "Qwen3.8-27B-UD-Q4_K_M.gguf"]
     sibling = ROOT.parent / "llama.cpp-with-GUI"
     if sibling.is_dir() and sibling != ROOT:
-        candidates.append(sibling / "models" / "Qwen3.8-27B-Q4_K_M.gguf")
+        candidates.append(sibling / "models" / "Qwen3.8-27B-UD-Q4_K_M.gguf")
     return candidates
 
 
@@ -378,45 +378,97 @@ def build_server_cmd(cfg: Config, host: str, port: int, ctx: int, model: Path,
     return cmd
 
 
+def _rocm_sdk_bin(compiler: str) -> str | None:
+    """Return <sdk>/bin for a compiler inside .../_rocm_sdk_devel/lib/llvm/bin."""
+    text = compiler.strip().strip('"').replace("\\", "/")
+    low = text.lower()
+    marker = "_rocm_sdk_devel"
+    pos = low.find(marker)
+    if pos < 0:
+        return None
+    end = pos + len(marker)
+    if end < len(low) and low[end] != "/":
+        return None
+    return str(Path(text[:end]) / "bin")
+
+
 def runtime_path_prepend(server_bin: str | Path) -> list[str]:
     """Extra bin dirs needed by the chosen build (ROCm runtime / MinGW DLLs)."""
     low = str(server_bin).lower()
     out: list[str] = []
     if "rocm" in low or "hip" in low:
-        # Keep the runtime paired with the compiler that produced the build.
-        # This matters for adjacent SDK A/B runs (for example build-rocm vs
-        # build-rocm72); a hard-coded 7.1 path silently invalidates the test.
+        # Derive the SDK runtime bin from the compiler that produced the build
+        # (CMakeCache CMAKE_CXX_COMPILER), so adjacent SDK A/B runs stay paired.
+        # There is no hard-coded SDK version fallback.
         build_dir = Path(server_bin).resolve().parent.parent
         cache = build_dir / "CMakeCache.txt"
-        compiler_bin: str | None = None
+        compiler = ""
         try:
             for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("CMAKE_CXX_COMPILER:") and "=" in line:
-                    compiler_bin = str(Path(line.split("=", 1)[1].strip()).parent)
+                    compiler = line.split("=", 1)[1].strip()
                     break
         except OSError:
             pass
-        if compiler_bin:
-            out.append(compiler_bin)
-        elif os.name == "nt":
-            out.append(r"C:\Program Files\AMD\ROCm\7.1\bin")
+        sdk_bin = _rocm_sdk_bin(compiler) if compiler else None
+        if sdk_bin:
+            out.append(sdk_bin)
     if "vulkan" in low and os.name == "nt":
-        out.append(r"C:\Strawberry\c\bin")
+        # winlibs MinGW runtime (scripts/lab/env.ps1); fallback when labkit is not importable
+        mingw = ROOT.parent / "toolchains" / "winlibs-ucrt" / "mingw64" / "bin"
+        if mingw.is_dir():
+            out.append(str(mingw))
     return out
 
+
+def _apply_labkit_toolchain(server_bin: str, env: dict[str, str]) -> bool:
+    """Copy PATH (and HIP_PATH/ROCM_PATH for ROCm) from labkit.runenv into env.
+
+    Only these variables change: no other env key is touched, so bench2's
+    measurements keep the caller's environment.
+    """
+    lab_dir = ROOT / "scripts" / "lab"
+    try:
+        if str(lab_dir) not in sys.path:
+            sys.path.insert(0, str(lab_dir))
+        from labkit import runenv  # type: ignore
+    except Exception:
+        return False
+    try:
+        runtime = runenv.runtime_env(server_bin, base=env)
+        backend = runenv.classify_build(server_bin)
+    except Exception:
+        return False
+    path_key = next((key for key in runtime if key.upper() == "PATH"), "PATH")
+    env_path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
+    if runtime.get(path_key) != env.get(env_path_key):
+        env[env_path_key] = runtime[path_key]
+    if backend == "rocm":
+        for key in ("HIP_PATH", "ROCM_PATH"):
+            if key in runtime and runtime[key] != env.get(key):
+                env[key] = runtime[key]
+    return True
+
+
+def _server_env(server_bin: str) -> dict[str, str]:
+    """Environment for the server child: caller's env plus the labkit toolchain."""
+    env = os.environ.copy()
+    if not _apply_labkit_toolchain(server_bin, env):
+        extra = runtime_path_prepend(server_bin)
+        if extra:
+            old_path = env.get("PATH", "")
+            parts = [p for p in old_path.split(os.pathsep) if p]
+            parts = [p for p in parts if p not in extra]
+            env["PATH"] = os.pathsep.join(extra + parts)
+    return env
 
 def start_server(cmd: list[str], log_path: Path, out_stream: Any) -> subprocess.Popen[str]:
     log_file = open(log_path, "w", encoding="utf-8", errors="replace")
     creationflags = 0
     if os.name == "nt":
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    env = os.environ.copy()
-    extra = runtime_path_prepend(cmd[0] if cmd else "")
-    if extra:
-        old_path = env.get("PATH", "")
-        parts = [p for p in old_path.split(os.pathsep) if p]
-        parts = [p for p in parts if p not in extra]
-        env["PATH"] = os.pathsep.join(extra + parts)
+    server_bin = cmd[0] if cmd else ""
+    env = _server_env(server_bin)
     proc = subprocess.Popen(
         cmd,
         stdout=log_file,
@@ -449,14 +501,13 @@ def wait_health(host: str, port: int, timeout: float = 180.0, poll: float = 1.0,
     return False
 
 
-def stop_server(proc: subprocess.Popen[str], timeout: float = 15.0) -> None:
+def stop_server(proc: subprocess.Popen[str], timeout: float = 120.0) -> None:
     """Ask the server to leave, then make sure it does.
 
-    llama-server with an RPC worker can hang in its final cleanup: the RPC
-    teardown barrier waits on the worker machine and nothing times the socket
-    out. The short graceful window is a courtesy, and the kill below is the
-    contract - a bench that ends must not leave its GPUs (or the worker's)
-    busy. A Ctrl+C during the wait is not an excuse either.
+    The graceful window is 120 s: a request that timed out in the client can
+    still be loading, reading its prompt or decoding on the GPU. The kill and
+    taskkill /T below stay as the last resort (an RPC worker can hang in
+    teardown); a Ctrl+C during the wait is not an excuse either.
     """
     if proc.poll() is not None:
         return
@@ -795,7 +846,7 @@ def resolve_server_bin(cfg: Config) -> Path | None:
         return p if p.exists() else None
     bd = cfg.backend
     by_backend = {
-        "rocm": ("build-rocm", "build-rocm72", "build-rocm-linux"),
+        "rocm": ("build-rocm102", "build-rocm", "build-rocm72", "build-rocm-linux"),
         "vk": ("build-vulkan", "build-vulkan-gcc16"),
         "cpu": ("build-cpu",),
     }
@@ -851,10 +902,10 @@ def resolve_model(cfg: Config) -> Path:
     for cand in LOAD_GGUF_FALLBACK:
         if cand.exists():
             return cand
-    # fallback: first *.gguf in models/
+    # fallback: first *.gguf in models/ (never a vision projector)
     models_dir = ROOT / "models"
     if models_dir.exists():
-        ggu = sorted(models_dir.glob("*.gguf"))
+        ggu = sorted(p for p in models_dir.glob("*.gguf") if not p.name.lower().startswith("mmproj"))
         if ggu:
             return ggu[0]
     raise SystemExit("bench2: --model is required (no default GGUF found)")
@@ -971,6 +1022,13 @@ def run_warmup(cfg: Config, writer: RunWriter, host: str, port: int,
     return info
 
 
+def save_exchange(run_dir: Path, name: str, prompt: str, response: dict[str, Any]) -> None:
+    """Write one request prompt and response (--save-exchanges; UTF-8, no ASCII escapes)."""
+    with open(run_dir / f"{name}.json", "w", encoding="utf-8", newline="\n") as fh:
+        json.dump({"prompt": prompt, "response": response}, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+
+
 def run_single_level(cfg: Config, writer: RunWriter, backend: str, host: str,
                      port: int, level_idx: int, shot: int,
                      model_name: str) -> dict[str, Any]:
@@ -1004,6 +1062,8 @@ def run_single_level(cfg: Config, writer: RunWriter, backend: str, host: str,
         if prog is not None:
             prog.join(timeout=2)
     tim = extract_timings(resp)
+    if getattr(cfg.args, "save_exchanges", False):
+        save_exchange(writer.run_dir, f"exchange-l{level_idx}-s{shot}", prompt, resp)
     writer.event(
         "level_done", level=level_idx, shot=shot, wall_s=round(wall, 3), **tim,
     )
@@ -1083,6 +1143,8 @@ def run_session(cfg: Config, writer: RunWriter, backend: str, host: str,
         wall = time.monotonic() - t0
         wall_total += wall
         tim = extract_timings(resp)
+        if getattr(cfg.args, "save_exchanges", False):
+            save_exchange(writer.run_dir, f"exchange-sl{session_level}-s{shot}-t{turn}", prompt, resp)
         turn_rows.append({
             "turn": turn,
             "wall_s": round(wall, 3),
@@ -1160,6 +1222,89 @@ def run_session(cfg: Config, writer: RunWriter, backend: str, host: str,
 # --------------------------------------------------------------------------- #
 # commands
 # --------------------------------------------------------------------------- #
+def _labkit_record() -> Any:
+    """The labkit.record module when importable, else None."""
+    lab_dir = ROOT / "scripts" / "lab"
+    try:
+        if str(lab_dir) not in sys.path:
+            sys.path.insert(0, str(lab_dir))
+        from labkit import record  # type: ignore
+        return record
+    except Exception:
+        return None
+
+class _BenchRecorder:
+    """Optional labkit.record wrapper for bench2 runs; failures only warn."""
+
+    def __init__(self, args: argparse.Namespace, run_name: str, server_cmd: list[str] | None,
+                 model: Path, run_dir: Path) -> None:
+        self.enabled = not getattr(args, "no_record", False) and server_cmd is not None
+        self.run_name = run_name
+        self.server_cmd = list(server_cmd) if server_cmd else None
+        self.model = model
+        self.run_dir = run_dir
+        self.db: Any = None
+        self.handle: Any = None
+
+    def start(self) -> None:
+        if not self.enabled or self.server_cmd is None:
+            return
+        try:
+            record = _labkit_record()
+            if record is None:
+                return
+            server_bin = self.server_cmd[0] if self.server_cmd else None
+            env = _server_env(server_bin) if server_bin else None
+            self.db = record.open_db()
+            self.handle = self.db.start(
+                "bench2", self.run_name, binary=server_bin, model=str(self.model),
+                argv=self.server_cmd, env=env, base_env=os.environ,
+                path=str(self.run_dir),
+            )
+        except Exception as exc:
+            print(f"bench2: warning: run record not started: {exc}", file=sys.stderr)
+            self.handle = None
+            self.db = None
+
+    def finish(self, rows: list[dict[str, Any]], status: str, exit_code: int,
+               error: str | None = None) -> None:
+        if self.handle is None:
+            return
+        try:
+            levels: list[dict[str, Any]] = []
+            for row in rows:
+                if row.get("type") != "single":
+                    continue
+                draft_n = draft_accepted = None
+                accepted = str(row.get("mtp_accepted") or "")
+                if "/" in accepted:
+                    left, right = accepted.split("/", 1)
+                    try:
+                        draft_accepted, draft_n = int(left), int(right)
+                    except ValueError:
+                        draft_n = draft_accepted = None
+                levels.append({
+                    "level": row.get("level"),
+                    "prompt_n": row.get("prompt_tokens"),
+                    "prefill_tps": row.get("prefill_tps"),
+                    "decode_tps": row.get("decode_tps"),
+                    "draft_n": draft_n,
+                    "draft_n_accepted": draft_accepted,
+                })
+            result: dict[str, Any] = {"levels": levels}
+            if error:
+                result["error"] = error
+            self.handle.finish(status, exit_code=exit_code, result=result)
+        except Exception as exc:
+            print(f"bench2: warning: run record not finished: {exc}", file=sys.stderr)
+        finally:
+            try:
+                if self.db is not None:
+                    self.db.close()
+            except Exception:
+                pass
+            self.handle = None
+
 def cmd_run(args: argparse.Namespace) -> int:
     cfg = Config(args)
     ok, reason = preflight(cfg)
@@ -1191,6 +1336,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     proc: subprocess.Popen[str] | None = None
     server_cmd: list[str] | None = None
+    recorder: _BenchRecorder | None = None
     ctx_targets: list[int] = []
     ctx_targets += [int(cfg.levels["levels"][str(i)]["ctx"]) for i in levels]
     ctx_targets += [int(cfg.sessions["sessions"][str(i)]["ctx"]) for i in session_levels]
@@ -1209,7 +1355,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         ctx_size = max_ctx
         server_cmd = build_server_cmd(cfg, host, port, ctx_size, model, spec_n=args.spec_n)
         writer.event("server_start", cmd=" ".join(server_cmd), host=host, port=port)
-        proc = start_server(server_cmd, writer.run_dir / "server.log", sys.stderr)
+        recorder = _BenchRecorder(args, run_name, server_cmd, model, writer.run_dir)
+        recorder.start()
+        try:
+            proc = start_server(server_cmd, writer.run_dir / "server.log", sys.stderr)
+        except BaseException as exc:
+            recorder.finish([], "error", 1, error=repr(exc))
+            raise
         writer.event("server_spawned", pid=proc.pid)
         if not wait_health(host, port, timeout=args.health_timeout, proc=proc):
             # read the log before touching the process: stopping it would
@@ -1228,6 +1380,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                       f"log tail:\n{tail}", file=sys.stderr, flush=True)
                 writer.event("server_health_timeout", tail=tail)
             stop_server(proc)
+            recorder.finish(writer.rows, "error", 3, error="server did not become ready")
             return 3
         print(f"[bench2] server ready: {server_cmd[0]} (pid {proc.pid}, port {port})", flush=True)
     print(f"[bench2] run {run_name} | id={run_id} | backend={backend} | model={model.name} | "
@@ -1240,6 +1393,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         # warmup disabled but tokens requested via config: nothing to do
         warmup_info = {"enabled": False}
 
+    run_error: str | None = None
     try:
         writer.run_json_meta = {
             "run_name": run_name,
@@ -1271,6 +1425,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 row_out = run_session(cfg, writer, backend, host, port, sl, shot, model_name)
                 if row_out.get("status") == "error" and args.fail_fast:
                     raise RuntimeError(f"session {sl} failed: {row_out.get('error')}")
+    except BaseException as exc:
+        run_error = f"{type(exc).__name__}: {exc}"
+        raise
     finally:
         writer.write_jsonl()
         writer.write_csv()
@@ -1293,6 +1450,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         if proc is not None:
             stop_server(proc)
             writer.event("server_stopped")
+        if recorder is not None:
+            row_error = next(
+                (str(r.get("error")) for r in writer.rows if r.get("status") == "error"),
+                None,
+            )
+            failed = bool(run_error or row_error or not writer.rows)
+            recorder.finish(
+                writer.rows,
+                "error" if failed else "ok",
+                1 if failed else 0,
+                error=run_error or row_error or (None if writer.rows else "no bench rows"),
+            )
 
     print(f"bench2: DONE {run_name} [{run_id}] -> {writer.run_dir}", file=sys.stderr)
     return 0
@@ -1406,6 +1575,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--warmup-tokens", type=int, default=None, help="warmup prompt tokens (default 512)")
     run.add_argument("--warmup-decode", type=int, default=None, help="warmup decode tokens (default 16)")
     run.add_argument("--server-extra", default="", help="raw extra server args")
+    run.add_argument("--save-exchanges", action="store_true",
+                     help="write each prompt and response to exchange-l<level>-s<shot>.json")
+    run.add_argument("--no-record", action="store_true",
+                     help="do not write a labkit run record (build_logs/lab/runs.sqlite)")
     run.add_argument("--results-dir", default=None)
     run.add_argument("--health-timeout", type=int, default=300,
                      help="seconds to wait for server /health (default 300)")

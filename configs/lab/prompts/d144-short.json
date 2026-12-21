@@ -1,0 +1,40 @@
+{
+  "set": "d144-short",
+  "version": 1,
+  "description": "The 2 short answer-check questions of D144 (check.py SHORT): Russian arithmetic and Python output, with expected answers; 100 tokens, thinking off.",
+  "source": "build_logs/d144-answer-check/check.py: SHORT and ask()",
+  "frozen": "2026-12-21",
+  "defaults": {
+    "max_tokens": 100,
+    "temperature": 0,
+    "seed": 43,
+    "cache_prompt": false,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "items": [
+    {
+      "id": "arithmetic",
+      "lang": "ru",
+      "messages": [
+        {
+          "role": "user",
+          "content": "У Лены было 17 яблок. Она отдала 5, затем купила 2 пакета по 3 яблока в каждом. Сколько яблок у неё теперь? Ответь одним числом."
+        }
+      ],
+      "expected": "18"
+    },
+    {
+      "id": "code",
+      "lang": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What does this Python code print? Reply with the printed line only.\n\nxs = [2, 5, 8, 11]\nprint(sum(x for x in xs if x % 2 == 0), len(xs[1:-1]))"
+        }
+      ],
+      "expected": "10 2"
+    }
+  ]
+}
