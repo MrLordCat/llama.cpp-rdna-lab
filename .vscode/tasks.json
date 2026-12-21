@@ -58,17 +58,24 @@
         {
             "label": "build: vulkan server+bench",
             "type": "shell",
-            "command": "cmake",
-            "args": [
-                "--build",
-                "build-vulkan-gcc16",
-                "-j",
-                "4",
-                "--target",
-                "llama-server",
-                "llama-bench",
-                "rpc-server"
-            ],
+            "command": "pwsh",
+            "args": ["-NoProfile", "-File", "scripts/lab/build.ps1", "-Profile", "vulkan"],
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "build: rocm server+bench",
+            "type": "shell",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-File", "scripts/lab/build.ps1", "-Profile", "rocm"],
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "build: cpu server+cli+bench",
+            "type": "shell",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-File", "scripts/lab/build.ps1", "-Profile", "cpu"],
             "group": "build",
             "problemMatcher": []
         },

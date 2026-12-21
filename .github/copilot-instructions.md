@@ -1,10 +1,9 @@
 # llama.cpp-rdna-lab instruction router
 
-**This worktree (`D:\GitHub\llama.cpp-gui2`, branch `gui-2.0`) is the GUI 2.0
-rewrite. Read `GUI2.md` first — it overrides the checkout location and task
-scope described in `AGENTS.md`.**
-
-Then read and follow `AGENTS.md`.
+Read and follow `AGENTS.md` first: the repository is the `master` checkout in
+the folder that holds it (there is no separate GUI 2.0 worktree any more). For
+GUI 2.0 work also read `GUI2.md`; for work on the tooling itself (build and
+environment scripts, checks, the lab toolkit) follow `TOOLING_PLAN.md`.
 
 - For delegated, parallel, reviewed, or BYOK-model work, also read
   `AGENT_WORKFLOW.md`.

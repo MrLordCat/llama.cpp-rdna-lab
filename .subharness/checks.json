@@ -1,0 +1,11 @@
+{
+  "checks": [
+    { "name": "python-compile", "command": "python -m compileall -q gui2 scripts run.py", "timeoutMs": 120000 },
+    { "name": "gui2-tests", "command": "uv run --no-project --with-requirements gui2/requirements.txt python -m pytest gui2/tests -q", "timeoutMs": 300000 },
+    { "name": "diff-check", "command": "git diff --check", "timeoutMs": 60000 },
+    { "name": "lab-selftest", "command": "pwsh -NoProfile -File scripts/lab/selftest.ps1", "timeoutMs": 300000 },
+    { "name": "build-cpu", "command": "pwsh -NoProfile -File scripts/lab/build.ps1 -Profile cpu", "timeoutMs": 1800000 },
+    { "name": "build-vulkan", "command": "pwsh -NoProfile -File scripts/lab/build.ps1 -Profile vulkan", "timeoutMs": 1800000 },
+    { "name": "build-rocm", "command": "pwsh -NoProfile -File scripts/lab/build.ps1 -Profile rocm", "timeoutMs": 1800000 }
+  ]
+}

@@ -1,9 +1,8 @@
 # Agent Instructions
 
-This file describes the active `master` checkout at
-`D:\GitHub\llama.cpp-with-GUI`. `GUI2.md` remains the operational reference
-for the local GUI and its Windows/Linux launchers; its old `gui-2.0` worktree
-handoff text is historical.
+This file describes the active `master` checkout: the folder that holds this
+file. `GUI2.md` remains the operational reference for the local GUI and its
+Windows/Linux launchers; its old `gui-2.0` worktree handoff text is historical.
 
 ## Project identity
 
@@ -12,15 +11,19 @@ This is `llama.cpp-rdna-lab`, a local fork for Windows and two AMD Radeon RX
 benchmark/autotune tooling, MTP and local ggml performance work. Do not
 treat it as a clean upstream checkout.
 
-The canonical repository root on this machine is:
+The repository root is the folder that holds this file; on the current machine
+that is:
 
 ```text
-D:\GitHub\llama.cpp-with-GUI
+C:\Users\ChirsWork\Documents\GitHub\llama.cpp-with-GUI
 ```
 
-Do not use or infer the retired `C:\Users\Chris\Documents\GitHub\llama.cpp-with-GUI`
-path. Models, builds, logs, scripts and GUI launches are all resolved from the
-`D:` repository unless a command explicitly names another checkout.
+Resolve models, builds, logs, scripts and GUI launches from the repository
+root, and the toolchains from its parent folder (`..\toolchains\winlibs-ucrt`,
+`..\rocm102-venv`, the reference upstream build in `..\llama.cpp-upstream`).
+Do not hard-code an absolute path in new scripts. Older notes name
+`D:\GitHub\llama.cpp-with-GUI`, `C:\Users\Chris\...` or a `D:\GitHub\llama.cpp-gui2`
+worktree: those are earlier machines and checkouts, historical only.
 
 ## Supported backends
 
@@ -191,6 +194,10 @@ When a note's "Next" item is dropped rather than done, move it to `DEFERRED.md`
 with its note, its reason and what would close it; remove the entry when it lands
 or is rejected.
 
+Work on the tooling itself (build and environment scripts, checks, the lab toolkit,
+the quality gate) follows `TOOLING_PLAN.md`: take its next open item and tick it
+off, with the commit, when it lands.
+
 ### Research note names (rule of 2026-12-16)
 
 A research note under `docs/research/experiments/` begins with the letter of the
@@ -224,36 +231,29 @@ required for `--spec-type draft-mtp`.
 
 ## Minimum validation
 
-Python and GUI changes:
+The checks live in `.subharness/checks.json`; an agent runs them with the
+`run_checks` tool (all of them, or by name), a person with the same commands
+in PowerShell 7. None of them starts a GPU program.
 
-```powershell
-python -m compileall -q gui scripts run.py
-```
+| Check | Command | Run it for |
+| --- | --- | --- |
+| `python-compile` | `python -m compileall -q gui2 scripts run.py` | Python and GUI changes |
+| `gui2-tests` | `uv run --no-project --with-requirements gui2/requirements.txt python -m pytest gui2/tests -q` | GUI 2.0 changes |
+| `lab-selftest` | `pwsh -NoProfile -File scripts/lab/selftest.ps1` | changes to `scripts/lab/` |
+| `build-cpu` | `pwsh -NoProfile -File scripts/lab/build.ps1 -Profile cpu` | CPU and build-system changes |
+| `build-vulkan` | `pwsh -NoProfile -File scripts/lab/build.ps1 -Profile vulkan` | Vulkan changes |
+| `build-rocm` | `pwsh -NoProfile -File scripts/lab/build.ps1 -Profile rocm` | ROCm changes |
+| `diff-check` | `git diff --check` | every change, last |
 
-CPU/build-system changes:
-
-```powershell
-cmake -S . -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build-cpu -j 4 --target llama-server llama-cli llama-bench
-```
-
-Vulkan changes:
-
-```powershell
-cmake -S . -B build-vulkan-gcc16 -G Ninja -DGGML_VULKAN=ON -DGGML_RPC=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build-vulkan-gcc16 -j 4 --target llama-server llama-bench rpc-server
-```
-
-ROCm changes:
-
-ROCm needs the SDK environment of `docs/build.md` in the same shell (`HIP_PATH`,
-`ROCM_PATH`, the SDK `bin` on `PATH`, `CMAKE_RC_COMPILER`, and
-`--rocm-device-lib-path`); the short form of the build itself is:
-
-```powershell
-cmake -S . -B build-rocm102 -G Ninja -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 -DGGML_HIP_ROCWMMA_FATTN=ON -DGGML_HIP_NO_VMM=ON -DGGML_OPENMP=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build-rocm102 -j 4 --target llama-server llama-bench
-```
+`scripts/lab/build.ps1` sets up its own environment (`scripts/lab/env.ps1`:
+winlibs for cmake/ninja/gcc, the Vulkan SDK, or the ROCm 10.2 SDK with
+`HIP_PATH`, `ROCM_PATH`, the SDK `bin` first, `CMAKE_RC_COMPILER` and
+`--rocm-device-lib-path`), configures a build folder only when it has no cache,
+writes the full log to `build_logs/build-<profile>.log` and refuses to build
+while a `llama-server`, `llama-bench` or `test-backend-ops` runs. Other targets:
+`-Targets llama-server,test-backend-ops`. To run a built binary from a shell,
+dot-source the environment first: `. .\scripts\lab\env.ps1 -Profile rocm`.
+The manual recipes behind it are in `docs/build.md`.
 
 Always finish with `git diff --check`. Do not run GPU server probes merely to
 print version/help output.

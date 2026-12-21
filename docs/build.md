@@ -51,6 +51,26 @@ Start GUI 2.0 with `python run.py`, `start-gui.bat` on Windows, or
 `./start-gui.sh` on Linux. Building and dependency installation are handled
 outside the GUI. The Vulkan quick-start scripts and manual builds are below.
 
+## Maintainer builds: `scripts/lab/` (PowerShell 7)
+
+The maintainer machine builds all three profiles with one script that sets up
+its own environment and keeps the settings of the existing build folders:
+
+```powershell
+pwsh -NoProfile -File scripts/lab/build.ps1 -Profile cpu      # build-cpu
+pwsh -NoProfile -File scripts/lab/build.ps1 -Profile vulkan   # build-vulkan-gcc16
+pwsh -NoProfile -File scripts/lab/build.ps1 -Profile rocm     # build-rocm102, DLLs staged
+pwsh -NoProfile -File scripts/lab/build.ps1 -Profile rocm -Targets llama-server,test-backend-ops -DryRun
+. .\scripts\lab\env.ps1 -Profile rocm                         # this shell only, to run a binary
+```
+
+It expects the toolchains next to the repository (`..\toolchains\winlibs-ucrt\mingw64\bin`
+for cmake 4.4, Ninja and GCC; `..\rocm102-venv` for the ROCm SDK) and the newest
+`C:\VulkanSDK\<version>`; `LAB_MINGW_BIN`, `VULKAN_SDK`, `LAB_ROCM_VENV` and
+`LAB_ROCM_SDK` override them. `-Jobs` defaults to the logical CPU count; on a
+32 GB machine pass `-Jobs 4` for ROCm (see above). The manual recipes it
+automates follow; details in [scripts/lab/README.md](../scripts/lab/README.md).
+
 ## CPU
 
 ```powershell
