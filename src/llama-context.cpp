@@ -316,6 +316,7 @@ llama_context::llama_context(
     // gdn op replays the kept tokens before the new ones. LLAMA_RS_REPLAY=0 keeps the per-token snapshot
     // planes. D171 gave qwen35 (the dense Qwen3.8) the same graph path; qwen35moe stays on the snapshots
     bool rs_seq_replay_raised = false; // n_rs_seq raised by params.n_rs_seq_replay (the verify widths grow with it)
+    uint32_t n_rs_seq_base = cparams.n_rs_seq; // the depth before that raise (the MTP draft depth)
     {
         const char * env = getenv("LLAMA_RS_REPLAY");
         const bool   off = env != nullptr && atoi(env) == 0;
@@ -477,6 +478,19 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // 2026-12-21 (found reviewing rdna-boosts PR #576, a port of D169): the replay rollback drops only what the last
+    // ubatch kept pending, so a verify of n_rs_seq + 1 rows must fit in one ubatch. With ngram v2 (63) and -ub 32 a
+    // long verify was split, its rollback failed and every request with a rejected draft answered HTTP 500 ("Invalid
+    // input batch"). The raised depth is lowered to n_ubatch - 1; the server caps its drafts at llama_n_rs_seq().
+    if (rs_seq_replay_raised && cparams.n_rs_seq + 1 > cparams.n_ubatch) {
+        const uint32_t n_fit = std::max(n_rs_seq_base, cparams.n_ubatch > 1 ? cparams.n_ubatch - 1 : 0u);
+        LLAMA_LOG_WARN("%s: n_rs_seq %u lowered to %u: a verify of n_rs_seq + 1 rows must fit in one ubatch (n_ubatch = %u)\n",
+                __func__, cparams.n_rs_seq, n_fit, cparams.n_ubatch);
+        cparams.n_rs_seq     = n_fit;
+        cparams.rs_replay    = cparams.rs_replay && cparams.n_rs_seq > 0;
+        rs_seq_replay_raised = cparams.n_rs_seq > n_rs_seq_base;
+    }
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
 
     // Speculative MTP verification submits tiny multi-token batches (1 target token

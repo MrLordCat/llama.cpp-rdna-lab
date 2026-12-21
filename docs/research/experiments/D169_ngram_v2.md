@@ -1007,3 +1007,75 @@ Artifacts: `build_logs/d169-ngram/`:
 - `stage24_*`;
 - `sim24.py`: policy keys `re`, `rem`, `relen`, `regive`, `rp`, `amin`, `buck`; `NOMTP=1` for the lane without MTP;
 - `divshow.py`: groups the equal texts of a task across runs and prints the first difference.
+
+## 17. A port in another fork: rdna-boosts PRs #576 and #589 (2026-12-21)
+
+katalystnord ported ngram-v2 and the replay rollback, from commit `f7013ff7` of this fork, into
+[stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts): PR #576 is the feature
+(opt-in there, `LLAMA_NGRAM_V2_REPLAY=1`; `Co-authored-by` and the MIT licence recorded), and PR #589 fixes their
+`test-recurrent-state-depth`. Neither was merged on 2026-12-21. Reviewing #576, the maintainer found that arming
+the 63-token depth changed the greedy text with zero drafts. In their tree a keep ubatch (2..64 tokens, there a
+42-token prompt chunk) leaves the chunked GDN kernel (above 16 rows) for the sequential one. Their fix (patch 0003)
+keeps only a verify, a ubatch whose every token wants its logits, once the depth is above 15.
+
+**The same check here.** `build_logs/rdna-boosts-pr/zero_draft.py` runs `--spec-type none` against
+`--spec-type ngram-v2 --spec-ngram-v2-n-match 256`, where no draft can match and the depth stays 63. Greedy, 128
+tokens, the logprobs of the chosen tokens hashed, two cards, `-ub 64`, so every prompt chunk is a keep ubatch. Four
+prompts (two short prose, two S1 edits), logprobs equal:
+
+| | Qwen3.8 (qwen35) | Qwen4 (qwen4exp) |
+| --- | --- | --- |
+| ROCm | 4/4 | 4/4 |
+| Vulkan | **0/4** (from the first token, up to 0.06 nats; texts 3/4); 4/4 after the `SILU_MUL` fix below | 4/4 |
+
+- **The keep rule moves no kernel here.** Vulkan's chunked GDN is opt-in (`GGML_VK_GDN_CHUNKED`, D144). The HIP
+  "chunks" (128 tokens and more) are launches of the same sequential kernel.
+- **The Vulkan difference was the `SILU_MUL` fusion.** With `GGML_VK_FUSION_SKIP=SILU` both arms are bit-identical,
+  as they are with all fusions off. Skipping `SOFTPLUS`, `SIGMOID`, `SSM_CONV` or `GDN_STATE_CPY` changes nothing,
+  and `GGML_VK_FUSION_TRACE=1` reports no fusion dropped for an overlap. Skipping `SILU` changes both arms' hashes,
+  so the fused `silu(x) * b` (`unary_mul.comp`) did not give the bits of `silu.comp` followed by `mul`, although
+  the formula is the same. The two graphs fuse different pairs (the place is `build_norm_gated`, `silu(z)` and its
+  `mul`; the pairing was not traced per layer), and the result moved.
+- **It is the replay graph, not the keep rule.** With `-ub 1024` the long prompts run as one ubatch and keep
+  nothing, and they differed too (up to 0.0064 nats).
+- **Measured directly.** `build_logs/silu-mul-bitwise/umb.cpp` runs the same `unary(a) * b` graph twice on one
+  card: fused, and with the unary result marked as an output, which forbids the fusion (128x48x64 elements, both
+  operand orders). In f32, `SILU` differed in 1/3 of the elements by 1-2 ulp; `SIGMOID`, `SOFTPLUS` and `GELU` were
+  equal. In f16 all four differed, because the fused kernel skipped the f16 rounding of the unary result. The
+  SPIR-V carries no `NoContraction`, so the driver's compiler may rearrange the division of `silu` and the multiply
+  that follows it.
+- **Fix (2026-12-21), `unary_mul.comp`:** the `silu` value is `precise`, and the unary result is rounded through
+  `D_TYPE` before the multiply, as the unfused unary stores it (a no-op in f32). Then `umb.cpp` gives 16 of 16
+  cases bit-identical on both cards, and `test-backend-ops -o {SILU,SIGMOID,SOFTPLUS,GELU}_MUL` passes 4 x 20/20.
+- **The check after the fix:** Vulkan Qwen3.8 `-ub 64` and `-ub 1024` 4/4, Vulkan Qwen4 `-ub 64` 4/4. The hashes of
+  both arms are those of the run with `SILU` skipped, so the server now gives the bits of the unfused pair.
+- **KLD (the D171 method,** wikitext-2 3 x 16K, upstream base PPL 5.4191, two cards): f16 KV 0.001241, top-1
+  99.141%, PPL +0.31%; f8 KV 0.002751, 98.681%, +0.66%. The binary with the old shader gives the same numbers to
+  the last digit, and so does f16 with `SILU` skipped: the prefill graph of `llama-perplexity` never fuses
+  `SILU_MUL`; the fusion ran in the server's decode and replay graphs. The README quality table does not move. The
+  change from D171 §5 (0.001228 and 0.003034, the 12-20 build) comes from other code between the two builds, since
+  today's old-shader binary gives the new numbers too.
+
+**A bug found through the port: `-ub` smaller than the verify.** The port lowers the depth where the ubatch cannot
+hold the rollback tail; this fork did not. With ngram-v2 and `-ub 32` a 64-row verify was split into two ubatches.
+The rollback reached only the last one ("failed to roll back the rejected draft"), and every request with a
+rejected draft answered HTTP 500 "Invalid input batch" (ROCm, Qwen3.8, 2 of 2).
+- **Fix:** `llama-context.cpp` lowers a depth raised by `n_rs_seq_replay` to `n_ubatch - 1` (never below the MTP
+  depth) and warns. The server already caps its drafts at `llama_n_rs_seq()`.
+- **After the fix,** `-ub 32` on ROCm Qwen3.8 and Vulkan Qwen4 logs "n_rs_seq 63 lowered to 31". The requests drafted
+  115-194 tokens and none failed.
+- The serve plans and the server default (`-ub` 512 or more) never reached this case.
+
+**The rest of the two PRs, for this fork:**
+- #589's reference fix is for a test this fork does not have. The switch it works around (MMVQ to MMQ at 8 columns,
+  a BF16 path at 32) is the known verify-width numerics (R173 §3w).
+- Their Qwen4 lane with CPU experts (`-ncmoe 14`, MTP n3) measured ngram-mod 116.2, ngram-v2 with replay 113.7,
+  without it 110.6 and MTP alone 109.9 t/s. CPU experts are not a path of this fork.
+- Their finding that, with CPU experts, the logits of earlier rows move when only the last token of a batch changes
+  is in their MoE host path. It was not checked here.
+
+Artifacts: `build_logs/rdna-boosts-pr/`: the PR texts and review (`pr576.md`, `pr576_comments.md`, `pr589.md`),
+the patches (`pr576/`, `pr589.patch`), `zero_draft.py` (`ZD_ENV`, `ZD_TAG`, `ZD_KEYS`, `ZD_ARMS=v2`), results
+`zd_*.json` (`*_silufix` after the fix) and server logs `zd_*.server.log`. The bitwise test:
+`build_logs/silu-mul-bitwise/umb.cpp` (linked against the static `build-vulkan-gcc16` libraries with `-flto` and
+`-Wa,-mbig-obj`). KLD logs: `build_logs/d171-quality/q38silu*`.

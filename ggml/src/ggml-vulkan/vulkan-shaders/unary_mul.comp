@@ -26,7 +26,10 @@ float op_sigmoid(float x) {
 }
 
 float op_silu(float x) {
-    return x / (1.0f + exp(-x));
+    // precise (2026-12-21): without it the driver's compiler may rearrange the division and the MUL that follows,
+    // and 1/3 of the f32 results differed by 1-2 ulp from silu.comp + mul.comp (D169 section 17)
+    precise float r = x / (1.0f + exp(-x));
+    return r;
 }
 
 float op_softplus(float x) {
@@ -46,12 +49,13 @@ void main() {
         uint i00, i01, i02, i03;
         get_indices(idx, i00, i01, i02, i03);
 
+        // the unary result goes through D_TYPE as the unfused UNARY stores it, so f16 rounds the same
         if (op_on_b) {
             data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] =
-                D_TYPE(FLOAT_TYPE(OP(float(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]))) * FLOAT_TYPE(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]));
+                D_TYPE(FLOAT_TYPE(D_TYPE(OP(float(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)])))) * FLOAT_TYPE(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]));
         } else {
             data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] =
-                D_TYPE(FLOAT_TYPE(OP(float(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]))) * FLOAT_TYPE(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]));
+                D_TYPE(FLOAT_TYPE(D_TYPE(OP(float(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)])))) * FLOAT_TYPE(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]));
         }
 
         idx += num_threads;
