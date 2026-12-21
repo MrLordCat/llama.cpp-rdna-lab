@@ -1840,20 +1840,37 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
         snap[seq] = std::move(w);
     }
 
+    // V175: a ubatch can hold several sequences (split_equal puts one block per sequence in it, and
+    // takes n_ubatch + 1 sequences at -ub 1), so a predecessor is looked up among the tokens of the
+    // token's own sequence: r is the token's rank in that list, the ubatch index i only equals it
+    // when the ubatch holds one sequence. Indexing by i read EOS or the wrong history token for every
+    // sequence but the first (KLD 0.39 on the second perplexity chunk at -ub 1).
+    std::unordered_map<llama_seq_id, std::vector<int32_t>> seq_toks;
+    std::vector<int32_t> rank(n_tokens);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        auto & list = seq_toks[ubatch->seq_id[i][0]];
+        rank[i] = (int32_t) list.size();
+        list.push_back((int32_t) i);
+    }
+
     for (int64_t i = 0; i < n_tokens; ++i) {
         const llama_seq_id seq = ubatch->seq_id[i][0];
         const llama_pos    pos = ubatch->pos[i];
 
         const auto & hist = snap[seq];
+        const auto & own  = seq_toks[seq];
+        const int64_t r   = rank[i];
 
         // predecessor s (1-based) of this token, EOS past a segment boundary
         auto prev = [&](int64_t s) -> int64_t {
-            const int64_t j = i - s;
-            if (j >= 0 && ubatch->seq_id[j][0] == seq && ubatch->pos[j] == pos - s) {
-                return tok_of(j);
+            if (r - s >= 0) {
+                const int64_t j = own[r - s];
+                if (ubatch->pos[j] == pos - s) {
+                    return tok_of(j);
+                }
             }
-            // s - i positions before this ubatch started, most recent last
-            const int64_t back = s - i;
+            // s - r positions before this sequence's first token in the ubatch, most recent last
+            const int64_t back = s - r;
             const int64_t k    = (int64_t) hist.size() - back;
             if (back > 0 && k >= 0 && k < (int64_t) hist.size() && pos - s >= 0) {
                 return hist[k];
