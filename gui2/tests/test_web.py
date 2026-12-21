@@ -1307,6 +1307,13 @@ def test_a_result_reads_its_speculation_from_the_name_when_the_index_is_silent()
     assert Result(run_name="x-mtp").draft_n == ""
     # an explicit index cell still wins over the name
     assert Result(run_name="x-mtp-n2", mtp_draft_n="3").draft_n == "3"
+    # the ngram modes: alone, and next to MTP (not read as plain mtp)
+    assert Result(run_name="vk-b8192-u1024-q8_0-ngram-v2").spec_mode == "ngram-v2"
+    assert Result(run_name="vk-b8192-u1024-q8_0-ngram-v2-l3").spec_mode == "ngram-v2"
+    assert Result(run_name="vk-b8192-u1024-q8_0-ngram-v2-mtp-n2").spec_mode == "ngram-v2-mtp"
+    assert Result(run_name="vk-b8192-u1024-q8_0-ngram-v2-mtp-n2").draft_n == "2"
+    assert Result(run_name="x-ngram-v2", mtp_accepted="5/10").mtp_acc_pct == 50.0
+    assert Result(run_name="x-none", mtp_accepted="5/10").mtp_acc_pct == 0.0
 
 
 def test_the_history_shows_mtp_even_when_the_index_column_is_empty(tmp_path):

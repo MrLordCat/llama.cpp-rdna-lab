@@ -22,7 +22,8 @@ from pathlib import Path
 #: workload and run tokens (-mtp-n2-l0-l4-r3). The index column is declared but
 #: never filled, and run.json keeps the mode but not the lookahead -- the name
 #: is the one place the lookahead is written down.
-_NAME_MTP = re.compile(r"-mtp(?:-n\d+)?(?:-|$)")
+#: the spec mode in a run name; the combined mode first, so "-ngram-v2-mtp-n2" is not read as plain mtp
+_NAME_SPEC = re.compile(r"-(ngram-v2-mtp|ngram-v2|mtp)(?:-n\d+)?(?:-|$)")
 _NAME_DRAFT_N = re.compile(r"-mtp-n(\d+)")
 
 
@@ -61,7 +62,8 @@ class Result:
     @property
     def mtp_acc_pct(self) -> float:
         """Acceptance percentage from 'accepted/draft_n'; 0.0 when unknown."""
-        if not self.mtp_accepted or not self.spec_mode == "mtp":
+        # the server's counters cover every draft source: ngram, MTP or both
+        if not self.mtp_accepted or self.spec_mode == "none":
             return 0.0
         try:
             accepted, total = self.mtp_accepted.split("/", 1)
@@ -80,9 +82,13 @@ class Result:
 
         bench2 declares `mtp_draft_n` in the index but does not write it, so an
         empty cell is not proof of none: the run name carries the mode too, and
-        is checked before concluding.
+        is checked before concluding. Since bench2 runs ngram-v2 alone and next to
+        MTP, the name decides first: "ngram-v2", "ngram-v2-mtp", "mtp".
         """
-        return "mtp" if (self.mtp_draft_n or _NAME_MTP.search(self.run_name)) else "none"
+        match = _NAME_SPEC.search(self.run_name)
+        if match:
+            return match.group(1)
+        return "mtp" if self.mtp_draft_n else "none"
 
     @property
     def draft_n(self) -> str:

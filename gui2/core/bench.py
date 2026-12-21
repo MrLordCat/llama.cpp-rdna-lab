@@ -21,13 +21,12 @@ from pathlib import Path
 from gui2.core.gguf import ModelFacts
 from gui2.core.memory import estimate
 from gui2.core.params import KV_TYPES, Param, aliases_of, uses_mtp
-from gui2.core.runspec import ALL_LAYERS, Problem, RunSpec, to_argv
+from gui2.core.runspec import ALL_LAYERS, Problem, RunSpec, _emit_spec_type, to_argv
 
 CONTEXT_SOURCES = ("synthetic", "repo-snapshot", "file")
 
-#: bench2 speaks two speculation modes; llama.cpp's other ones have no flag of
-#: its own to reach them
-SPEC_MODES = ("none", "mtp")
+#: The speculation modes bench2 can select directly.
+SPEC_MODES = ("none", "mtp", "ngram-v2", "ngram-v2-mtp")
 
 #: key and value are set together here, because a run that mixes them is not
 #: something anyone has wanted to measure
@@ -97,9 +96,10 @@ BENCH_OWNED: frozenset[str] = frozenset().union(*(
 #: one answers 401 to every request it makes; and that server is loopback-only
 #: anyway, since --host is one of the flags bench2 owns.
 #:
-#: --spec-type and its companions: bench2 appends its own, chosen by --spec.
-#: Two would not break llama-server, but the run would be filed under one mode
-#: and measured under the other.
+#: --spec-type and its companions: bench2 chooses the mode and MTP depth,
+#: and the GUI regenerates the expert-offload cap for each configuration.
+#: Forwarding the Server page's values could measure a different mode or depth
+#: from the one the run is filed under.
 #:
 #: --cache-ram and the checkpoint flags: bench2 pins these to zero so a level
 #: measures prefill rather than a cache hit. Forwarding the Server page's
@@ -159,7 +159,8 @@ class BenchSpec:
             batch=str(spec.batch_size),
             ubatch=str(spec.ubatch_size),
             kv=spec.cache_type_k,
-            spec="mtp" if uses_mtp(spec.spec_type) else "none",
+            spec=(spec.spec_type if spec.spec_type in SPEC_MODES
+                  else "mtp" if uses_mtp(spec.spec_type) else "none"),
             spec_n=str(spec.spec_draft_n_max),
             levels=level_for_context(spec.ctx_size),
         )
@@ -216,11 +217,11 @@ BENCH_SCHEMA: tuple[Param, ...] = (
     Param("kv", "KV cache types to try", "multi", B_SWEEP, choices=BENCH_KV_TYPES,
           help="what the context is stored as; key and value are set together"),
     Param("spec", "Speculation to try", "multi", B_SWEEP, choices=SPEC_MODES,
-          help="whether the model's own draft head guesses ahead of itself"),
+          help="choose ngram drafting, the model's MTP draft head, or both"),
     Param("spec_n", "Draft tokens to try", "multi", B_SWEEP,
           choices=tuple(str(n) for n in range(1, 9)),
-          help="how far ahead it guesses; tick several to queue one run per value — "
-               "used only where speculation is on"),
+          help="how far the MTP draft head guesses; tick several to queue one run "
+               "per value for modes that use MTP"),
     Param("sweep_max", "Refuse to start above", "slider", B_SWEEP, minimum=1, maximum=64, step=1,
           help="runs; every extra value multiplies the search rather than adding to it"),
     Param("context_source", "Prompt text", "choice", B_PROMPT, choices=CONTEXT_SOURCES,
@@ -299,7 +300,7 @@ class Configuration:
 
     @property
     def suffix(self) -> str:
-        draft = f"-n{self.spec_n}" if self.spec != "none" else ""
+        draft = f"-n{self.spec_n}" if uses_mtp(self.spec) else ""
         return f"b{self.batch}-u{self.ubatch}-{self.kv}-{self.spec}{draft}"
 
     def describe(self, varied: frozenset[str]) -> str:
@@ -308,7 +309,7 @@ class Configuration:
                  f"ubatch {self.ubatch}" if "ubatch" in varied else "",
                  self.kv if "kv" in varied else "",
                  self.spec if "spec" in varied else "",
-                 f"draft {self.spec_n}" if "spec_n" in varied and self.spec != "none" else ""]
+                 f"draft {self.spec_n}" if "spec_n" in varied and uses_mtp(self.spec) else ""]
         return ", ".join(part for part in parts if part) or "one configuration"
 
 
@@ -319,8 +320,7 @@ def axis_values(bench: BenchSpec) -> dict[str, list[str]]:
 def _all_configurations(bench: BenchSpec) -> list[Configuration]:
     """Every raw combination, valid or not; configurations() filters these.
 
-    Draft tokens only multiply a run when speculation is on: with `spec none`
-    they would produce the same command several times under one name.
+    Draft tokens only multiply a run for modes that use the MTP draft head.
     """
     values = axis_values(bench)
     drafts = values["spec_n"]
@@ -329,9 +329,8 @@ def _all_configurations(bench: BenchSpec) -> list[Configuration]:
                                            values["kv"], values["spec"]):
         if not (batch.isdigit() and ubatch.isdigit()):
             continue
-        # no speculation: one run whatever drafts are ticked, or the default
-        # when none are — several would be the same command several times
-        ns = ["2"] if spec == "none" else (drafts or ["2"])
+        # Without MTP, several draft depths would be the same command.
+        ns = (drafts or ["2"]) if uses_mtp(spec) else ["2"]
         for draft in ns:
             if draft.isdigit():
                 found.append(Configuration(int(batch), int(ubatch), kv, spec, int(draft)))
@@ -538,7 +537,7 @@ def to_bench_argv(
         "--kv-k", config.kv, "--kv-v", config.kv,
         "--spec", config.spec,
     ]
-    if config.spec != "none":
+    if uses_mtp(config.spec):
         argv += ["--spec-n", str(config.spec_n)]
     argv += [
         "--gpu-layers", ALL_LAYERS if spec.gpu_layers_all else str(spec.gpu_layers),
@@ -570,6 +569,13 @@ def to_bench_argv(
         argv.append("--fail-fast")
 
     extra = server_extra_tokens(spec)
+    # Reuse the Server page's expert-offload cap, but generate it for this
+    # configuration's mode and MTP depth, not the original Server settings.
+    spec_flags = _emit_spec_type(replace(
+        spec, spec_type=config.spec, spec_draft_n_max=config.spec_n))
+    if "--spec-ngram-v2-n-max" in spec_flags:
+        index = spec_flags.index("--spec-ngram-v2-n-max")
+        extra += spec_flags[index:index + 2]
     if extra:
         # --flag=value form: a separate value starting with '-' would be read as
         # a new option. Joined with plain spaces because bench2 splits the string
@@ -685,9 +691,9 @@ def validate_bench(spec: RunSpec, bench: BenchSpec,
         problems.append(Problem("error", "A repeat count below one measures nothing"))
 
     for name in SWEEP_NAMES:
-        # draft tokens mean nothing without speculation, and an empty row then
+        # draft tokens mean nothing without MTP, and an empty row then
         # is not a hole in the search
-        if name == "spec_n" and "mtp" not in items(bench.spec):
+        if name == "spec_n" and not any(uses_mtp(mode) for mode in items(bench.spec)):
             continue
         if not items(getattr(bench, name)):
             problems.append(Problem(
@@ -734,17 +740,16 @@ def validate_bench(spec: RunSpec, bench: BenchSpec,
                 f"tokens, so {', '.join(large)} would measure a shorter prompt than the "
                 f"level names."))
 
-    if spec.spec_type in {"ngram-mtp", "ngram-v2-mtp"}:
-        ngram = "ngram-v2" if spec.spec_type == "ngram-v2-mtp" else "ngram-mod"
+    if spec.spec_type == "ngram-mtp":
         problems.append(Problem(
             "note",
-            f"bench2 cannot run the Server page's {ngram} + MTP together: {ngram} "
-            "is omitted; these runs use the speculation modes ticked above (none or mtp)."))
+            "bench2 cannot run the Server page's ngram-mod + MTP together: ngram-mod "
+            "is omitted; these runs use the speculation modes ticked above."))
     elif spec.spec_type not in SPEC_MODES:
         problems.append(Problem(
             "note",
             f"The Server page's {spec.spec_type} has no flag in bench2, which knows only "
-            f"{' and '.join(SPEC_MODES)}; these runs use what is ticked above."))
+            f"{', '.join(SPEC_MODES)}; these runs use what is ticked above."))
 
     if spec.fit != "off":
         problems.append(Problem(

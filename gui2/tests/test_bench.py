@@ -9,6 +9,7 @@ out of its own server.
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,7 @@ from gui2.core.bench import (
     validate_bench,
 )
 from gui2.core.gguf import read_facts
+from gui2.core.params import uses_mtp
 from gui2.core.runspec import DEFAULTS, RunSpec
 from gui2.tests.fixtures import QWEN35_27B, write_gguf
 
@@ -102,6 +104,91 @@ def test_bench2_index_records_gpu_order_and_proportions():
         "devices": "Vulkan1,Vulkan0", "tensor_split": "100,60"}
     assert _placement_fields({"dev": "", "ts": ""}) == {
         "devices": "auto", "tensor_split": "auto"}
+
+
+@pytest.mark.parametrize("mode,server_type,mtp", [
+    ("none", "none", False),
+    ("mtp", "draft-mtp", True),
+    ("ngram-v2", "ngram-v2", False),
+    ("ngram-v2-mtp", "ngram-v2,draft-mtp", True),
+])
+@pytest.mark.parametrize("depth", [None, 5])
+def test_bench2_cli_builds_server_speculation_flags(monkeypatch, mode, server_type, mtp, depth):
+    from scripts import bench2
+
+    cli = ["run", "--spec", mode]
+    if depth is not None:
+        cli += ["--spec-n", str(depth)]
+    args = bench2.build_parser().parse_args(cli)
+    cfg = bench2.Config(args)
+    monkeypatch.setattr(bench2, "resolve_server_bin", lambda _cfg: Path("llama-server"))
+
+    argv = bench2.build_server_cmd(cfg, "127.0.0.1", 8080, 8192, Path("model.gguf"),
+                                  spec_n=args.spec_n)
+    assert argv.count("--spec-type") == 1
+    assert value_after(argv, "--spec-type") == server_type
+    if mtp:
+        assert value_after(argv, "--spec-draft-n-max") == str(depth or 2)
+    else:
+        assert "--spec-draft-n-max" not in argv
+
+
+def test_log_parser_uses_whole_request_totals_for_all_draft_sources():
+    from scripts.bench2 import parse_mtp_counts
+
+    log = (
+        "slot spec phase=verify draft_n=10 accepted=5\\n"
+        "slot draft acceptance rate = 0.60000 (    6 accepted /    10 generated)\\n"
+        "statistics ngram-v2: #gen tokens = 7, #acc tokens = 4\\n"
+        "statistics draft-mtp: #gen tokens = 3, #acc tokens = 2\\n"
+        "slot draft acceptance rate = 0.50000 (    2 accepted /     4 generated)\\n"
+    )
+    assert parse_mtp_counts(log) == (14, 8)
+    assert parse_mtp_counts("draft_n=10 accepted=6\\n") == (10, 6)
+    assert parse_mtp_counts("") == (0, 0)
+
+
+@pytest.mark.parametrize("mode", ["none", "mtp", "ngram-v2", "ngram-v2-mtp"])
+def test_single_and_session_rows_use_response_draft_totals(monkeypatch, tmp_path, mode):
+    from scripts import bench2
+
+    server = {
+        "temperature": 0.2, "top_p": 0.9, "seed": 42, "spec": mode, "spec_n": 3,
+        "dev": "", "ts": "",
+    }
+    cfg = SimpleNamespace(
+        levels={
+            "default_context_source": "synthetic",
+            "context_sources": {"synthetic": {"chars_per_token": 3.9}},
+            "levels": {"1": {"ctx": 16, "prompt_tokens": 8, "decode_tokens": 4}},
+        },
+        sessions={"sessions": {"1": {"ctx": 16, "turns": 2, "input_tokens": 4,
+                                      "decode_tokens": 4}}},
+        args=SimpleNamespace(context_source=None, context_file=None, series_id=None),
+        profile_name="test", server=lambda: server, git_commit=lambda: "deadbee",
+    )
+    rows = []
+    writer = SimpleNamespace(run_name="drafts", run_id="run-1", run_dir=tmp_path,
+                             event=lambda *args, **kwargs: None, add_row=rows.append)
+    counts = iter([(10, 6), (3, 2), (7, 3)])
+
+    def completion(*args, **kwargs):
+        draft, accepted = next(counts)
+        return {"timings": {"prompt_n": 8, "prompt_ms": 4, "predicted_n": 4,
+                            "predicted_ms": 2, "draft_n": draft,
+                            "draft_n_accepted": accepted}}
+
+    monkeypatch.setattr(bench2, "post_completion", completion)
+    monkeypatch.setattr(bench2, "watch_progress", lambda *args: None)
+    single = bench2.run_single_level(cfg, writer, "vk", "127.0.0.1", 8080, 1, 1, "model")
+    session = bench2.run_session(cfg, writer, "vk", "127.0.0.1", 8080, 1, 1, "model")
+
+    assert rows == [single, session]
+    for row in rows:
+        assert row["mtp_draft_n"] == ("3" if uses_mtp(mode) else "")
+        assert row["eff_decode_tps"] == (2000.0 if mode != "none" else "")
+    assert single["mtp_accepted"] == ("6/10" if mode != "none" else "")
+    assert session["mtp_accepted"] == ("5/10" if mode != "none" else "")
 
 
 def test_single_level_throughput_ignores_eos(monkeypatch, tmp_path):
@@ -207,17 +294,21 @@ def test_the_page_opens_on_the_largest_level_the_context_has_room_for(ctx, level
     assert level_for_context(ctx) == level
 
 
-@pytest.mark.parametrize("spec_type,bench_mode", [("ngram-mod", "none"), ("ngram-mtp", "mtp"),
-                                                    ("ngram-v2", "none"), ("ngram-v2-mtp", "mtp")])
-def test_a_mode_bench2_cannot_reach_is_replaced_rather_than_forwarded(spec_type, bench_mode):
+@pytest.mark.parametrize("spec_type,bench_mode", [
+    ("none", "none"), ("mtp", "mtp"), ("ngram-v2", "ngram-v2"),
+    ("ngram-v2-mtp", "ngram-v2-mtp"), ("ngram-mod", "none"), ("ngram-mtp", "mtp"),
+])
+def test_server_page_speculation_maps_to_the_mode_bench2_can_measure(spec_type, bench_mode):
     spec = replace(DEFAULTS, spec_type=spec_type, spec_draft_n_max=3,
                    ngram_n_min=50, ngram_n_match=25, ngram_n_max=70)
     bench = BENCH_DEFAULTS.seeded_from(spec)
     assert bench.spec == bench_mode
     argv = command(spec, bench, configurations(bench)[0])
     assert value_after(argv, "--spec") == bench_mode
-    if bench_mode == "mtp":
+    if uses_mtp(bench_mode):
         assert value_after(argv, "--spec-n") == "3"
+    else:
+        assert "--spec-n" not in argv
     extra = next(token for token in argv if token.startswith("--server-extra="))
     # The benchmark must be measured and filed under the same speculation mode.
     assert "--spec-type" not in extra
@@ -225,11 +316,12 @@ def test_a_mode_bench2_cannot_reach_is_replaced_rather_than_forwarded(spec_type,
     assert "--spec-ngram-mod-" not in extra
     assert "--spec-ngram-v2-" not in extra
     notes = [problem.message for problem in validate_bench(spec, bench)]
-    if bench_mode == "mtp":
-        ngram = "ngram-v2" if spec_type == "ngram-v2-mtp" else "ngram-mod"
-        assert any(f"{ngram} is omitted" in note and "ticked above" in note for note in notes)
-    else:
+    if spec_type == "ngram-mtp":
+        assert any("ngram-mod is omitted" in note and "ticked above" in note for note in notes)
+    elif spec_type == "ngram-mod":
         assert any("has no flag in bench2" in note for note in notes)
+    else:
+        assert not any("omitted" in note or "has no flag in bench2" in note for note in notes)
 
 
 def test_bench_drops_generated_and_extra_v2_flags_with_offloaded_experts():
@@ -239,6 +331,55 @@ def test_bench_drops_generated_and_extra_v2_flags_with_offloaded_experts():
     extra = server_extra_tokens(spec)
     assert not any(token.startswith("--spec-ngram-v2-") for token in extra)
     assert "11" not in extra
+
+
+@pytest.mark.parametrize("offload", ["LLAMA_VK_EXPERTS_HOST=1", "LLAMA_VK_EXPERTS_DISK=1"])
+def test_offloaded_experts_cap_ngram_at_each_swept_mtp_depth(monkeypatch, offload):
+    from scripts import bench2
+
+    monkeypatch.setattr(bench2, "resolve_server_bin", lambda _cfg: Path("llama-server"))
+    spec = replace(DEFAULTS, spec_type="none", env_vars=offload,
+                   extra_args="--spec-ngram-v2-n-match 11 --spec-ngram-v2-n-max=5")
+    bench = BENCH_DEFAULTS.with_values({"spec": "none,mtp,ngram-v2,ngram-v2-mtp",
+                                        "spec_n": "2,3"})
+    for config in configurations(bench):
+        argv = command(spec, bench, config)
+        extra = next(token for token in argv if token.startswith("--server-extra="))
+        assert "--spec-ngram-v2-n-match" not in extra
+        if config.spec == "ngram-v2-mtp":
+            assert f"--spec-ngram-v2-n-max {config.spec_n}" in extra
+            assert "--spec-ngram-v2-n-max=5" not in extra
+        else:
+            assert "--spec-ngram-v2-" not in extra
+
+        args = bench2.build_parser().parse_args(argv[2:])
+        server_argv = bench2.build_server_cmd(
+            bench2.Config(args), "127.0.0.1", 8080, 8192, Path("model.gguf"),
+            spec_n=args.spec_n)
+        assert server_argv.count("--spec-type") == 1
+        if config.spec == "ngram-v2-mtp":
+            assert value_after(server_argv, "--spec-type") == "ngram-v2,draft-mtp"
+            assert value_after(server_argv, "--spec-ngram-v2-n-max") == str(config.spec_n)
+            assert server_argv.count("--spec-ngram-v2-n-max") == 1
+        else:
+            assert "--spec-ngram-v2-n-max" not in server_argv
+
+
+def test_the_results_table_only_shows_mtp_draft_depths():
+    from fasthtml.common import to_xml
+    from gui2.web.autotune_page import results_panel
+
+    ngram = Configuration(8192, 1024, "q8_0", "ngram-v2")
+    combined = Configuration(8192, 1024, "q8_0", "ngram-v2-mtp", 3)
+    supervisor = SimpleNamespace(snapshot=lambda: None)
+    solo = to_xml(results_panel([("ngram", ngram)], {}, supervisor))
+    mixed = to_xml(results_panel([("ngram", ngram), ("both", combined)], {}, supervisor))
+    assert '<th class="num">draft</th>' not in solo
+    assert '<th class="num">draft</th>' in mixed
+    ngram_row = mixed.split('title="ngram"', 1)[1].split("</tr>", 1)[0]
+    combined_row = mixed.split('title="both"', 1)[1].split("</tr>", 1)[0]
+    assert '<td class="num">—</td>' in ngram_row
+    assert '<td class="num">3</td>' in combined_row
 
 
 def test_an_api_key_is_left_out_because_bench2_cannot_send_one():
@@ -356,16 +497,31 @@ def test_a_ubatch_above_one_batch_is_skipped_rather_than_fatal():
                if problem.level == "warn")
 
 
-def test_draft_tokens_are_an_axis_only_where_speculation_is_on():
-    bench = BENCH_DEFAULTS.with_values({"spec": "mtp", "spec_n": "2,3"})
-    assert config_count(bench) == 2
-    assert value_after(command(DEFAULTS, bench, configurations(bench)[1]), "--spec-n") == "3"
-    assert configurations(bench)[0].suffix.endswith("-mtp-n2")
+def test_draft_tokens_are_an_axis_only_for_modes_that_use_mtp():
+    bench = BENCH_DEFAULTS.with_values({"spec": "none,mtp,ngram-v2,ngram-v2-mtp",
+                                        "spec_n": "2,3"})
+    configs = configurations(bench)
+    assert [config.suffix for config in configs] == [
+        "b8192-u1024-q8_0-none", "b8192-u1024-q8_0-mtp-n2",
+        "b8192-u1024-q8_0-mtp-n3", "b8192-u1024-q8_0-ngram-v2",
+        "b8192-u1024-q8_0-ngram-v2-mtp-n2", "b8192-u1024-q8_0-ngram-v2-mtp-n3",
+    ]
+    assert len(set(run_names(DEFAULTS, bench))) == config_count(bench) == 6
+    for config in configs:
+        argv = command(DEFAULTS, bench, config)
+        assert value_after(argv, "--spec") == config.spec
+        if uses_mtp(config.spec):
+            assert value_after(argv, "--spec-n") == str(config.spec_n)
+        else:
+            assert "--spec-n" not in argv
+            assert "draft" not in config.describe(frozenset({"spec_n"}))
 
-    # with no speculation, ticked drafts collapse: they would be the same command
-    plain = BENCH_DEFAULTS.with_values({"spec": "none", "spec_n": "2,3"})
-    assert config_count(plain) == 1
-    assert "--spec-n" not in command(DEFAULTS, plain, configurations(plain)[0])
+    ngram = bench.with_values({"spec": "ngram-v2", "spec_n": ""})
+    assert config_count(ngram) == 1
+    assert not errors(validate_bench(DEFAULTS, ngram))
+    combined = ngram.with_values({"spec": "ngram-v2-mtp"})
+    assert any("Draft tokens" in message and "nothing ticked" in message
+               for message in errors(validate_bench(DEFAULTS, combined)))
 
 
 def test_a_search_over_the_cap_is_refused_because_every_run_reloads_the_model():
@@ -448,6 +604,22 @@ def test_bench_memory_uses_selected_mode_without_ngram_overhead(tmp_path):
     counted = fit(server, facts, choices, budget_mib=100000, devices=2)
     assert counted.total == 3
     assert {item.spec: item.count for item in counted.weighed} == {"none": 1, "mtp": 2}
+
+
+def test_fit_probes_each_selected_speculation_mode(tmp_path):
+    facts = read_facts(write_gguf(tmp_path / "qwen35.gguf", architecture="qwen35", layers=65,
+                                  context=262144, embedding=5120, hparams=QWEN35_27B))
+    server = replace(DEFAULTS, spec_type="none", build_dir="build-vulkan")
+    bench = BENCH_DEFAULTS.with_values({"spec": "none,mtp,ngram-v2,ngram-v2-mtp",
+                                        "spec_n": "2,3"})
+    report = fit(server, facts, bench, budget_mib=100000, devices=2)
+    assert report is not None
+    bills = {item.spec: item for item in report.weighed}
+    assert {mode: item.count for mode, item in bills.items()} == {
+        "none": 1, "mtp": 2, "ngram-v2": 1, "ngram-v2-mtp": 2,
+    }
+    assert bills["ngram-v2"].mib > bills["none"].mib
+    assert bills["ngram-v2-mtp"].mib > bills["mtp"].mib
 
 
 def test_pricing_a_search_needs_a_model_a_budget_and_something_to_measure(tmp_path):

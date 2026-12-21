@@ -347,12 +347,16 @@ def build_server_cmd(cfg: Config, host: str, port: int, ctx: int, model: Path,
     ]
     if s["no_warmup"]:
         cmd.append("--no-warmup")
-    if s["spec"] and s["spec"] != "none":
-        cmd.extend(["--spec-type", "draft-mtp"])
+    spec_type = {
+        "none": "none",
+        "mtp": "draft-mtp",
+        "ngram-v2": "ngram-v2",
+        "ngram-v2-mtp": "ngram-v2,draft-mtp",
+    }[s["spec"] or "none"]
+    cmd.extend(["--spec-type", spec_type])
+    if s["spec"] in ("mtp", "ngram-v2-mtp"):
         n = spec_n or 2
         cmd.extend(["--spec-draft-n-max", str(n)])
-    else:
-        cmd.extend(["--spec-type", "none"])
     if s.get("rpc"):
         # -dev validates each name the moment it is parsed, and RPC devices
         # only exist after --rpc registers them; this must come first
@@ -642,7 +646,20 @@ def mtp_counts_str(tim: dict[str, Any]) -> str:
 
 
 def parse_mtp_counts(server_log_text: str) -> tuple[int, int]:
-    """Return (draft_n, accepted_n); best-effort from server log / repeated calls."""
+    """Return (draft_n, accepted_n), summed across request summaries in a log.
+
+    The server's acceptance summary includes all draft sources, including
+    ngram and MTP together. Prefer it over per-step diagnostic lines so those
+    are not counted twice. Measurement rows use response timings instead.
+    """
+    summaries = list(re.finditer(
+        r"draft acceptance rate\s*=\s*[\d.eE+-]+\s*\(\s*(\d+)\s+accepted\s*/\s*(\d+)\s+generated\s*\)",
+        server_log_text,
+    ))
+    if summaries:
+        return sum(int(m.group(2)) for m in summaries), sum(int(m.group(1)) for m in summaries)
+
+    # Older diagnostic formats, retained for logs without request summaries.
     draft_n = 0
     accepted_n = 0
     for m in re.finditer(r"draft_n\s*=\s*(\d+)", server_log_text):
@@ -1015,7 +1032,7 @@ def run_single_level(cfg: Config, writer: RunWriter, backend: str, host: str,
         "total_ms": tim["total_ms"],
         "aggregate_tps": tim["aggregate_tps"],
         # what the server was told to guess: only when MTP was on at all
-        "mtp_draft_n": str(s["spec_n"] or 2) if s["spec"] != "none" else "",
+        "mtp_draft_n": str(s["spec_n"] or 2) if s["spec"] in ("mtp", "ngram-v2-mtp") else "",
         "mtp_accepted": mtp_counts_str(tim) if s["spec"] != "none" else "",
         "eff_decode_tps": tim["decode_tps"] if s["spec"] != "none" else "",
         "status": "ok",
@@ -1128,7 +1145,7 @@ def run_session(cfg: Config, writer: RunWriter, backend: str, host: str,
         "ttft_ms": round(mean_ttft, 2),
         "total_ms": round(wall_total * 1000.0, 2),
         "aggregate_tps": round(session_tps, 4),
-        "mtp_draft_n": str(s["spec_n"] or 2) if s["spec"] != "none" else "",
+        "mtp_draft_n": str(s["spec_n"] or 2) if s["spec"] in ("mtp", "ngram-v2-mtp") else "",
         "mtp_accepted": f"{accepted_total}/{draft_total}" if s["spec"] != "none" and draft_total > 0 else "",
         "eff_decode_tps": round(mean_decode, 4) if s["spec"] != "none" else "",
         "session_turns": turns,
@@ -1370,7 +1387,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--ubatch-size", type=int, default=None)
     run.add_argument("--kv-k", default=None)
     run.add_argument("--kv-v", default=None)
-    run.add_argument("--spec", choices=["none", "mtp"], default=None)
+    run.add_argument("--spec", choices=["none", "mtp", "ngram-v2", "ngram-v2-mtp"], default=None)
     run.add_argument("--spec-n", type=int, default=None, help="MTP draft max N")
     run.add_argument("--flash-attn", dest="flash_attn", action=argparse.BooleanOptionalAction, default=None)
     run.add_argument("--gpu-layers", type=int, default=None)

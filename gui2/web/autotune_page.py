@@ -76,7 +76,7 @@ from gui2.core.bench import (
 from gui2.core.devices import Scan, pool
 from gui2.core.gguf import ModelFacts, context_text
 from gui2.core.memory import gib
-from gui2.core.params import BY_NAME, Param, bounds
+from gui2.core.params import BY_NAME, Param, bounds, uses_mtp
 from gui2.core.results import Result, Setup, for_model, read_index, setup_of, taken_names
 from gui2.core.runspec import Problem, RunSpec, mask_api_key
 from gui2.proc import Busy, Supervisor
@@ -478,7 +478,7 @@ def _earlier_row(result: Result, setup: Setup, spec: RunSpec, bench: BenchSpec) 
         Td(str(setup.batch) if setup.batch else "—", cls="num"),
         Td(str(setup.ubatch) if setup.ubatch else "—", cls="num"),
         Td(setup.kv or "—"),
-        Td(f"{setup.spec} ×{setup.spec_n}" if setup.spec_n and setup.spec != "none"
+        Td(f"{setup.spec} ×{setup.spec_n}" if setup.spec_n and uses_mtp(setup.spec)
            else (setup.spec or "—")),
         Td(_number(result.prefill_tps, 0), cls="num"),
         Td(_number(result.decode_tps, 2), cls="num"),
@@ -921,7 +921,7 @@ def results_panel(board: list[tuple[str, Configuration]], found: dict[str, Resul
     snapshot = supervisor.snapshot()
     alive = bool(snapshot and snapshot.alive)
     current = snapshot.label.removeprefix("bench2 · ") if alive else ""
-    with_draft = any(config.spec != "none" for _name, config in board)
+    with_draft = any(uses_mtp(config.spec) for _name, config in board)
     columns = RESULTS_COLUMNS[:5] + (("draft",) if with_draft else ()) + RESULTS_COLUMNS[5:]
 
     rows: list = []
@@ -945,7 +945,7 @@ def results_panel(board: list[tuple[str, Configuration]], found: dict[str, Resul
                  Td(config.kv),
                  Td(config.spec)]
         if with_draft:
-            cells.append(Td(str(config.spec_n) if config.spec != "none" else "—", cls="num"))
+            cells.append(Td(str(config.spec_n) if uses_mtp(config.spec) else "—", cls="num"))
         cells += [Td(prefill, cls="num"),
                   Td(decode, cls="num"),
                   Td(status, cls="status")]

@@ -211,10 +211,9 @@ def table(config: AppConfig, params) -> Div:
             series_id = series_key(representative_row)
             run_count = len({row.run_name for row in scenarios})
             when = representative_row.time_text
-            draft = "none"
-            if representative_row.spec_mode == "mtp":
-                draft = (f"mtp n{representative_row.draft_n}"
-                         if representative_row.draft_n else "mtp")
+            draft = representative_row.spec_mode
+            if representative_row.spec_mode in ("mtp", "ngram-v2-mtp") and representative_row.draft_n:
+                draft = f"{representative_row.spec_mode} n{representative_row.draft_n}"
             run_rows += [
                   Tr(Td(A("▸", hx_get=f"/autotune/history/run?series_id={quote(series_id)}",
                       hx_target=f"#detail-{series_id}",

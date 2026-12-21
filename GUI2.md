@@ -44,7 +44,10 @@ ngram without MTP warns that rejected drafts can stream experts over PCIe. For
 estimate uses approximate two-GPU Vulkan measurements: 140 MiB per device for
 Qwen4, and for dense Qwen3.8 100 MiB without MTP or 200 MiB with it (D171: it
 rolls long drafts back by replay there too). Other v2 costs are unpriced.
-Autotune uses bench2, which measures `none` or `mtp` and omits ngram.
+
+Autotune and bench2 measure `none`, `mtp`, `ngram-v2` and `ngram-v2-mtp`.
+Draft-token sweeps apply to MTP modes; with offloaded experts the combined mode
+uses the same ngram cap as the Server page for each selected MTP depth.
 
 ### Desktop launch on Linux (historical, 2026-09)
 
