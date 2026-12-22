@@ -257,6 +257,12 @@ private:
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const;
 
+    // D165 H5: the logits top-k the graphs are built with (0: no top-k tail)
+    int32_t graph_logits_topk() const;
+    // R176: the k the schedulers are reserved with for a requested k: 0 for 0, else a power of two >= 64
+    static int32_t logits_topk_capacity(int32_t k);
+    static bool    logits_topk_reserve_enabled();
+
     llm_graph_cb graph_get_cb() const;
 
     // TODO: read/write lora adapters and cvec
@@ -376,6 +382,12 @@ private:
     bool sched_need_reserve = true;
     uint32_t sched_reserve_pp_outputs = 1;
     uint32_t sched_reserved_pp_outputs = 0;
+    // R176: the top-k capacity of the last reserve (logits_topk_capacity, 0: no tail). The top-k tail (4 nodes)
+    // changes the graph topology; real graphs that differ from the reserve graph re-plan the compute buffers on
+    // every ubatch as the KV grows, and at 475K that grew them past the card (the server sets the top-k only
+    // after the reserve at load). A smaller k fits the plan, so only the tail coming or going or a larger k
+    // reserves again: a full reserve on a nearly full card under WDDM can land the new buffers in shared memory
+    int32_t sched_reserved_logits_topk = 0;
     // V174 fix 4 (reserve ladder): the ubatch the PP scheduler is reserved for and decode() splits batches into;
     // cparams.n_ubatch unless a prompt reserve failed and decode() retried it at a smaller size
     uint32_t n_ubatch_run = 0;

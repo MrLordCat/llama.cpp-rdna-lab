@@ -26,6 +26,79 @@ static size_t ggml_alloc_trace_min(void) {
     return min_bytes;
 }
 
+// R176: with the trace on, a reserve whose node list differs from the closest of the last few reserve graphs (by
+// node count) logs the first differing nodes. A real graph that differs from its reserve graph re-plans the compute
+// buffers on every ubatch as the KV grows; that made the 475K fills of R176 page out to shared memory.
+#define GGML_ALLOC_TRACE_GRAPHS 8
+#define GGML_ALLOC_TRACE_NAME   96
+
+struct ggml_alloc_trace_graph {
+    int    n_nodes;
+    char * names; // n_nodes * GGML_ALLOC_TRACE_NAME: "op name"
+};
+
+static void ggml_alloc_trace_diff(const struct ggml_cgraph * graph) {
+    static struct ggml_alloc_trace_graph seen[GGML_ALLOC_TRACE_GRAPHS];
+    static int next = 0;
+
+    const int n = graph->n_nodes;
+    // zeroed: the slots are compared whole
+    char * names = (char *) calloc((size_t) MAX(n, 1), GGML_ALLOC_TRACE_NAME);
+    if (names == NULL) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        snprintf(names + (size_t) i * GGML_ALLOC_TRACE_NAME, GGML_ALLOC_TRACE_NAME, "%s %s",
+                 ggml_op_desc(graph->nodes[i]), graph->nodes[i]->name);
+    }
+
+    // the closest earlier graph by node count; an identical one ends the search
+    int best = -1;
+    for (int k = 0; k < GGML_ALLOC_TRACE_GRAPHS; k++) {
+        const struct ggml_alloc_trace_graph * g = &seen[k];
+        if (g->names == NULL) {
+            continue;
+        }
+        if (g->n_nodes == n && memcmp(g->names, names, (size_t) n * GGML_ALLOC_TRACE_NAME) == 0) {
+            best = -2;
+            break;
+        }
+        if (best < 0 || abs(g->n_nodes - n) < abs(seen[best].n_nodes - n)) {
+            best = k;
+        }
+    }
+    if (best >= 0) {
+        const struct ggml_alloc_trace_graph * g = &seen[best];
+        const int m = g->n_nodes < n ? g->n_nodes : n;
+        int head = 0;
+        while (head < m && strcmp(g->names + (size_t) head * GGML_ALLOC_TRACE_NAME,
+                                  names + (size_t) head * GGML_ALLOC_TRACE_NAME) == 0) {
+            head++;
+        }
+        int tail = 0;
+        while (tail < m - head && strcmp(g->names + (size_t) (g->n_nodes - 1 - tail) * GGML_ALLOC_TRACE_NAME,
+                                         names + (size_t) (n - 1 - tail) * GGML_ALLOC_TRACE_NAME) == 0) {
+            tail++;
+        }
+        GGML_LOG_INFO("ggml_alloc_trace: graph of %d nodes differs from an earlier one of %d at node %d "
+                      "(%d and %d nodes in between)\n", n, g->n_nodes, head, g->n_nodes - head - tail, n - head - tail);
+        for (int i = head; i < head + 6 && i < g->n_nodes - tail; i++) {
+            GGML_LOG_INFO("ggml_alloc_trace:   was %5d %s\n", i, g->names + (size_t) i * GGML_ALLOC_TRACE_NAME);
+        }
+        for (int i = head; i < head + 6 && i < n - tail; i++) {
+            GGML_LOG_INFO("ggml_alloc_trace:   now %5d %s\n", i, names + (size_t) i * GGML_ALLOC_TRACE_NAME);
+        }
+    }
+    if (best == -2) {
+        free(names);
+        return;
+    }
+    free(seen[next].names);
+    seen[next].n_nodes = n;
+    seen[next].names   = names;
+    next = (next + 1) % GGML_ALLOC_TRACE_GRAPHS;
+}
+
 //#define GGML_ALLOCATOR_DEBUG
 
 //#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
@@ -438,14 +511,14 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const size_t * chunk_sizes, int n_chunks, enum ggml_backend_buffer_usage usage) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
     }
 
-    for (int n = 0; n < talloc->n_chunks; n++) {
-        size_t chunk_size = talloc->chunks[n]->max_size;
+    for (int n = 0; n < n_chunks; n++) {
+        size_t chunk_size = chunk_sizes[n];
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
@@ -929,6 +1002,7 @@ static bool ggml_gallocr_reserve_n_impl(
     // allocate in hash table
     if (ggml_alloc_trace_min() != 0) {
         GGML_LOG_INFO("ggml_alloc_trace: reserve nodes=%d leafs=%d buffers=%d\n", graph->n_nodes, graph->n_leafs, galloc->n_buffers);
+        ggml_alloc_trace_diff(graph);
     }
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
 
@@ -1008,6 +1082,31 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
         if (realloc) {
+            // R176: a buffer that has to grow keeps every chunk at least at its current size, and the chunks the
+            // new plan does not use: graphs that alternate between plans (a partial ubatch, a verify of another
+            // width) then settle on the largest of them instead of freeing and allocating the buffer each time,
+            // which on a nearly full card under WDDM moved compute buffers to shared memory (475K agent turns)
+            size_t chunk_sizes[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+            int    n_chunks   = galloc->buf_tallocs[i]->n_chunks;
+            size_t alloc_size = 0;
+            // a chunk that grows again gets 1/16 headroom: a graph sized by the first real ubatch (a TG graph slot)
+            // grows with the KV by a few MiB per agent turn, and each step was a new allocation of the whole buffer
+            for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+                const size_t cur_chunk_size = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
+                const size_t new_chunk_size = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+                chunk_sizes[c] = cur_chunk_size > 0 && new_chunk_size > cur_chunk_size ?
+                    new_chunk_size + new_chunk_size / 16 : MAX(cur_chunk_size, new_chunk_size);
+                if (cur_chunk_size > 0) {
+                    n_chunks = MAX(n_chunks, c + 1);
+                }
+                alloc_size += chunk_sizes[c];
+            }
+            if (ggml_alloc_trace_min() != 0) {
+                const size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
+                GGML_LOG_INFO("ggml_alloc_trace: buffer %d %s %.1f -> %.1f MiB (plan %.1f MiB in %d chunks, graph of %d nodes)\n",
+                    i, ggml_backend_buft_name(galloc->bufts[i]), cur_size / 1048576.0, alloc_size / 1048576.0,
+                    new_size / 1048576.0, galloc->buf_tallocs[i]->n_chunks, graph->n_nodes);
+            }
 #ifndef NDEBUG
             {
                 size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
@@ -1021,9 +1120,18 @@ static bool ggml_gallocr_reserve_n_impl(
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], chunk_sizes, n_chunks, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                if (galloc->buffers[i] == NULL && alloc_size > new_size) {
+                    // the kept sizes do not fit any more: the plan's own sizes
+                    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+                        chunk_sizes[c] = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+                    }
+                    alloc_size = new_size;
+                    galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], chunk_sizes, galloc->buf_tallocs[i]->n_chunks,
+                        GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                }
                 if (galloc->buffers[i] == NULL) {
-                    GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                    GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), alloc_size);
                     return false;
                 }
             }

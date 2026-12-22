@@ -871,6 +871,18 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
+    // R176: the graphs are reserved with the top-k tail at its capacity, so that a smaller k of a later request
+    // fits the plan (see sched_reserved_logits_topk); the requested k is restored on every exit
+    struct logits_topk_guard {
+        int32_t & k;
+        int32_t   saved;
+        ~logits_topk_guard() { k = saved; }
+    } topk_guard { logits_topk, logits_topk };
+    const int32_t topk_cap = logits_topk_reserve_enabled() ? logits_topk_capacity(graph_logits_topk()) : 0;
+    if (topk_cap > 0) {
+        logits_topk = topk_cap;
+    }
+
     const uint32_t n_seqs = cparams.n_seq_max;
     // V174 fix 4: n_ubatch_run is cparams.n_ubatch unless decode() stepped it down after a failed reserve
     if (n_ubatch_run == 0 || n_ubatch_run > cparams.n_ubatch) {
@@ -1204,6 +1216,7 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 
     sched_reserved_pp_outputs = sched_reserve_pp_outputs;
+    sched_reserved_logits_topk = topk_cap;
 }
 
 bool llama_context::d143_begin_batch() {
@@ -2860,6 +2873,16 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const bool uses_tg_scheduler =
         (sched_tg || sched_is_tg) && n_tokens_all <= sched_tg_max_seq_tokens;
+    // R176: the graphs gain or lose the top-k tail, or need a larger k than the reserve: reserve both schedulers
+    // again (a kept NextN TG scheduler was reserved without it)
+    if (logits_topk_reserve_enabled() && logits_topk_capacity(graph_logits_topk()) != sched_reserved_logits_topk &&
+            (graph_logits_topk() == 0 || graph_logits_topk() > sched_reserved_logits_topk)) {
+        LLAMA_LOG_DEBUG("%s: logits top-k %d (reserved for %d): reserving the schedulers again\n", __func__,
+                graph_logits_topk(), sched_reserved_logits_topk);
+        sched_need_reserve = true;
+        sched_tg_nextn_cache.reset();
+        gf_res_prev_tg_nextn_cache.reset();
+    }
     if (!uses_tg_scheduler) {
         uint32_t sched_pp_outputs = std::max<uint32_t>(1, n_outputs_all);
         if (n_tokens_all > 1 && n_outputs_all == n_tokens_all) {
@@ -3667,10 +3690,34 @@ llm_graph_params llama_context::graph_params(
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
-    // D165 H5: only the target context, without backend samplers and outside embedding mode
-    p.logits_topk = (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && sampling.samplers.empty() && !cparams.embeddings)
-        ? logits_topk : 0;
+    p.logits_topk = graph_logits_topk();
     return p;
+}
+
+bool llama_context::logits_topk_reserve_enabled() {
+    // R176: LLAMA_TOPK_RESERVE=0 restores the reserve without the top-k tail (every prompt ubatch re-planned)
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_TOPK_RESERVE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+int32_t llama_context::logits_topk_capacity(int32_t k) {
+    if (k <= 0) {
+        return 0;
+    }
+    int32_t cap = 64;
+    while (cap < k) {
+        cap *= 2;
+    }
+    return cap;
+}
+
+int32_t llama_context::graph_logits_topk() const {
+    // D165 H5: only the target context, without backend samplers and outside embedding mode
+    return (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && sampling.samplers.empty() && !cparams.embeddings)
+        ? logits_topk : 0;
 }
 
 ggml_status llama_context::graph_compute(
