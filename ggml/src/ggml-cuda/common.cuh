@@ -1468,6 +1468,7 @@ struct ggml_backend_cuda_context {
     std::vector<d149_get> d149_pending; // consumed (captured) by the next graph compute
     struct ggml_cuda_graph * d149_last_graph = nullptr; // last graph computed on this context (source side)
     const struct ggml_cgraph * d149_last_cgraph = nullptr;
+    bool d149_slow_graph = false;  // R177: the last graph copies whole expert tensors from RAM or disk (seconds)
 
     // D147: pinned ring for small host -> device split-input copies (see
     // ggml_backend_cuda_cpy_tensor_async). Data is snapshotted into the ring,

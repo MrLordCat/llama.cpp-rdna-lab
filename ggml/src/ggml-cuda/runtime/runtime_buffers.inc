@@ -1727,7 +1727,18 @@ struct ggml_cuda_disk_file {
 #endif
 };
 
+struct ggml_cuda_disk_source;
+
+// R177: one step of a pipelined whole-tensor read, the argument of its host function
+struct ggml_cuda_disk_piece {
+    const ggml_cuda_disk_source * src = nullptr;
+    size_t off = 0;        // in the tensor
+    size_t n   = 0;
+    char * dst = nullptr;  // in the staging buffer
+};
+
 struct ggml_cuda_disk_source {
+    std::vector<ggml_cuda_disk_piece> pieces;  // built once, so queued host functions can keep pointers into it
     ggml_cuda_disk_file * file   = nullptr;
     uint64_t              off    = 0;        // tensor offset in the file
     size_t                size   = 0;        // ggml_nbytes of the tensor

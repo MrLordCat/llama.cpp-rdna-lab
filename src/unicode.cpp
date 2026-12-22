@@ -909,6 +909,153 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// TEKKEN_NUM3 regex (NemoChonk), see LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 in llama-vocab.cpp:
+// [^\r\n\p{L}\p{N}]?UPPER*LOWER+|[^\r\n\p{L}\p{N}]?UPPER+LOWER*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// UPPER = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}], LOWER = [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+static std::vector<size_t> unicode_regex_split_custom_tekken_num3(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        auto _in = [&] (const size_t pos) { return offset_ini <= pos && pos < offset_end; };
+        auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
+            return _in(pos) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
+        };
+        auto _is_crlf  = [&] (const size_t pos) { return _in(pos) && (cpts[pos] == '\r' || cpts[pos] == '\n'); };
+        auto _is_upper = [&] (const size_t pos) {
+            const auto f = _get_flags(pos);
+            return f.is_accent_mark || (f.is_letter && !f.is_lowercase);
+        };
+        auto _is_lower = [&] (const size_t pos) {
+            const auto f = _get_flags(pos);
+            return f.is_accent_mark || (f.is_letter && !f.is_uppercase);
+        };
+        // [^\s\p{L}\p{N}]
+        auto _is_punct = [&] (const size_t pos) {
+            const auto f = _get_flags(pos);
+            return _in(pos) && !f.is_whitespace && !f.is_letter && !f.is_number;
+        };
+
+        // both return the end of the match, or the start when there is none
+        auto _upper_lower1 = [&] (const size_t ini) { // UPPER*LOWER+
+            size_t end = ini;
+            while (_is_upper(end)) {
+                end++;
+            }
+            // greedy UPPER*, then give characters back until LOWER+ has one
+            while (!_is_lower(end)) {
+                if (end == ini) {
+                    return ini;
+                }
+                end--;
+            }
+            while (_is_lower(end)) {
+                end++;
+            }
+            return end;
+        };
+        auto _upper1_lower = [&] (const size_t ini) { // UPPER+LOWER*
+            size_t end = ini;
+            while (_is_upper(end)) {
+                end++;
+            }
+            if (end == ini) {
+                return ini;
+            }
+            while (_is_lower(end)) {
+                end++;
+            }
+            return end;
+        };
+
+        auto _add_token = [&] (const size_t ini, const size_t end) {
+            assert(ini < end && end <= offset_end);
+            bpe_offsets.push_back(end - ini);
+        };
+
+        for (size_t pos = offset_ini; pos < offset_end; ) {
+            const auto flags = _get_flags(pos);
+
+            // words, first with the optional leading character, then without
+            const bool can_lead = !_is_crlf(pos) && !flags.is_letter && !flags.is_number;
+            size_t end = pos;
+            if (can_lead) {
+                end = _upper_lower1(pos + 1);
+                end = end == pos + 1 ? pos : end;
+            }
+            if (end == pos) {
+                end = _upper_lower1(pos);
+            }
+            if (end == pos && can_lead) {
+                end = _upper1_lower(pos + 1);
+                end = end == pos + 1 ? pos : end;
+            }
+            if (end == pos) {
+                end = _upper1_lower(pos);
+            }
+            if (end > pos) {
+                _add_token(pos, end);
+                pos = end;
+                continue;
+            }
+
+            // numbers: groups of 3 digits, aligned to the right end of the run
+            if (flags.is_number) {
+                while (_get_flags(end).is_number) {
+                    end++;
+                }
+                for (size_t n = (end - pos) % 3 ? (end - pos) % 3 : 3; pos < end; n = 3) {
+                    _add_token(pos, pos + n);
+                    pos += n;
+                }
+                continue;
+            }
+
+            // <space>?[^\s\p{L}\p{N}]+[\r\n/]*
+            end = pos + (cpts[pos] == ' ' ? 1 : 0);
+            if (_is_punct(end)) {
+                while (_is_punct(end)) {
+                    end++;
+                }
+                while (_is_crlf(end) || (_in(end) && cpts[end] == '/')) {
+                    end++;
+                }
+                _add_token(pos, end);
+                pos = end;
+                continue;
+            }
+
+            // \s*[\r\n]+|\s+(?!\S)|\s+
+            end = pos;
+            size_t end_crlf = pos;
+            while (_get_flags(end).is_whitespace) {
+                end++;
+                if (_is_crlf(end - 1)) {
+                    end_crlf = end;
+                }
+            }
+            if (end_crlf > pos) {
+                end = end_crlf;
+            } else if (end - pos > 1 && _in(end)) {
+                end--;
+            }
+            end = std::max(end, pos + 1); // no match: a single character
+            _add_token(pos, end);
+            pos = end;
+        }
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -927,6 +1074,9 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
     } else if (regex_expr == "\\p{AFMoE_digits}") {
         // AFMOE digit pattern - use custom implementation for proper splitting
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
+    } else if (regex_expr.find("|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|") != std::string::npos) {
+        // tekken-num3, the only expression with this digit grouping
+        bpe_offsets = unicode_regex_split_custom_tekken_num3(text, offsets);
     } else if (regex_expr == "[^\\n]+|[\\n]+") {
         bpe_offsets = unicode_regex_split_custom_newlines(text, offsets);
     } else if (regex_expr == "\\d{1,3}(?=(?:\\d{3})*\\b)") {

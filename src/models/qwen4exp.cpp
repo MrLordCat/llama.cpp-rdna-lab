@@ -1318,7 +1318,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 // D159: LLAMA_QSA_CHUNK (default 1024, 0 = whole ubatch): select and attend in slices of that many
 // tokens when the ubatch is larger. Parsed once; a non-numeric value warns and falls back to the
 // default, and a positive value is rounded down to a multiple of 128.
-static int64_t qsa_chunk_tokens() {
+int64_t llama_qsa_chunk_tokens() {
     static const int64_t chunk = [] {
         const char * env = getenv("LLAMA_QSA_CHUNK");
         if (env == nullptr || env[0] == '\0') {
@@ -1336,7 +1336,7 @@ static int64_t qsa_chunk_tokens() {
     }();
 
     static const bool logged = [&] {
-        LLAMA_LOG_INFO("qwen4exp: QSA prefill chunk = %d tokens%s\n", (int) chunk,
+        LLAMA_LOG_INFO("sparse attention: prefill chunk = %d tokens%s\n", (int) chunk,
                 chunk == 0 ? " (whole ubatch)" : "");
         return true;
     }();
@@ -1359,8 +1359,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    // D159: chunked QSA prefill, see qsa_chunk_tokens()
-    const int64_t qsa_chunk = qsa_chunk_tokens();
+    // D159: chunked QSA prefill, see llama_qsa_chunk_tokens()
+    const int64_t qsa_chunk = llama_qsa_chunk_tokens();
     const bool qsa_chunked = qsa && qsa_chunk > 0 && n_tokens > qsa_chunk && inp->mctx->get_k(ctx0, il)->ne[3] == 1;
 
     // D147: the selection replaces the dense kq_mask, so it is built before the projections

@@ -221,13 +221,14 @@ bool ggml_backend_cuda_buffer_is_disk(ggml_backend_buffer_t buffer) {
     return buffer != nullptr && ggml_backend_buft_is_cuda_disk(buffer->buft);
 }
 
-// whether the disk tier can serve the tensor: the kernels must be able to read its file bytes as they are,
-// so no trailing row padding (a quantized row width a multiple of MATRIX_ROW_PADDING) and contiguous
+// whether the disk tier can serve the tensor: the kernels must be able to read its file bytes as they are, so
+// contiguous. The row padding behind a quantized tensor is not in the file: every VRAM copy adds it (R177,
+// ggml_cuda_host_stage_row_pad); Q3_K has a padded block layout of its own and keeps the old rule.
 bool ggml_backend_cuda_disk_tensor_supported(const struct ggml_tensor * tensor) {
     if (!ggml_is_contiguous(tensor)) {
         return false;
     }
-    return !ggml_is_quantized(tensor->type) || tensor->ne[0] % MATRIX_ROW_PADDING == 0;
+    return tensor->type != GGML_TYPE_Q3_K || tensor->ne[0] % MATRIX_ROW_PADDING == 0;
 }
 
 bool ggml_backend_cuda_disk_tensor_set_source(const struct ggml_tensor * tensor, const char * path, uint64_t offset) {

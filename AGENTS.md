@@ -49,6 +49,7 @@ NaN+
 - Runtime model implementations are deliberately limited to the entire Qwen
   family (`qwen`, Qwen2/3/3.5/4-exp, MoE, Next and VL variants) and BitNet,
   which is the loader used by `Ternary-Bonsai-27B-PQ2_0.gguf`.
+- NemoChonk (`nemochonk`, ROCm research lane R177) is the one other runtime model, added by user decision on 2026-12-22.
 - `src/CMakeLists.txt` is the authoritative model whitelist. The architecture
   metadata can still recognize older GGUF names so an unsupported file fails
   with a clear error; recognizing a name does not make its runtime available.

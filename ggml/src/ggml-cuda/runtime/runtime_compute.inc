@@ -1772,7 +1772,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             (unsigned long long) ((uintptr_t) dst->data  & 127));
     };
 
-    if (!split && !use_mul_mat_vec_f && !use_mul_mat_vec_q && ggml_cuda_mul_mat_slices(ctx, src0, src1, dst, bad_padding_clear)) {
+    if (!split && !bad_padding_clear && ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+        // R177 (upstream): K <= 8, the 3-stream hyper-connections of NemoChonk; BLAS handles such shapes badly
+        log_mul_mat_route("mul_mat_small_k");
+        ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
+    } else if (!split && !use_mul_mat_vec_f && !use_mul_mat_vec_q && ggml_cuda_mul_mat_slices(ctx, src0, src1, dst, bad_padding_clear)) {
         log_mul_mat_route("mul_mat_vec_slices");
     } else if (!split && use_mul_mat_vec_f) {
         // the custom F16 vector kernel can be used over batched cuBLAS GEMM

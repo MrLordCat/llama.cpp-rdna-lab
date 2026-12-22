@@ -3113,21 +3113,20 @@ static int ggml_cuda_disk_threads() {
     return n;
 }
 
-static void ggml_cuda_disk_read_whole_cb(void * arg) {
-    const auto * s = (const ggml_cuda_disk_source *) arg;
+static void ggml_cuda_disk_read_span(const ggml_cuda_disk_source * s, size_t off, size_t size, char * dst) {
     const int nt = ggml_cuda_disk_threads();
-    if (nt > 1 && s->size >= ((size_t) 8 << 20)) {
-        const size_t piece = GGML_PAD((s->size + nt - 1) / nt, 4096);
+    if (nt > 1 && size >= ((size_t) 8 << 20)) {
+        const size_t piece = GGML_PAD((size + nt - 1) / nt, 4096);
         std::atomic<bool> ok{true};
         std::vector<std::thread> th;
         for (int t = 0; t < nt; t++) {
             const size_t o = (size_t) t * piece;
-            if (o >= s->size) {
+            if (o >= size) {
                 break;
             }
-            const size_t n = std::min(piece, s->size - o);
-            th.emplace_back([s, o, n, &ok] {
-                if (!ggml_cuda_disk_read(s->file, s->off + o, s->dst + o, n)) {
+            const size_t n = std::min(piece, size - o);
+            th.emplace_back([s, off, dst, o, n, &ok] {
+                if (!ggml_cuda_disk_read(s->file, s->off + off + o, dst + o, n)) {
                     ok = false;
                 }
                 ggml_cuda_disk_fence();
@@ -3137,17 +3136,27 @@ static void ggml_cuda_disk_read_whole_cb(void * arg) {
             t.join();
         }
         if (!ok) {
-            GGML_ABORT("ggml_cuda: disk tier: cannot read %zu bytes at %llu of '%s'", s->size,
-                       (unsigned long long) s->off, s->file->path.c_str());
+            GGML_ABORT("ggml_cuda: disk tier: cannot read %zu bytes at %llu of '%s'", size,
+                       (unsigned long long) (s->off + off), s->file->path.c_str());
         }
         ggml_cuda_disk_fence();
         return;
     }
-    if (!ggml_cuda_disk_read(s->file, s->off, s->dst, s->size)) {
-        GGML_ABORT("ggml_cuda: disk tier: cannot read %zu bytes at %llu of '%s'", s->size,
-                   (unsigned long long) s->off, s->file->path.c_str());
+    if (!ggml_cuda_disk_read(s->file, s->off + off, dst, size)) {
+        GGML_ABORT("ggml_cuda: disk tier: cannot read %zu bytes at %llu of '%s'", size,
+                   (unsigned long long) (s->off + off), s->file->path.c_str());
     }
     ggml_cuda_disk_fence();
+}
+
+static void ggml_cuda_disk_read_whole_cb(void * arg) {
+    const auto * s = (const ggml_cuda_disk_source *) arg;
+    ggml_cuda_disk_read_span(s, 0, s->size, s->dst);
+}
+
+static void ggml_cuda_disk_read_piece_cb(void * arg) {
+    const auto * p = (const ggml_cuda_disk_piece *) arg;
+    ggml_cuda_disk_read_span(p->src, p->off, p->n, p->dst);
 }
 
 // host function: the missed experts of one cache step, in miss order, into the device's disk staging buffer
@@ -3162,6 +3171,16 @@ static void ggml_cuda_disk_read_misses_cb(void * arg) {
         }
     }
     ggml_cuda_disk_fence();
+}
+
+// R177: the matmul kernels read the last row of a quantized weight up to a multiple of MATRIX_ROW_PADDING, which the
+// buffer types provide behind the tensor and a copy of ggml_nbytes does not. Every VRAM copy of an expert tensor
+// allocates and zeroes these bytes. 0 for the Qwen experts (rows of 2048 and 512), not for NemoChonk (768).
+static size_t ggml_cuda_host_stage_row_pad(const ggml_tensor * t) {
+    if (!ggml_is_quantized(t->type) || t->ne[0] % MATRIX_ROW_PADDING == 0) {
+        return 0;
+    }
+    return ggml_row_size(t->type, MATRIX_ROW_PADDING - t->ne[0] % MATRIX_ROW_PADDING);
 }
 
 static int64_t ggml_cuda_host_stage_min_tokens() {
@@ -3179,6 +3198,23 @@ static int64_t ggml_cuda_host_stage_tokens(const ggml_tensor * node) {
         case GGML_OP_MUL_MAT_ID:     return node->src[1]->ne[2];                         // tokens
         default:                     return 0;
     }
+}
+
+// Whether the node copies its host tensors to VRAM as a whole. R177: also a batch below min_tokens whose routed experts
+// neither fit the cache step nor are few enough for the gather. Such a node used to read the experts in place over PCIe
+// (RAM) or to read each tensor in sequence (disk): 31 tokens of NemoChonk, 11 of 512 experts each, took 6 s.
+static bool ggml_cuda_host_stage_whole(const ggml_tensor * node, int64_t min_tokens) {
+    if (min_tokens <= 0) {
+        return false;
+    }
+    if (ggml_cuda_host_stage_tokens(node) >= min_tokens) {
+        return true;
+    }
+    if (node->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const int64_t n_in = node->src[2]->ne[0] * node->src[2]->ne[1];
+    return n_in > GGML_CUDA_EXPERT_CACHE_MAX_IN && n_in * 2 > node->src[0]->ne[2];
 }
 
 // R173 P3: decode-sized MUL_MAT_ID on host-direct experts. The mat-vec kernel reading the routed experts
@@ -3584,7 +3620,8 @@ static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_con
         CUDA_CHECK(cudaMallocHost((void **) &c->host_miss, (4 + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t)));
     }
     // a regular device buffer, so that a node reading the cached experts looks like one reading VRAM weights
-    c->buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(ctx.device), (size_t) c->slots * c->ebytes);
+    const size_t row_pad = ggml_cuda_host_stage_row_pad(src0);
+    c->buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(ctx.device), (size_t) c->slots * c->ebytes + row_pad);
     if (c->buf != nullptr) {
         ggml_backend_buffer_set_usage(c->buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         c->w = (char *) ggml_backend_buffer_get_base(c->buf);
@@ -3604,6 +3641,9 @@ static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_con
         GGML_LOG_WARN("%s: device %d: no VRAM for the expert cache of %s, it keeps the gather\n", __func__, ctx.device, src0->name);
         ggml_cuda_expert_caches.push_back(std::move(c));
         return nullptr;
+    }
+    if (row_pad > 0) {
+        CUDA_CHECK(cudaMemsetAsync(c->w + (size_t) c->slots * c->ebytes, 0, row_pad, ctx.stream()));
     }
     // map and owner -1, ref/use/hdr/lists 0
     CUDA_CHECK(cudaMemsetAsync(c->meta, 0xFF, ((size_t) c->n_exp + c->slots) * sizeof(int32_t), ctx.stream()));
@@ -3949,10 +3989,14 @@ static bool ggml_cuda_host_stage_gather_experts(ggml_backend_cuda_context & ctx,
         return false;
     }
 
-    const size_t data_bytes = GGML_PAD((size_t) n_slots * ebytes, 256);
+    const size_t row_pad    = ggml_cuda_host_stage_row_pad(src0);
+    const size_t data_bytes = GGML_PAD((size_t) n_slots * ebytes + row_pad, 256);
     st.buf.pool = &ctx.pool();
     char * base = st.buf.alloc(data_bytes + (size_t) n_slots * sizeof(int32_t));
     int32_t * ids_out = (int32_t *) (base + data_bytes);
+    if (row_pad > 0) {
+        CUDA_CHECK(cudaMemsetAsync(base + (size_t) n_slots * ebytes, 0, row_pad, ctx.stream()));
+    }
 
     const dim3 grid((unsigned) n_slots, 32);
     ggml_cuda_expert_gather_kernel<<<grid, 256, 0, ctx.stream()>>>(
@@ -4017,10 +4061,18 @@ static void ggml_cuda_host_stage_warm(ggml_backend_cuda_context & ctx, ggml_tens
 // between one layer's down and the next layer's gate. On the one-card Q4 plan the third slot reads the 64K prompt 3%
 // faster (1655 -> 1704 t/s); a fourth and a sixth add nothing.
 constexpr int GGML_CUDA_EXPERT_PREFETCH_MAX = 8;
+// R177: a disk tensor is read into the staging buffer in quarters on a stream of its own, so that reading a quarter
+// overlaps the PCIe copy of the one before; before, the whole read and then the whole copy ran in sequence.
+// GGML_CUDA_DISK_PIPELINE=0: off.
+constexpr int GGML_CUDA_DISK_PIPE_SLOTS = 4;
 
 struct ggml_cuda_expert_prefetch {
     bool         failed    = false;
     cudaStream_t stream    = nullptr;
+    cudaStream_t rstream   = nullptr;  // disk reads
+    cudaEvent_t  filled[GGML_CUDA_DISK_PIPE_SLOTS]     = {};
+    cudaEvent_t  copied[GGML_CUDA_DISK_PIPE_SLOTS]     = {};
+    bool         copied_rec[GGML_CUDA_DISK_PIPE_SLOTS] = {};
     int          n_slots   = 0;
     char *       slot[GGML_CUDA_EXPERT_PREFETCH_MAX]      = {};
     size_t       size      = 0;
@@ -4046,7 +4098,7 @@ static int ggml_cuda_expert_prefetch_depth() {
 static ggml_cuda_expert_prefetch ggml_cuda_expert_prefetches[GGML_CUDA_MAX_DEVICES];
 
 static bool ggml_cuda_prefetch_candidate(const ggml_tensor * node, int64_t min_tokens) {
-    if (node->op != GGML_OP_MUL_MAT_ID || min_tokens <= 0 || ggml_cuda_host_stage_tokens(node) < min_tokens) {
+    if (node->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_host_stage_whole(node, min_tokens)) {
         return false;
     }
     const ggml_tensor * src0 = node->src[0];
@@ -4122,6 +4174,39 @@ static int ggml_cuda_prefetch_take_slot(ggml_cuda_expert_prefetch & pf) {
     return s;
 }
 
+// the tensor from its file through the staging buffer to dst, read and copy overlapping
+static void ggml_cuda_prefetch_disk_pipeline(ggml_cuda_expert_prefetch & pf, ggml_cuda_disk_source * ds, char * stage, char * dst) {
+    if (pf.rstream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&pf.rstream, cudaStreamNonBlocking));
+        for (int k = 0; k < GGML_CUDA_DISK_PIPE_SLOTS; k++) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&pf.filled[k], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&pf.copied[k], cudaEventDisableTiming));
+        }
+    }
+    if (ds->pieces.empty()) {
+        // twice as many pieces as slots; a piece fits its slot because the staging holds the largest disk tensor
+        const size_t slot = (ggml_cuda_disk_stages[ds->device].size / GGML_CUDA_DISK_PIPE_SLOTS) & ~(size_t) 4095;
+        const size_t step = std::min(slot, GGML_PAD(ds->size / (2 * GGML_CUDA_DISK_PIPE_SLOTS) + 1, 4096));
+        for (size_t o = 0; o < ds->size; o += step) {
+            const size_t k = ds->pieces.size() % GGML_CUDA_DISK_PIPE_SLOTS;
+            ds->pieces.push_back({ ds, o, std::min(step, ds->size - o), stage + k * slot });
+        }
+    }
+    for (size_t i = 0; i < ds->pieces.size(); i++) {
+        ggml_cuda_disk_piece & p = ds->pieces[i];
+        const int k = (int) (i % GGML_CUDA_DISK_PIPE_SLOTS);
+        if (pf.copied_rec[k]) {
+            CUDA_CHECK(cudaStreamWaitEvent(pf.rstream, pf.copied[k], 0));
+        }
+        CUDA_CHECK(cudaLaunchHostFunc(pf.rstream, ggml_cuda_disk_read_piece_cb, &p));
+        CUDA_CHECK(cudaEventRecord(pf.filled[k], pf.rstream));
+        CUDA_CHECK(cudaStreamWaitEvent(pf.stream, pf.filled[k], 0));
+        CUDA_CHECK(cudaMemcpyAsync(dst + p.off, p.dst, p.n, cudaMemcpyHostToDevice, pf.stream));
+        CUDA_CHECK(cudaEventRecord(pf.copied[k], pf.stream));
+        pf.copied_rec[k] = true;
+    }
+}
+
 static void ggml_cuda_prefetch_enqueue(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, const ggml_tensor * src0, int s) {
     if (pf.freed_rec[s]) {
         CUDA_CHECK(cudaStreamWaitEvent(pf.stream, pf.freed[s], 0));
@@ -4132,11 +4217,22 @@ static void ggml_cuda_prefetch_enqueue(ggml_backend_cuda_context & ctx, ggml_cud
         if (ds == nullptr || ds->size != n) {
             GGML_ABORT("ggml_cuda: disk tier: %s is not a whole registered tensor", src0->name);
         }
+        static const bool pipeline = [] {
+            const char * v = getenv("GGML_CUDA_DISK_PIPELINE");
+            return v == nullptr || atoi(v) != 0;
+        }();
         ds->dst = ggml_cuda_disk_stage_get(ctx.device);
-        CUDA_CHECK(cudaLaunchHostFunc(pf.stream, ggml_cuda_disk_read_whole_cb, ds));
-        CUDA_CHECK(cudaMemcpyAsync(pf.slot[s], ds->dst, n, cudaMemcpyHostToDevice, pf.stream));
+        if (pipeline && n >= ((size_t) 64 << 20)) {
+            ggml_cuda_prefetch_disk_pipeline(pf, ds, ds->dst, pf.slot[s]);
+        } else {
+            CUDA_CHECK(cudaLaunchHostFunc(pf.stream, ggml_cuda_disk_read_whole_cb, ds));
+            CUDA_CHECK(cudaMemcpyAsync(pf.slot[s], ds->dst, n, cudaMemcpyHostToDevice, pf.stream));
+        }
     } else {
         CUDA_CHECK(cudaMemcpyAsync(pf.slot[s], src0->data, n, cudaMemcpyHostToDevice, pf.stream));
+    }
+    if (const size_t row_pad = ggml_cuda_host_stage_row_pad(src0)) {
+        CUDA_CHECK(cudaMemsetAsync(pf.slot[s] + n, 0, row_pad, pf.stream));
     }
     CUDA_CHECK(cudaEventRecord(pf.ready[s], pf.stream));
 }
@@ -4157,7 +4253,7 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     }
     ggml_tensor * src0 = node->src[0];
     ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[ctx.device];
-    if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0))) {
+    if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0))) {
         return false;
     }
     int s;
@@ -4190,7 +4286,7 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
                 break;
             }
         } else {
-            if (ggml_nbytes(nx) > pf.size) {
+            if (ggml_nbytes(nx) + ggml_cuda_host_stage_row_pad(nx) > pf.size) {
                 break;
             }
             const int t = ggml_cuda_prefetch_take_slot(pf);
@@ -4526,7 +4622,7 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
     if (min_tokens <= 0 && !disk) {
         return false;
     }
-    if (min_tokens <= 0 || ggml_cuda_host_stage_tokens(node) < min_tokens) {
+    if (!ggml_cuda_host_stage_whole(node, min_tokens)) {
         if (ggml_cuda_host_stage_gather_experts(ctx, node, st)) {
             return true;
         }
@@ -4585,6 +4681,8 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
     // (73 MiB active) at the 64K prompt of Qwen4 Q6 with the KV in RAM, and on Windows HIP never handed back.
     // A view now reserves its parent from its start (the layer's whole cache), so one scratch serves every ubatch.
     constexpr size_t align = 256;
+    const bool is_mm = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID;
+    const size_t row_pad = is_mm ? ggml_cuda_host_stage_row_pad(node->src[0]) : 0;  // of src0 only
     size_t total   = 0;
     size_t reserve = 0;
     for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -4592,8 +4690,9 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
         if (src && (ggml_cuda_tensor_is_host_direct(src) || ggml_cuda_tensor_is_disk(src))) {
             const size_t n    = ggml_nbytes(src);
             const size_t span = ggml_cuda_tensor_is_disk(src) ? n : ggml_cuda_host_view_room(src);
-            total   += GGML_PAD(n, align);
-            reserve += GGML_PAD(span, align);
+            const size_t pad  = j == 0 ? row_pad : 0;
+            total   += GGML_PAD(n + pad, align);
+            reserve += GGML_PAD(span + pad, align);
         }
     }
     if (total == 0) {
@@ -4629,7 +4728,11 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
         st.copy[j].data = base + off;
         st.orig[j]      = src;
         node->src[j]    = &st.copy[j];
-        off += GGML_PAD(n, align);
+        const size_t pad = j == 0 ? row_pad : 0;
+        if (pad > 0) {
+            CUDA_CHECK(cudaMemsetAsync(base + off + n, 0, pad, ctx.stream()));
+        }
+        off += GGML_PAD(n + pad, align);
     }
     if (keepable && ggml_cuda_kv_stage_next_same(cgraph, node_idx, st.orig[1], st.orig[2])) {
         keep->stream          = ctx.stream();
@@ -5881,8 +5984,26 @@ static void ggml_cuda_timeline_sync(int dev, int64_t h_begin, int64_t h_end) {
 }
 #endif
 
+// R177: whether an expert node of the graph routes more experts than its VRAM cache serves in one step, so that it
+// reads whole tensors from RAM or disk
+static bool ggml_cuda_graph_streams_experts(const ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph) {
+    const int slots = ggml_cuda_expert_cache_slots(ctx->device);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op != GGML_OP_MUL_MAT_ID || !(ggml_cuda_tensor_is_host_direct(n->src[0]) || ggml_cuda_tensor_is_disk(n->src[0]))) {
+            continue;
+        }
+        const int64_t n_in = n->src[2]->ne[0] * n->src[2]->ne[1];
+        if (n_in > GGML_CUDA_EXPERT_CACHE_MAX_IN || n_in >= std::min<int64_t>(slots, n->src[0]->ne[2])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->d149_slow_graph = ggml_cuda_graph_streams_experts(cuda_ctx, cgraph);
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
     if (ggml_cuda_d143_graph_poisoned(*cuda_ctx)) return GGML_STATUS_FAILED;
 #endif

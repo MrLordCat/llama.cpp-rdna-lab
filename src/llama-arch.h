@@ -135,6 +135,7 @@ enum llm_arch {
     LLM_ARCH_PANGU_EMBED,
     LLM_ARCH_MISTRAL3,
     LLM_ARCH_MISTRAL4,
+    LLM_ARCH_NEMOCHONK,
     LLM_ARCH_PADDLEOCR,
     LLM_ARCH_MIMO2,
     LLM_ARCH_STEP35,
@@ -195,6 +196,7 @@ enum llm_kv {
     LLM_KV_EXPERT_WEIGHTS_SCALE,
     LLM_KV_EXPERT_WEIGHTS_NORM,
     LLM_KV_EXPERT_GATING_FUNC,
+    LLM_KV_ROUTER_BIAS_SPACE, // nemochonk
     LLM_KV_EXPERT_GROUP_SCALE,
     LLM_KV_EXPERTS_PER_GROUP,
     LLM_KV_MOE_EVERY_N_LAYERS,
@@ -297,6 +299,7 @@ enum llm_kv {
 
     LLM_KV_SSM_INNER_SIZE,
     LLM_KV_SSM_CONV_KERNEL,
+    LLM_KV_SSM_DECAY_MIN, // nemochonk
     LLM_KV_SSM_STATE_SIZE,
     LLM_KV_SSM_TIME_STEP_RANK,
     LLM_KV_SSM_GROUP_COUNT,
@@ -541,6 +544,16 @@ enum llm_tensor {
     LLM_TENSOR_HC_ATTN_DOWN_INJECT, // qwen4exp
     LLM_TENSOR_HC_FFN_DOWN_INJECT,  // qwen4exp
     LLM_TENSOR_ATTN_QKV_GATE,       // qwen4exp
+    LLM_TENSOR_HC_HEAD_READ,   // nemochonk
+    LLM_TENSOR_HC_MOE_READ,    // nemochonk
+    LLM_TENSOR_HC_ATTN_MIX,    // nemochonk
+    LLM_TENSOR_HC_ATTN_READ,   // nemochonk
+    LLM_TENSOR_HC_ATTN_WRITE,  // nemochonk
+    LLM_TENSOR_HC_FFN_MIX,     // nemochonk
+    LLM_TENSOR_HC_FFN_READ,    // nemochonk
+    LLM_TENSOR_HC_FFN_WRITE,   // nemochonk
+    LLM_TENSOR_FFN_PRE_EXP_NORM, // nemochonk
+    LLM_TENSOR_FFN_ROUTED_NORM,  // nemochonk
     LLM_TENSOR_SSM_BETA_ALPHA_CAT,  // qwen4exp
     // D147: the qwen4exp MTP block's own hyper-connection mixer
     LLM_TENSOR_NEXTN_HC_HEAD_NORM,

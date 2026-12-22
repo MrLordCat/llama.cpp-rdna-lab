@@ -281,6 +281,11 @@ static bool ggml_cuda_d149_spin_handoff(ggml_backend_cuda_context * ctx_src, ggm
         const char * env = getenv("GGML_ROCM_SPIN_HANDOFF_MAX_BYTES");
         return env ? (size_t) std::max(0LL, atoll(env)) : (size_t) 1024*1024;
     }();
+    // R177: a small batch can still have a slow source graph (more routed experts than the cache takes, so whole
+    // tensors come from RAM or disk); the destination would spin past its 1 s limit and the process would abort
+    if (ctx_src->d149_slow_graph) {
+        return false;
+    }
     const size_t nbytes = ggml_nbytes(dst);
     if (!enabled || nbytes == 0 || nbytes > max_bytes || nbytes % 16 != 0 ||
             (uintptr_t) src->data % 16 != 0 || (uintptr_t) dst->data % 16 != 0 ||

@@ -371,7 +371,8 @@ llama_context::llama_context(
     cparams.cb_eval_user_data = params.cb_eval_user_data;
     cparams.ctx_other         = params.ctx_other;
 
-    if ((model.tok_embd == nullptr || model.output == nullptr) && cparams.ctx_other == nullptr) {
+    // a vocab-only model has no tensors at all (llama-tokenize)
+    if (!hparams.vocab_only && (model.tok_embd == nullptr || model.output == nullptr) && cparams.ctx_other == nullptr) {
         throw std::runtime_error("model requires ctx_other for shared token embeddings or output head");
     }
 

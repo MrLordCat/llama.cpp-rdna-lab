@@ -90,6 +90,8 @@ struct llama_hparams {
     float    expert_group_scale   = 0.05f;
     float    expert_weights_scale = 0.0f;
     bool     expert_weights_norm  = false;
+    bool     router_bias_on_logits = false; // nemochonk: exp_probs_b is added to the logits, not to the scores
+    float    relu_clamp = 0.0f;             // nemochonk: > 0: limit*tanh(x/limit) before a squared ReLU
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
@@ -149,6 +151,9 @@ struct llama_hparams {
     uint32_t ssm_d_state = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
+    uint32_t ssm_householder_count = 0; // nemochonk: delta-net updates per token, 0 = the usual single one
+    float    ssm_decay_min = 0.0f;      // nemochonk: lower bound of the log decay, 0 = none
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_arr = {}; // nemochonk: expert FFN size per layer
 
     // for Kimi Linear KDA
     uint32_t n_embd_head_kda = 0;

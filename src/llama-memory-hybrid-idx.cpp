@@ -87,7 +87,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         }
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type %s, %u rows per token\n", __func__, kv_size,
-                ggml_type_name(type_k_idx), (unsigned) model.hparams.indexer_kpool_row);
+                ggml_type_name(type_k_idx), (unsigned) (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1));
 
         return new llama_kv_cache(
             model, type_k_idx, type_v_idx, v_trans, offload, unified,

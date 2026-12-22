@@ -511,7 +511,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
 
     ggml_tensor * result = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, /*keep_intermediates=*/false);
-    if (n_tokens == 1) {
+    // by ubatch tokens, not by steps: nemochonk runs several updates per token
+    if (ubatch.n_seq_tokens == 1) {
         cb(result, LLAMA_TENSOR_NAME_FGDN_AR, il);
     } else {
         cb(result, LLAMA_TENSOR_NAME_FGDN_CH, il);
@@ -577,17 +578,14 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
         ggml_tensor * b,
         ggml_tensor * s,
         int           il) {
-    const int64_t n_seq_tokens = q->ne[2];
-
-    if (n_seq_tokens == 1) {
-        if (cparams.fused_gdn_ar) {
-            return build_delta_net_fused(q, k, v, g, b, s, il);
-        }
-        return build_delta_net_autoregressive(q, k, v, g, b, s, il);
+    const bool fused = ubatch.n_seq_tokens == 1 ? cparams.fused_gdn_ar : cparams.fused_gdn_ch;
+    if (fused) {
+        return build_delta_net_fused(q, k, v, g, b, s, il);
     }
 
-    if (cparams.fused_gdn_ch) {
-        return build_delta_net_fused(q, k, v, g, b, s, il);
+    // q->ne[2] counts the updates: one per token, NEMOCHONK_GDP_STEPS per token for nemochonk
+    if (q->ne[2] == 1) {
+        return build_delta_net_autoregressive(q, k, v, g, b, s, il);
     }
 
     return build_delta_net_chunking(q, k, v, g, b, s, il);
