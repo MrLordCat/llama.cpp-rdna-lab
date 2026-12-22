@@ -136,6 +136,30 @@ MTP too ([D169](docs/research/experiments/D169_ngram_v2.md) §14: 146 -> 192 alo
   layers sit in RAM and MTP is not on: a long draft is checked in one pass that reads every RAM-resident
   expert over PCIe.
 
+### A 475K agent session
+
+Agent work runs at contexts of several hundred thousand tokens. `python -I scripts/lab/lab.py longctx
+longctx-q4-rocm` (`longctx-q4` on Vulkan) runs one such session on the plan of `serve q4 -Ctx 486400`
+through the chat API:
+
+- **Fill.** 461,568 tokens of repository sources read as tool results, with 8 sealed records to
+  recall.
+- **Turns.** 10 agent turns of ~2K new tokens each, reusing the cached prefix.
+- **Checks.** Fill time, the records, recalls, decode, turn prompts, prompt cache reuse, and spill to
+  shared memory. A watchdog stops a broken plan within minutes.
+- **Other models.** `--ctx max` runs at the model's own context length.
+
+Qwen4-35B-A3B Q4, two cards, f8 KV, ngram-v2 on, 2026-12-22
+([R176](docs/research/experiments/R176_rocm_475k_context.md) §10):
+
+| Backend | First fill | Records | Turn prompt | Decode (drafts miss / copy code) | Spill |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ROCm | 136 s | 8/8 | 1.0-1.4 s | 61-71 / ~575 t/s | 224 MiB |
+| Vulkan | 126 s | 8/8 | 1.0-1.5 s | 60-66 / 149-668 t/s | 21 MiB |
+
+The bench found three bugs that only show at this size. Since the fixes, ROCm also reads a 90K chat
+prompt 44% faster: 21.7 s instead of 31.1.
+
 ### ROCm (HIP) against Vulkan
 
 The same `serve` plans built with ROCm 10.2 (`build-rocm102`) and run next to the Vulkan build in one

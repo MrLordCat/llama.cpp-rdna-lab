@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | open; section 6 items 2-3 done (section 9), serve.ps1 terms and the 10-turn re-run left |
-| Best result | Qwen4 Q4, two cards, 475K, f8 KV, `LLAMA_QSA_CHUNK=128` + `LLAMA_TG_DROP_PP_SCHED=0` + re-pool slicing: 470K fill in 137 s (3431 t/s), decode ~75 t/s, 8/8 needles, compute buffers 999 -> 526 MiB (card A) and 972 -> 478 MiB (card B), no spill |
-| Open question | whether the ~470 MiB per card freed is enough for 10+ turns without a WDDM stall (section 6 item 4) |
-| Next step | section 6 item 1 (serve.ps1 long-context terms with the new buffer sizes), then item 4 (10+ turns, KL against the f16 run) |
+| State | open; items 1-3 of section 6 done (sections 9-10), item 4 done but for the KL against f16 |
+| Best result | the `serve.ps1 q4 -Ctx 486400` plan passes the agent bench `lab longctx` (section 10) on both backends. ROCm: 461,568-token fill in 136 s, 8/8 records, 10 turns at 1.0-1.4 s per turn prompt, decode 61-71 t/s (75-77 without ngram), spill 224 MiB. Vulkan: fill 126 s, spill 21 MiB |
+| Open question | the decode cost of f8 against f16 at 475K (teacher-forced KL, section 6 item 4) |
+| Next step | KL against the f16 run at 475K; `lab longctx` on the other presets |
 
 - Question: can the models run at the 475K context of agent sessions on ROCm with an f8 KV cache, at
   acceptable speed and with no quality loss? The user set the thresholds: decode >= 40 t/s, and the first
@@ -15,7 +15,8 @@
 - The serve.ps1 plan for 475K is wrong today: 2+ GB spill and 16 minutes to fill.
 - Qwen3.8-27B: estimate only (section 7). It cannot reach the thresholds on this machine, wherever its KV
   lives.
-- Harness and logs: `build_logs/r176-475k/` (git-ignored). Code changes: section 9.
+- Harness and logs: `build_logs/r176-475k/` (git-ignored), then the repository bench `lab longctx`
+  (`build_logs/lab/longctx/`). Code changes: sections 9 and 10.
 
 ## 1. Setup
 
@@ -118,7 +119,9 @@ The ROCm runtime and pools add ~740 MiB per card ("unaccounted" at 64K, where no
 
 ## 6. Plan
 
-1. **serve.ps1, long context.**
+1. **serve.ps1, long context.** Done: the chunk by context (section 9), `LLAMA_TG_DROP_PP_SCHED=0` on
+   ROCm, the QSA slice buffers in the plan (`$qsaExtra`), no parked decode graphs past 384K (section 10).
+   The PP/TG terms by context below stay to do.
    - Set `LLAMA_QSA_CHUNK=256` past ~200K.
    - Set `LLAMA_TG_DROP_PP_SCHED=0` on ROCm (on Vulkan already for one card).
    - Plan the PP buffer as about `n_kv x chunk x 3 B + 330` and the TG buffer as about
@@ -135,7 +138,7 @@ The ROCm runtime and pools add ~740 MiB per card ("unaccounted" at 64K, where no
      mask.
    - Saves ~237 MiB per card and the 5 x 4 mask writes and reads per ubatch. With the mask gone the
      fragmentation shrinks too.
-4. **Re-run 475K.**
+4. **Re-run 475K.** Done except for the KL (section 10: needles, 10 agent turns with no stall).
    - Needles, teacher-forced KL against the f16 run, and 10+ agent turns with no stall.
    - Card A needs ~0.6 GB and card B ~0.35 GB to stay clear of the budget. Items 2-3 give ~0.47 GB per
      card. If card A is still short, ub 512 gives another ~35-80 MiB per card. An `LLAMA_QSA_IDX_TYPE`
@@ -232,3 +235,96 @@ each 8192-token batch added ~240 MiB per card, WDDM paged, and the 475K fill wen
 `GGML_ALLOC_TRACE_MIB` showed it: one `reserve` line per ubatch. The ggml pool (`GGML_TRACE_CUDA_POOL`)
 stayed at 33 MiB. The fix sizes the slice from the cache only, so the reserve is one whole slice.
 Memwatch now appends every sample, so a run stopped early keeps its memory trace.
+
+## 10. The agent bench (`lab longctx`) and what it found
+
+The harness of section 8 became a repository bench: `python -I scripts/lab/lab.py longctx <lane>`, with
+the lanes `longctx-q4-rocm` and `longctx-q4` (Vulkan). Both run the `serve.ps1 q4 -Ctx 486400` plan as users
+get it, ngram-v2 included. `--ctx max` takes the model's `context_length` from the GGUF instead.
+
+- **Session.** One server, one chat session through `/v1/chat/completions`. The fill is about `ctx - 20K`
+  tokens (461,568 at 475K): rounds of `read_file` calls and tool results over the sources at a pinned
+  commit. The 8 records and drafts of section 1 sit inside it, and their 8 questions end it. Then come 10
+  turns: 8 tool results of ~6K characters, each with "explain step by step" and 128 tokens out, one mid
+  recall, and a final recall of a record and of a fact from turn 2. Every turn sends the whole
+  conversation, as an agent does, and the prompt cache has to carry it.
+- **Checks.** Fill <= 300 s, 8/8 records, all recalls correct, median decode of the tool turns >= 40 t/s,
+  every turn prompt <= 10 s, no cache miss. Shared-memory growth after load must stay <= 512 MiB.
+- **Watchdog.** It stops the server gracefully when the fill is projected past 2 x 300 s, when the
+  progress stalls for 240 s, or when a card's shared memory grows by > 1 GiB. A cache miss also ends the
+  session. A broken plan costs ~3 minutes, not the 20+ of section 9.
+- **Output.** `build_logs/lab/longctx/<lane>/<UTC>-<tag>/`: `result.json`, `summary.md`, `server.log`,
+  `memwatch.csv`. A record of kind `longctx` goes to `runs.sqlite`.
+
+The first run of the plan failed. It found three bugs that the section 8 harness could not see.
+
+1. **The top-k tail was missing from the reserve** (`src/llama-context.cpp`).
+   - Cause: since D165 H5 the server asks for the top-k logits only, whenever the request's sampler
+     allows it (no `n_probs`). The graphs then end in 4 more nodes (`TOP_K`, `GET_ROWS`, two reshapes).
+     The reserve at load is made before any request, without them.
+   - Effect: every prompt ubatch was planned afresh, as in the incident of section 9. At 475K, card B
+     spilled 1.2 GB at 43% of the fill, and the watchdog stopped it after 3 minutes. The section 8
+     harness always asked for `n_probs`, which turns the top-k off.
+   - Fix: the schedulers are reserved with the tail at a capacity: k rounded up to a power of two, at
+     least 64. They are reserved again only when the tail comes or goes, or when a larger k is
+     requested. A smaller k fits the plan. (A plain re-reserve on every change of k re-reserved at
+     each turn: `ignore_eos` adds 5 logit biases, k 20 -> 25.) `LLAMA_TOPK_RESERVE=0` restores the old
+     behaviour.
+   - It also cost prompt speed on ROCm, wherever a client did not ask for `n_probs`. bench2 and the
+     gates ask for logprobs, so they never saw it. Same binary, 89,578-token chat prompt at the 98K
+     plan, r2:
+
+     | | fix on | `LLAMA_TOPK_RESERVE=0` |
+     | --- | ---: | ---: |
+     | ROCm | 21.67 / 21.69 s (4134 t/s) | 31.13 / 31.10 s (2879 t/s) |
+     | Vulkan | 20.62 / 20.72 s (4344 t/s) | 20.72 / 20.75 s (4320 t/s) |
+
+     ROCm reads such a prompt +43.6% faster. Before the fix it was 33% behind Vulkan; now it is 5%
+     behind. Decode and the turn prompts did not change. On ROCm each new plan of a large graph costs
+     ~100 ms; on Vulkan almost nothing.
+2. **Compute buffers were reallocated over and over** (`ggml/src/ggml-alloc.c`).
+   - Cause: a buffer that needed to grow was freed and allocated at the new plan's size, which can be
+     smaller. ROCm compute buffers are chunked at 256 MiB, so a plan with a larger first chunk forces a
+     realloc. Example: a 139-token ubatch took the PP buffer 415.8 -> 254.4 MiB, and the next full
+     ubatch took it back to 398.
+   - Effect: ROCm keeps freed VRAM in its resource cache (R173 section 3l), so every realloc added its
+     full size. Over turns 1-4, card A grew by 783 MiB. That is the sum of every buffer allocated
+     (781 MiB), not of those still alive (357).
+   - Fix: a buffer that must grow keeps every chunk at least at its current size, and keeps the chunks
+     the new plan does not use. A chunk that grows again gets 1/16 headroom. When the kept sizes fail
+     to allocate, the allocation falls back to the plan's own sizes.
+   - `GGML_ALLOC_TRACE_MIB` now also logs every buffer (re)allocation, and the first nodes where a
+     reserve graph differs from the closest earlier one. That is how points 1 and 3 were found.
+3. **ngram-v2's parked decode graphs** (D148/D169, `serve.ps1`).
+   - Cause: the target parks up to 3 decode graphs of other verify widths. Each has its own compute
+     buffer (~116 MiB per card at 475K), sized by its first graph and grown with the KV. The plan
+     counted none of them.
+   - Effect: with fixes 1-2 the fill and decode pass, but card A still spilled 696-823 MiB. Turns 6-9
+     then read their ~2K new tokens in 16-22 s instead of 1.2, with the same times to 0.01 s in every
+     run.
+   - Fix: `serve.ps1` sets `LLAMA_TG_GRAPH_SLOTS_TARGET=0` past 384K when ngram-v2 is on.
+
+Runs at 475K (`longctx-q4-rocm` unless noted). The first four rows used `ignore_eos` tool turns: the
+text after the end token repeats itself, the drafts copy it, and decode is not comparable. The bench
+now lets the model answer.
+
+| run | fill | records | median decode | slowest turn prompt | spill | result |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| plan before the fixes | stopped at 43% (3.2 min) | - | - | - | 1207 MiB | failed |
+| + top-k in the reserve | 136.6 s | 8/8 | 44.3 | 2.80 s | 892 MiB | failed |
+| + top-k capacity | 136.3 s | 8/8 | 70.1 | 21.6 s | 823 MiB | failed |
+| + buffers keep their size | 136.2 s | 8/8 | 63.2 | 21.6 s | 696 MiB | failed |
+| `--spec-type none` | 134.8 s | 8/8 | 76.4 | 1.38 s | 159 MiB | **ok** |
+| ngram-v2, no parked graphs (the plan, r2) | 136.2 / 136.4 s | 8/8 | 70.8 / 71.3 | 1.40 / 1.41 s | 224 / 223 MiB | **ok** |
+| Vulkan, the plan | 126.2 s | 8/8 | 163.2 | 1.50 s | 21 MiB | **ok** |
+
+- **Decode.** With ngram-v2 the turns run 61-71 t/s where the drafts miss, and ~575 t/s where the
+  answer quotes code the drafts can copy. Without ngram every turn runs 75-77 t/s.
+- **Vulkan's median is higher** because more of its answers quoted code.
+- **Turn prompts.** The ~2K new tokens of a turn take 1.0-1.4 s, the recalls 0.2-0.3 s. The prompt
+  cache carried every turn.
+- **The 98K plan is unchanged.** `readme-q4-rocm` gives 5209 / 5275 at 8K and 4891 / 4972 at 64K
+  (decode ~99.5). With `LLAMA_TG_DROP_PP_SCHED=1` it gives 5163 / 4885, so keeping the PP scheduler on
+  ROCm is not slower.
+- **Gates.** `lab gate rocm` and `lab gate vulkan` pass with the KLD of the previous gate unchanged
+  (0.019824 / 0.014362 and 0.020836 / 0.019373).

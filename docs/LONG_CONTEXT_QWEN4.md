@@ -88,6 +88,22 @@ for it; its control runs are unchanged (Vulkan 1783/1704/1489, ROCm 1803/1689/14
 
 L6 (256K) has not been measured yet.
 
+### 475K agent sessions (R176)
+
+`python -I scripts/lab/lab.py longctx longctx-q4-rocm` (`longctx-q4` for Vulkan) runs one agent session
+on the `serve.ps1 q4 -Ctx 486400` plan through the chat API. It fills 461,568 tokens of repository sources
+with 8 sealed records, then runs 10 turns that reuse the cached prefix. It checks fill time, records,
+recalls, decode, turn prompts, the prompt cache and spill to shared memory, and a watchdog stops a broken
+plan within minutes. `--ctx max` uses the model's own `context_length`.
+[R176](research/experiments/R176_rocm_475k_context.md) section 10 has the details.
+
+On 2026-12-22, Qwen4 Q4, two RX 9070 XT, f8 KV, ngram-v2 on:
+
+| Backend | Fill | Records | Turn prompt (~2K new) | Decode | Spill |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ROCm | 136 s (3388 t/s) | 8/8 | 1.0-1.4 s | 61-71 t/s, ~575 when drafts copy code | 224 MiB |
+| Vulkan | 126 s (3656 t/s) | 8/8 | 1.0-1.5 s | 60-66 t/s, 149-668 when drafts copy code | 21 MiB |
+
 ## Switches
 
 | Variable | Effect |

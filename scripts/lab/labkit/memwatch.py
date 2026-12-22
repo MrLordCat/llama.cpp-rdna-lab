@@ -1,0 +1,159 @@
+"""GPU adapter memory over a run: scripts/lab/memwatch.ps1 in the background and its CSV.
+
+The sampler reads the Windows "GPU Adapter Memory" counters (memory only; the engine counters slow decode)
+once a second and appends rows `t,adapter,dedicated_mb,shared_mb`; RAM rows use the adapters RAM_available and
+RAM_committed. The counters are per adapter, so they include every process on the card (a desktop too).
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from . import paths
+
+SCRIPT = paths.ROOT / "scripts" / "lab" / "memwatch.ps1"
+# an adapter counts as a discrete card when it held this much at some point of the run
+CARD_MIN_DEDICATED_MB = 2000
+
+
+@dataclass(frozen=True)
+class Sample:
+    t: float
+    adapter: str
+    dedicated: int
+    shared: int
+
+
+def read_samples(path: str | Path) -> list[Sample]:
+    """All rows of a memwatch CSV; a missing file or a torn last row gives what could be read."""
+    out: list[Sample] = []
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            for row in csv.DictReader(fh):
+                try:
+                    out.append(Sample(float(row["t"]), str(row["adapter"]),
+                                      int(row["dedicated_mb"]), int(row["shared_mb"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+    except OSError:
+        return []
+    return out
+
+
+def card_adapters(samples: Iterable[Sample]) -> list[str]:
+    """Adapters that look like discrete cards (dedicated above CARD_MIN_DEDICATED_MB at some sample), sorted."""
+    top: dict[str, int] = {}
+    for s in samples:
+        if s.adapter.startswith("RAM_"):
+            continue
+        top[s.adapter] = max(top.get(s.adapter, 0), s.dedicated)
+    return sorted(a for a, v in top.items() if v > CARD_MIN_DEDICATED_MB)
+
+
+def short_name(adapter: str) -> str:
+    """luid_0x00000000_0x00010fca_phys_0 -> 10fca (enough to tell the cards of one machine apart)."""
+    parts = adapter.split("_")
+    for part in reversed(parts):
+        if part.startswith("0x") and part.strip("0x0"):
+            return part[2:].lstrip("0") or part
+    return adapter
+
+
+def peaks(samples: Iterable[Sample], t0: float | None = None, t1: float | None = None) -> dict[str, dict[str, int]]:
+    """Per card: peak dedicated and shared MB between t0 and t1 (inclusive, open when None)."""
+    rows = [s for s in samples if (t0 is None or s.t >= t0) and (t1 is None or s.t <= t1)]
+    cards = set(card_adapters(rows))
+    out: dict[str, dict[str, int]] = {}
+    for s in rows:
+        if s.adapter not in cards:
+            continue
+        pk = out.setdefault(s.adapter, {"dedicated": 0, "shared": 0})
+        pk["dedicated"] = max(pk["dedicated"], s.dedicated)
+        pk["shared"] = max(pk["shared"], s.shared)
+    return out
+
+
+def at(samples: Iterable[Sample], t: float) -> dict[str, Sample]:
+    """The last sample of every adapter at or before t."""
+    out: dict[str, Sample] = {}
+    for s in samples:
+        if s.t <= t and (s.adapter not in out or s.t >= out[s.adapter].t):
+            out[s.adapter] = s
+    return out
+
+
+def growth(samples: list[Sample], t_ref: float, t1: float | None = None) -> dict[str, dict[str, int]]:
+    """Per card: how far dedicated and shared rose above their values at t_ref (up to t1).
+
+    Shared growth on a full card is WDDM paging the process's memory out to RAM, which is what made the fills
+    of R176 crawl; dedicated growth is memory the process allocated after t_ref.
+    """
+    base = at(samples, t_ref)
+    out: dict[str, dict[str, int]] = {}
+    for card, pk in peaks([s for s in samples if s.t >= t_ref], None, t1).items():
+        b = base.get(card)
+        if b is None:
+            continue
+        out[card] = {"dedicated": max(0, pk["dedicated"] - b.dedicated), "shared": max(0, pk["shared"] - b.shared)}
+    return out
+
+
+def max_shared_growth(samples: list[Sample], t_ref: float) -> int:
+    g = growth(samples, t_ref)
+    return max((v["shared"] for v in g.values()), default=0)
+
+
+class MemWatch:
+    """The background sampler of one run. start() returns False where it cannot run (not Windows)."""
+
+    def __init__(self, out_csv: str | Path, interval_ms: int = 1000) -> None:
+        self.out = Path(out_csv)
+        self.stop_file = self.out.with_suffix(".stop")
+        self.interval_ms = int(interval_ms)
+        self.proc: subprocess.Popen[bytes] | None = None
+
+    def start(self) -> bool:
+        if os.name != "nt" or not SCRIPT.is_file():
+            return False
+        self.out.parent.mkdir(parents=True, exist_ok=True)
+        self.stop_file.unlink(missing_ok=True)
+        try:
+            self.proc = subprocess.Popen(
+                ["pwsh", "-NoProfile", "-File", str(SCRIPT), "-Out", str(self.out), "-Stop", str(self.stop_file),
+                 "-IntervalMs", str(self.interval_ms)],
+                cwd=str(paths.ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            self.proc = None
+            return False
+        # the first sample takes a moment (Get-Counter); wait for the header and one row
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if len(read_samples(self.out)) > 0:
+                break
+            time.sleep(0.5)
+        return True
+
+    def samples(self) -> list[Sample]:
+        return read_samples(self.out)
+
+    def stop(self, timeout: float = 30.0) -> None:
+        if self.proc is None:
+            return
+        try:
+            self.stop_file.write_text("stop", encoding="utf-8")
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+        except OSError:
+            pass
+        finally:
+            self.proc = None
+            self.stop_file.unlink(missing_ok=True)

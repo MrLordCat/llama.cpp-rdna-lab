@@ -17,6 +17,7 @@ module path itself).
 | --- | --- |
 | `lanes` | lists the lanes in `configs/lab/lanes/` |
 | `lane <id> [--levels 1,3] [--devices X] [--tag T] [--dry-run]` | one lane: preflight, plan (`serve.ps1 -Json`), server, bench2 levels, answer checks, graceful stop, record |
+| `longctx <lane> [--ctx N\|max] [--turns N] [--config K=V] [--tag T] [--dry-run]` | the agent session bench at a long context (R176 section 10): a fill of about `ctx - 20K` tokens of repository files at a pinned commit with 8 sealed records, then 10 turns over the chat API that reuse the cached prefix. Checks fill time, records, recalls, decode, turn prompts, cache reuse and shared-memory growth (memwatch). A watchdog stops a slow, stalled or spilling fill gracefully. Lanes `longctx-q4-rocm`, `longctx-q4`; `--ctx max` = the model's `context_length` |
 | `ab <lane> --arm a:bin=X --arm b:bin=Y [--r2]` | two arms in the order A B (or A B B A), the same plan for both; refuses a delta when anything but the arm differs |
 | `kld --name N --impl fork\|upstream\|rocm --model M --mode base\|kld\|ppl ...` | one `llama-perplexity` run (replaced the deleted `build_logs/d171-quality/ppl.ps1`) |
 | `matrix <id> [--only q4] [--list] [--dry-run]` | a resumable KLD matrix from `configs/lab/matrices/` (the D171 README table: `d171-quality`) |

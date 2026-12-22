@@ -166,6 +166,7 @@ $notes = @()
 # recurrent inputs of 64 pending tokens and the decode scheduler is reserved for 64 rows: L3 peaks +102 / +55 MiB
 # per card without MTP, +108 / +136 with it. Planned as 140 MiB per card.
 $ngramMiB = if ($NoNgram) { 0 } else { 140 }
+$qsaExtra = 0   # R176: QSA slice buffers past the 98K size, set by the two-card Qwen4 plan
 # one card with Qwen4 and -Mtp: decided in the one-card plan below (MTP only where it puts no expert layer on disk)
 
 # D168: peak VRAM of the process (MiB) on a card that holds layers a..b-1 of a two-card Qwen4 at ub 1024. Calibrated
@@ -185,7 +186,10 @@ function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [i
     $w *= $p.pad
     $ctx = $p.rs + $ctxK * $p.idx * ($b - $a) / $p.L
     if (-not $kvRam) { $ctx += $ctxK * ($p.kv / $p.attn) * $attnC }
-    $fixed = 65 + 495 + $(if ($kvRam) { 261 } else { 157 }) + $ngramMiB
+    # R176: 495 holds the QSA slice's mask and scores at 98K and chunk 1024 (288 MiB); $qsaChunk keeps them there up
+    # to ~780K, past that they grow. The decode buffer gathers every pooled key (0.125 MiB per 1K) and one re-pool
+    # slice: +57 MiB at 475K over 98K.
+    $fixed = 65 + 495 + $qsaExtra + $(if ($kvRam) { 261 } else { 157 }) + 0.15 * [math]::Max(0, $ctxK - 96) + $ngramMiB
     if ($kRam -gt 0) { $fixed += 1.06 * $p.ex[$p.L - 1] + $kRam * $p.S }
     if ($last -and $mtp) { $w += $p.mtpw; $fixed += 673 + $ctxK * $(if ($kvRam) { 0.27 } else { 1.27 }) }
     return $w + $ctx + $fixed
@@ -245,6 +249,19 @@ if ($p.moe) {
     $mtpCost = 0
     if ($n -gt 2) { throw "Qwen4 plans cover one or two cards; pick two with -Devices" }
     if ($n -eq 2) {
+        # R176: the prompt graph selects and attends in QSA slices of LLAMA_QSA_CHUNK tokens; the slice's f16 mask and
+        # f32 scores take ctx x chunk x 3 bytes. At 475K and the default 1024 that was 1.4 GB more per card than
+        # planned (fill 970 s instead of 137). The largest chunk that keeps them at the 98K/1024 size: 1024 to 98K,
+        # 512 to 196K, 256 to 393K, then 128. The chunk does not change the output (bitwise) nor, at 160K and 475K,
+        # the prompt speed (52.7 vs 53.5 s, 136 vs 137 s).
+        $qsaChunk = 1024
+        while ($qsaChunk -gt 128 -and $Ctx * $qsaChunk * 3 -gt 300MB) { $qsaChunk /= 2 }
+        $qsaExtra = [math]::Max(0, $Ctx * $qsaChunk * 3 / 1MB - 288)
+        if ($qsaChunk -lt 1024) { $env_.LLAMA_QSA_CHUNK = "$qsaChunk" }
+        # R176: ROCm keeps freed VRAM in its resource cache (R173 section 3l), so freeing the prompt buffer after a
+        # prompt and allocating it again for the next one held it twice: next to a full card at 475K turn 2 took
+        # 17.7 s instead of 1.6. A prompt holds both schedulers anyway, so keeping it costs no peak.
+        if ($gpus[0].dev -like 'ROCm*') { $env_.LLAMA_TG_DROP_PP_SCHED = '0' }
         $plan = Find-Plan $false
         if ($Mtp) {
             $planM = Find-Plan $true
@@ -272,6 +289,12 @@ if ($p.moe) {
                 $plan = Find-Plan $Mtp
             }
         }
+        # R176 section 10: with ngram-v2 the target parks up to 3 decode graphs of other verify widths (D148/D169), each
+        # with its own compute buffer (~116 MiB per card at 475K), sized by its first graph and grown with the KV, and
+        # ROCm keeps freed VRAM in its resource cache. At 475K they spilled the first card by 700-800 MiB and agent
+        # turns 6-9 read their 2K new tokens in 16-22 s instead of 1.2. Without them a width switch rebuilds the
+        # graph: decode 64-71 t/s at 475K on prose (575 where drafts copy quoted code; 75-77 without ngram).
+        if (-not $NoNgram -and $Ctx -gt 393216) { $env_.LLAMA_TG_GRAPH_SLOTS_TARGET = '0' }
         $s = $plan.split
         $gpus = @($gpus[$s.order[0]], $gpus[$s.order[1]])
         $ts = @($s.n0, ($p.L + 2 - $s.n0))   # n_layer counts the MTP block: L + 2 split units with the output
