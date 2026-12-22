@@ -95,14 +95,20 @@ on the `serve.ps1 q4 -Ctx 486400` plan through the chat API. It fills 461,568 to
 with 8 sealed records, then runs 10 turns that reuse the cached prefix. It checks fill time, records,
 recalls, decode, turn prompts, the prompt cache and spill to shared memory, and a watchdog stops a broken
 plan within minutes. `--ctx max` uses the model's own `context_length`.
-[R176](research/experiments/R176_rocm_475k_context.md) section 10 has the details.
+[R176](research/experiments/R176_rocm_475k_context.md) sections 10-12 have the details. The bench is
+built on the f8 cache: it refuses another `-ctk`/`-ctv` unless `--config kv=any`. At 475K, f8 against f16
+gives a KL of 0.0079, the same as a change of ubatch size.
 
 On 2026-12-22, Qwen4 Q4, two RX 9070 XT, f8 KV, ngram-v2 on:
 
-| Backend | Fill | Records | Turn prompt (~2K new) | Decode | Spill |
+| Backend | Fill | Records | Turn prompt (~2K new) | Decode: no draft / draft rejected / drafts accepted | Spill |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ROCm | 136 s (3388 t/s) | 8/8 | 1.0-1.4 s | 61-71 t/s, ~575 when drafts copy code | 224 MiB |
-| Vulkan | 126 s (3656 t/s) | 8/8 | 1.0-1.5 s | 60-66 t/s, 149-668 when drafts copy code | 21 MiB |
+| ROCm | 133 s (3484 t/s) | 8/8 | 0.9-1.3 s | 73-77 / 68-69 / ~600 t/s | 223 MiB |
+| Vulkan | 126 s (3664 t/s) | 8/8 | 1.0-1.5 s | 64-68 / 69 / 152-677 t/s | 2 MiB |
+
+Qwen3.8-27B (dense) at its own maximum of 262,144 (`longctx-qwen38-rocm`, ROCm, f8): 238K-token fill in
+323 s, 8/8 records, decode 21.9 t/s. That is below the 40 t/s and 5-minute marks, as R176 section 7
+estimated.
 
 ## Switches
 

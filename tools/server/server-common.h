@@ -194,6 +194,11 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // R176: the text tokens without a copy when there are no media chunks (then nothing is filtered). The drafter
+    // reads them at every decode step: the copy of a 470K-token prompt cost ~1 ms per token with ngram-v2, 75 ->
+    // 70 t/s even where no draft was made. With media, `scratch` receives the filtered copy.
+    const llama_tokens & get_text_tokens_ref(llama_tokens & scratch) const;
+
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
 

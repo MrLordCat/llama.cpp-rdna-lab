@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | open; section 6 done (sections 9-11). f8 against f16 at 475K: no measurable loss (section 11) |
+| State | open; section 6 done (sections 9-11). f8 against f16 at 475K: no measurable loss (section 11). ngram-v2 no longer slows turns it does not draft in (section 12) |
 | Best result | the `serve.ps1 q4 -Ctx 486400` plan passes the agent bench `lab longctx` (section 10) on both backends. ROCm: 461,568-token fill in 136 s, 8/8 records, 10 turns at 1.0-1.4 s per turn prompt, decode 61-71 t/s (75-77 without ngram), spill 224 MiB. Vulkan: fill 126 s, spill 21 MiB. Section 11: ROCm reads a prompt at 262K of KV 6.4% faster, now 0.8% ahead of Vulkan |
-| Open question | ngram-v2 decodes prose slower than no drafts at 475K (61-71 against 75-77 t/s) |
-| Next step | the ngram-v2 cost at long context; the 475K bench again with the section 11 kernels |
+| Open question | the fill at 475K: ROCm 132.6 s against Vulkan 126.0 (5%), though a 262K-deep ubatch is now faster on ROCm; likely the two-card prompt pipeline |
+| Next step | the two-card prompt pipeline at long context; a cheap first-token check for long ngram drafts (section 12) |
 
 - Question: can the models run at the 475K context of agent sessions on ROCm with an f8 KV cache, at
   acceptable speed and with no quality loss? The user set the thresholds: decode >= 40 t/s, and the first
@@ -432,3 +432,64 @@ Q4_K_M weights and f8 KV on both cards, with ngram-v2.
 - **Gate.** `lab gate rocm` passes: golden hashes match, KLD unchanged (0.019824 / 0.014362).
 - **New env vars.** `GGML_CUDA_TOP_K_ROW_LONG_MIN_ROWS`, `GGML_CUDA_LI_TILE_TOKENS`.
 - **New perf cases** in test-backend-ops for these shapes, and two eval cases of the new TOP_K route.
+
+## 12. ngram-v2 at 475K
+
+**The defect: a copy of the context for every token.** With ngram-v2 the turns that drafted nothing still
+decoded at 70.2 / 70.5 t/s, against 75-77 with `--spec-type none`: 14.2 against 13.1 ms per token.
+
+- The cost grew with the context; at 98K prose was unchanged (D169).
+- At every decode step that may draft, the server took the prompt's text tokens for the drafter with
+  `server_tokens::get_text_tokens()`. That builds a filtered copy by value: 470K tokens, 1.9 MB, per token.
+- Without media chunks the token list holds no `LLAMA_TOKEN_NULL`, and the copy equals the list.
+  `get_text_tokens_ref` now hands over the list itself there. With media, it fills a scratch copy as
+  before.
+- ngram-v2's own lookup is incremental: a hash index, and a check of the last 64 tokens.
+
+`longctx-q4-rocm`, the plan (ngram-v2, no parked graphs), with the section 11 kernels:
+
+| run | fill | median decode | turns with no draft | turns with a rejected 63-token draft | copy turns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| before (section 10, r2) | 136.2 / 136.4 s | 70.8 / 71.3 | 70.2-70.5 | 61-69 | ~575 |
+| now (r2) | 132.5 / 132.7 s | 75.7 / 75.3 | 73.4-76.2 | 67.8-69.8 | ~600 |
+| Vulkan now | 126.0 s | 166.5 | 64.0-68.1 | 68.5 | 152-677 |
+
+`--spec-type none` gave 74.7-76.8 (section 10). Turns that draft nothing now decode as fast as with
+ngram off.
+
+**What is left is the price of the bet, not a defect.**
+
+- **The rejected drafts.** Turns 8-9 make one or two 63-token drafts that are rejected at the first token.
+  Each costs ~88 ms: a 64-row verify is ~7.7 decode steps at 475K, as at 98K (66.7 / 8.4 ms).
+- **What they copy.** `lab longctx --dump-tokens` saves the conversation's token ids. The simulator
+  (`build_logs/r176-475k/ngram/sim176.py`, after D169's `sim24.py`) traces each draft. Every long draft
+  in the session starts at the first token of an answer and continues the previous answer.
+  - In turns 3-4 the model repeats it: 63/63 accepted, ~600 t/s.
+  - In turns 8-9 it does not.
+  - Both look the same when drafted (a matched suffix of 19-20 tokens, 2-3 candidates).
+  - A hit saves ~720 ms and a miss costs ~88, so the draft pays off from a hit rate of about 1 in 9.
+- **The simulator against the run.** Turn 2 112.8 against 113.5 measured, turns 8-9 72.6 / 69.6 against
+  67.8 / 68.6, 263 / 625 draft tokens accepted against 260 / 686. It is conservative on the copy turns
+  (520 against 599).
+
+Policies tried (session at 475K costs; S1 = D169's Qwen4 tasks at 98K costs, ngram alone; t/s):
+
+| policy | session total | turns 8 / 9 | copy turns 3 / 4 | S1 mean | S1 py_rename |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v2 (as is) | 95.5 | 72.6 / 69.6 | 520 / 531 | 213.0 | 476.5 |
+| draft at most the matched length (`lc`) | 96.0 | 74.5 / 73.7 | 447 / 453 | 208.9 | 422.1 |
+| back off after a first-token reject (`bo`) | 94.5 | 72.6 / 69.6 | 520 / 531 | 212.2 | 440.2 |
+| no drafts | 75.8 | 75.8 / 75.8 | 75.8 / 75.8 | 119.0 | 119.0 |
+
+- **`lc`** saves the misses but slows every copy run at its start: -14% on the copy turns, -11% on
+  py_rename.
+- **`bo`** cannot act: the miss is the first draft of a turn.
+- **Decision.** ngram-v2 stays as it is. Over the session it gives 95.5 against 75.8 t/s without drafts;
+  its worst turn is 8-10% below no drafts.
+- **Not tried.** A cheaper check of a draft's first token would cut the misses without the cap: MTP's
+  next-token guess, which does not fit at 475K, or a split verify of 8 + the rest, which costs ~21% on
+  every accepted draft at 98K.
+
+- **Gate.** `lab gate rocm` passes (ngram-v2 ub32: 309 drafts, as before; KLD unchanged).
+- **The bench.** It keeps every turn's answer, prints drafts accepted / made per turn, and has
+  `--dump-tokens`.

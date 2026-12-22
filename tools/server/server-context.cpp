@@ -650,7 +650,8 @@ struct server_slot {
             // generate draft tokens in speculative decoding mode
             // TODO: rework to have a single draft llama_context shared across all slots [TAG_SERVER_SPEC_REWORK]
             //       perform the speculative drafting for all sequences at the same time in a single batch
-            const llama_tokens & tokens = prompt.tokens.get_text_tokens();
+            llama_tokens tokens_scratch;
+            const llama_tokens & tokens = prompt.tokens.get_text_tokens_ref(tokens_scratch);
 
             if (!spec_draft.empty()) {
                 // we have a previous (partial) draft to reuse from the FULL

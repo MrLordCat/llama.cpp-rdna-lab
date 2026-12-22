@@ -549,6 +549,16 @@ class EndToEndTests(unittest.TestCase):
             rows = db.runs(kind="longctx", limit=0)
         self.assertEqual([r["status"] for r in rows], ["ok"])
 
+    def test_dump_tokens(self):
+        self._lane({})
+        resolved, cfg, facts = cli_longctx.resolve(_ns("fake-lc"))
+        result = cli_longctx.run_session(resolved, cfg, facts, docs=_docs(), echo=lambda _s: None, dump_tokens=True)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        dump = jsonio.read_json(Path(result["run_dir"]) / "tokens.json")
+        self.assertGreater(len(dump["conv"]), dump["fill_tokens"])
+        self.assertEqual([t["index"] for t in dump["turns"]], [1, 2, 3, 4])
+        self.assertTrue(all(t["answer"] is not None for t in result["turns"]))
+
     def test_cache_miss_stops_session(self):
         self._lane({"FAKE_LC_MISS_AT": "2"})
         result = self._run()

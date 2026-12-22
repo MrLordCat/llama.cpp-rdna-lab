@@ -421,6 +421,15 @@ llama_tokens server_tokens::get_text_tokens() const {
     return res;
 }
 
+const llama_tokens & server_tokens::get_text_tokens_ref(llama_tokens & scratch) const {
+    // media chunks are the only LLAMA_TOKEN_NULL entries, each with its map entry
+    if (!has_mtmd || map_idx_to_media.empty()) {
+        return tokens;
+    }
+    scratch = get_text_tokens();
+    return scratch;
+}
+
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;

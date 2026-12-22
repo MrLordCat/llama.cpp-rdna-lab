@@ -150,15 +150,20 @@ through the chat API:
 - **Other models.** `--ctx max` runs at the model's own context length.
 
 Qwen4-35B-A3B Q4, two cards, f8 KV, ngram-v2 on, 2026-12-22
-([R176](docs/research/experiments/R176_rocm_475k_context.md) §10):
+([R176](docs/research/experiments/R176_rocm_475k_context.md) §10-12):
 
-| Backend | First fill | Records | Turn prompt | Decode (drafts miss / copy code) | Spill |
+| Backend | First fill | Records | Turn prompt | Decode: no draft / draft rejected / drafts accepted | Spill |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ROCm | 136 s | 8/8 | 1.0-1.4 s | 61-71 / ~575 t/s | 224 MiB |
-| Vulkan | 126 s | 8/8 | 1.0-1.5 s | 60-66 / 149-668 t/s | 21 MiB |
+| ROCm | 133 s | 8/8 | 0.9-1.3 s | 73-77 / 68-69 / ~600 t/s | 223 MiB |
+| Vulkan | 126 s | 8/8 | 1.0-1.5 s | 64-68 / 69 / 152-677 t/s | 2 MiB |
 
-The bench found three bugs that only show at this size. Since the fixes, ROCm also reads a 90K chat
-prompt 44% faster: 21.7 s instead of 31.1.
+- The bench found three bugs that only show at this size. Since their fixes, ROCm also reads a 90K
+  chat prompt 44% faster: 21.7 s instead of 31.1.
+- ROCm's QSA top-k and indexer kernels then caught up: a 1024-token prompt at 262K of KV takes
+  432.7 ms, against 460.6 before and 436.2 on Vulkan.
+- With ngram-v2 the server copied the whole token list for the drafter at every decoded token. That
+  cost ~1 ms per token at 470K: 70 instead of 76 t/s, even where nothing was drafted.
+- f8 against f16 KV at 475K: KL 0.0079, the same as a change of ubatch size.
 
 ### ROCm (HIP) against Vulkan
 

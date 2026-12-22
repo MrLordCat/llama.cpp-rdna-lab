@@ -283,7 +283,7 @@ def make_run_dir(lane: str, tag: str, root: Path | None = None) -> Path:
 
 def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[str, Any], *, tag: str = "",
                 port: int = 0, echo: Callable[[str], None] = print, stop_on_new_events: bool = True,
-                docs: list[longctx.FileDoc] | None = None) -> dict[str, Any]:
+                docs: list[longctx.FileDoc] | None = None, dump_tokens: bool = False) -> dict[str, Any]:
     if not port:
         port = server.find_free_port()
     env = runenv.runtime_env(resolved.binary, extra=resolved.env_extra)
@@ -478,7 +478,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
             miss = longctx.cache_miss(st, previous_total)
             row = {"index": turn.index, "kind": turn.kind, **st, "wall_s": round(time.monotonic() - t0, 2),
                    "cache_miss": miss, "graded": longctx.grade_turn(turn, text), "expected": list(turn.expected),
-                   "answer": text if turn.expected else None, "answer_sha256": longctx.sha256(text)}
+                   "answer": text, "answer_sha256": longctx.sha256(text)}
             result["turns"].append(row)
             echo(f"turn {turn.index:>2} {turn.kind:<6} ctx {st['prompt_tokens']:>7} new {st['new_tokens']:>6} "
                  f"prompt {st['prompt_s']:>6.2f} s  decode {st['decode_tps'] or 0:>6.2f} t/s"
@@ -490,6 +490,18 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
                 raise _Stop("failed", f"prompt cache not reused at turn {turn.index} "
                                       f"({st['new_tokens']} tokens re-processed)")
         phases["turns"] = (turn_w0, time.time())
+        if dump_tokens:
+            # R176: the token ids of the whole conversation, for offline drafter simulation: turn i's answer is
+            # conv[prompt_tokens : prompt_tokens + predicted_n] (the prompt cache shows the rendering is stable)
+            rendered = _post(port, "/apply-template", {"messages": messages,
+                                                       "chat_template_kwargs": {"enable_thinking": bool(cfg["thinking"])}})
+            conv = _post(port, "/tokenize", {"content": rendered["prompt"], "add_special": True,
+                                             "parse_special": True}, timeout=600.0)["tokens"]
+            jsonio.write_json(run_dir / "tokens.json", {
+                "conv": conv, "fill_tokens": result["fill"]["prompt_tokens"],
+                "turns": [{"index": t["index"], "kind": t["kind"], "prompt_tokens": t["prompt_tokens"],
+                           "predicted_n": t["predicted_n"]} for t in result["turns"]]})
+            echo(f"tokens: {len(conv)} conversation tokens -> tokens.json")
         ev = events_reason(force=True)
         if ev:
             raise _Stop("interrupted", ev)
@@ -575,12 +587,13 @@ def summary_md(result: dict[str, Any]) -> str:
                       f"({fill.get('prompt_tps')} t/s), records {fill.get('correct')}/{len(longctx.RECORDS)}."]
     turns = result.get("turns") or []
     if turns:
-        lines += ["", "| turn | kind | context | new | cached | prompt s | decode t/s | recall |",
-                  "| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |"]
+        lines += ["", "| turn | kind | context | new | cached | prompt s | decode t/s | drafts accepted | recall |",
+                  "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
         for t in turns:
             recall = "" if not t.get("expected") else "/".join("ok" if g else "miss" for g in t.get("graded") or [])
+            drafts = f"{t['draft_n_accepted']}/{t['draft_n']}" if t.get("draft_n") else "-"
             lines.append(f"| {t['index']} | {t['kind']} | {t.get('prompt_tokens')} | {t.get('new_tokens')} | "
-                         f"{t.get('cache_n')} | {_fmt(t.get('prompt_s'))} | {_fmt(t.get('decode_tps'))} | {recall} |")
+                         f"{t.get('cache_n')} | {_fmt(t.get('prompt_s'))} | {_fmt(t.get('decode_tps'))} | {drafts} | {recall} |")
     mem = result.get("memory") or {}
     if mem.get("cards"):
         lines += ["", f"Spill: shared growth on a card that reached {_fmt(mem.get('full_card_mib'))} MiB dedicated "
@@ -622,7 +635,8 @@ def _cmd_longctx(args: argparse.Namespace) -> int:
             print(f"longctx {args.lane}: preflight: {problem}", file=sys.stderr)
         return 2
     result = run_session(resolved, cfg, facts, tag=args.tag or "", port=port,
-                         stop_on_new_events=not args.ignore_events)
+                         stop_on_new_events=not args.ignore_events,
+                         dump_tokens=bool(getattr(args, "dump_tokens", False)))
     print(summary_md(result))
     print(f"run dir: {result['run_dir']}")
     if result.get("record_uid"):
@@ -650,5 +664,7 @@ def register(subparsers: Any) -> None:
     p.add_argument("--port", type=int, default=0, help="server port (default: free port)")
     p.add_argument("--ignore-events", action="store_true",
                    help="do not stop on new WHEA/Kernel-Power/BugCheck/Display/amdkmdag events")
+    p.add_argument("--dump-tokens", action="store_true",
+                   help="save the conversation's token ids and the turn positions to tokens.json (drafter simulation)")
     p.add_argument("--dry-run", action="store_true", help="resolve and print the lane and config; start nothing")
     p.set_defaults(func=_cmd_longctx)
