@@ -1,0 +1,38 @@
+{
+  "$doc": "lab upstream (TOOLING_PLAN 4.2). Areas: a commit belongs to an area when one of its files starts with a 'paths' prefix or its subject contains a 'title' word (case-insensitive, at a word start). The state (last reviewed upstream commit, date of the last outside check) is in docs/local/UPSTREAM_WATCH.md.",
+  "upstream": "ggml-org/llama.cpp",
+  "git_remote": "upstream",
+  "branch": "master",
+  "ours": "MrLordCat/llama.cpp-rdna-lab",
+  "areas": {
+    "vulkan": {
+      "paths": ["ggml/src/ggml-vulkan/"],
+      "title": ["vulkan"]
+    },
+    "cuda-hip": {
+      "paths": ["ggml/src/ggml-cuda/", "ggml/src/ggml-hip/"],
+      "title": ["cuda", "hip", "rocm"]
+    },
+    "qwen": {
+      "paths": ["src/models/qwen"],
+      "title": ["qwen"]
+    },
+    "speculative": {
+      "paths": ["common/speculative", "common/ngram-"],
+      "title": ["speculative", "draft", "mtp", "nextn", "ngram", "eagle"]
+    },
+    "server": {
+      "paths": ["tools/server/"],
+      "title": ["server"]
+    },
+    "ggml-core": {
+      "paths": ["ggml/src/ggml.c", "ggml/src/ggml-backend.cpp", "ggml/src/ggml-alloc.c", "ggml/include/"],
+      "title": []
+    }
+  },
+  "watch_prs": [
+    {"repo": "stew675/llama-cpp-rdna-boosts", "number": 576, "note": "port of our D169 ngram-v2 + replay (katalystnord)"},
+    {"repo": "stew675/llama-cpp-rdna-boosts", "number": 589, "note": "test fix for PR 576"}
+  ],
+  "search_terms": ["llama.cpp-rdna-lab"]
+}

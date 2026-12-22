@@ -1,5 +1,14 @@
 # R173: ROCm feature parity - the memory tiers Vulkan already has
 
+## Status
+
+| | |
+| --- | --- |
+| State | paused 2026-12-20 after section 3x; the parity items P1-P7 are done and every commit is on `origin/master` (`0fa5ebeb7`) |
+| Best result | at stock voltage on two cards: Qwen4 Q4 with ngram-v2 ROCm +11% / +6% prompt against Vulkan, decode level (section 3q); the README lanes without MTP ROCm leads the prompt by 5-11% (3u); the quality gate at upstream's level (3w, 3x) |
+| Open question | Qwen3.8 with an f8 KV at the narrow verify widths: ROCm ub4 / ub64 KLD 0.00099 / 0.00094 against Vulkan 0.00080 / 0.00056 (equal at f16) |
+| Next step | the first items under "Next" (quality after 3x, Q4 MTP at `-ts 21,21`); long contexts continue in [R176](R176_rocm_475k_context.md) |
+
 Backend: ROCm/HIP. Opened 2026-12-16, after [R172](R172_rocm_decode_kernels.md)
 explained the decode gap and closed its kernel hypotheses.
 

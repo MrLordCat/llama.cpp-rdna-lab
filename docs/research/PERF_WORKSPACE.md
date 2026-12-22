@@ -83,7 +83,7 @@ not make unmeasured speed claims, and the upstream scout should not edit files.
    - identify the active hypothesis ID or create one in `HYPOTHESES.md`
 2. Prepare or update a major-topology note first (`P`/`D`/`S`) in
    `docs/research/major-topology/`.
-3. Prepare an experiment note from `docs/research/EXPERIMENT_TEMPLATE.md` only
+3. Prepare an experiment note from `docs/research/TEMPLATE.md` (Status block at the top)
    when needed for a narrow measured ledger entry.
 4. Run cheap gates before expensive lane benchmarks:
    - `python scripts/research/formula_sanity_checks.py`

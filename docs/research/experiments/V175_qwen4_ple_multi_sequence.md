@@ -1,5 +1,14 @@
 # V175: Qwen4 PLE n-grams read the wrong history for a second sequence in a ubatch (2026-12-21)
 
+## Status
+
+| | |
+| --- | --- |
+| State | closed 2026-12-21, fix committed as `683070470` |
+| Best result | perplexity with two chunks per batch at `-ub 1`, decode KLD 0.394 -> 0.0194 (Vulkan), 0.395 -> 0.0144 (ROCm); single-sequence output unchanged |
+| Open question | none |
+| Next step | none; `lab gate` covers multi-sequence batches |
+
 Found by the first run of the stage 3 quality gate (`lab gate vulkan --report-only`,
 [TOOLING_PLAN.md](../../../TOOLING_PLAN.md) §3): Qwen4 decode KLD against upstream was 0.394, Qwen3.8
 0.0004. Measured on Vulkan (`build-vulkan-gcc16`), confirmed on ROCm (`build-rocm102`); upstream

@@ -57,7 +57,8 @@ Primary lane (project policy):
 - PERF_WORKSPACE.md: VS Code agent/tool/task workflow for reproducible TPS work
 - EXPERIMENTS_DIGEST.md: compact historical base grouped by route family
 - BENCH_HISTORY_POLICY.md: canonical benchmark history file contract
-- EXPERIMENT_TEMPLATE.md: standard template for each experiment
+- TEMPLATE.md: the research note template (a Status block at the top, then hypothesis,
+  conditions, baseline, results, decision, next)
 - RESULTS_LOG.md: compact ledger of executed experiments
 - experiments/: per-note archive. Names: `R###` for a ROCm/HIP lane, `V###` for a
   Vulkan lane, `C###` for a CPU lane, one shared counter continuing the old `D###`

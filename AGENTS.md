@@ -190,6 +190,10 @@ Before new performance work, read:
 - `DEFERRED.md`, the single list of work that was measured and then put off;
 - the latest relevant research note (`R###`/`V###`, earlier `D###`).
 
+A new note starts from [docs/research/TEMPLATE.md](docs/research/TEMPLATE.md). Its Status block (state,
+best result, open question, next step) stays at the top and is updated at the end of every session that
+touches the note.
+
 When a note's "Next" item is dropped rather than done, move it to `DEFERRED.md`
 with its note, its reason and what would close it; remove the entry when it lands
 or is rejected.

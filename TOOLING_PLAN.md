@@ -4,11 +4,14 @@ Agreed with the user on 2026-12-21, after the D169 section 17 fix and the reposi
 to make research, testing and benchmarking cheaper: fewer one-off scripts, one way to build and run,
 quality checks that catch a bug before a commit instead of weeks later.
 
-**Status (2026-12-21):** stages 0 to 3 done (PowerShell 7.7.1 in the chat terminals, toolchains on the
-user PATH, `scripts/lab/env.ps1` + `build.ps1`, `run_checks` with 8 checks; `scripts/lab/lab.py` runs the
-README lanes, A/B pairs and the D171 KLD matrix, and every run lands in `build_logs/lab/runs.sqlite`).
-Stage 3 done: `lab gate vulkan|rocm` (8 min per backend) catches the four fixed bugs brought back, and
-its first run found V175. Next: stage 4, notes and outside changes.
+**Status (2026-12-22):** all stages done.
+
+- Stages 0-2: PowerShell 7.7.1 in the chat terminals, toolchains on the user PATH, `scripts/lab/env.ps1` +
+  `build.ps1`, `run_checks` with 8 checks. `scripts/lab/lab.py` runs the README lanes, A/B pairs and the
+  D171 KLD matrix, and every run lands in `build_logs/lab/runs.sqlite`.
+- Stage 3: `lab gate vulkan|rocm` (8 min per backend) catches the four fixed bugs brought back, and its first
+  run found V175.
+- Stage 4: the note template with a Status block, and `lab upstream` for upstream and outside changes.
 
 How to use this file:
 
@@ -233,14 +236,28 @@ with two chunks per batch). Fixed: decode KLD 0.394 -> 0.019 (Vulkan), 0.395 -> 
 
 ## Stage 4. Notes and outside changes
 
-- [ ] 4.1 A research note template (`docs/research/TEMPLATE.md`): a Status block at the top (state,
+- [x] 4.1 A research note template (`docs/research/TEMPLATE.md`): a Status block at the top (state,
       best result, open question, next step), then hypothesis, conditions, baseline, results (generated
       tables), decision, next. New notes use it; the long ones (R172 131 KB, R173 103 KB) get only the
       Status block.
+      Done:
+      - `docs/research/TEMPLATE.md` replaces `EXPERIMENT_TEMPLATE.md`; AGENTS.md, the research README and
+        PERF_WORKSPACE point to it.
+      - R172, R173 and V175 got a Status block. R176 (opened the same day) uses the template's block.
 - [ ] 4.2 `scripts/lab/upstream_watch.py`: upstream commits since the last reviewed SHA (kept in
       `docs/local/UPSTREAM_WATCH.md`) that touch `ggml/src/ggml-vulkan`, `ggml/src/ggml-cuda`, the Qwen
       models, speculative decoding and the server; plus forks and PRs that carry our code (the GitHub REST
       API, no token needed). Output: a short list to review, nothing imported automatically.
+      Done as `lab upstream` (`labkit/upstream.py`, `cli_upstream.py`, the entry point
+      `scripts/lab/upstream_watch.py`, 11 tests with no network and no git):
+      - Upstream: `git fetch --no-tags upstream master`, then the commits since the reviewed SHA, sorted into
+        the areas of `configs/lab/upstream/watch.json` (paths and title words).
+      - Outside: the watched rdna-boosts PRs 576/589, new forks, issues and PRs elsewhere that mention the
+        repository, and our own issues and PRs.
+      - `--mark-reviewed` records the head that was read. Discussions need GraphQL and a token, so they are
+        checked by hand.
+      - First run 2026-12-22: 625 upstream commits since `59b716523`, 252 in the areas (Vulkan 63, CUDA/HIP 86,
+        Qwen 26, speculative 8, server 60, ggml core 9). PR 576 was revised that day.
 
 ## Not tooling
 

@@ -1,5 +1,14 @@
 # R172: ROCm decode kernels for Qwen4 (new lane)
 
+## Status
+
+| | |
+| --- | --- |
+| State | paused since 2026-12-18; the ROCm work moved to [R173](R173_rocm_feature_parity.md), V174 and [R176](R176_rocm_475k_context.md). Every R172 commit is on `origin/master` (pushed 2026-12-20, the last one `3c5d2f7d7`, K28) |
+| Best result | Qwen4 Q4, two cards: ROCm ahead of Vulkan, L1 +11% prompt / +2.4% decode, L3 level / +2.9% (section 4aa, 2026-12-18); Qwen3.8 L1 decode 33.21 against Vulkan 32.71 (K28, section 4ac) |
+| Open question | ROCm serializes all ~1780 dispatches per token at 1.0-1.3 us of front-end each, Vulkan 1440 of 2056 at 0.43 us (section 4n): how many can be merged |
+| Next step | the K7 dispatch census and the merges listed under "Next"; on resume repeat the adjacent baseline of section 7 first |
+
 First note under the naming rule of 2026-12-16 (`AGENTS.md`, "Research note names"):
 `R` = ROCm/HIP. It opens a ROCm lane after four weeks in which only Vulkan moved.
 
