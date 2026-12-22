@@ -217,10 +217,20 @@ public:
     // qwen4exp QSA: complete pools of kpool cells per sequence, scored as whole pools
     uint32_t get_n_kpool    () const; // padded pool count, where the last pool is always unused
     uint32_t get_n_kpool_new() const; // pools to re-pool this ubatch, padded to a stable bound, never below 1
+    // R176: the graph re-pools the new pools in slices of get_kpool_new_slice() pools, at most
+    // KPOOL_NEW_SLICES_MAX of them, so a regroup of every pool needs one slice of scratch instead
+    // of a [n_embd, kpool*n_pool_max] f32 gather (237.5 MiB at 475K context). The slice follows
+    // the cache size only: the reserve is one whole slice, the same one-slice graph as every
+    // decode and prefill ubatch, so ggml-alloc keeps the reserved layout (a reserve with another
+    // node count made it plan every ubatch afresh and grow its buffers, R176 section 9).
+    // LLAMA_QSA_REPOOL_SLICE sets the minimum slice (default 8192 pools), 0 turns slicing off.
+    static constexpr uint32_t KPOOL_NEW_SLICES_MAX = 8;
+    uint32_t get_kpool_new_slice() const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys
-    //   rotated at pooling time
+    //   rotated at pooling time, laid out per slice of get_kpool_new_slice() pools: a slice of sn
+    //   pools from s0 is the [4*sn] block at 4*s0, the rope_multi layout of that slice
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;

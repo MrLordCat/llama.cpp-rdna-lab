@@ -614,7 +614,8 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
-        st.n_new       = st.n_pool_real;
+        // R176: one whole re-pool slice, see get_kpool_new_slice
+        st.n_new       = std::min(st.n_pool_real, get_kpool_new_slice());
         st.n_new_g     = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
@@ -873,6 +874,23 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }
 
+uint32_t llama_memory_hybrid_idx_context::get_kpool_new_slice() const {
+    static const uint32_t s_min = [] {
+        const char * e = getenv("LLAMA_QSA_REPOOL_SLICE");
+        const int    v = e != nullptr ? atoi(e) : 8192;
+        return v <= 0 ? 0u : (uint32_t) v;
+    }();
+
+    GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
+    const auto *   idx        = mem->get_mem_idx();
+    const uint32_t n_pool_max = std::max(1u, idx->get_size() / mem->get_kpool() * idx->get_n_seq_max());
+    if (s_min == 0) {
+        return n_pool_max;
+    }
+    // every pool the cache can hold fits in KPOOL_NEW_SLICES_MAX slices, so the graph size stays bounded
+    return std::max(s_min, (n_pool_max + KPOOL_NEW_SLICES_MAX - 1) / KPOOL_NEW_SLICES_MAX);
+}
+
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
@@ -984,6 +1002,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         std::fill(npos, npos + 4*n_new_g, 0);
     }
 
+    // section k of new pool i, in the per-slice layout of the header
+    const uint32_t n_slice = get_kpool_new_slice();
+    auto npos_at = [&](uint32_t i, uint32_t k) -> int32_t & {
+        const uint32_t s0 = i / n_slice * n_slice;
+        const uint32_t sn = std::min(n_slice, n_new_g - s0);
+        return npos[4*(size_t) s0 + (size_t) k*sn + (i - s0)];
+    };
+
     // the reps of all pools, the padded new entries must not write them
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
     std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
@@ -1013,10 +1039,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
                     const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
-                    npos[0*n_new_g + i_new] = sq.cells[j].first;
-                    npos[1*n_new_g + i_new] = e.y;
-                    npos[2*n_new_g + i_new] = e.x;
-                    npos[3*n_new_g + i_new] = sq.cells[j].first;
+                    npos_at(i_new, 0) = sq.cells[j].first;
+                    npos_at(i_new, 1) = e.y;
+                    npos_at(i_new, 2) = e.x;
+                    npos_at(i_new, 3) = sq.cells[j].first;
                 }
                 ++i_new;
             }

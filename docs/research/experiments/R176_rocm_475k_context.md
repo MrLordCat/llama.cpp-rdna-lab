@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | open; measured, fixes not started (section 6) |
-| Best result | Qwen4 Q4, two cards, 475K, f8 KV, `LLAMA_QSA_CHUNK=256` + `LLAMA_TG_DROP_PP_SCHED=0`: 470K fill in 135 s (3490 t/s), decode 77 t/s, 8/8 needles, KL against f16 at the noise floor (0.0079 vs 0.0075) |
-| Open question | ~0.6 GB (card A) and ~0.35 GB (card B) of VRAM headroom: both cards sit at their WDDM budget and turns sometimes stall 10-17 s instead of ~1 s |
-| Next step | section 6, items 1-3 (serve.ps1 long-context terms; TG re-pool reserve; index list instead of the dense mask), then the 475K re-run |
+| State | open; section 6 items 2-3 done (section 9), serve.ps1 terms and the 10-turn re-run left |
+| Best result | Qwen4 Q4, two cards, 475K, f8 KV, `LLAMA_QSA_CHUNK=128` + `LLAMA_TG_DROP_PP_SCHED=0` + re-pool slicing: 470K fill in 137 s (3431 t/s), decode ~75 t/s, 8/8 needles, compute buffers 999 -> 526 MiB (card A) and 972 -> 478 MiB (card B), no spill |
+| Open question | whether the ~470 MiB per card freed is enough for 10+ turns without a WDDM stall (section 6 item 4) |
+| Next step | section 6 item 1 (serve.ps1 long-context terms with the new buffer sizes), then item 4 (10+ turns, KL against the f16 run) |
 
 - Question: can the models run at the 475K context of agent sessions on ROCm with an f8 KV cache, at
   acceptable speed and with no quality loss? The user set the thresholds: decode >= 40 t/s, and the first
@@ -15,7 +15,7 @@
 - The serve.ps1 plan for 475K is wrong today: 2+ GB spill and 16 minutes to fill.
 - Qwen3.8-27B: estimate only (section 7). It cannot reach the thresholds on this machine, wherever its KV
   lives.
-- Harness and logs: `build_logs/r176-475k/` (git-ignored). No code changed yet.
+- Harness and logs: `build_logs/r176-475k/` (git-ignored). Code changes: section 9.
 
 ## 1. Setup
 
@@ -124,12 +124,13 @@ The ROCm runtime and pools add ~740 MiB per card ("unaccounted" at 64K, where no
    - Plan the PP buffer as about `n_kv x chunk x 3 B + 330` and the TG buffer as about
      `n_kv x 0.5 B + 75`, not as constants.
    - With these terms the planner would also have seen that 475K does not fit.
-2. **qwen4exp, TG reserve.**
+2. **qwen4exp, TG reserve.** Done (section 9): slices, 313 -> 110 / 82 MiB.
    - Reserve the re-pool gather for the ubatch's own pools.
    - Run a cache edit that re-pools many pools in slices, or pool straight from the q8_0 rows
      without the f32 gather.
    - Saves ~237 MiB per card at 475K, in the decode buffer that is always resident.
-3. **qwen4exp + HIP sparse FA, PP.**
+3. **qwen4exp + HIP sparse FA, PP.** Replaced by chunk 128 (section 9): 686 / 659 -> 416 / 396 MiB
+   with no kernel change. The index list stays an option for later.
    - Hand the selected pools to the sparse FA as an index list instead of a dense [n_kv, chunk] f16
      mask.
    - Saves ~237 MiB per card and the 5 x 4 mask writes and reads per ubatch. With the mask gone the
@@ -185,3 +186,49 @@ Notes for reuse:
 - `n_probs` on a long greedy answer slows decode to ~30 t/s (it sorts the 248K vocabulary per token).
   Measure decode without it.
 - Server log debug lines (compute buffer sizes) need `--log-verbosity 4`.
+
+## 9. Re-pool slicing and chunk 128 (items 2-3 of section 6)
+
+Code (`src/models/qwen4exp.cpp`, `src/llama-memory-hybrid-idx.*`, `src/llama-context.cpp`):
+
+- **Re-pool in slices.** The pools a ubatch completes or regroups are pooled in slices of
+  `max(LLAMA_QSA_REPOOL_SLICE, n_pool_max / 8)` pools (default 8192; 15,200 at 475K). Each slice is
+  gathered, pooled, rotated and scattered before the next one, so the allocator reuses one slice of
+  scratch. The reserve sizes one slice, not every pool the cache holds. The M-RoPE positions of the new
+  pools are laid out per slice. A regroup of the whole cache (a mid-sequence edit) takes up to 8 slices;
+  `graph_max_nodes` has room for them. `LLAMA_QSA_REPOOL_SLICE=0` builds the old one-slice graph.
+- **`LLAMA_QSA_CHUNK` rounds to 128** (was 256). Nothing in the kernels needs 256.
+- Item 3 of section 6 (an index list for the sparse FA instead of the dense mask) is not needed for now:
+  chunk 128 halves the mask and the scores again with no kernel change.
+
+Compute buffers at 475K (load only, card A / card B, MiB):
+
+| | PP | TG |
+| --- | ---: | ---: |
+| before, chunk 256 | 686 / 659 | 313 / 313 |
+| slicing, chunk 256 | 565 / 660 | 112 / 86 |
+| **slicing, chunk 128** | **416 / 396** | **110 / 82** |
+
+Run at 475K, chunk 128, PP kept, same session as an old-binary chunk-256 run:
+
+| | fill | needles | turn 2 / 3 / 4 / 5 prompt | decode | peaks A, B (dedicated/shared) |
+| --- | --- | --- | --- | ---: | --- |
+| old binary, chunk 256 | 135.9 s, 3459 t/s | 8/8 | 1.59 / 0.74 s | 75.6-77.3 | 15957/219, 15370/234 |
+| **new, chunk 128** | **137.1 s, 3431 t/s** | 8/8 | 1.57 / 0.75 / 0.78 / 0.80 s | 74.5-74.9 | **15726/207, 15113/222** |
+
+- Chunk 128 costs no prefill speed: 148K fill 53.5 s against 52.7 s at chunk 256.
+- **Bit-identical.** Forced slicing on real prefill ubatches gives the same tokens and logprobs:
+  8 slices per ubatch at 64K (`LLAMA_QSA_REPOOL_SLICE=16`, first version), and 2 slices per ubatch
+  at 16K with `-ub 2048`.
+- Decode reads 74.5-74.9 against 75.6-77.3; the decode graph is the same one, so this is to be checked
+  in the 10-turn run (r2 if it holds).
+
+**Incident: the reserve must have the topology of the real graphs.** The first version sized the slice
+from the number of new pools. The reserve (every pool new) then had 8, later 2 slices, while every real
+ubatch has 1. With another node count ggml-alloc cannot reuse the reserved layout: it plans every
+ubatch afresh as `n_kv` grows and grows its buffers when a plan does not fit. From ~150-200K tokens
+each 8192-token batch added ~240 MiB per card, WDDM paged, and the 475K fill went from 135 s to over
+20 minutes (one run stopped at 80% after ~24 minutes, three probes stopped at ~2 minutes).
+`GGML_ALLOC_TRACE_MIB` showed it: one `reserve` line per ubatch. The ggml pool (`GGML_TRACE_CUDA_POOL`)
+stayed at 33 MiB. The fix sizes the slice from the cache only, so the reserve is one whole slice.
+Memwatch now appends every sample, so a run stopped early keeps its memory trace.

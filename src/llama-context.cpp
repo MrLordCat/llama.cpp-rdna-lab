@@ -9,6 +9,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -3559,6 +3560,15 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (cparams.rs_replay) {
         // D148: the replay adds the pending gathers, the conv window gathers and the pending stores per layer
         res += 64u*model.hparams.n_layer;
+    }
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        // R176: a regroup of many pools (and the reserve) re-pools them in up to KPOOL_NEW_SLICES_MAX slices,
+        // about 17 nodes per extra slice and QSA layer
+        uint32_t n_qsa = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+            n_qsa += model.hparams.dsv4_compress_ratios[il] > 0 ? 1u : 0u;
+        }
+        res += 24u*(llama_memory_hybrid_idx_context::KPOOL_NEW_SLICES_MAX - 1)*n_qsa;
     }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();

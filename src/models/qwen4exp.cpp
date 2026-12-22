@@ -936,7 +936,17 @@ public:
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]  members of the pools to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]   view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]         cell to write each new pooled key into
-    ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]       M-RoPE position of each new pool's first member
+    ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]       M-RoPE position of each new pool's first member, per slice
+
+    // R176: the slices the new pools are re-pooled in, see llama_memory_hybrid_idx_context::get_kpool_new_slice. One
+    // slice is the whole inputs; more get one view of each input per slice, shared by the QSA layers.
+    struct new_slice_views {
+        int64_t       sn;
+        ggml_tensor * flat; // I32 [kpool*sn]
+        ggml_tensor * rep;  // I64 [sn]
+        ggml_tensor * pos;  // I32 [4*sn]
+    };
+    std::vector<new_slice_views> new_slices;
 
     // R173 section 3s: the row slices of pool_mask and tail_idxs that build_attn_qsa_chunked reads, one view per
     // slice for all QSA layers. Each view of a host input is a separate scheduler input and a separate upload: with
@@ -1003,6 +1013,24 @@ llama_model_qwen4exp::graph::llm_graph_input_kpool * llama_model_qwen4exp::graph
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
+    const int64_t n_slice = mctx_hyb->get_kpool_new_slice();
+    if (inp->n_new > n_tokens/kpool + 64) {
+        LLAMA_LOG_DEBUG("%s: re-pooling %u pools (n_tokens %d) in slices of %lld\n", __func__,
+                inp->n_new, (int) n_tokens, (long long) n_slice);
+    }
+    if (n_slice >= (int64_t) inp->n_new) {
+        inp->new_slices.push_back({ (int64_t) inp->n_new, inp->new_pool_flat, inp->new_pool_rep, inp->new_pool_pos });
+    } else {
+        for (int64_t s0 = 0; s0 < (int64_t) inp->n_new; s0 += n_slice) {
+            const int64_t sn = std::min<int64_t>(n_slice, inp->n_new - s0);
+            inp->new_slices.push_back({ sn,
+                ggml_view_1d(ctx0, inp->new_pool_idxs, kpool*sn, s0*inp->new_pool_idxs->nb[1]),
+                ggml_view_1d(ctx0, inp->new_pool_rep,  sn,       s0*inp->new_pool_rep->nb[0]),
+                ggml_view_1d(ctx0, inp->new_pool_pos,  4*sn,     4*s0*inp->new_pool_pos->nb[0]) });
+        }
+        GGML_ASSERT(inp->new_slices.size() <= llama_memory_hybrid_idx_context::KPOOL_NEW_SLICES_MAX);
+    }
+
     llm_graph_input_kpool * res_inp = inp.get();
     res->add_input(std::move(inp));
 
@@ -1025,7 +1053,6 @@ llama_model_qwen4exp::graph::qsa_prep llama_model_qwen4exp::graph::build_qsa_pre
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
     const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
-    const int64_t n_new   = inp_kpool->n_new;
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
@@ -1042,29 +1069,35 @@ llama_model_qwen4exp::graph::qsa_prep llama_model_qwen4exp::graph::build_qsa_pre
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
-    // pool only the pools this ubatch completes or regroups
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+    // pool only the pools this ubatch completes or regroups, slice by slice: each slice is pooled and scattered
+    // before the next is gathered, so the allocator reuses one slice of scratch. Pools are independent, so the
+    // bits do not depend on the slicing.
+    for (const auto & sv : inp_kpool->new_slices) {
+        const int64_t sn = sv.sn;
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        ggml_tensor * rows = kpool_cache.gather_key_gate(sv.flat);
+        rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, sn);
+
+        // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+        ggml_tensor * pooled_new = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, sn, rows->nb[2], i*rows->nb[1]);
+            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        }
+        pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+        pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+
+        pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, sn);
+        pooled_new = ggml_rope_multi(ctx0, pooled_new, sv.pos, nullptr,
+                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+        pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, sn);
+        cb(pooled_new, "indexer_pool_k_new", il);
+
+        // scatter the fresh pooled keys into their rep rows; all n_pool of them are gathered by cell below, the
+        // older pools from the rows earlier ubatches wrote
+        ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, sv.rep));
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
-
-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
-    pooled_new = ggml_rope_multi(ctx0, pooled_new, inp_kpool->new_pool_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
-    cb(pooled_new, "indexer_pool_k_new", il);
-
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
     if (store_only) {
         return {};
     }
@@ -1284,7 +1317,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
 // D159: LLAMA_QSA_CHUNK (default 1024, 0 = whole ubatch): select and attend in slices of that many
 // tokens when the ubatch is larger. Parsed once; a non-numeric value warns and falls back to the
-// default, and a positive value is rounded down to a multiple of 256.
+// default, and a positive value is rounded down to a multiple of 128.
 static int64_t qsa_chunk_tokens() {
     static const int64_t chunk = [] {
         const char * env = getenv("LLAMA_QSA_CHUNK");
@@ -1297,7 +1330,9 @@ static int64_t qsa_chunk_tokens() {
             LLAMA_LOG_WARN("LLAMA_QSA_CHUNK: '%s' is not an integer, using 1024\n", env);
             return (int64_t) 1024;
         }
-        return v <= 0 ? (int64_t) 0 : std::max<int64_t>(256, (int64_t) v / 256 * 256);
+        // R176: 128 halves the mask and the scores of 256 again (at 475K context: 119 + 59 MiB instead of
+        // 238 + 119 MiB), for the long-context plans that need the VRAM
+        return v <= 0 ? (int64_t) 0 : std::max<int64_t>(128, (int64_t) v / 128 * 128);
     }();
 
     static const bool logged = [&] {
