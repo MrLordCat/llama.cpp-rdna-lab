@@ -10090,6 +10090,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1984,  1,   1, 1 }, 512));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1984,  37,  1, 1 }, 512));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1984,  3,   1, 1 }, 512, true));
+    // R176: long rows in a prompt slice (the one-launch radix select past the bit search), and their ties
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 20011, 64,  1, 1 }, 512));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 20011, 64,  1, 1 }, 512, true));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 3001,  2,   1, 1 }, 1500));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 3001,  2,   1, 1 }, 3001, true));
 
@@ -10978,6 +10981,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512));
         }
     }
+    // R176: the indexer prompt slices past 98K of KV (n_pool = n_kv/4; LLAMA_QSA_CHUNK 1024, 512, 256, 128 rows) up
+    // to 475K, and the decode row there
+    for (auto cn : std::vector<std::pair<int, int>>{{24576, 1024}, {49152, 512}, {65856, 128}, {65856, 256},
+                                                    {98304, 256}, {117760, 128}, {65856, 1}, {117760, 1}}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cn.first, cn.second, 1, 1}, 512));
+    }
     // D147: bitonic vs radix crossover. Upstream #28713.
     for (auto cols : {520, 1000, 2048, 3000, 4096}) {
         for (auto nrows : {2, 16, 32, 48, 64, 128, 256, 512}) {
@@ -11054,6 +11063,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
+    // R176: Qwen4 prompt slices, f32 pooled keys: 98K of KV (24576 pools, LLAMA_QSA_CHUNK 1024) and 262K (128)
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 24576, 1024, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 65344, 128, 1, 1, GGML_TYPE_F32));
 
     // lightning_indexer
     for (int kv : { 256, 4096, 65536 }) {
@@ -11069,6 +11081,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     // top_k_mask, Flash-Next QSA shapes: 512 pools of 4 + a 3-cell tail, and DSA shapes: 2048 cells
+    // R176: and the prompt slice at 262K of KV (LLAMA_QSA_CHUNK 128)
+    test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, 263168, 4, 263168/4, 512, 3, true, 128, 1, 1, true));
     for (int64_t n_kv : { 18432, 131072 }) {
         for (int64_t nb : { 1, 2048 }) {
             test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, n_kv, 4, n_kv/4, 512, 3, true, nb, 1, 1, true));

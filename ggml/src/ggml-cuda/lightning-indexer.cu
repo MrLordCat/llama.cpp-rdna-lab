@@ -348,7 +348,8 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K,
+          int TOKENS_PER_BLOCK, int HEADS_PER_PASS_MAX>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const int32_t * K_idx, const float * W, const char * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -361,11 +362,10 @@ static __global__ void lightning_indexer_kernel_tile(
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
-    constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
     constexpr int N_EMBD_H2         = N_EMBD / 2;
-    constexpr int HEADS_PER_PASS    = N_HEAD < LIGHTNING_INDEXER_TILE_HEADS_PER_PASS ? N_HEAD : LIGHTNING_INDEXER_TILE_HEADS_PER_PASS;
+    constexpr int HEADS_PER_PASS    = N_HEAD < HEADS_PER_PASS_MAX ? N_HEAD : HEADS_PER_PASS_MAX;
 
     static_assert(THREADS_PER_BLOCK % TOKENS_PER_BLOCK == 0, "threads must cover the token tile");
     static_assert(K_VECS_PER_BLOCK % KEY_LANES == 0, "key lanes must cover the key tile");
@@ -500,6 +500,47 @@ static __global__ void lightning_indexer_kernel_tile(
             dst_base[i_kv] = li_masked(m_row, m_range, i_kv, score[j]);
         }
     }
+}
+
+// R176: the token tile of the tile kernel. Each block loads its 64 keys from memory once per tile of tokens, so the
+// Qwen4 prompt slice at 262K (65344 f32 pooled keys, 128 tokens) read 535 MB per call with 8 tokens per tile. Every
+// score keeps its own sum in the same order: the tile changes no bit of the output.
+#define LIGHTNING_INDEXER_TILE_CASE(n_embd, n_head, type_K, tokens, hpp)                                          \
+    if (kt->type == (type_K)) {                                                                                     \
+        lightning_indexer_kernel_tile<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K, tokens, hpp>       \
+            <<<dim3(num_kv_blocks, (n_batch + (tokens) - 1) / (tokens), n_stream), block, 0, ctx.stream()>>>(       \
+            q_d, k_d, kidx_d, w_d, m_d, dst_d,                                                                      \
+            n_stream, n_batch, n_kv,                                                                                \
+            nb1, nb2, nb3,                                                                                          \
+            nbq1, nbq2, nbq3,                                                                                       \
+            nbk1, nbk2_e, nbk3_e,                                                                                   \
+            nbw1, nbw2, nbw3,                                                                                       \
+            nbm1, nbm2, nbm3,                                                                                       \
+            nem3, m_range                                                                                           \
+        );                                                                                                          \
+    } else
+
+#define LIGHTNING_INDEXER_TILE_TYPES(tokens, hpp)                                   \
+    LIGHTNING_INDEXER_TILE_CASE(128, 4, GGML_TYPE_F16,  tokens, hpp)                \
+    LIGHTNING_INDEXER_TILE_CASE(128, 4, GGML_TYPE_Q4_0, tokens, hpp)                \
+    LIGHTNING_INDEXER_TILE_CASE(128, 4, GGML_TYPE_Q4_1, tokens, hpp)                \
+    LIGHTNING_INDEXER_TILE_CASE(128, 4, GGML_TYPE_Q5_0, tokens, hpp)                \
+    LIGHTNING_INDEXER_TILE_CASE(128, 4, GGML_TYPE_Q5_1, tokens, hpp)                \
+    LIGHTNING_INDEXER_TILE_CASE(128, 4, GGML_TYPE_Q8_0, tokens, hpp)                \
+    LIGHTNING_INDEXER_TILE_CASE(128, 4, GGML_TYPE_BF16, tokens, hpp)                \
+    LIGHTNING_INDEXER_TILE_CASE(128, 4, GGML_TYPE_F32,  tokens, hpp)                \
+    { GGML_ABORT("fatal error"); }
+
+// tokens per tile, GGML_CUDA_LI_TILE_TOKENS=8|16|32. RX 9070 XT, f32 keys, 4 heads: 65344 keys x 128 tokens (262K)
+// 1068 / 972 / 902 us, 24576 x 1024 (98K) 3182 / 2898 / 2684 us. Vulkan rounds the queries to f16 and takes f16 dot
+// products, which is faster again (790 us in the model at 262K) but not the same scores; this keeps f32 queries.
+static int li_tile_tokens() {
+    static const int v = [] {
+        const char * e = getenv("GGML_CUDA_LI_TILE_TOKENS");
+        const int t = e != nullptr ? atoi(e) : 32;
+        return t == 16 || t == 32 ? t : 8;
+    }();
+    return v;
 }
 
 // K is unused: the key type is kt's (the cache rows with R172 G5)
@@ -696,18 +737,15 @@ void ggml_cuda_lightning_indexer_gather(ggml_backend_cuda_context & ctx, ggml_te
 
         dim3 block(32, WARPS_PER_BLOCK);
         int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
-        int num_batch_blocks = (n_batch + LIGHTNING_INDEXER_TILE_TOKENS - 1) / LIGHTNING_INDEXER_TILE_TOKENS;
-        dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F16)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q4_0)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q4_1)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q5_0)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q5_1)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q8_0)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_BF16)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
-        GGML_ABORT("fatal error");
+        const int tokens = li_tile_tokens();
+        if (tokens == 32 && n_batch >= 32) {
+            LIGHTNING_INDEXER_TILE_TYPES(32, 2)
+        } else if (tokens >= 16 && n_batch >= 16) {
+            LIGHTNING_INDEXER_TILE_TYPES(16, 4)
+        } else {
+            LIGHTNING_INDEXER_TILE_TYPES(LIGHTNING_INDEXER_TILE_TOKENS, LIGHTNING_INDEXER_TILE_HEADS_PER_PASS)
+        }
     } else if (n_embd == 128 && n_head == 4) {
         // a batch smaller than a token tile, use vector kernel
         constexpr int K_VECS_PER_WARP = 8;

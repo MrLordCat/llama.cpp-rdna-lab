@@ -309,6 +309,7 @@ static void top_k_radix_cuda(
 // per tile), so the set is the radix select's: every key above the k-th and the lowest columns among its ties.
 // The order of the k indices is not part of the contract (ggml_top_k: unordered).
 #define TOP_K_ROW_BLOCK 1024
+#define TOP_K_ROW_UNROLL 4
 
 static __device__ __forceinline__ int top_k_row_warp_scan(int v, const int lane) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -347,11 +348,35 @@ static __global__ void __launch_bounds__(TOP_K_ROW_BLOCK) top_k_radix_row(
             hist[tid] = 0;
         }
         __syncthreads();
-        for (int col = tid; col < ncols; col += TOP_K_ROW_BLOCK) {
-            const uint32_t key = top_k_float_to_ordered(row_src[col]);
-            if ((key & mask) == prefix) {
-                atomicAdd(&hist[(key >> shift) & (NBINS - 1)], 1);
+        // R176: four loads in flight per thread, and one LDS add per run of keys in the same bin (as the Vulkan
+        // radix select). The indexer scores cluster: in the first pass (sign and exponent) nearly every key of a
+        // row lands in two or three bins, and one atomic per key serialized there. The counts are the same.
+        int run_b = -1;
+        int run_n = 0;
+        for (int col0 = tid; col0 < ncols; col0 += TOP_K_ROW_UNROLL*TOP_K_ROW_BLOCK) {
+            uint32_t keys[TOP_K_ROW_UNROLL];
+#pragma unroll
+            for (int u = 0; u < TOP_K_ROW_UNROLL; ++u) {
+                const int col = col0 + u*TOP_K_ROW_BLOCK;
+                keys[u] = col < ncols ? top_k_float_to_ordered(row_src[col]) : 0u;
             }
+#pragma unroll
+            for (int u = 0; u < TOP_K_ROW_UNROLL; ++u) {
+                if (col0 + u*TOP_K_ROW_BLOCK < ncols && (keys[u] & mask) == prefix) {
+                    const int b = (keys[u] >> shift) & (NBINS - 1);
+                    if (b != run_b) {
+                        if (run_n != 0) {
+                            atomicAdd(&hist[run_b], run_n);
+                        }
+                        run_b = b;
+                        run_n = 0;
+                    }
+                    run_n++;
+                }
+            }
+        }
+        if (run_n != 0) {
+            atomicAdd(&hist[run_b], run_n);
         }
         __syncthreads();
         // thread t holds bin 255 - t, so its inclusive prefix sum over t counts the keys in that bin and above
@@ -384,20 +409,72 @@ static __global__ void __launch_bounds__(TOP_K_ROW_BLOCK) top_k_radix_row(
 
     // prefix is now the k-th largest key; rank of its ties are taken, after the k - rank greater keys
     const int n_greater = k - rank;
-    int g_base = 0;
-    int t_base = 0;
-    for (int tile = 0; tile < ncols; tile += TOP_K_ROW_BLOCK) {
-        const int col = tile + tid;
-        uint32_t key = 0;
-        const bool valid = col < ncols;
-        if (valid) {
-            key = top_k_float_to_ordered(row_src[col]);
+
+    // R176: each thread counts the greater keys and the ties of its columns, one block scan of both gives its
+    // offsets, and it writes its columns in their order. The column-ordered scan per 1024-column tile cost two
+    // barriers and a 32-warp prefix per tile: 65 tiles at a 262K context, where Vulkan's one-pass gather was
+    // 2-3x faster. The output order changes (thread by thread); ggml_top_k is unordered and its consumer, the
+    // QSA top-k mask, keeps the same set. Deterministic: no atomics.
+    int ng = 0;
+    int nt = 0;
+    for (int col0 = tid; col0 < ncols; col0 += TOP_K_ROW_UNROLL*TOP_K_ROW_BLOCK) {
+        uint32_t keys[TOP_K_ROW_UNROLL];
+#pragma unroll
+        for (int u = 0; u < TOP_K_ROW_UNROLL; ++u) {
+            const int col = col0 + u*TOP_K_ROW_BLOCK;
+            keys[u] = col < ncols ? top_k_float_to_ordered(row_src[col]) : 0u;
         }
-        const int g = valid && key >  prefix;
-        const int t = valid && key == prefix;
-        // both exclusive scans at once: greater keys in the low 16 bits, ties in the high 16 (<= 1024 per tile)
-        const int v = g | (t << 16);
-        int s = top_k_row_warp_scan(v, lane);
+#pragma unroll
+        for (int u = 0; u < TOP_K_ROW_UNROLL; ++u) {
+            const bool valid = col0 + u*TOP_K_ROW_BLOCK < ncols;
+            ng += valid && keys[u] >  prefix;
+            nt += valid && keys[u] == prefix;
+        }
+    }
+    __shared__ int wsum_t[nwarps];
+    int sg = top_k_row_warp_scan(ng, lane);
+    int st = top_k_row_warp_scan(nt, lane);
+    if (lane == warp_size - 1) {
+        wsum[warp]   = sg;
+        wsum_t[warp] = st;
+    }
+    __syncthreads();
+    int n_ties = 0;
+    for (int w = 0; w < nwarps; ++w) {
+        const int xt = wsum_t[w];
+        if (w < warp) {
+            sg += wsum[w];
+            st += xt;
+        }
+        n_ties += xt;
+    }
+    sg -= ng;  // exclusive offsets of this thread
+    st -= nt;
+    const bool all_ties = n_ties == rank;  // uniform
+
+    if (ng != 0 || (all_ties && nt != 0)) {
+        int pg = sg;
+        int pt = n_greater + st;
+        for (int col = tid; col < ncols; col += TOP_K_ROW_BLOCK) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if (key > prefix) {
+                row_dst[pg++] = col;
+            } else if (all_ties && key == prefix) {
+                row_dst[pt++] = col;
+            }
+        }
+    }
+    if (all_ties) {
+        return;
+    }
+
+    // more ties than places: the lowest columns among them, by tiles in column order (rare)
+    __syncthreads();  // wsum is reused
+    int t_base = 0;
+    for (int tile = 0; tile < ncols && t_base < rank; tile += TOP_K_ROW_BLOCK) {
+        const int col = tile + tid;
+        const int t   = col < ncols && top_k_float_to_ordered(row_src[col]) == prefix;
+        int s = top_k_row_warp_scan(t, lane);
         if (lane == warp_size - 1) {
             wsum[warp] = s;
         }
@@ -408,18 +485,11 @@ static __global__ void __launch_bounds__(TOP_K_ROW_BLOCK) top_k_radix_row(
             s     += w < warp ? x : 0;
             total += x;
         }
-        s -= v;
-        if (g) {
-            row_dst[g_base + (s & 0xFFFF)] = col;
+        s -= t;
+        if (t && t_base + s < rank) {
+            row_dst[n_greater + t_base + s] = col;
         }
-        if (t) {
-            const int p = t_base + (s >> 16);
-            if (p < rank) {
-                row_dst[n_greater + p] = col;
-            }
-        }
-        g_base += total & 0xFFFF;
-        t_base += total >> 16;
+        t_base += total;
         __syncthreads();  // wsum of the next tile
     }
 }
@@ -612,6 +682,16 @@ static int64_t top_k_row_max_rows() {
     static const int64_t v = [] {
         const char * e = getenv("GGML_CUDA_TOP_K_ROW_MAX_ROWS");
         return e != nullptr ? (int64_t) atoll(e) : (int64_t) 128;
+    }();
+    return v;
+}
+
+// R176: the fewest rows that send a long row (past the bit search, k >= 256) to the one-launch radix select;
+// GGML_CUDA_TOP_K_ROW_LONG_MIN_ROWS=0 keeps them on the ten launches
+static int64_t top_k_row_long_min_rows() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_ROW_LONG_MIN_ROWS");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) 64;
     }();
     return v;
 }
@@ -831,6 +911,15 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         } else {
             top_k_bsearch_row<32><<<grid, TOP_K_ROW_BLOCK, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
         }
+        return;
+    }
+    // R176: long rows past the bit search in prompt slices (k >= 256 over 64+ rows, the rule of Vulkan's radix
+    // select): the one-launch radix select per row. RX 9070 XT, k 512: 24576 x 1024 (98K, LLAMA_QSA_CHUNK 1024)
+    // 474 us against 1247 for the ten launches, 65856 x 128 (262K) 158 against 288, 117760 x 128 (470K) 265
+    // against 639. Below 64 rows the ten launches win (24576 x 32: 77 against 106 us).
+    if (ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && ncols <= INT_MAX && k >= 256 &&
+            top_k_row_long_min_rows() > 0 && nrows >= top_k_row_long_min_rows() && top_k_row_enabled()) {
+        top_k_radix_row<<<(int) nrows, TOP_K_ROW_BLOCK, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
         return;
     }
     // R172: the radix select in one launch for few rows (GGML_CUDA_TOP_K_ROW=0 restores the ten launches)
