@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | open; items 1-3 of section 6 done (sections 9-10), item 4 done but for the KL against f16 |
-| Best result | the `serve.ps1 q4 -Ctx 486400` plan passes the agent bench `lab longctx` (section 10) on both backends. ROCm: 461,568-token fill in 136 s, 8/8 records, 10 turns at 1.0-1.4 s per turn prompt, decode 61-71 t/s (75-77 without ngram), spill 224 MiB. Vulkan: fill 126 s, spill 21 MiB |
-| Open question | the decode cost of f8 against f16 at 475K (teacher-forced KL, section 6 item 4) |
-| Next step | KL against the f16 run at 475K; `lab longctx` on the other presets |
+| State | open; section 6 done (sections 9-11). f8 against f16 at 475K: no measurable loss (section 11) |
+| Best result | the `serve.ps1 q4 -Ctx 486400` plan passes the agent bench `lab longctx` (section 10) on both backends. ROCm: 461,568-token fill in 136 s, 8/8 records, 10 turns at 1.0-1.4 s per turn prompt, decode 61-71 t/s (75-77 without ngram), spill 224 MiB. Vulkan: fill 126 s, spill 21 MiB. Section 11: ROCm reads a prompt at 262K of KV 6.4% faster, now 0.8% ahead of Vulkan |
+| Open question | ngram-v2 decodes prose slower than no drafts at 475K (61-71 against 75-77 t/s) |
+| Next step | the ngram-v2 cost at long context; the 475K bench again with the section 11 kernels |
 
 - Question: can the models run at the 475K context of agent sessions on ROCm with an f8 KV cache, at
   acceptable speed and with no quality loss? The user set the thresholds: decode >= 40 t/s, and the first
@@ -138,7 +138,7 @@ The ROCm runtime and pools add ~740 MiB per card ("unaccounted" at 64K, where no
      mask.
    - Saves ~237 MiB per card and the 5 x 4 mask writes and reads per ubatch. With the mask gone the
      fragmentation shrinks too.
-4. **Re-run 475K.** Done except for the KL (section 10: needles, 10 agent turns with no stall).
+4. **Re-run 475K.** Done (section 10: needles, 10 agent turns with no stall; section 11: the KL).
    - Needles, teacher-forced KL against the f16 run, and 10+ agent turns with no stall.
    - Card A needs ~0.6 GB and card B ~0.35 GB to stay clear of the budget. Items 2-3 give ~0.47 GB per
      card. If card A is still short, ub 512 gives another ~35-80 MiB per card. An `LLAMA_QSA_IDX_TYPE`
@@ -328,3 +328,107 @@ now lets the model answer.
   ROCm is not slower.
 - **Gates.** `lab gate rocm` and `lab gate vulkan` pass with the KLD of the previous gate unchanged
   (0.019824 / 0.014362 and 0.020836 / 0.019373).
+
+## 11. f8 quality with the current build, Qwen3.8 at its maximum, ROCm's long prompts
+
+**f8 against f16 at 475K (section 6 item 4).** The current build repeated the teacher-forced f8 arm of
+section 4: the same 470,262-token prompt, the same 256 forced tokens, top-20 at each position. It runs with
+the section 9-10 changes and `LLAMA_QSA_CHUNK=128` (section 4 used 256).
+
+| arms | KL mean | p99 | max | top-1 agree |
+| --- | ---: | ---: | ---: | ---: |
+| f16 against f8, current build | 0.00794 | 0.0903 | 0.2308 | 96.9% |
+| f16 against f8, section 4 | 0.00794 | 0.0903 | 0.2308 | 96.9% |
+| f8 section 4 against f8 now | 0.00000 | 0 | 0 | 100% |
+| noise floor (f16 against f8 at ub 512) | 0.00774 | 0.0795 | 0.1999 | 97.7% |
+
+The current build gives the same logits as the section 4 build, bit for bit. f8 costs no more than a change
+of ubatch size: no measurable quality loss. The bench is built on f8: `lab longctx` records the plan's
+`-ctk`/`-ctv` and refuses another type unless `--config kv=any`.
+
+**Qwen3.8-27B at 262,144 (`lab longctx longctx-qwen38-rocm`, `--ctx max` from the GGUF).** The plan holds
+Q4_K_M weights and f8 KV on both cards, with ngram-v2.
+
+| fill (238,101 tokens) | records | recalls | median decode | slowest turn prompt |
+| --- | --- | --- | ---: | ---: |
+| 322.6 s (738 t/s) | 8/8 | 3/3 | 21.9 t/s | 7.4 s |
+
+- **Thresholds.** Decode and the fill miss them, as section 7 expected for a dense 27B. Each token reads the
+  13.4 GB of weights and up to 8 GB of KV.
+- **The bench's spill check was wrong for it.** Its first run was stopped at the first ubatch for a 1.1 GB
+  "spill" with the cards 1.4 GB below full.
+  - The dense prompt graph at 262K reserves 1780 MiB on card A, 756 on card B and 1064 MiB of `ROCm_Host`.
+    Its f32 KQ mask alone is 262,144 x 1024 x 4 bytes, on the host, copied to card A and cast to f16.
+  - Pinned host memory counts as the card's shared memory, as do the copies of the context checkpoints
+    (29 of 150 MiB in the fill).
+  - The R176 spills that slowed runs all came with the card at 15.6-16.1 GB of 16.2.
+  - Fix: shared growth counts as a spill only on a card whose dedicated use came within 1 GiB of its size
+    (`thresholds.spill_near_full_mib`). On other cards only memory that moves from dedicated to shared
+    counts: a dedicated drop met by a shared rise within two samples. The second Qwen3.8 run had one such
+    move of 512 MiB at 14.3 GB. The earlier verdicts stay as they were (the 696-1247 MiB spills still
+    count).
+- **The prompt scheduler was rebuilt for every prompt.** It went from nothing to 1780 MiB at every request.
+  `serve.ps1` now keeps it on ROCm for the dense model too (`LLAMA_TG_DROP_PP_SCHED=0`), as for Qwen4 in
+  section 10.
+- **Not done.** The f32 mask could be built in f16 on the host, which would save ~1 GiB on card A at 262K.
+
+**ROCm against Vulkan on long prompts.**
+
+- **The split.** A fit of `a*N + b*N^2` over the 90K and 470K chat prompts splits the gap of section 10
+  (136 against 126 s at 475K). The per-token part of ROCm was 3.9% slower, the part that grows with the KV
+  28% slower.
+- **The profile.** One 1024-token ubatch at 262K of KV (`llama-bench -p 1024 -d 262144`, ROCm node events
+  against the Vulkan perf logger, both cards; harness in `build_logs/r176-475k/opprof/`). 80 calls each
+  (10 QSA layers x 8 slices of 128):
+
+  | op | ROCm ms | Vulkan ms |
+  | --- | ---: | ---: |
+  | LIGHTNING_INDEXER | 84.4 | 63.2 |
+  | TOP_K, k 512 over 65,344 pools x 128 rows | 27.6 | 7.6 |
+  | TOP_K_MASK | 16.7 | 6.2 |
+  | sparse FLASH_ATTN_EXT | 58.0 | 76.1 |
+  | MUL_MAT (dense) | 54.4 | 73.8 |
+
+  ROCm lost 52 ms on the indexer trio and won most of it back on attention and the dense matmuls.
+- **TOP_K.**
+  - Rows past the bit search's 16,384 columns went to the radix select in ten launches: 288 us on this
+    shape against Vulkan's one-launch radix select.
+  - ROCm's one-launch kernel (R172) did one LDS atomic per key. The indexer scores cluster, so in the first
+    pass nearly every key of a row hit two or three bins.
+  - Its gather scanned the row in column order, two barriers per 1024-column tile.
+  - Now the histogram adds one count per run of keys in the same bin, and loads four keys at a time, as
+    Vulkan does.
+  - The gather counts per thread, takes one block scan and writes each thread's columns. That is the same
+    set in another order. TOP_K is unordered, and its only consumer, the QSA mask, is unchanged. No
+    atomics, so the order stays deterministic.
+  - Long rows with k >= 256 over 64+ rows (Vulkan's rule) now take it. Below 64 rows the ten launches still
+    win.
+
+  | k 512 | ten launches | one launch now | Vulkan |
+  | --- | ---: | ---: | ---: |
+  | 24,576 x 128 | 154 us | 54 us | 50 us |
+  | 24,576 x 1024 (98K, chunk 1024) | 1247 us | 474 us | 343 us |
+  | 65,856 x 128 (262K) | 288 us | 158 us | - |
+  | 117,760 x 128 (470K) | 639 us | 265 us | - |
+
+  In the model: 345 -> 153 us per call.
+- **LIGHTNING_INDEXER.**
+  - The tile kernel for 4 heads took 8 tokens per block, so the f32 keys of a 128-token slice were read
+    16 times. Tiles of 32 tokens (2 heads per pass, the same 49 KB of LDS): 65,344 x 128 1068 -> 902 us,
+    24,576 x 1024 3182 -> 2684 us.
+  - Every score is summed in the same order, so the output does not change.
+  - Vulkan is faster still because it rounds the queries to f16 and takes f16 dot products. ROCm keeps the
+    f32 queries of upstream CUDA.
+- **TOP_K_MASK** is as fast on ROCm as on Vulkan in isolation (2048 x 131,072: 2620 against 2880 us). The
+  model profile's 2.7x is likely the perf logger timing overlapped nodes. Left as is.
+
+| ROCm, 1024-token prompt at 262K of KV | ms | t/s |
+| --- | ---: | ---: |
+| before | 460.6 | 2223 |
+| + TOP_K | 444.0 | 2306 |
+| + indexer tile 32 | 432.7 | 2367 |
+| Vulkan | 436.2 | 2347 |
+
+- **Gate.** `lab gate rocm` passes: golden hashes match, KLD unchanged (0.019824 / 0.014362).
+- **New env vars.** `GGML_CUDA_TOP_K_ROW_LONG_MIN_ROWS`, `GGML_CUDA_LI_TILE_TOKENS`.
+- **New perf cases** in test-backend-ops for these shapes, and two eval cases of the new TOP_K route.

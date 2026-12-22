@@ -261,6 +261,28 @@ class MemwatchTests(unittest.TestCase):
             self.assertEqual(mem["cards"]["10fca"]["loaded_dedicated_mib"], 15000)
             self.assertEqual(mem["cards"]["10fca"]["fill_peak_shared_mib"], 900)
             self.assertEqual(mem["ram_available_min_mib"], 40000)
+            self.assertEqual(mem["spill_mib"], 700)  # no card size known: all shared growth counts
+
+    def test_spill_needs_a_full_card(self):
+        # R176: a real spill (card at 15.6 GB of 16.2, shared +700) against pinned host memory (Qwen3.8 at 262K:
+        # card at 13.9 GB, shared +1134 from the ROCm_Host buffer of its prompt graph)
+        a, b = "luid_0x00000000_0x00010fca_phys_0", "luid_0x00000000_0x00012a83_phys_0"
+        samples = [memwatch.Sample(10.0, a, 15000, 200), memwatch.Sample(10.0, b, 13498, 187),
+                   memwatch.Sample(20.0, a, 15600, 900), memwatch.Sample(20.0, b, 13912, 1321)]
+        self.assertEqual(memwatch.spill(samples, 10.0, None), {a: 700, b: 1134})
+        self.assertEqual(memwatch.spill(samples, 10.0, 16191 - 1024), {a: 700, b: 0})
+        self.assertEqual(memwatch.max_spill(samples, 10.0, 16191 - 1024), 700)
+        mem = cli_longctx._memory(samples, 10.0, {}, 15167)
+        self.assertEqual((mem["max_shared_growth_mib"], mem["spill_mib"], mem["full_card_mib"]), (1134, 700, 15167))
+        self.assertEqual(mem["cards"]["12a83"]["spill_mib"], 0)
+        cfg = longctx.merge_config()
+        resolved = mock.Mock(plan={"gpus": [{"total_mib": 16191}, {"total_mib": 16304}]})
+        self.assertEqual(cli_longctx._full_card_mib(resolved, cfg), 15167)
+        self.assertIsNone(cli_longctx._full_card_mib(mock.Mock(plan=None), cfg))
+        # below full, memory that moves from dedicated to shared still counts (a demotion, measured at 262K)
+        samples += [memwatch.Sample(30.0, b, 13400, 1321), memwatch.Sample(31.0, b, 13400, 1833)]
+        self.assertEqual(memwatch.demoted(samples, 10.0), {a: 0, b: 512})
+        self.assertEqual(memwatch.spill(samples, 10.0, 15167), {a: 700, b: 512})
 
 
 class GgufTests(unittest.TestCase):
@@ -338,6 +360,18 @@ class LongctxLaneTest(unittest.TestCase):
             args = _ns("longctx-q4", plan_file=str(plan_file), dry_run=True, config=["turns.count=1"])
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(cli_longctx._cmd_longctx(args), 2)
+            # the bench is built on an f8 cache: another cache type is refused unless kv=any
+            for config, rc_want in (([], 2), (["kv=any"], 0), (["kv=f16"], 0)):
+                args = _ns("longctx-q4", plan_file=str(plan_file), dry_run=True, sets=["-ctk=f16", "-ctv=f16"],
+                           config=config)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                        mock.patch.object(cli_longctx.procs, "preflight", return_value=[]):
+                    self.assertEqual(cli_longctx._cmd_longctx(args), rc_want, (config, err.getvalue()))
+                if rc_want == 0:
+                    self.assertEqual(json.loads(out.getvalue())["ctx"]["kv"], {"k": "f16", "v": "f16"})
+                else:
+                    self.assertIn("expects f8_e4m3", err.getvalue())
 
 
 FAKE_SERVER = r'''"""Fake llama-server for longctx tests: /health, /props, /apply-template, /tokenize, chat completions."""
@@ -483,7 +517,8 @@ class EndToEndTests(unittest.TestCase):
     def _lane(self, env: dict[str, str]) -> None:
         jsonio.write_json(self.lanes_dir / "fake-lc.json", {
             "lane": "fake-lc", "description": "fake", "binary": str(self.server),
-            "plan": {"model": str(self.model), "args": ["-c", "30000"], "env": {**self.env, **env}},
+            "plan": {"model": str(self.model), "args": ["-c", "30000", "-ctk", "f8_e4m3", "-ctv", "f8_e4m3"],
+                     "env": {**self.env, **env}},
             "longctx": {"turns": {"count": 4, "tool_chars": 2000, "recall_at": 3}},
         })
 
@@ -498,6 +533,8 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(result["ctx"]["model_max"], 40000)
         self.assertEqual(result["ctx"]["slot_ctx"], 30000)
+        self.assertEqual(result["ctx"]["kv"], {"k": "f8_e4m3", "v": "f8_e4m3"})
+        self.assertEqual(result["ctx"]["spec_type"], "none")
         self.assertEqual(result["fill"]["correct"], 8)
         self.assertEqual([t["kind"] for t in result["turns"]], ["tool", "tool", "recall", "final"])
         self.assertEqual(result["turns"][3]["graded"], [True, True])

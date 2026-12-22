@@ -28,6 +28,9 @@ from . import paths
 DEFAULTS: dict[str, Any] = {
     # context of the session: null keeps the lane's plan, "max" takes the model's context_length from the GGUF
     "ctx": None,
+    # the KV cache type the bench is built on: the plan's -ctk and -ctv must both be this, else the run is refused;
+    # "any" skips the check (e.g. an f16 comparison)
+    "kv": "f8_e4m3",
     "corpus": {
         # a pushed commit of this repository; the text of the session is read from it, not from the work tree
         "commit": "0319531bac8144c9ef4b289cea69f43a31cd6d84",
@@ -60,6 +63,9 @@ DEFAULTS: dict[str, Any] = {
         "decode_tps": 40.0,
         "turn_prompt_s": 10.0,
         "spill_mib": 512,
+        # shared growth counts as a spill only on a card whose dedicated use came this close to its size (the plan's
+        # total_mib): below that it is pinned host memory the card maps, not paging
+        "spill_near_full_mib": 1024,
     },
     "watchdog": {
         "fill_abort_factor": 2.0,
@@ -129,6 +135,8 @@ def merge_config(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
     ctx = out["ctx"]
     if ctx is not None and ctx != "max" and (not isinstance(ctx, int) or isinstance(ctx, bool) or ctx <= 0):
         raise ConfigError("longctx.ctx must be a positive int, \"max\" or null")
+    if not isinstance(out["kv"], str) or not out["kv"].strip():
+        raise ConfigError("longctx.kv must be a cache type name such as f8_e4m3, or \"any\"")
     turns = out["turns"]
     if not isinstance(turns["count"], int) or turns["count"] <= SESSION_FACT_TURN:
         raise ConfigError(f"longctx.turns.count must be an int > {SESSION_FACT_TURN} (turn {SESSION_FACT_TURN} "
@@ -580,7 +588,8 @@ def verdict(result: Mapping[str, Any], cfg: Mapping[str, Any]) -> list[dict[str,
         f"<= {th['turn_prompt_s']}")
     misses = [t["index"] for t in turns if t.get("cache_miss")]
     add("prompt cache reused every turn", not misses, misses or "none", "no miss")
-    spill = (result.get("memory") or {}).get("max_shared_growth_mib")
+    mem = result.get("memory") or {}
+    spill = mem.get("spill_mib", mem.get("max_shared_growth_mib"))
     add("memory spill (MiB)", spill is None or spill <= int(th["spill_mib"]),
         spill if spill is not None else "not measured", f"<= {th['spill_mib']}")
     return checks

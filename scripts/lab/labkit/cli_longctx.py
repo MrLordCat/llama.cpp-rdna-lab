@@ -150,12 +150,23 @@ def _watched_request(fn: Callable[[], dict[str, Any]], check: Callable[[], tuple
 
 # --------------------------------------------------------------------------- memory
 
-def _memory(samples: list[memwatch.Sample], t_loaded: float | None, phases: dict[str, tuple[float, float]]
-            ) -> dict[str, Any] | None:
+def _full_card_mib(resolved: lanes.ResolvedLane, cfg: dict[str, Any]) -> int | None:
+    """Dedicated use (MiB) from which a card counts as full: the smallest card of the plan less the margin; None
+    without a plan that lists the cards (then every shared growth counts as a spill)."""
+    gpus = (resolved.plan or {}).get("gpus") or []
+    totals = [int(g["total_mib"]) for g in gpus if isinstance(g, dict) and g.get("total_mib")]
+    if not totals:
+        return None
+    return min(totals) - int(cfg["thresholds"]["spill_near_full_mib"])
+
+
+def _memory(samples: list[memwatch.Sample], t_loaded: float | None, phases: dict[str, tuple[float, float]],
+            full_mib: int | None = None) -> dict[str, Any] | None:
     if not samples:
         return None
     cards = memwatch.card_adapters(samples)
-    out: dict[str, Any] = {"samples": len(samples), "cards": {}}
+    out: dict[str, Any] = {"samples": len(samples), "cards": {}, "full_card_mib": full_mib}
+    spilled = memwatch.spill(samples, t_loaded, full_mib) if t_loaded else {}
     loaded = memwatch.at(samples, t_loaded) if t_loaded else {}
     total = memwatch.peaks(samples)
     grow = memwatch.growth(samples, t_loaded) if t_loaded else {}
@@ -170,6 +181,7 @@ def _memory(samples: list[memwatch.Sample], t_loaded: float | None, phases: dict
         if card in grow:
             row["growth_dedicated_mib"] = grow[card]["dedicated"]
             row["growth_shared_mib"] = grow[card]["shared"]
+            row["spill_mib"] = spilled.get(card, 0)
         for name, (t0, t1) in phases.items():
             pk = memwatch.peaks(samples, t0, t1).get(card)
             if pk:
@@ -177,17 +189,18 @@ def _memory(samples: list[memwatch.Sample], t_loaded: float | None, phases: dict
                 row[f"{name}_peak_shared_mib"] = pk["shared"]
         out["cards"][memwatch.short_name(card)] = row
     out["max_shared_growth_mib"] = max((g["shared"] for g in grow.values()), default=0) if t_loaded else None
+    out["spill_mib"] = max(spilled.values(), default=0) if t_loaded else None
     ram = [s.dedicated for s in samples if s.adapter == "RAM_available"]
     if ram:
         out["ram_available_min_mib"] = min(ram)
     return out
 
 
-def _spill_now(mw: memwatch.MemWatch | None, t_loaded: float | None) -> int:
+def _spill_now(mw: memwatch.MemWatch | None, t_loaded: float | None, full_mib: int | None) -> int:
     if mw is None or t_loaded is None:
         return 0
     try:
-        return memwatch.max_shared_growth(mw.samples(), t_loaded)
+        return memwatch.max_spill(mw.samples(), t_loaded, full_mib)
     except Exception:
         return 0
 
@@ -227,8 +240,16 @@ def resolve(args: argparse.Namespace) -> tuple[lanes.ResolvedLane, dict[str, Any
             raise longctx.ConfigError(f"--ctx max: cannot read the model context length "
                                       f"({facts.get('model_meta_error')})")
         resolved = lanes.resolve_lane(cfg_doc, _overrides(args, int(facts["model_max"])))
-    plan_c = argv_mod.get(argv_mod.parse(resolved.argv), "-c")
+    pairs = argv_mod.parse(resolved.argv)
+    plan_c = argv_mod.get(pairs, "-c")
     facts["plan_ctx"] = int(plan_c) if plan_c else None
+    # llama.cpp's default cache type is f16 when the flag is absent
+    facts["kv"] = {"k": argv_mod.get(pairs, "-ctk") or "f16", "v": argv_mod.get(pairs, "-ctv") or "f16"}
+    facts["spec_type"] = argv_mod.get(pairs, "--spec-type") or "none"
+    want_kv = str(cfg["kv"]).strip()
+    if want_kv != "any" and (facts["kv"]["k"] != want_kv or facts["kv"]["v"] != want_kv):
+        raise longctx.ConfigError(f"the plan's KV cache is -ctk {facts['kv']['k']} -ctv {facts['kv']['v']}, the bench "
+                                  f"expects {want_kv} (pass --config kv=any to run it anyway)")
     if facts.get("model_max") and facts["plan_ctx"] and facts["plan_ctx"] > facts["model_max"]:
         facts["warning"] = f"-c {facts['plan_ctx']} is above the model's context_length {facts['model_max']}"
     return resolved, cfg, facts
@@ -312,6 +333,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
         result["events_during"] = list(seen_events)
         return f"new system event: {lanes.format_event(fresh[0])}"
 
+    full_mib = _full_card_mib(resolved, cfg)
     mw = memwatch.MemWatch(run_dir / "memwatch.csv")
     mw_on = mw.start()
     if not mw_on:
@@ -398,8 +420,8 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
                 return stop
             prog = tail.poll()
             why = longctx.fill_watchdog(time.monotonic() - fill_t0, prog[1] if prog else None,
-                                        time.monotonic() - tail.changed_at, _spill_now(mw if mw_on else None, t_loaded),
-                                        cfg)
+                                        time.monotonic() - tail.changed_at,
+                                        _spill_now(mw if mw_on else None, t_loaded, full_mib), cfg)
             return ("failed", f"watchdog: {why}") if why else None
 
         echo(f"fill: sending {sess.fill_tokens} tokens (watchdog limit {fill_limit:.0f} s)")
@@ -440,7 +462,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
                 stop = common_stop()
                 if stop:
                     return stop
-                spill = _spill_now(mw if mw_on else None, t_loaded)
+                spill = _spill_now(mw if mw_on else None, t_loaded, full_mib)
                 if spill > int(cfg["watchdog"]["spill_abort_mib"]):
                     return "failed", f"watchdog: memory spill {spill} MiB during turn {turn.index}"
                 if time.monotonic() - t0 > turn_limit:
@@ -492,7 +514,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
         result["fatal_lines"] = srv.fatal_lines() if srv.proc is not None else []
         if mw_on:
             mw.stop()
-            result["memory"] = _memory(mw.samples(), t_loaded, phases)
+            result["memory"] = _memory(mw.samples(), t_loaded, phases, full_mib)
         result["checks"] = longctx.verdict(result, cfg)
         if status == "measured":
             missed = [c for c in result["checks"] if c["ok"] is False]
@@ -537,6 +559,8 @@ def summary_md(result: dict[str, Any]) -> str:
         "",
         f"- started {result.get('started')}, wall {result.get('wall_s')} s, load {result.get('load_s')} s",
         f"- context: slot {ctx.get('slot_ctx')}, plan -c {ctx.get('plan_ctx')}, model max {ctx.get('model_max')}",
+        f"- KV cache: k {(ctx.get('kv') or {}).get('k')}, v {(ctx.get('kv') or {}).get('v')}; "
+        f"speculative: {ctx.get('spec_type')}",
         f"- session: fill {sess.get('fill_tokens')} tokens, needs {sess.get('need_tokens')}; corpus "
         f"{sess.get('corpus_files')} files",
     ]
@@ -559,12 +583,14 @@ def summary_md(result: dict[str, Any]) -> str:
                          f"{t.get('cache_n')} | {_fmt(t.get('prompt_s'))} | {_fmt(t.get('decode_tps'))} | {recall} |")
     mem = result.get("memory") or {}
     if mem.get("cards"):
-        lines += ["", "| card | loaded MiB | peak MiB | shared at load | shared peak | shared growth |",
-                  "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        lines += ["", f"Spill: shared growth on a card that reached {_fmt(mem.get('full_card_mib'))} MiB dedicated "
+                      "(below that it is pinned host memory).",
+                  "", "| card | loaded MiB | peak MiB | shared at load | shared peak | shared growth | spill |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
         for name, row in mem["cards"].items():
             lines.append(f"| {name} | {_fmt(row.get('loaded_dedicated_mib'))} | {_fmt(row.get('peak_dedicated_mib'))} | "
                          f"{_fmt(row.get('loaded_shared_mib'))} | {_fmt(row.get('peak_shared_mib'))} | "
-                         f"{_fmt(row.get('growth_shared_mib'))} |")
+                         f"{_fmt(row.get('growth_shared_mib'))} | {_fmt(row.get('spill_mib'))} |")
     return "\n".join(lines) + "\n"
 
 

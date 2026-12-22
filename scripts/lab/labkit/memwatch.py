@@ -109,6 +109,50 @@ def max_shared_growth(samples: list[Sample], t_ref: float) -> int:
     return max((v["shared"] for v in g.values()), default=0)
 
 
+def demoted(samples: list[Sample], t_ref: float, t1: float | None = None, min_mib: int = 64) -> dict[str, int]:
+    """Per card: MiB moved from dedicated to shared after t_ref, i.e. a dedicated drop of min_mib or more met by
+    a shared rise within the next two samples (Qwen3.8 at 262K: 14317 -> 13805 dedicated, 2807 -> 3319 shared)."""
+    cards = set(card_adapters(samples))
+    rows: dict[str, list[Sample]] = {}
+    for s in samples:
+        if s.adapter in cards and s.t >= t_ref and (t1 is None or s.t <= t1):
+            rows.setdefault(s.adapter, []).append(s)
+    out: dict[str, int] = {}
+    for card, seq in rows.items():
+        seq.sort(key=lambda s: s.t)
+        moved = 0
+        for i in range(1, len(seq)):
+            drop = seq[i - 1].dedicated - seq[i].dedicated
+            if drop < min_mib:
+                continue
+            rise = max(s.shared for s in seq[i:i + 3]) - seq[i - 1].shared
+            moved += min(drop, max(0, rise))
+        out[card] = moved
+    return out
+
+
+def spill(samples: list[Sample], t_ref: float, full_mib: int | None, t1: float | None = None) -> dict[str, int]:
+    """Per card: the memory WDDM paged out to RAM since t_ref. On a card whose dedicated use reached full_mib after
+    t_ref, all of its shared growth; on the others only what moved from dedicated to shared (demoted). With
+    full_mib None every card's shared growth counts.
+
+    The shared counter also holds pinned host memory the process maps for the card: Qwen3.8 at 262K pinned 1064 MiB
+    (ROCm_Host) for its prompt graph's f32 mask and ~2 GB more for copies of its context checkpoints, with the cards
+    1.5-2 GB below full. The R176 spills that slowed fills and turns all came with the card at 15.6-16.1 GB of 16.2.
+    """
+    g = growth(samples, t_ref, t1)
+    if full_mib is None:
+        return {card: v["shared"] for card, v in g.items()}
+    pk = peaks([s for s in samples if s.t >= t_ref], None, t1)
+    dm = demoted(samples, t_ref, t1)
+    return {card: (v["shared"] if pk.get(card, {}).get("dedicated", 0) >= full_mib else min(v["shared"], dm.get(card, 0)))
+            for card, v in g.items()}
+
+
+def max_spill(samples: list[Sample], t_ref: float, full_mib: int | None) -> int:
+    return max(spill(samples, t_ref, full_mib).values(), default=0)
+
+
 class MemWatch:
     """The background sampler of one run. start() returns False where it cannot run (not Windows)."""
 

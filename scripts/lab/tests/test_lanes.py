@@ -68,6 +68,7 @@ EXPECTED_LANES = {
     "readme-qwen38-mtp-1card",
     "longctx-q4",
     "longctx-q4-rocm",
+    "longctx-qwen38-rocm",
 }
 
 FAKE_LANE_SERVER = '''"""Fake llama-server for lane tests: /health + /v1/chat/completions, no GPU."""

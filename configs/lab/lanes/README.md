@@ -26,7 +26,7 @@ file name. The JSON is UTF-8, LF.
 | `bench` | bench2 options: `levels`, `runs`, `seed`, `temperature`, `top_p`, `warmup_shot`, `context_source` |
 | `answers` | run the early-record/middle-record answer checks (`true`/`false`, default `true`) |
 | `expect` | assertions after readiness: `devices_from_plan`, `n_ctx_from_plan` (booleans, default `false`) |
-| `longctx` | settings for `lab longctx` (ignored by `lab lane`), merged over `labkit/longctx.py` `DEFAULTS`: `ctx` (int, `"max"` or null), `corpus` (`commit`, `dirs`, `exts`, `max_file_bytes`), `fill` (`reserve_tokens`, `round_chars`, `chars_per_token`), `turns` (`count`, `tool_chars`, `max_tokens`, `recall_at`, `ignore_eos`), `answer_max_tokens`, `recall_max_tokens`, `thinking`, `seed`, `thresholds` (`fill_s`, `decode_tps`, `turn_prompt_s`, `spill_mib`), `watchdog` (`fill_abort_factor`, `min_elapsed_s`, `no_progress_s`, `spill_abort_mib`, `turn_timeout_s`). Unknown keys are refused; `--config a.b=V` overrides one |
+| `longctx` | settings for `lab longctx` (ignored by `lab lane`), merged over `labkit/longctx.py` `DEFAULTS`: `ctx` (int, `"max"` or null), `kv` (the cache type the plan's `-ctk`/`-ctv` must have, default `f8_e4m3`; `"any"` skips the check), `corpus` (`commit`, `dirs`, `exts`, `max_file_bytes`), `fill` (`reserve_tokens`, `round_chars`, `chars_per_token`), `turns` (`count`, `tool_chars`, `max_tokens`, `recall_at`, `ignore_eos`), `answer_max_tokens`, `recall_max_tokens`, `thinking`, `seed`, `thresholds` (`fill_s`, `decode_tps`, `turn_prompt_s`, `spill_mib`, `spill_near_full_mib`), `watchdog` (`fill_abort_factor`, `min_elapsed_s`, `no_progress_s`, `spill_abort_mib`, `turn_timeout_s`). Unknown keys are refused; `--config a.b=V` overrides one |
 
 ### Serve plan
 
@@ -86,7 +86,8 @@ will run.
 `longctx-q4-rocm` (ROCm) and `longctx-q4` (Vulkan) are for `lab longctx`, the 475K
 agent session bench (R176 section 10). They run the `q4` serve plan at `-c 486400`
 as users get it: no `defaults`, so warmup, the prompt cache, context checkpoints and
-ngram-v2 stay as the plan has them.
+ngram-v2 stay as the plan has them. `longctx-qwen38-rocm` runs the dense Qwen3.8-27B at
+its own maximum (`"ctx": "max"`, 262,144; R176 section 11).
 
 ## Running
 

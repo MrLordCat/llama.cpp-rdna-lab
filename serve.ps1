@@ -389,6 +389,9 @@ if ($p.moe) {
     # D171: with ngram-v2 the dense model rolls its drafts back by replay too, and the recurrent buffer holds the
     # inputs of 64 pending tokens: 367 MiB over both cards against 150 (and 163 against 598 under MTP alone)
     $rsCard = if ($NoNgram) { $p.rs } else { 190 }
+    # R176 section 11: as for Qwen4 (above), keep the prompt scheduler on ROCm. Dropped, every prompt rebuilt it from
+    # nothing (1780 MiB on the first card at 262K, its f32 mask alone 1 GiB) and ROCm keeps the freed VRAM anyway
+    if ($gpus[0].dev -like 'ROCm*') { $env_.LLAMA_TG_DROP_PP_SCHED = '0' }
     $budget = (($gpus | ForEach-Object { $_.free - 400 - $rsCard - 130 }) | Measure-Object -Sum).Sum - $W
     $needF8 = $ctxK * $p.kv
     $needQ4 = $ctxK * $p.kvq4
