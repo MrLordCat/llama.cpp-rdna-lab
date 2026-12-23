@@ -1,0 +1,34 @@
+{
+  "lane": "agent-qwen38-mtp-rocm",
+  "description": "Agent session (lab agent) at 128K and 240K (at 262K the plan needs a q4_0 KV next to MTP): Qwen3.8-27B Q4_K_M dense, two cards, ROCm build-rocm102, serve plan qwen38 -Mtp as users run it.",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "qwen38",
+      "mtp": true,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "env": {
+    "LLAMA_ARG_THREADS": "8"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "sizes": {
+      "max": {
+        "ctx": 245760
+      }
+    },
+    "thresholds": {
+      "fill_tps": 700,
+      "decode_tps": 20,
+      "first_word_min_tps": 250
+    }
+  }
+}

@@ -36,28 +36,39 @@ tool calls: it reads and searches files, rewrites one, answers side requests, an
 times are measured at the client. The `serve` plans, 8-bit KV, Windows 11, Ryzen 7 5800X3D, 64 GB DDR4, two
 RX 9070 XT 16 GB at stock settings.
 
-| Model | Build | Context | First read | Next answer starts: typical / worst | Writing, t/s | Work after the first read |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | ROCm | 128K | 102K in 23 s | 0.3 s / 4 s | 94 | 58 s |
-| Qwen4-35B-A3B Q4 | Vulkan | 128K | 102K in 23 s | 0.4 s / 4 s | 93 | 62 s |
-| Qwen4-35B-A3B Q4 | ROCm | **475K** | 456K in 2 min 00 s | 0.5 s / 6 s | 75 | 81 s |
-| Qwen4-35B-A3B Q4 | Vulkan | **475K** | 456K in 2 min 00 s | 0.6 s / 6 s | 65 | 89 s |
-| Qwen3.8-27B Q4_K_M | ROCm | 128K | 102K in 81 s | 0.8 s / 21 s | 27 | 3 min 12 s |
-| Qwen3.8-27B Q4_K_M | ROCm | 262K | 233K in 4 min 43 s | 1.1 s / 43 s | 23 | 4 min 34 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | 128K | 81K in 33 s | 4.2 s / 9 s | 42 | 6 min 02 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | 256K | 211K in 88 s | 4.4 s / 11 s | 40 | 6 min 13 s |
+| Model | Build | MTP | Context | First prompt, tokens | Reading it, t/s | Time | Next answer starts: typical / worst | Writing, t/s | Work after the first prompt |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 102K | 4477 | 23 s | 0.3 s / 4 s | 94 | 58 s |
+| Qwen4-35B-A3B Q4 | ROCm | yes | 128K | 102K | 4435 | 23 s | 0.3 s / 4 s | 123 | 49 s |
+| Qwen4-35B-A3B Q4 | Vulkan | - | 128K | 102K | 4458 | 23 s | 0.4 s / 4 s | 93 | 62 s |
+| Qwen4-35B-A3B Q4 | Vulkan | yes | 128K | 102K | 4441 | 23 s | 0.4 s / 7 s | 123 | 54 s |
+| Qwen4-35B-A3B Q4 | ROCm | yes | 368K | 347K | 3889 | 89 s | 0.8 s / 7 s | 90 | 86 s |
+| Qwen4-35B-A3B Q4 | Vulkan | yes | 368K | 347K | 3890 | 89 s | 0.5 s / 8 s | 99 | 70 s |
+| Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456K | 3818 | 2 min 00 s | 0.5 s / 6 s | 75 | 81 s |
+| Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456K | 3804 | 2 min 00 s | 0.6 s / 6 s | 65 | 89 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1261 | 81 s | 0.8 s / 21 s | 27 | 3 min 12 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes (1) | 128K | 102K | 1210 | 84 s | 1.0 s / 21 s | 49 | 2 min 08 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 822 | 4 min 43 s | 1.1 s / 43 s | 23 | 4 min 34 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2492 | 33 s | 4.2 s / 9 s | 42 | 6 min 02 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2407 | 88 s | 4.4 s / 11 s | 40 | 6 min 13 s |
 
-- **First read** happens once. After it the prompt cache works: every later request reads only what is new.
+- **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
+  request reads only what is new, 30 to 8,000 tokens.
+- **MTP** (`-Mtp`) writes about 1.3x faster with Qwen4 and 1.8x with Qwen3.8 at 128K. It takes VRAM: with 8-bit KV the
+  largest context is about 376K on ROCm and 408K on Vulkan for Qwen4, and 240K for Qwen3.8. At 475K the script turns it
+  off. At 368K on ROCm it ran 0.8 GB over the VRAM budget; prefer Vulkan there. NemoChonk has no MTP support yet.
+- **(1) Known problem:** the ROCm server crashed in 4 of 7 sessions of Qwen3.8 with MTP at 128K. The row is a session
+  that finished. Until this is fixed, run Qwen3.8 on ROCm without `-Mtp`.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the
   client cleared three old tool results, when 16-20K tokens have to be read again.
 - **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at
   300-360 t/s ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. Any request with more than 256 new tokens starts after about 4 s,
   because its experts come over PCIe. It also always reasons before it answers, so its work takes longer.
-- All eight sessions recalled every hidden record and made every tool call as asked. Measured on 2026-12-23, one run
-  each.
+- All sessions in the table recalled every hidden record and made every tool call as asked. Measured on 2026-12-23, one
+  run each.
 
-One card, Qwen4 Q6, MTP, a 64K prompt on every plan and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
+One card, Qwen4 Q6, a 64K prompt on every plan and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
 How the bench works and what it fixed: [R178](docs/research/experiments/R178_agent_sessions.md).
 
 ## Quality

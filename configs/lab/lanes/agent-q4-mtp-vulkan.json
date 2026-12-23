@@ -1,0 +1,29 @@
+{
+  "lane": "agent-q4-mtp-vulkan",
+  "description": "Agent session (lab agent) at 128K and 368K (at 475K the plan has no room for MTP): Qwen4-35B-A3B Q4, two cards, Vulkan build-vulkan-gcc16, serve plan q4 -Mtp as users run it.",
+  "binary": "build-vulkan-gcc16/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "q4",
+      "mtp": true,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "env": {
+    "LLAMA_ARG_THREADS": "8"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "sizes": {
+      "max": {
+        "ctx": 376832
+      }
+    }
+  }
+}

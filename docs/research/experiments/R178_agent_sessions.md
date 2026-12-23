@@ -96,8 +96,30 @@ Qwen4-35B-A3B Q4, ROCm, `serve q4`, one run per cell. All models and Vulkan: [RE
   buffers. The bench now waits for a sample after that.
 - The first-word limit of the NemoChonk lane was raised from 3 to 5 s after its 128K run failed on it (item 1 below).
 
+### With MTP
+
+Lanes `agent-q4-mtp-rocm`, `agent-q4-mtp-vulkan`, `agent-qwen38-mtp-rocm`; numbers in RESULTS. Qwen4 passes at 128K on both
+backends and at 368K on Vulkan. Two defects:
+
+- **Crash, Qwen3.8 + MTP, ROCm, 128K.** Access violation (0xC0000005) in a worker thread of `amdhip64_7.dll`, always in the
+  fourth request. Intermittent, so one run that finishes proves nothing:
+
+| Arm | Sessions | Crashed |
+| --- | ---: | ---: |
+| default | 3 | 2 |
+| `LLAMA_CHECKPOINT_ASYNC=0` | 1 | 1 |
+| `GGML_SCHED_LAYOUT_NO_WAIT=0` | 1 | 1 |
+| `GGML_ALLOC_BY_SIZE=0` | 1 | 0 |
+| `GGML_ALLOC_TRACE_MIB=4000` | 1 | 0 |
+
+  Asynchronous checkpoints and the layout without a wait are not the cause. Whether the plan by size is involved, and whether
+  the crash is older than this note, is not known.
+- **VRAM plans.** Qwen3.8 + MTP at 240K spills 1453 MiB (twice, `--size quick`), Qwen4 + MTP at 368K on ROCm 841 MiB.
+  `serve.ps1` plans too little for MTP on ROCm near its largest context.
+
 ## Next
 
+0. The two defects of "With MTP": first a dump of all threads at the crash, then the same session on `409ae7d6e`.
 1. NemoChonk: a turn of 257-2000 new tokens starts after 4.2 s whatever its size, because the prompt path streams every
    expert layer over PCIe once per ubatch. Streaming only the experts that a short ubatch routes to would shorten it.
 2. A side request at 475K waits 2 s while the main chat is saved to RAM, and the next turn 1.6 s while it is loaded.
