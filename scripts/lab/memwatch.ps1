@@ -1,7 +1,7 @@
 # GPU adapter memory (dedicated / shared) and system RAM once a second until the -Stop file exists.
 # Memory counters only: the GPU engine counters slow decode. Rows are appended every sample, so a run that is
 # stopped early keeps its trace. Columns: t (Unix epoch seconds, one decimal), adapter, dedicated_mb, shared_mb.
-# Used by scripts/lab/labkit/memwatch.py (lab longctx).
+# Used by scripts/lab/labkit/memwatch.py (lab agent).
 param([Parameter(Mandatory = $true)][string]$Out, [Parameter(Mandatory = $true)][string]$Stop, [int]$IntervalMs = 1000)
 $ErrorActionPreference = 'Continue'
 't,adapter,dedicated_mb,shared_mb' | Set-Content -Path $Out -Encoding utf8NoBOM

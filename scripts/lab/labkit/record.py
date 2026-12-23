@@ -29,7 +29,7 @@ from . import paths, runenv, sysinfo
 
 SCHEMA_VERSION = 1
 DEFAULT_DB_REL = Path("build_logs") / "lab" / "runs.sqlite"
-RUN_KINDS = ("lane", "kld", "bench2", "ab", "longctx", "other")
+RUN_KINDS = ("lane", "kld", "bench2", "ab", "agent", "longctx", "other")
 
 _SCHEMA_COLUMNS: dict[str, str] = {
     "id": "INTEGER",

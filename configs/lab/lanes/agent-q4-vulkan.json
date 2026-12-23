@@ -1,13 +1,13 @@
 {
-  "lane": "longctx-q4",
-  "description": "Agent session at 475K (lab longctx): Qwen4-35B-A3B Q4, two cards, Vulkan build-vulkan-gcc16, serve plan q4 as users run it.",
+  "lane": "agent-q4-vulkan",
+  "description": "Agent session (lab agent) at 128K and 475K: Qwen4-35B-A3B Q4, two cards, Vulkan build-vulkan-gcc16, serve plan q4 as users run it.",
   "binary": "build-vulkan-gcc16/bin/llama-server.exe",
   "plan": {
     "serve": {
       "preset": "q4",
       "mtp": false,
       "no_ngram": false,
-      "ctx": 486400,
+      "ctx": null,
       "devices": null
     }
   },
@@ -18,9 +18,5 @@
   "expect": {
     "devices_from_plan": true,
     "n_ctx_from_plan": true
-  },
-  "longctx": {
-    "turns": {"count": 10},
-    "thresholds": {"fill_s": 300, "decode_tps": 40}
   }
 }

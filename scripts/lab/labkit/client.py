@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+import urllib.error
 import urllib.request
 from typing import Any
 
@@ -110,6 +112,90 @@ def chat(
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def stream_chat(
+    host: str,
+    port: int,
+    messages: list[dict[str, Any]],
+    *,
+    max_tokens: int,
+    tools: list[dict[str, Any]] | None = None,
+    thinking: bool | None = None,
+    seed: int | None = None,
+    temperature: float | None = 0.0,
+    cancel_after: float | None = None,
+    timeout: float = 900.0,
+) -> dict[str, Any]:
+    """POST one streamed chat completion and time it at the client, as an agent sees it.
+
+    Times are seconds from before the request is serialized: `ttft_s` to the first text, reasoning or tool call,
+    `wall_s` to the end, `first_s` per kind (text, reasoning, tool). `cancel_after` closes the connection that many
+    seconds after the first output. `timings` and `usage` are the server's own (absent after a cancel).
+    """
+    t0 = time.monotonic()
+    payload = build_payload(messages, max_tokens=max_tokens, temperature=temperature, seed=seed, cache_prompt=True,
+                            thinking=thinking, extra={"stream": True, "stream_options": {"include_usage": True}})
+    if tools:
+        payload["tools"] = tools
+    request = urllib.request.Request(f"http://{host}:{port}/v1/chat/completions",
+                                     data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    out: dict[str, Any] = {"content": "", "reasoning": "", "tool_calls": [], "finish_reason": None, "timings": {},
+                           "usage": {}, "first_s": {}, "ttft_s": None, "max_gap_s": None, "cancelled": False}
+    calls: dict[int, dict[str, Any]] = {}
+    last: float | None = None
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code}: {exc.read(2000).decode('utf-8', 'replace')}") from exc
+    with response:
+        for raw in response:
+            line = raw.strip()
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            chunk = json.loads(data)
+            if chunk.get("error"):
+                raise RuntimeError(f"stream error: {chunk['error']}")
+            out["timings"] = chunk.get("timings") or out["timings"]
+            out["usage"] = chunk.get("usage") or out["usage"]
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                out["finish_reason"] = choice.get("finish_reason") or out["finish_reason"]
+                kinds = []
+                if delta.get("content"):
+                    out["content"] += delta["content"]
+                    kinds.append("text")
+                if delta.get("reasoning_content"):
+                    out["reasoning"] += delta["reasoning_content"]
+                    kinds.append("reasoning")
+                for part in delta.get("tool_calls") or []:
+                    call = calls.setdefault(int(part.get("index") or 0), {"id": "", "name": "", "arguments": ""})
+                    function = part.get("function") or {}
+                    call["id"] = part.get("id") or call["id"]
+                    call["name"] += function.get("name") or ""
+                    call["arguments"] += function.get("arguments") or ""
+                    kinds.append("tool")
+                if not kinds:
+                    continue
+                now = time.monotonic() - t0
+                for kind in kinds:
+                    out["first_s"].setdefault(kind, now)
+                if out["ttft_s"] is None:
+                    out["ttft_s"] = now
+                elif last is not None:
+                    out["max_gap_s"] = max(out["max_gap_s"] or 0.0, now - last)
+                last = now
+            if cancel_after is not None and out["ttft_s"] is not None \
+                    and time.monotonic() - t0 > out["ttft_s"] + cancel_after:
+                out["cancelled"] = True
+                break
+    out["wall_s"] = time.monotonic() - t0
+    out["tool_calls"] = [calls[k] for k in sorted(calls)]
+    return out
 
 
 def extract_timings(resp: dict[str, Any]) -> dict[str, Any]:

@@ -67,10 +67,10 @@ EXPECTED_LANES = {
     "readme-qwen38-1card",
     "readme-qwen38-mtp",
     "readme-qwen38-mtp-1card",
-    "longctx-q4",
-    "longctx-q4-rocm",
-    "longctx-qwen38-rocm",
-    "longctx-nemochonk-rocm",
+    "agent-q4-vulkan",
+    "agent-q4-rocm",
+    "agent-qwen38-rocm",
+    "agent-nemochonk-rocm",
 }
 
 FAKE_LANE_SERVER = '''"""Fake llama-server for lane tests: /health + /v1/chat/completions, no GPU."""
@@ -320,8 +320,8 @@ class LaneConfigTests(unittest.TestCase):
     def test_every_lane_resolves_with_saved_plan(self):
         ids = [lane_id for lane_id, _ in lanes.list_lanes()]
         self.assertEqual(set(ids), EXPECTED_LANES)
-        # longctx lanes run the serve plan as users run it (warmup, prompt cache, checkpoints): see
-        # test_longctx.LongctxLaneTest
+        # agent lanes run the serve plan as users run it (warmup, prompt cache, checkpoints): see
+        # test_agent.AgentLaneTest
         for lane_id in sorted(i for i in EXPECTED_LANES if i.startswith("readme-")):
             cfg = lanes.load_lane(lane_id)
             self.assertTrue(cfg.get("description"), lane_id)

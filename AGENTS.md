@@ -263,7 +263,9 @@ The manual recipes behind it are in `docs/build.md`.
 
 Benchmarks and quality runs go through `scripts/lab/lab.py` (see
 `scripts/lab/README.md`): `lab lane <id>` for the README speed lanes with answer
-checks, `lab ab` for an A/B pair, `lab matrix d171-quality` for the KLD table,
+checks, `lab agent <lane>` for an agent session with tool calls (about a minute;
+`--size medium` and `--size max` are the main bench, 3 to 10 minutes each),
+`lab ab` for an A/B pair, `lab matrix d171-quality` for the KLD table,
 `lab runs` / `lab report` for the run history. They preflight (no other GPU
 program, free port and RAM), stop the server gracefully, and record every run.
 
@@ -273,7 +275,11 @@ or `gate rocm` (about 8 minutes, both models: zero-draft and fusion bitwise,
 golden hashes, ngram-v2 at `-ub 32`, short KLD against cached upstream bases;
 see `configs/lab/gate/README.md`). Build the profile first: the gate refuses a
 `llama-perplexity` older than `llama-server`. A golden change is made on purpose
-with `--update-golden --note "why"`.
+with `--update-golden --note "why"`. While debugging run only the check that
+matters (`--models q4 --only zero-draft`, under 2 minutes) and the full gate once,
+before the commit. After a change of a fusion or of `ggml-alloc`, run that check
+with `GGML_ALLOC_BY_SIZE=2` as well: another tensor layout shows kernels that read
+memory the allocator has already given away (R178).
 
 Always finish with `git diff --check`. Do not run GPU server probes merely to
 print version/help output.

@@ -90,14 +90,14 @@ L6 (256K) has not been measured yet.
 
 ### 475K agent sessions (R176)
 
-`python -I scripts/lab/lab.py longctx longctx-q4-rocm` (`longctx-q4` for Vulkan) runs one agent session
-on the `serve.ps1 q4 -Ctx 486400` plan through the chat API. It fills 461,568 tokens of repository sources
-with 8 sealed records, then runs 10 turns that reuse the cached prefix. It checks fill time, records,
-recalls, decode, turn prompts, the prompt cache and spill to shared memory, and a watchdog stops a broken
-plan within minutes. `--ctx max` uses the model's own `context_length`.
-[R176](research/experiments/R176_rocm_475k_context.md) sections 10-12 have the details. The bench is
-built on the f8 cache: it refuses another `-ctk`/`-ctv` unless `--config kv=any`. At 475K, f8 against f16
-gives a KL of 0.0079, the same as a change of ubatch size.
+`python -I scripts/lab/lab.py agent agent-q4-rocm --size max` (`agent-q4-vulkan`) runs an agent session on the
+`serve.ps1 q4 -Ctx 486400` plan through the chat API, with tool calls, and measures the waits at the client. The current
+numbers are in [RESULTS](RESULTS.md#agent-sessions), the bench in
+[R178](research/experiments/R178_agent_sessions.md). At 475K, f8 against f16 gives a KL of 0.0079, the same as a change of
+ubatch size.
+
+The first version of the bench (`lab longctx`, [R176](research/experiments/R176_rocm_475k_context.md) sections 10-12) filled
+461,568 tokens and ran 10 turns of ~2K tokens. Its turn times are the server's, without the template and the tokenizer.
 
 On 2026-12-22, Qwen4 Q4, two RX 9070 XT, f8 KV, ngram-v2 on:
 
@@ -106,7 +106,7 @@ On 2026-12-22, Qwen4 Q4, two RX 9070 XT, f8 KV, ngram-v2 on:
 | ROCm | 133 s (3484 t/s) | 8/8 | 0.9-1.3 s | 73-77 / 68-69 / ~600 t/s | 223 MiB |
 | Vulkan | 126 s (3664 t/s) | 8/8 | 1.0-1.5 s | 64-68 / 69 / 152-677 t/s | 2 MiB |
 
-Qwen3.8-27B (dense) at its own maximum of 262,144 (`longctx-qwen38-rocm`, ROCm, f8): 238K-token fill in
+Qwen3.8-27B (dense) at its own maximum of 262,144 (ROCm, f8, the same bench): 238K-token fill in
 323 s, 8/8 records, decode 21.9 t/s. That is below the 40 t/s and 5-minute marks, as R176 section 7
 estimated.
 

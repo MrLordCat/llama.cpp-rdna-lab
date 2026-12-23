@@ -3,12 +3,56 @@
 Full benchmark tables moved from the main README on 2026-12-05. The README keeps
 the headline numbers; this file keeps the settings behind them.
 
-- [Current tables](#current-tables): the `serve` plans of all models, ngram drafts, the 475K session, ROCm against
+- [Current tables](#current-tables): the `serve` plans of all models, ngram drafts, agent sessions, ROCm against
   Vulkan, quality. Moved from the README on 2026-12-23.
 - [Performance Summary](#performance-summary): older tables by level, and the comparison with upstream.
 - [Reproducing the ROCm results](#reproducing-the-rocm-results).
 
 ## Current tables
+
+### 64K prompt, every plan (2026-12-20)
+
+Tokens per second, reading / writing: one long prompt, then 256 tokens of answer (`lab lane readme-*`), the `serve` plans, 8-bit KV, stock cards.
+
+| Machine | Model | ROCm | Vulkan | Where the model is |
+| --- | --- | ---: | ---: | --- |
+| 2 cards | Qwen4-35B-A3B Q4 | 5132 / 100 | 4905 / 100 | VRAM |
+| 2 cards | Qwen4-35B-A3B Q4, MTP | 4976 / 131 | 4862 / 134 | VRAM |
+| 2 cards | Qwen4-35B-A3B Q6 | 4481 / 97 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
+| 2 cards | Qwen3.8-27B Q4_K_M | 1512 / 34 | 1431 / 29 | VRAM |
+| 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1473 / 61 | 1503 / 58 | VRAM |
+| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2482 / 36 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
+| 1 card | Qwen4-35B-A3B Q4 | 1704 / 48 | 1667 / 52 | KV and 29 of 40 expert layers in RAM |
+| 1 card | Qwen4-35B-A3B Q6 | 1179 / 36 | 1155 / 40 | KV and 34 of 40 expert layers in RAM |
+| 1 card | Qwen3.8-27B IQ4_XS, MTP, 31K prompt | does not fit | 866 / 57 | VRAM, 48K context |
+
+- Measured on 2026-12-20, NemoChonk on 2026-12-23. The prompt is the same text for all: 64K tokens, 53K for NemoChonk.
+- **One slow slot.** One card of this machine runs at PCIe 4.0 x4 because of a hardware fault, and the one-card rows use
+  it. On the x8 card, Vulkan read and wrote 2582 / 71 (Q4) and 1980 / 61 (Q6) on 2026-12-15, with the cards tuned a few
+  percent above stock.
+- Qwen3.8's 34 t/s on ROCm include accepted drafts; without drafts ROCm writes at 30 and Vulkan at 29.
+- **NemoChonk** writes faster in longer answers: 44 t/s over 1,400 tokens after a 60K prompt, 49 after a short one.
+  The first long prompt after a start reads at 2270. Upstream on this machine read a 46K prompt at 537 t/s and wrote 16.5-19.5.
+- **Copied text is much faster.** `ngram-v2` drafts, on by default, propose text the conversation already holds. Eight
+  file edits with Qwen4 Q4: 117 t/s without drafts, **391** with them, **448** together with MTP. Prose stays the same
+  ([table](#with-and-without-ngram-drafts)).
+
+### Long context, older measurements (2026-12-22)
+
+| Model | Machine | Context | Prompt | Reading | Writing |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4 | 2 cards, ROCm | 475K | 462K | 3480 (133 s) | 73-77 |
+| Qwen4-35B-A3B Q4 | 2 cards, Vulkan | 475K | 462K | 3660 (126 s) | 64-68 |
+| **NemoChonk Nano 95B-A7B** Q4_K_XL | 2 cards, ROCm | 512K | 293K | 2270 (129 s) | 39.5 |
+| **NemoChonk Nano 95B-A7B** Q4_K_XL | 2 cards, ROCm | 256K | 195K | 2458 (79 s) | 42; 33 in short agent turns |
+| Qwen3.8-27B Q4_K_M | 2 cards, ROCm | 262K | 238K | 738 (323 s) | 22 |
+| Qwen4-35B-A3B Q4 | 1 card (x8), Vulkan | 200K | 189K | 2394 (79 s) | 65 |
+
+The Qwen rows on two cards come from the older session bench: the server reads a repository as tool results, then answers 10 turns and
+finds 8 of 8 hidden records; writing is for turns where no draft was found. NemoChonk also found 8 of 8 in such a session
+at 235K. Its 42 and 39.5 t/s are the mean of 1,500 tokens. Details: [agent sessions](#agent-sessions),
+[NemoChonk](#nemochonk-nano-95b-a7b-rocm-2026-12-23), [R176](research/experiments/R176_rocm_475k_context.md),
+[V174](research/experiments/V174_one_card_oom_external_report.md).
 
 ### NemoChonk Nano 95B-A7B (ROCm, 2026-12-23)
 
@@ -37,7 +81,7 @@ Longer answers, one run each. "After the prompt" is the mean of the 1,360-1,500 
 | 512K | 293K | 2270 | 47.0 | 39.5 |
 
 - **Short answers are slower**: 36 t/s over the first 256 tokens after a long prompt, and 33 t/s in the turns of an agent
-  session at 235K. That session (`lab longctx longctx-nemochonk-rocm`) read its 235,239 tokens in 99 s and got 8 of 8
+  session at 235K. That session (the older bench `lab longctx`) read its 235,239 tokens in 99 s and got 8 of 8
   records and 3 of 3 recalls right.
 - The first prompt after a start also reads the disk layers from the drive, about 20 s once.
 - Upstream on the same machine with automatic placement, a 46.5K prompt: 537 reading, 16.5-19.5 writing.
@@ -151,33 +195,42 @@ MTP too ([D169](research/experiments/D169_ngram_v2.md) §14: 146 -> 192 alone, 1
   layers sit in RAM and MTP is not on: a long draft is checked in one pass that reads every RAM-resident
   expert over PCIe.
 
-### A 475K agent session
+### Agent sessions
 
-Agent work runs at contexts of several hundred thousand tokens. `python -I scripts/lab/lab.py longctx
-longctx-q4-rocm` (`longctx-q4` on Vulkan) runs one such session on the plan of `serve q4 -Ctx 486400`
-through the chat API:
+Agent work runs at contexts of several hundred thousand tokens, in many short requests. `python -I scripts/lab/lab.py
+agent agent-q4-rocm --size medium,max` plays such a session through the chat API and measures at the client: a first read
+of repository sources with 8 hidden records, then 13 tasks with real `read_file`, `search` and `write_file` calls, two side
+requests, a cancelled answer, cleared tool results, a pause and recalls
+([R178](research/experiments/R178_agent_sessions.md)). `serve` plans, f8 KV, ngram-v2 on for Qwen, stock cards, 2026-12-23,
+one run per row:
 
-- **Fill.** 461,568 tokens of repository sources read as tool results, with 8 sealed records to
-  recall.
-- **Turns.** 10 agent turns of ~2K new tokens each, reusing the cached prefix.
-- **Checks.** Fill time, the records, recalls, decode, turn prompts, prompt cache reuse, and spill to
-  shared memory. A watchdog stops a broken plan within minutes.
-- **Other models.** `--ctx max` runs at the model's own context length.
+| Model | Build | Context | First read | Reading | Next answer starts: median / worst | Tool call, tool, first word | Writing: short / long answer | A file written back | Read again | Work |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4 | ROCm | 128K | 101,945 in 22.8 s | 4477 t/s | 0.34 / 4.29 s | 1.41 s | 94 / 94 t/s | 359 t/s | 85 | 58 s |
+| Qwen4-35B-A3B Q4 | Vulkan | 128K | 101,945 in 22.9 s | 4458 t/s | 0.35 / 4.47 s | 1.63 s | 90 / 93 t/s | 363 t/s | 85 | 62 s |
+| Qwen4-35B-A3B Q4 | ROCm | **475K** | 456,460 in 119.7 s | 3818 t/s | 0.46 / 6.35 s | 1.95 s | 72 / 75 t/s | 314 t/s | 1,227 | 81 s |
+| Qwen4-35B-A3B Q4 | Vulkan | **475K** | 456,460 in 120.1 s | 3804 t/s | 0.55 / 6.47 s | 2.41 s | 66 / 65 t/s | 298 t/s | 1,486 | 89 s |
+| Qwen3.8-27B Q4_K_M | ROCm | 128K | 101,776 in 80.7 s | 1261 t/s | 0.81 / 21.14 s | 5.03 s | 29 / 27 t/s | 162 t/s | 85 | 192 s |
+| Qwen3.8-27B Q4_K_M | ROCm | 262K | 232,603 in 283.0 s | 822 t/s | 1.13 / 42.53 s | 7.69 s | 23 / 23 t/s | 116 t/s | 3,425 | 274 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | 128K | 80,680 in 32.5 s | 2492 t/s | 4.19 / 9.11 s | 8.09 s | 40 / 42 t/s | 40 t/s | 3,702 | 362 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | 256K | 211,353 in 88.1 s | 2407 t/s | 4.35 / 11.09 s | 8.26 s | 37 / 40 t/s | 37 t/s | 3,523 | 373 s |
 
-Qwen4-35B-A3B Q4, two cards, f8 KV, ngram-v2 on, 2026-12-22
-([R176](research/experiments/R176_rocm_475k_context.md) §10-12):
+- "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
+- "Read again" counts the tokens the prompt cache should have kept, over the whole session.
+- NemoChonk reasons before every answer (`reasoning_effort` low); its answers are 2-4 times longer.
+- NemoChonk at 128K: the bench reported a late first word, because the limit for every model was 3 s plus 2 ms per new token.
+  The limit of this model starts at 5 s now; its fixed cost of about 4.2 s is an open item of R178, not a broken cache.
+- ROCm, Qwen4 at 475K: the bench reported 631 MiB of spill against a limit of 512, because its reference sample was taken
+  before the compute buffers existed. From the sample after the load the growth is 502 MiB. The bench waits for that sample
+  now; the other rows are inside the limit.
 
-| Backend | First fill | Records | Turn prompt | Decode: no draft / draft rejected / drafts accepted | Spill |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| ROCm | 133 s | 8/8 | 0.9-1.3 s | 73-77 / 68-69 / ~600 t/s | 223 MiB |
-| Vulkan | 126 s | 8/8 | 1.0-1.5 s | 64-68 / 69 / 152-677 t/s | 2 MiB |
+Before the fixes of R178 a Qwen4 turn started after 0.54 s at 128K (worst 27 s) and after about 1.5 s at 475K, where the
+session did not finish. The older bench (`lab longctx`, 2026-12-22,
+[R176](research/experiments/R176_rocm_475k_context.md)) reported 0.9-1.3 s for a turn's prompt from the server's own timings,
+which leave out the chat template and the tokenizer.
 
-- The bench found three bugs that only show at this size. Since their fixes, ROCm also reads a 90K
-  chat prompt 44% faster: 21.7 s instead of 31.1.
-- ROCm's QSA top-k and indexer kernels then caught up: a 1024-token prompt at 262K of KV takes
-  432.7 ms, against 460.6 before and 436.2 on Vulkan.
-- With ngram-v2 the server copied the whole token list for the drafter at every decoded token. That
-  cost ~1 ms per token at 470K: 70 instead of 76 t/s, even where nothing was drafted.
+- ROCm's QSA top-k and indexer kernels caught up in R176: a 1024-token prompt at 262K of KV takes 432.7 ms, against 460.6
+  before and 436.2 on Vulkan.
 - f8 against f16 KV at 475K: KL 0.0079, the same as a change of ubatch size.
 
 ### ROCm (HIP) against Vulkan

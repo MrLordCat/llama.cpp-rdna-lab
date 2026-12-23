@@ -238,6 +238,8 @@ Memwatch now appends every sample, so a run stopped early keeps its memory trace
 
 ## 10. The agent bench (`lab longctx`) and what it found
 
+(Since 2026-12-23 `lab agent` replaces it: [R178](R178_agent_sessions.md).)
+
 The harness of section 8 became a repository bench: `python -I scripts/lab/lab.py longctx <lane>`, with
 the lanes `longctx-q4-rocm` and `longctx-q4` (Vulkan). Both run the `serve.ps1 q4 -Ctx 486400` plan as users
 get it, ngram-v2 included. `--ctx max` takes the model's `context_length` from the GGUF instead.

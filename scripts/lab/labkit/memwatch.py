@@ -187,6 +187,17 @@ class MemWatch:
     def samples(self) -> list[Sample]:
         return read_samples(self.out)
 
+    def wait_after(self, t: float, timeout: float = 10.0) -> float:
+        """The time of the first sweep taken after t, for a reference that already holds what the server allocated last
+        (its compute buffers come in the second before it is ready); t itself when no sample comes in time."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            later = [s.t for s in self.samples() if s.t > t]
+            if later:
+                return min(later)
+            time.sleep(0.2)
+        return t
+
     def stop(self, timeout: float = 30.0) -> None:
         if self.proc is None:
             return
