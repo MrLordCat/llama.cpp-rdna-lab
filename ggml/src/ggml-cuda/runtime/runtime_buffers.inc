@@ -1078,11 +1078,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_expert_arena_alloc_buffer(ggml_ba
     // 1/8 of headroom: the first real ubatch of a prompt planned 6% more than the reserve, and a buffer that is given
     // back and lent again larger has to go below the ring and the scratch
     size += GGML_PAD(size / 8, 128);
+    // R182: the ring gives way first (the next prompt graph makes a new one): a buffer that is replaced by a larger one
+    // must not end up below the ring, with a hole above it that nothing else is large enough to fill
+    ggml_cuda_prefetch_release(device);
     char * ptr = ggml_cuda_expert_arena_lend(device, size, true);
-    if (ptr == nullptr) {
-        ggml_cuda_prefetch_release(device);  // the next prompt graph makes a new ring
-        ptr = ggml_cuda_expert_arena_lend(device, size, false);
-    }
     if (ptr == nullptr) {
         GGML_LOG_WARN("%s: device %d: %.1f MiB do not fit the expert arena\n", __func__, device, size / 1024.0 / 1024.0);
         return ggml_backend_buft_alloc_buffer(normal, size);

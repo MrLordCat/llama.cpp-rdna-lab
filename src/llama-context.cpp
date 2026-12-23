@@ -956,6 +956,15 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    // R182: after a decode the prompt scheduler waits in sched_tg. Bring it back, so that the reset below frees its compute
+    // buffer before the new one is reserved. It used to live until the new decode scheduler replaced it: two prompt buffers
+    // at once, and in an expert arena the new one went below the prefetch ring for good and took the rows of the caches.
+    if (sched_is_tg && sched_tg) {
+        std::swap(sched, sched_tg);
+        std::swap(gf_res_prev, gf_res_prev_tg);
+        sched_is_tg = false;
+    }
+
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 

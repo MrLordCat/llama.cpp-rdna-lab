@@ -71,6 +71,7 @@ batches, which makes its one read of 2,052 tokens about 0.5 s slower than now.
 
 ## Next
 
-1. The first tokens after a turn still decode at 25-30 t/s when the answer is short: the caches are cold (R177 4f).
+1. The first tokens after a turn still decode at 25-30 t/s when the answer is short: the caches are cold (R177 4f). Part of it
+   was a hole in the arena, fixed in [R182](R182_arena_rows_after_a_turn.md).
 2. Batches of up to 256 tokens take the decode path at ~8 ms per token; above ~200 tokens the selection is now faster.
 3. The Vulkan tier copies whole tensors too.
