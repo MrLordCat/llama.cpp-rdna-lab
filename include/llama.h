@@ -1019,7 +1019,9 @@ extern "C" {
     // Fork (D165 H5): read back only the k largest logits of every output row instead of the whole
     // vocabulary (0 = off). While it is on, llama_get_logits/llama_get_logits_ith return NULL and the
     // candidates come from llama_get_logits_topk_ith. Exact for a sampler chain that starts with top-k <= k.
-    LLAMA_API void llama_set_logits_topk(struct llama_context * ctx, int32_t k);
+    // keep_full (R183): the full logits of the last decode stay readable: llama_get_logits/llama_get_logits_ith
+    // copy them from the device on the first call (for a sampler that needs the whole vocabulary only at times).
+    LLAMA_API void llama_set_logits_topk(struct llama_context * ctx, int32_t k, bool keep_full);
 
     // Candidates of output i from the last decode when it used the top-k readback: returns their count and
     // sets ids/logits (unsorted), or returns 0 when the full logits are available instead.

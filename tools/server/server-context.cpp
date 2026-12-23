@@ -1229,6 +1229,15 @@ private:
 
         n_ctx = llama_n_ctx(ctx);
 
+        // R183: the default sampler chain says at load whether the graphs get the top-k tail, so the warm-ups below
+        // and the first request reserve the schedulers with it, and no later request has to
+        {
+            common_sampler_ptr smpl(common_sampler_init(model, params_base.sampling));
+            bool keep_full = false;
+            const int32_t k = smpl ? common_sampler_logits_topk(smpl.get(), &keep_full) : 0;
+            llama_set_logits_topk(ctx, k, keep_full);
+        }
+
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
         {
@@ -3469,14 +3478,17 @@ private:
             // D165 H5: read back only the top-k logits when every active slot's sampler chain allows it
             {
                 int32_t topk = -1;
+                bool keep_full = false;
                 for (auto & slot : slots) {
                     if (!slot.is_processing()) {
                         continue;
                     }
-                    const int32_t k = slot.smpl ? common_sampler_logits_topk(slot.smpl.get()) : 0;
+                    bool keep = false;
+                    const int32_t k = slot.smpl ? common_sampler_logits_topk(slot.smpl.get(), &keep) : 0;
                     topk = topk < 0 ? k : ((k == 0 || topk == 0) ? 0 : std::max(topk, k));
+                    keep_full = keep_full || keep;
                 }
-                llama_set_logits_topk(ctx, std::max(0, topk));
+                llama_set_logits_topk(ctx, std::max(0, topk), keep_full);
             }
 
             const bool trace_spec_phase = server_env_enabled("LLAMA_SPEC_SERVER_PHASE_TIMING") &&

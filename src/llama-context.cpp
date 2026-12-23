@@ -933,17 +933,9 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    // R176: the graphs are reserved with the top-k tail at its capacity, so that a smaller k of a later request
-    // fits the plan (see sched_reserved_logits_topk); the requested k is restored on every exit
-    struct logits_topk_guard {
-        int32_t & k;
-        int32_t   saved;
-        ~logits_topk_guard() { k = saved; }
-    } topk_guard { logits_topk, logits_topk };
-    const int32_t topk_cap = logits_topk_reserve_enabled() ? logits_topk_capacity(graph_logits_topk()) : 0;
-    if (topk_cap > 0) {
-        logits_topk = topk_cap;
-    }
+    // R176: the graphs are reserved with the top-k tail at its capacity (see sched_reserved_logits_topk)
+    const int32_t topk_cap = logits_topk_reserve_enabled() ? graph_logits_topk() : 0;
+    logits_full = {}; // R183: the graph that holds them goes away
 
     const uint32_t n_seqs = cparams.n_seq_max;
     // V174 fix 4: n_ubatch_run is cparams.n_ubatch unless decode() stepped it down after a failed reserve
@@ -1511,7 +1503,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
 
 float * llama_context::get_logits() {
         if (d143_poisoned) return nullptr;
-    if (logits_topk_last > 0) {
+    if (logits_topk_last > 0 && !logits_full_fetch()) {
         LLAMA_LOG_ERROR("%s: the last decode read back only the top-%d logits (llama_set_logits_topk)\n", __func__, logits_topk_last);
         return nullptr;
     }
@@ -1520,8 +1512,36 @@ float * llama_context::get_logits() {
     return logits.data;
 }
 
-void llama_context::set_logits_topk(int32_t k) {
-    logits_topk = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : std::max(0, k);
+void llama_context::set_logits_topk(int32_t k, bool keep_full) {
+    // R183: the tail stays in the graphs, so a huge k must not: it would cost more than the full logits
+    const int32_t k_limit = 1024;
+    logits_topk      = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || k <= 0 || k > k_limit ? 0 : k;
+    logits_topk_max  = std::max(logits_topk_max, logits_topk);
+    logits_topk_keep = keep_full;
+}
+
+bool llama_context::logits_full_fetch() {
+    if (logits_full.ready) {
+        return true;
+    }
+    if (logits_full.tensor == nullptr || logits.data == nullptr) {
+        return false;
+    }
+    const int64_t n_vocab = model.vocab.n_tokens();
+    GGML_ASSERT((size_t) (n_outputs*n_vocab) <= logits.size);
+    ggml_backend_tensor_get(logits_full.tensor, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+    logits_full.tensor = nullptr;
+    // the values read back by the decode prove that nothing has written over the graph's output since
+    for (int64_t j = 0; j < (int64_t) n_outputs*logits_topk_last; ++j) {
+        const float * row = logits.data + (j/logits_topk_last)*n_vocab;
+        if (memcmp(&row[logits_topk_ids[j]], &logits_topk_vals[j], sizeof(float)) != 0) {
+            LLAMA_LOG_ERROR("%s: the full logits of the last decode are gone from the device\n", __func__);
+            return false;
+        }
+    }
+    LLAMA_LOG_DEBUG("%s: read the full logits of %d rows\n", __func__, (int) n_outputs);
+    logits_full.ready = true;
+    return true;
 }
 
 int32_t llama_context::get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals) {
@@ -1609,7 +1629,7 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 
 float * llama_context::get_logits_ith(int32_t i) {
         if (d143_poisoned) return nullptr;
-    if (logits_topk_last > 0) {
+    if (logits_topk_last > 0 && !logits_full_fetch()) {
         LLAMA_LOG_ERROR("%s: the last decode read back only the top-%d logits (llama_set_logits_topk)\n", __func__, logits_topk_last);
         return nullptr;
     }
@@ -2958,10 +2978,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const bool uses_tg_scheduler =
         (sched_tg || sched_is_tg) && (n_tokens_all <= sched_tg_max_seq_tokens || n_ubatch_arena > 0);
-    // R176: the graphs gain or lose the top-k tail, or need a larger k than the reserve: reserve both schedulers
+    // R176: the graphs gain the top-k tail, or need a larger k than the reserve: reserve both schedulers
     // again (a kept NextN TG scheduler was reserved without it)
-    if (logits_topk_reserve_enabled() && logits_topk_capacity(graph_logits_topk()) != sched_reserved_logits_topk &&
-            (graph_logits_topk() == 0 || graph_logits_topk() > sched_reserved_logits_topk)) {
+    if (logits_topk_reserve_enabled() && graph_logits_topk() != sched_reserved_logits_topk) {
         LLAMA_LOG_DEBUG("%s: logits top-k %d (reserved for %d): reserving the schedulers again\n", __func__,
                 graph_logits_topk(), sched_reserved_logits_topk);
         sched_need_reserve = true;
@@ -3074,7 +3093,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     // D165 H5: host buffers for the top-k readback (grown only between decodes, after the copies landed)
     logits_topk_last = 0;
-    const int32_t topk_req = (!has_samplers && !output_all) ? logits_topk : 0;
+    logits_full = {};
+    const int32_t topk_req = (!has_samplers && !output_all && logits_topk > 0) ? graph_logits_topk() : 0;
     if (topk_req > 0 && logits_topk_ids.size() < (size_t) n_outputs_all * topk_req) {
         synchronize();
         logits_topk_ids.resize((size_t) n_outputs_all * topk_req);
@@ -3262,6 +3282,19 @@ int llama_context::decode(const llama_batch & batch_inp) {
             ggml_backend_tensor_get_async(backend_vals, res->t_topk_vals, logits_topk_vals.data() + n_outputs_prev*topk_req,
                     0, n_outputs*topk_req*sizeof(float));
             n_ubatch_topk++;
+
+            // R183: the last graph keeps the full logits on the device until the next decode; the rows of an
+            // earlier graph are read now
+            if (logits_topk_keep && logits.data && t_logits) {
+                if (n_outputs == n_outputs_all && n_tokens_prev + ubatch.n_tokens == n_tokens_all) {
+                    logits_full.tensor = t_logits;
+                } else {
+                    GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                    ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), t_logits), t_logits,
+                            logits.data + n_outputs_prev*n_vocab, 0, n_outputs*n_vocab*sizeof(float));
+                    logits_full.ready = true;
+                }
+            }
         } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             n_ubatch_full++;
         }
@@ -3414,6 +3447,14 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 output_ids[out_ids[i]] = i;
             }
         }
+    }
+
+    // R183: output_reorder() swaps the rows once, so they must be on the host by then
+    if (logits_full.tensor && !output_swaps.empty()) {
+        ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), logits_full.tensor), logits_full.tensor,
+                logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        logits_full.tensor = nullptr;
+        logits_full.ready  = true;
     }
 
     // wait for the computation to finish (automatically done when obtaining the model output)
@@ -3813,8 +3854,12 @@ int32_t llama_context::logits_topk_capacity(int32_t k) {
 
 int32_t llama_context::graph_logits_topk() const {
     // D165 H5: only the target context, without backend samplers and outside embedding mode
-    return (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && sampling.samplers.empty() && !cparams.embeddings)
-        ? logits_topk : 0;
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || !sampling.samplers.empty() || cparams.embeddings) {
+        return 0;
+    }
+    // R183: once a request has asked for it the tail stays, whatever the next requests read: an agent's side
+    // requests (title, subagent) used to switch the graphs and back, with a reserve of both schedulers each time
+    return logits_topk_reserve_enabled() ? logits_topk_capacity(logits_topk_max) : logits_topk;
 }
 
 ggml_status llama_context::graph_compute(
@@ -5193,8 +5238,8 @@ float * llama_get_logits(llama_context * ctx) {
     return ctx->get_logits();
 }
 
-void llama_set_logits_topk(llama_context * ctx, int32_t k) {
-    ctx->set_logits_topk(k);
+void llama_set_logits_topk(llama_context * ctx, int32_t k, bool keep_full) {
+    ctx->set_logits_topk(k, keep_full);
 }
 
 int32_t llama_get_logits_topk_ith(llama_context * ctx, int32_t i, const llama_token ** ids, const float ** logits) {

@@ -128,7 +128,8 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // full: the whole vocabulary, also when the decode read back only the top-k logits
+    void set_logits(struct llama_context * ctx, int idx, bool full) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -153,7 +154,7 @@ struct common_sampler {
         } else {
             const llama_token * topk_ids  = nullptr;
             const float       * topk_vals = nullptr;
-            const int32_t n_topk = llama_get_logits_topk_ith(ctx, idx, &topk_ids, &topk_vals);
+            const int32_t n_topk = full ? 0 : llama_get_logits_topk_ith(ctx, idx, &topk_ids, &topk_vals);
             if (n_topk > 0) {
                 // D165 H5: only the k largest logits were read back (common_sampler_logits_topk said the chain
                 // allows it). Keep them in token-id order, like the full array the chain would have seen.
@@ -583,7 +584,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
-    gsmpl->set_logits(ctx, idx);
+    // R183: a grammar applied before the chain and a forced token need more than the top-k candidates
+    const bool full = (grammar_first && grammar_should_apply(gsmpl)) ||
+        (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING);
+
+    gsmpl->set_logits(ctx, idx, full);
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
@@ -615,7 +620,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, true);
 
     llama_sampler_apply(rbudget,  &cur_p);
 
@@ -755,18 +760,21 @@ llama_token common_sampler_last(const struct common_sampler * gsmpl) {
     return gsmpl->prev.rat(0);
 }
 
-int32_t common_sampler_logits_topk(const struct common_sampler * gsmpl) {
+int32_t common_sampler_logits_topk(const struct common_sampler * gsmpl, bool * keep_full) {
     // D165 H5: how many of the largest logits per row this chain needs to give the same result as the full
     // vocabulary, or 0 when it needs the full logits. Exact when every active sampler before top-k only
     // lowers logits (logit bias <= 0): the top k after it are among the top k + (number of lowered tokens).
-    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget) {
+    *keep_full = false;
+    if (!gsmpl) {
         return 0;
     }
+    // on by default; 0 reads the full logits, 2 reads them for a grammar or a reasoning budget (before R183)
     static const int32_t env_mode = [] {
-        const char * v = std::getenv("LLAMA_LOGITS_TOPK"); // on by default; LLAMA_LOGITS_TOPK=0 reads the full logits
+        const char * v = std::getenv("LLAMA_LOGITS_TOPK");
         return v ? std::atoi(v) : 1;
     }();
-    if (env_mode == 0) {
+    const bool may_need_full = gsmpl->grmr || gsmpl->rbudget;
+    if (env_mode == 0 || (env_mode == 2 && may_need_full)) {
         return 0;
     }
     const auto & p = gsmpl->params;
@@ -792,6 +800,7 @@ int32_t common_sampler_logits_topk(const struct common_sampler * gsmpl) {
             continue;
         }
         if (name == "top-k") {
+            *keep_full = may_need_full;
             return p.top_k + extra;
         }
         return 0; // an active sampler before top-k needs the whole vocabulary

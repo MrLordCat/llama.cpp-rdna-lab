@@ -101,8 +101,10 @@ llama_token common_sampler_last(const struct common_sampler * gsmpl);
 std::string common_sampler_print(const struct common_sampler * gsmpl);
 
 // D165 H5: k for llama_set_logits_topk that leaves this chain's result unchanged, or 0 when it needs
-// the full logits (grammar, reasoning budget, n_probs, an active sampler before top-k, positive bias)
-int32_t common_sampler_logits_topk(const struct common_sampler * gsmpl);
+// the full logits (n_probs, an active sampler before top-k, positive bias).
+// R183: keep_full is set when single tokens may need them all the same (a grammar rejects the sampled token,
+// a reasoning budget forces its end); it goes to llama_set_logits_topk as is
+int32_t common_sampler_logits_topk(const struct common_sampler * gsmpl, bool * keep_full);
 
 // get a string representation of the last accepted tokens
 std::string common_sampler_prev_str(common_sampler * gsmpl, llama_context * ctx, int n);

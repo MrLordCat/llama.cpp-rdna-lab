@@ -69,7 +69,7 @@ struct llama_context {
     float * get_logits_ith(int32_t i);
 
     // D165 H5: top-k logits readback
-    void    set_logits_topk(int32_t k);
+    void    set_logits_topk(int32_t k, bool keep_full);
     int32_t get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals);
 
     float * get_embeddings();
@@ -262,6 +262,8 @@ private:
 
     // D165 H5: the logits top-k the graphs are built with (0: no top-k tail)
     int32_t graph_logits_topk() const;
+    // R183: get the full logits after a top-k readback that keeps them; false: they are not available
+    bool    logits_full_fetch();
     // R176: the k the schedulers are reserved with for a requested k: 0 for 0, else a power of two >= 64
     static int32_t logits_topk_capacity(int32_t k);
     static bool    logits_topk_reserve_enabled();
@@ -352,7 +354,14 @@ private:
 
     // D165 H5: k largest logits per output row (instead of the full logits) when logits_topk > 0
     int32_t logits_topk      = 0; // requested for the next decodes (target contexts only)
+    int32_t logits_topk_max  = 0; // R183: the largest k asked for so far, see graph_logits_topk
     int32_t logits_topk_last = 0; // what the last decode produced (0 = full logits)
+    bool    logits_topk_keep = false; // R183: the next decodes keep the full logits readable
+    // R183: the full logits next to a top-k readback: still on the device (tensor), or in logits.data (ready)
+    struct {
+        ggml_tensor * tensor = nullptr;
+        bool          ready  = false;
+    } logits_full;
     std::vector<llama_token> logits_topk_ids;
     std::vector<float>       logits_topk_vals;
 
@@ -389,8 +398,9 @@ private:
     // R176: the top-k capacity of the last reserve (logits_topk_capacity, 0: no tail). The top-k tail (4 nodes)
     // changes the graph topology; real graphs that differ from the reserve graph re-plan the compute buffers on
     // every ubatch as the KV grows, and at 475K that grew them past the card (the server sets the top-k only
-    // after the reserve at load). A smaller k fits the plan, so only the tail coming or going or a larger k
-    // reserves again: a full reserve on a nearly full card under WDDM can land the new buffers in shared memory
+    // after the reserve at load). R183: the graphs keep the tail from the first request that wants it, at the
+    // capacity of the largest k, also for requests that read the full logits. Only a larger k reserves again: a
+    // full reserve takes 25-40 ms, and on a nearly full card under WDDM it can land the new buffers in shared memory
     int32_t sched_reserved_logits_topk = 0;
     // V174 fix 4 (reserve ladder): the ubatch the PP scheduler is reserved for and decode() splits batches into;
     // cparams.n_ubatch unless a prompt reserve failed and decode() retried it at a smaller size
