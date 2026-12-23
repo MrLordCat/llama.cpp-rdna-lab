@@ -4113,7 +4113,16 @@ constexpr int GGML_CUDA_EXPERT_PREFETCH_MAX = 8;
 // R177: a disk tensor is read into the staging buffer in quarters on a stream of its own, so that reading a quarter
 // overlaps the PCIe copy of the one before; before, the whole read and then the whole copy ran in sequence.
 // GGML_CUDA_DISK_PIPELINE=0: off.
-constexpr int GGML_CUDA_DISK_PIPE_SLOTS = 4;
+constexpr int    GGML_CUDA_DISK_PIPE_SLOTS = 4;
+constexpr size_t GGML_CUDA_DISK_PIPE_MIN   = (size_t) 64 << 20;  // smaller tensors are read in one piece
+
+static bool ggml_cuda_disk_pipeline_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_CUDA_DISK_PIPELINE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return on;
+}
 
 struct ggml_cuda_expert_prefetch {
     bool         failed    = false;
@@ -4131,6 +4140,7 @@ struct ggml_cuda_expert_prefetch {
     // copies enqueued ahead of their nodes, in graph order: src0->data and slot
     const void * pending_key[GGML_CUDA_EXPERT_PREFETCH_MAX]  = {};
     int          pending_slot[GGML_CUDA_EXPERT_PREFETCH_MAX] = {};
+    bool         pending_sel[GGML_CUDA_EXPERT_PREFETCH_MAX]  = {};  // R179: only the experts of the layer's selection
     int          n_pending = 0;
     int          next_slot = 0;  // round robin: a slot comes back after the N-1 copies that follow it
 };
@@ -4241,8 +4251,7 @@ static int ggml_cuda_prefetch_take_slot(ggml_cuda_expert_prefetch & pf) {
     return s;
 }
 
-// the tensor from its file through the staging buffer to dst, read and copy overlapping
-static void ggml_cuda_prefetch_disk_pipeline(ggml_cuda_expert_prefetch & pf, ggml_cuda_disk_source * ds, char * stage, char * dst) {
+static void ggml_cuda_prefetch_disk_streams(ggml_cuda_expert_prefetch & pf) {
     if (pf.rstream == nullptr) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&pf.rstream, cudaStreamNonBlocking));
         for (int k = 0; k < GGML_CUDA_DISK_PIPE_SLOTS; k++) {
@@ -4250,6 +4259,11 @@ static void ggml_cuda_prefetch_disk_pipeline(ggml_cuda_expert_prefetch & pf, ggm
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.copied[k], cudaEventDisableTiming));
         }
     }
+}
+
+// the tensor from its file through the staging buffer to dst, read and copy overlapping
+static void ggml_cuda_prefetch_disk_pipeline(ggml_cuda_expert_prefetch & pf, ggml_cuda_disk_source * ds, char * stage, char * dst) {
+    ggml_cuda_prefetch_disk_streams(pf);
     if (ds->pieces.empty()) {
         // twice as many pieces as slots; a piece fits its slot because the staging holds the largest disk tensor
         const size_t slot = (ggml_cuda_disk_stages[ds->device].size / GGML_CUDA_DISK_PIPE_SLOTS) & ~(size_t) 4095;
@@ -4274,22 +4288,244 @@ static void ggml_cuda_prefetch_disk_pipeline(ggml_cuda_expert_prefetch & pf, ggm
     }
 }
 
-static void ggml_cuda_prefetch_enqueue(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, const ggml_tensor * src0, int s) {
+// R179: a short batch does not need every expert. A turn of 300-2000 new tokens routes to 50-87% of the experts of a
+// layer (NemoChonk, 512 each) and part of them is in the expert caches, yet the ring copied every tensor whole, so any
+// turn above the decode path cost the same 4 s. For batches up to GGML_CUDA_EXPERT_SELECT tokens (default 4096, 0 = off)
+// the layer waits for its routing: the missing experts go into the ring slot over PCIe, the cached ones inside VRAM. The
+// slot keeps the layout of the whole tensor, so the node and the warm-up of the caches compute the same as before.
+struct ggml_cuda_expert_selection {
+    int32_t *            dev      = nullptr;  // routed[n_exp] slot[n_exp] action[n_exp]
+    int                  cap      = 0;
+    std::vector<int32_t> action;              // per expert: cache slot, or one of the two below
+    const ggml_cgraph *  cgraph   = nullptr;  // the layer of the plan
+    const ggml_tensor *  ids      = nullptr;
+    const int32_t *      state    = nullptr;
+    int                  node_idx = -1;       // the last node that used it
+    int                  max_slot = -1;
+    bool                 use      = false;    // false: too little to save, copy the tensors whole
+};
+constexpr int32_t GGML_CUDA_EXPERT_FETCH  = -1;
+constexpr int32_t GGML_CUDA_EXPERT_ABSENT = -2;
+
+static ggml_cuda_expert_selection ggml_cuda_expert_selections[GGML_CUDA_MAX_DEVICES];
+
+static int64_t ggml_cuda_expert_select_tokens() {
+    static const int64_t n = [] {
+        const char * v = getenv("GGML_CUDA_EXPERT_SELECT");
+        return v ? (int64_t) atoll(v) : (int64_t) 4096;
+    }();
+    return n;
+}
+
+static int64_t ggml_cuda_prefetch_wrap_tokens();
+
+// a full ubatch of a longer prompt is left out: its copies run ahead of the routing, next to a compute part that is long.
+// The backend does not know the ubatch size: full = a round number of tokens, none larger streamed on this device so far
+static bool ggml_cuda_expert_select_batch(int device, int64_t n_tok) {
+    static int64_t largest[GGML_CUDA_MAX_DEVICES] = {};
+    largest[device] = std::max(largest[device], n_tok);
+    const bool full = n_tok >= ggml_cuda_prefetch_wrap_tokens() && n_tok % 256 == 0 && n_tok == largest[device];
+    return n_tok <= ggml_cuda_expert_select_tokens() && !full;
+}
+
+static __global__ void ggml_cuda_expert_routed_kernel(const char * __restrict__ ids, const size_t ids_nb0, const size_t ids_nb1,
+        const int n_used, const int n_tokens, const int n_exp, const int32_t * __restrict__ map, const int S, int32_t * __restrict__ out) {
+    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
+        out[e]         = 0;
+        out[n_exp + e] = map != nullptr && map[e] < S ? map[e] : -1;
+    }
+    __syncthreads();
+    const int n_in = n_used * n_tokens;
+    for (int i = threadIdx.x; i < n_in; i += blockDim.x) {
+        const int e = *(const int32_t *) (ids + (size_t) (i / n_used) * ids_nb1 + (size_t) (i % n_used) * ids_nb0);
+        if (e >= 0 && e < n_exp) {
+            out[e] = 1;
+        }
+    }
+}
+
+// cached experts into the ring slot. An absent expert only gets its first bytes zeroed: the matmul kernels read the last
+// row of the expert before it up to the row padding, and bytes of another tensor could be a NaN there.
+static __global__ void ggml_cuda_expert_ring_from_cache_kernel(const int32_t * __restrict__ action, const char * __restrict__ w,
+        char * __restrict__ dst, const size_t ebytes, const size_t stride, const size_t pad) {
+    const int     e = blockIdx.x;
+    const int32_t a = action[e];
+    if (a >= 0) {
+        ggml_cuda_expert_copy(w + (size_t) a * stride, dst + (size_t) e * ebytes, ebytes, 0);
+    } else if (a == GGML_CUDA_EXPERT_ABSENT) {
+        ggml_cuda_expert_copy(nullptr, dst + (size_t) e * ebytes, 0, pad);
+    }
+}
+
+// The selection for a node about to be streamed; nullptr = copy whole tensors. Planned at the first streamed tensor of a
+// layer: its warm-up changes the shared cache state, while the caches of the other tensors still hold what the old one says.
+static ggml_cuda_expert_selection * ggml_cuda_expert_select(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+        const ggml_tensor * node) {
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * ids  = node->src[2];
+    const int           n    = (int) src0->ne[2];
+    if (!ggml_cuda_expert_select_batch(ctx.device, ggml_cuda_host_stage_tokens(node)) || ids == nullptr || ids->type != GGML_TYPE_I32 ||
+            ids->ne[2] != 1 || ids->ne[3] != 1 || src0->ne[3] != 1 || n > 1024 || src0->nb[2] % 16 != 0) {
+        return nullptr;
+    }
+    if (ggml_cuda_tensor_is_disk(src0) && (!ggml_cuda_disk_pipeline_enabled() || ggml_nbytes(src0) < GGML_CUDA_DISK_PIPE_MIN)) {
+        return nullptr;
+    }
+    ggml_cuda_expert_selection &   sel   = ggml_cuda_expert_selections[ctx.device];
+    const ggml_cuda_expert_cache * c     = ggml_cuda_expert_cache_get(ctx, src0);
+    const int32_t *                state = c != nullptr ? c->state() : nullptr;
+    const int                      S     = c != nullptr ? c->in_use() : 0;
+    if (sel.cgraph != cgraph || sel.ids != ids || sel.state != state || i <= sel.node_idx || (int) sel.action.size() != n) {
+        if (sel.cap < n) {
+            if (sel.dev != nullptr) {
+                CUDA_CHECK(cudaFree(sel.dev));
+            }
+            CUDA_CHECK(cudaMalloc((void **) &sel.dev, 3 * (size_t) n * sizeof(int32_t)));
+            sel.cap = n;
+        }
+        ggml_cuda_expert_routed_kernel<<<1, 256, 0, ctx.stream()>>>((const char *) ids->data, ids->nb[0], ids->nb[1],
+            (int) ids->ne[0], (int) ids->ne[1], n, state, S, sel.dev);
+        CUDA_CHECK(cudaGetLastError());
+        std::vector<int32_t> got(2 * (size_t) n);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        CUDA_CHECK(cudaMemcpy(got.data(), sel.dev, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+        // the warm-up fills S slots from the ring slot: with fewer routed experts it takes the lowest other ids
+        int n_need = 0;
+        for (int e = 0; e < n; e++) {
+            n_need += got[e];
+        }
+        for (int e = 0; e < n && n_need < S; e++) {
+            if (got[e] == 0) {
+                got[e] = 1;
+                n_need++;
+            }
+        }
+        int n_fetch  = 0;
+        sel.max_slot = -1;
+        sel.action.assign(n, GGML_CUDA_EXPERT_ABSENT);
+        for (int e = 0; e < n; e++) {
+            if (got[e] != 0) {
+                sel.action[e] = got[n + e] >= 0 ? got[n + e] : GGML_CUDA_EXPERT_FETCH;
+                sel.max_slot  = std::max(sel.max_slot, sel.action[e]);
+                n_fetch      += got[n + e] < 0;
+            }
+        }
+        sel.use    = n_fetch * 10 <= n * 9;
+        sel.cgraph = cgraph;
+        sel.ids    = ids;
+        sel.state  = state;
+        if (sel.use) {
+            // the stream is idle, so no kernel reads the list of the layer before
+            CUDA_CHECK(cudaMemcpy(sel.dev + 2 * (size_t) n, sel.action.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+    }
+    sel.node_idx = i;
+    // the arena may have taken rows back for scratch since the plan was made
+    return sel.use && sel.max_slot < S ? &sel : nullptr;
+}
+
+// host function: some experts of a tensor from its file into the staging buffer
+struct ggml_cuda_disk_experts {
+    const ggml_cuda_disk_source *          src = nullptr;
+    size_t                                 ebytes = 0;
+    std::vector<std::pair<size_t, char *>> parts;  // offset in the tensor, place in the staging buffer
+};
+
+static void ggml_cuda_disk_read_experts_cb(void * arg) {
+    std::unique_ptr<ggml_cuda_disk_experts> a((ggml_cuda_disk_experts *) arg);
+    const int nt = (int) std::min<size_t>(ggml_cuda_disk_threads(), a->parts.size());
+    std::vector<std::thread> th;
+    for (int t = 0; t < nt; t++) {
+        th.emplace_back([&a, t, nt] {
+            for (size_t k = t; k < a->parts.size(); k += nt) {
+                if (!ggml_cuda_disk_read(a->src->file, a->src->off + a->parts[k].first, a->parts[k].second, a->ebytes)) {
+                    GGML_ABORT("ggml_cuda: disk tier: cannot read an expert of '%s'", a->src->file->path.c_str());
+                }
+            }
+            ggml_cuda_disk_fence();
+        });
+    }
+    for (auto & t : th) {
+        t.join();
+    }
+    ggml_cuda_disk_fence();
+}
+
+// the missing experts of the selection into ring slot dst; neighbours go in one copy
+static void ggml_cuda_prefetch_selected(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, const ggml_tensor * src0,
+        const ggml_cuda_expert_selection & sel, char * dst) {
+    const size_t eb = src0->nb[2];
+    std::vector<int> fetch;
+    for (int e = 0; e < (int) sel.action.size(); e++) {
+        if (sel.action[e] == GGML_CUDA_EXPERT_FETCH) {
+            fetch.push_back(e);
+        }
+    }
+    // copies fetch[b..e), which lie one after another from src on (whole = false) or at their place in the tensor
+    const auto copy_runs = [&](size_t b, size_t e, const char * src, bool whole) {
+        for (size_t k = b; k < e;) {
+            size_t m = k + 1;
+            while (m < e && fetch[m] == fetch[m - 1] + 1) {
+                m++;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dst + (size_t) fetch[k] * eb, src + (whole ? (size_t) fetch[k] : k - b) * eb, (m - k) * eb,
+                                       cudaMemcpyHostToDevice, pf.stream));
+            k = m;
+        }
+    };
+    if (!ggml_cuda_tensor_is_disk(src0)) {
+        copy_runs(0, fetch.size(), (const char *) src0->data, true);
+        return;
+    }
+    const size_t n = ggml_nbytes(src0);
+    ggml_cuda_disk_source * ds = ggml_cuda_disk_source_get(src0->data);
+    if (ds == nullptr || ds->size != n) {
+        GGML_ABORT("ggml_cuda: disk tier: %s is not a whole registered tensor", src0->name);
+    }
+    char * stage = ggml_cuda_disk_stage_get(ctx.device);
+    ggml_cuda_prefetch_disk_streams(pf);
+    const size_t slot = (ggml_cuda_disk_stages[ctx.device].size / GGML_CUDA_DISK_PIPE_SLOTS) & ~(size_t) 4095;
+    const size_t per  = std::min(slot, n / (2 * GGML_CUDA_DISK_PIPE_SLOTS)) / eb;
+    GGML_ASSERT(per > 0);
+    for (size_t b = 0, i = 0; b < fetch.size(); b += per, i++) {
+        const size_t e = std::min(fetch.size(), b + per);
+        const int    k = (int) (i % GGML_CUDA_DISK_PIPE_SLOTS);
+        char * const s = stage + (size_t) k * slot;
+        auto * a  = new ggml_cuda_disk_experts;
+        a->src    = ds;
+        a->ebytes = eb;
+        for (size_t m = b; m < e; m++) {
+            a->parts.emplace_back((size_t) fetch[m] * eb, s + (m - b) * eb);
+        }
+        if (pf.copied_rec[k]) {
+            CUDA_CHECK(cudaStreamWaitEvent(pf.rstream, pf.copied[k], 0));
+        }
+        CUDA_CHECK(cudaLaunchHostFunc(pf.rstream, ggml_cuda_disk_read_experts_cb, a));
+        CUDA_CHECK(cudaEventRecord(pf.filled[k], pf.rstream));
+        CUDA_CHECK(cudaStreamWaitEvent(pf.stream, pf.filled[k], 0));
+        copy_runs(b, e, s, false);
+        CUDA_CHECK(cudaEventRecord(pf.copied[k], pf.stream));
+        pf.copied_rec[k] = true;
+    }
+}
+
+static void ggml_cuda_prefetch_enqueue(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, const ggml_tensor * src0, int s,
+        const ggml_cuda_expert_selection * sel = nullptr) {
     if (pf.freed_rec[s]) {
         CUDA_CHECK(cudaStreamWaitEvent(pf.stream, pf.freed[s], 0));
     }
     const size_t n = ggml_nbytes(src0);
-    if (ggml_cuda_tensor_is_disk(src0)) {
+    if (sel != nullptr) {
+        ggml_cuda_prefetch_selected(ctx, pf, src0, *sel, pf.slot[s]);
+    } else if (ggml_cuda_tensor_is_disk(src0)) {
         ggml_cuda_disk_source * ds = ggml_cuda_disk_source_get(src0->data);
         if (ds == nullptr || ds->size != n) {
             GGML_ABORT("ggml_cuda: disk tier: %s is not a whole registered tensor", src0->name);
         }
-        static const bool pipeline = [] {
-            const char * v = getenv("GGML_CUDA_DISK_PIPELINE");
-            return v == nullptr || atoi(v) != 0;
-        }();
+        const bool pipeline = ggml_cuda_disk_pipeline_enabled();
         ds->dst = ggml_cuda_disk_stage_get(ctx.device);
-        if (pipeline && n >= ((size_t) 64 << 20)) {
+        if (pipeline && n >= GGML_CUDA_DISK_PIPE_MIN) {
             ggml_cuda_prefetch_disk_pipeline(pf, ds, ds->dst, pf.slot[s]);
         } else {
             CUDA_CHECK(cudaLaunchHostFunc(pf.stream, ggml_cuda_disk_read_whole_cb, ds));
@@ -4320,6 +4556,7 @@ static int64_t ggml_cuda_prefetch_wrap_tokens() {
 // waits for them, because the disk reads of its expert caches use the same staging buffer.
 static void ggml_cuda_prefetch_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, bool captured) {
     ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[ctx.device];
+    ggml_cuda_expert_selections[ctx.device].cgraph = nullptr;  // R179: a plan is good for one evaluation
     if (pf.n_pending == 0) {
         return;
     }
@@ -4771,12 +5008,20 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0))) {
         return false;
     }
+    // R179: a batch that may select its experts copies nothing ahead of the routing, so only the tensors of this layer
+    const int64_t n_tok = ggml_cuda_host_stage_tokens(node);
+    const bool    short_batch = ggml_cuda_expert_select_batch(ctx.device, n_tok);
+    const ggml_cuda_expert_selection * sel = ggml_cuda_expert_select(ctx, cgraph, i, node);
     int s;
-    if (pf.n_pending > 0 && pf.pending_key[0] == src0->data) {
+    if (pf.n_pending > 0 && pf.pending_key[0] == src0->data && (sel != nullptr || !pf.pending_sel[0])) {
         s = pf.pending_slot[0];
+        if (!pf.pending_sel[0]) {
+            sel = nullptr;  // the ubatch before has already sent the whole tensor
+        }
         for (int k = 1; k < pf.n_pending; k++) {
             pf.pending_key[k - 1]  = pf.pending_key[k];
             pf.pending_slot[k - 1] = pf.pending_slot[k];
+            pf.pending_sel[k - 1]  = pf.pending_sel[k];
         }
         pf.n_pending--;
     } else {
@@ -4784,24 +5029,41 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
         // later copy into their slots runs after them on the same stream, and every refill waits for the slot's reader.
         pf.n_pending = 0;
         s = ggml_cuda_prefetch_take_slot(pf);
-        ggml_cuda_prefetch_enqueue(ctx, pf, src0, s);
+        ggml_cuda_prefetch_enqueue(ctx, pf, src0, s, sel);
     }
     CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[s], 0));
-    ggml_cuda_prefetch_check(ctx, src0, pf.slot[s]);
+    if (sel != nullptr) {
+        const ggml_cuda_expert_cache * c = ggml_cuda_expert_cache_get(ctx, src0);
+        ggml_cuda_expert_ring_from_cache_kernel<<<dim3((unsigned) src0->ne[2], 16), 256, 0, ctx.stream()>>>(
+            sel->dev + 2 * src0->ne[2], c ? c->w : nullptr, pf.slot[s], src0->nb[2], c ? c->stride : 0,
+            GGML_PAD(ggml_cuda_host_stage_row_pad(src0), 16));
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        ggml_cuda_prefetch_check(ctx, src0, pf.slot[s]);
+    }
 
     // keep the next n_slots - 1 nodes of this graph that will want a copy in flight; the slot of this node is the one
     // round robin hands out last, after them
     // (R177: past the end of the graph, the first nodes of the next one)
     int ahead = 0;
     // an uneven ubatch is the tail of its prompt: decode follows, which would wait for copies it has no use for
-    const int64_t n_tok  = ggml_cuda_host_stage_tokens(node);
-    const int     n_scan = n_tok >= ggml_cuda_prefetch_wrap_tokens() && n_tok % 256 == 0 ? cgraph->n_nodes + i : cgraph->n_nodes;
+    const int n_scan = !short_batch && n_tok >= ggml_cuda_prefetch_wrap_tokens() && n_tok % 256 == 0 ? cgraph->n_nodes + i : cgraph->n_nodes;
     for (int jj = i + 1; jj < n_scan && ahead < pf.n_slots - 1; jj++) {
         const int j = jj % cgraph->n_nodes;
         if (!ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
             continue;
         }
         const ggml_tensor * nx = cgraph->nodes[j]->src[0];
+        if (short_batch) {
+            if (cgraph->nodes[j]->src[2] != node->src[2]) {
+                break;
+            }
+            const ggml_cuda_expert_cache * c = sel != nullptr ? ggml_cuda_expert_cache_get(ctx, nx) : nullptr;
+            if (sel != nullptr && ((c != nullptr ? c->state() : nullptr) != sel->state || nx->ne[2] != src0->ne[2] ||
+                    nx->nb[2] % 16 != 0 || ggml_cuda_tensor_is_disk(nx) != ggml_cuda_tensor_is_disk(src0))) {
+                break;
+            }
+        }
         if (ahead < pf.n_pending) {
             if (pf.pending_key[ahead] != nx->data) {
                 break;
@@ -4812,9 +5074,10 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
             }
             const int t = ggml_cuda_prefetch_take_slot(pf);
             GGML_ASSERT(t != s);
-            ggml_cuda_prefetch_enqueue(ctx, pf, nx, t);
+            ggml_cuda_prefetch_enqueue(ctx, pf, nx, t, sel);
             pf.pending_key[pf.n_pending]  = nx->data;
             pf.pending_slot[pf.n_pending] = t;
+            pf.pending_sel[pf.n_pending]  = sel != nullptr;
             pf.n_pending++;
         }
         ahead++;

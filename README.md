@@ -49,8 +49,8 @@ RX 9070 XT 16 GB at stock settings.
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1261 | 81 s | 0.8 s / 21 s | 27 | 3 min 12 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1221 | 83 s | 1.1 s / 21 s | 48 | 2 min 15 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 822 | 4 min 43 s | 1.1 s / 43 s | 23 | 4 min 34 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2492 | 33 s | 4.2 s / 9 s | 42 | 6 min 02 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2407 | 88 s | 4.4 s / 11 s | 40 | 6 min 13 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2506 | 32 s | 2.6 s / 9 s | 42 | 5 min 30 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2400 | 88 s | 2.7 s / 11 s | 40 | 6 min 15 s |
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
@@ -61,8 +61,8 @@ RX 9070 XT 16 GB at stock settings.
   client cleared three old tool results, when 16-20K tokens have to be read again.
 - **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at
   300-360 t/s ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
-- **NemoChonk** is 50 GB of weights on 32 GB of VRAM. Any request with more than 256 new tokens starts after about 4 s,
-  because its experts come over PCIe. It also always reasons before it answers, so its work takes longer.
+- **NemoChonk** is 50 GB of weights on 32 GB of VRAM. A request with 300-2000 new tokens starts after 2.3-4.3 s,
+  because the experts it needs come over PCIe. It also always reasons before it answers, so its work takes longer.
 - All sessions in the table recalled every hidden record and made every tool call as asked. Measured on 2026-12-23, one
   run each.
 

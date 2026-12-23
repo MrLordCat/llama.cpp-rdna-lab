@@ -221,8 +221,8 @@ one run per row:
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 101,776 in 80.7 s | 1261 t/s | 0.81 / 21.14 s | 5.03 s | 29 / 27 t/s | 162 t/s | 85 | 192 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 83.4 s | 1221 t/s | 1.13 / 20.98 s | 4.36 s | 58 / 48 t/s | 193 t/s | 1,672 | 135 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 232,603 in 283.0 s | 822 t/s | 1.13 / 42.53 s | 7.69 s | 23 / 23 t/s | 116 t/s | 3,425 | 274 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.5 s | 2492 t/s | 4.19 / 9.11 s | 8.09 s | 40 / 42 t/s | 40 t/s | 3,702 | 362 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 88.1 s | 2407 t/s | 4.35 / 11.09 s | 8.26 s | 37 / 40 t/s | 37 t/s | 3,523 | 373 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.4 s | 2506 t/s | 2.58 / 9.09 s | 7.90 s | 40 / 42 t/s | 40 t/s | 3,600 | 330 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 88.3 s | 2400 t/s | 2.73 / 11.05 s | 8.24 s | 37 / 40 t/s | 37 t/s | 3,215 | 375 s |
 
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
@@ -231,8 +231,8 @@ one run per row:
 - Qwen3.8 with MTP on ROCm crashed in part of the earlier sessions. The cause, a pointer past the end of the staging buffer,
   is fixed ([R178](research/experiments/R178_agent_sessions.md), "With MTP"); the row is from a session after the fix.
 - NemoChonk reasons before every answer (`reasoning_effort` low); its answers are 2-4 times longer.
-- NemoChonk at 128K: the bench reported a late first word, because the limit for every model was 3 s plus 2 ms per new token.
-  The limit of this model starts at 5 s now; its fixed cost of about 4.2 s is an open item of R178, not a broken cache.
+- NemoChonk rows: measured with the expert selection of [R179](research/experiments/R179_expert_selection.md); before it the
+  median wait for the first word was 4.2-4.4 s.
 - ROCm, Qwen4 at 475K: the bench reported 631 MiB of spill against a limit of 512, because its reference sample was taken
   before the compute buffers existed. From the sample after the load the growth is 502 MiB. The bench waits for that sample
   now; the other rows are inside the limit.

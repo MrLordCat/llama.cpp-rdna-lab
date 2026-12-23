@@ -129,7 +129,6 @@ Lanes `agent-q4-mtp-rocm`, `agent-q4-mtp-vulkan`, `agent-qwen38-mtp-rocm`; numbe
 
 ## Next
 
-1. NemoChonk: a turn of 257-2000 new tokens starts after 4.2 s whatever its size, because the prompt path streams every
-   expert layer over PCIe once per ubatch. Streaming only the experts that a short ubatch routes to would shorten it.
+1. NemoChonk's fixed 4.2 s in front of a turn of 257-2000 new tokens: done in [R179](R179_expert_selection.md).
 2. A side request at 475K waits 2 s while the main chat is saved to RAM, and the next turn 1.6 s while it is loaded.
 3. The token cache does not cover the multimodal path (`process_mtmd_prompt`).
