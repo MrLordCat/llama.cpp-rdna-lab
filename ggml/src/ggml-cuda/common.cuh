@@ -1216,6 +1216,8 @@ struct ggml_cuda_graph {
     std::vector<d149_put>        d149_puts;
     bool                         d149_dirty = false;
     uint64_t                     kvpc_epoch = 0;  // R173 P2c: ggml_cuda_kv_pool_cache_epoch() at the last capture
+    uint64_t                     arena_epoch  = 0;  // R177: layout and rows of the expert arena at the last capture
+    int                          arena_active = 0;
     void clear_chunks() {
         for (auto & inst : chunk_instances) {
             if (inst != nullptr) {
@@ -1619,13 +1621,19 @@ struct ggml_backend_cuda_context {
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
 
-    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device, int stream_no);
+    // R177: next to an expert arena the graphs of the prompt scheduler have a pool of their own, which takes its buffers
+    // from the arena: decode uses that VRAM for cached experts
+    std::unique_ptr<ggml_cuda_pool> prompt_pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+    bool prompt_graph = false;
+
+    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device, int stream_no, bool arena);
 
     ggml_cuda_pool & pool(int device) {
-        if (pools[device][curr_stream_no] == nullptr) {
-            pools[device][curr_stream_no] = new_pool_for_device(device, curr_stream_no);
+        auto & p = (prompt_graph ? prompt_pools : pools)[device][curr_stream_no];
+        if (p == nullptr) {
+            p = new_pool_for_device(device, curr_stream_no, prompt_graph);
         }
-        return *pools[device][curr_stream_no];
+        return *p;
     }
 
     ggml_cuda_pool & pool() {

@@ -23,7 +23,8 @@ NVIDIA hardware. See [Supported Backends](SUPPORTED_BACKENDS.md).
 | --- | --- | --- |
 | Qwen4-35B-A3B (`qwen4exp`) | Main model: `q6` = UD-Q6_K_XL, `q4` = UD-Q4_K_M | NextN MTP works on Vulkan and ROCm with an MTP-enabled GGUF |
 | Qwen3.8-27B | Control model: `qwen38` selects UD-Q4_K_M on two cards and UD-IQ4_XS on one card | NextN MTP works on Vulkan and ROCm with an MTP-enabled GGUF |
-| Ternary Bonsai 27B (`Ternary-Bonsai-27B-PQ2_0.gguf`) | BitNet loader; the only non-Qwen runtime model | CPU and HIP kernels; Vulkan does not implement the fork's `PQ2_0` kernels |
+| NemoChonk Nano 95B-A7B (`nemochonk`) | `nemochonk` = UD-Q4_K_XL: ROCm, two 16 GB cards and 64 GB RAM ([R177](research/experiments/R177_nemochonk_rocm.md)) | No MTP yet. Vulkan has no plan and was not measured |
+| Ternary Bonsai 27B (`Ternary-Bonsai-27B-PQ2_0.gguf`) | BitNet loader | CPU and HIP kernels; Vulkan does not implement the fork's `PQ2_0` kernels |
 
 The scripts enable ngram-mod drafts by default, except for plans with experts
 in RAM and no MTP. MTP is optional: for example, `.\serve.ps1 q4 -Mtp` or
@@ -31,8 +32,8 @@ in RAM and no MTP. MTP is optional: for example, `.\serve.ps1 q4 -Mtp` or
 where it does not fit the full model, and for Qwen4 on one card. See the
 [README results](../README.md#results) for the measured trade-offs.
 
-The runtime source whitelist is limited to the Qwen family and BitNet/Ternary
-Bonsai. Qwen3.5/3.6 benchmark lanes are historical. Other architecture names
+The runtime source whitelist is limited to the Qwen family, NemoChonk and
+BitNet/Ternary Bonsai. Qwen3.5/3.6 benchmark lanes are historical. Other architecture names
 may still be recognized by the GGUF metadata layer, but their model
 implementations are not compiled. `PQ2_0` is an experimental Prism format,
 not conventional `Q2_0` quantization. Historical benchmark evidence is in

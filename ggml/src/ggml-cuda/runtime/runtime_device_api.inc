@@ -217,6 +217,19 @@ ggml_backend_buffer_type_t ggml_backend_cuda_disk_buffer_type_for_device(ggml_ba
     return ggml_backend_cuda_disk_buffer_type(ctx->device);
 }
 
+// R177: where the compute buffers of a prompt scheduler go when the device has an expert arena, else nullptr
+static ggml_backend_buffer_type_t ggml_backend_cuda_expert_arena_buffer_type_for_device(ggml_backend_dev_t dev) {
+    if (dev == nullptr || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+        return nullptr;
+    }
+    return ggml_backend_cuda_expert_arena_buffer_type(((ggml_backend_cuda_device_context *) dev->context)->device);
+}
+
+// for ggml-alloc: the limit of one compute buffer chunk, 0 = no opinion
+static size_t ggml_backend_cuda_compute_max_chunk(ggml_backend_buffer_type_t buft) {
+    return buft->iface.alloc_buffer == ggml_backend_cuda_expert_arena_alloc_buffer ? SIZE_MAX / 2 : 0;
+}
+
 bool ggml_backend_cuda_buffer_is_disk(ggml_backend_buffer_t buffer) {
     return buffer != nullptr && ggml_backend_buft_is_cuda_disk(buffer->buft);
 }

@@ -649,12 +649,17 @@ static void ggml_cuda_pool_trace_adjust(
     ggml_cuda_pool_trace_update_peak(stats.peak_cached, cached);
 }
 
+// R177: the expert arena (runtime_buffers.inc, runtime_graph.inc)
+static char * ggml_cuda_expert_arena_scratch(int device, size_t bytes);
+static bool   ggml_cuda_expert_arena_give_back(int device, const void * ptr);
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
 
     int device;
     int stream_no;
+    bool arena;  // buffers from the expert arena while it has room
     struct ggml_cuda_buffer {
         void * ptr = nullptr;
         size_t size = 0;
@@ -671,8 +676,21 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     uint64_t cache_hits = 0;
     uint64_t driver_frees = 0;
 
-    explicit ggml_cuda_pool_leg(int device, int stream_no) :
-        device(device), stream_no(stream_no) {
+    cudaError_t device_malloc(void ** ptr, size_t size) const {
+        if (arena && (*ptr = ggml_cuda_expert_arena_scratch(device, size)) != nullptr) {
+            return cudaSuccess;
+        }
+        return ggml_cuda_device_malloc(ptr, size, device);
+    }
+
+    void device_free(void * ptr) const {
+        if (!arena || !ggml_cuda_expert_arena_give_back(device, ptr)) {
+            CUDA_CHECK(cudaFree(ptr));
+        }
+    }
+
+    explicit ggml_cuda_pool_leg(int device, int stream_no, bool arena) :
+        device(device), stream_no(stream_no), arena(arena) {
         if (ggml_cuda_pool_trace_enabled()) {
             ggml_cuda_pool_trace[device].pool_count.fetch_add(1, std::memory_order_relaxed);
             GGML_LOG_INFO(
@@ -724,7 +742,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     void release_cached_buffer(int index) {
         ggml_cuda_buffer & b = buffer_pool[index];
         GGML_ASSERT(b.ptr != nullptr);
-        CUDA_CHECK(cudaFree(b.ptr));
+        device_free(b.ptr);
         pool_size -= b.size;
         cached_size -= b.size;
         driver_frees++;
@@ -840,7 +858,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
-        cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+        cudaError_t err = device_malloc(&ptr, look_ahead_size);
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
             const size_t cached_bytes = pool_size;
@@ -848,7 +866,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                            device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
             CUDA_CHECK(cudaDeviceSynchronize());
             clear_pool();
-            err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+            err = device_malloc(&ptr, look_ahead_size);
             if (err == cudaSuccess) {
                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
             }
@@ -894,7 +912,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(ptr));
+        device_free(ptr);
         pool_size -= size;
         driver_frees++;
         ggml_cuda_pool_trace_adjust(device, -(int64_t) size, -(int64_t) size, 0);
@@ -1016,13 +1034,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 #endif // defined(GGML_USE_VMM)
 
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(int                  device,
-                                                                               [[maybe_unused]] int stream_no) {
+                                                                               [[maybe_unused]] int stream_no,
+                                                                               [[maybe_unused]] bool arena) {
 #if defined(GGML_USE_VMM)
     if (ggml_cuda_info().devices[device].vmm) {
         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
     }
 #endif // defined(GGML_USE_VMM)
-    return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(device, stream_no));
+    return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(device, stream_no, arena));
 }
 
 // destroying a cuBLAS handle while a graph is being captured in a different thread can result in a CUDA error

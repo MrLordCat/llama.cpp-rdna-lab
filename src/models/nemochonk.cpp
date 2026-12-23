@@ -266,13 +266,25 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     ggml_build_forward_expand(gf, cur);
 }
 
+// the scores of a slice are n_kv x chunk f32 and the selection half of that: 384 + 192 MiB for 1024 tokens at 98K cells.
+// Past that context the slice gets shorter instead of the compute buffer larger
+int64_t llama_dsa_chunk_tokens(uint32_t n_ctx_seq) {
+    const int64_t chunk = llama_qsa_chunk_tokens();
+    const char *  env   = getenv("LLAMA_QSA_CHUNK");
+    if (env != nullptr && env[0] != '\0') {
+        return chunk;
+    }
+    const int64_t fit = (int64_t) 1024*98304/std::max<int64_t>(1, n_ctx_seq)/128*128;
+    return std::min(chunk, std::max<int64_t>(128, fit));
+}
+
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
 
     const dsa_prep p = build_dsa_prep(inp, x, il);
-    const int64_t chunk = llama_qsa_chunk_tokens();
+    const int64_t chunk = llama_dsa_chunk_tokens(cparams.n_ctx_seq);
     const bool chunked  = p.q && chunk > 0 && n_tokens > chunk && p.keys->ne[3] == 1;
-    ggml_tensor * mask  = p.q && !chunked ? build_dsa_sel(p.q, p.keys, p.weights, p.mask, il) : nullptr;
+    ggml_tensor * mask  = p.q && !chunked ? build_dsa_sel(p, p.q, p.weights, p.mask, il) : nullptr;
 
     ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
     ggml_tensor * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
@@ -317,16 +329,21 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa_chunked(llm_graph_input_at
     ggml_tensor * k = inp->mctx->get_k(ctx0, il);
     ggml_tensor * v = inp->mctx->get_v(ctx0, il);
 
+    // the ranges are small, so each layer slices a copy on its own device: a view of the host input would be one more
+    // input of the scheduler split per slice, and those are limited
+    ggml_tensor * range = p.mask->type == GGML_TYPE_I32 ? ggml_cont(ctx0, p.mask) : nullptr;
+
     ggml_tensor * out = nullptr;
     for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
         const int64_t nt = std::min<int64_t>(chunk, n_tokens - t0);
         const size_t  is = t0/chunk;
-        if (mask_slices.size() <= is) {
+        if (!range && mask_slices.size() <= is) {
             mask_slices.push_back(ggml_view_2d(ctx0, p.mask, p.mask->ne[0], nt, p.mask->nb[1], t0*p.mask->nb[1]));
         }
+        ggml_tensor * m     = range ? ggml_view_2d(ctx0, range, 2, nt, range->nb[1], t0*range->nb[1]) : mask_slices[is];
         ggml_tensor * q_idx = ggml_view_3d(ctx0, p.q, p.q->ne[0], p.q->ne[1], nt, p.q->nb[1], p.q->nb[2], t0*p.q->nb[2]);
         ggml_tensor * w     = ggml_view_2d(ctx0, p.weights, p.weights->ne[0], nt, p.weights->nb[1], t0*p.weights->nb[1]);
-        ggml_tensor * sel   = build_dsa_sel(q_idx, p.keys, w, mask_slices[is], il);
+        ggml_tensor * sel   = build_dsa_sel(p, q_idx, w, m, il);
 
         ggml_tensor * q = ggml_view_3d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], nt, q_cur->nb[1], q_cur->nb[2], t0*q_cur->nb[2]);
         ggml_tensor * o = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, kq_scale, il);
@@ -336,6 +353,49 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa_chunked(llm_graph_input_at
     cb(out, "kqv_out", il);
 
     return inp->self_v_rot ? rotate(out, inp->self_v_rot) : out;
+}
+
+// R177: which cells each token of the ubatch may see, as (first cell, count). The dense mask [n_kv, n_tokens] is f32 in
+// pinned host memory and once more on every device: 3 GiB each at 98K cells and 8192 tokens, filled and uploaded per
+// ubatch. The selection only needs it to rule out later cells, and in a cache with one sequence these are the tail.
+class llm_graph_input_dsa_range : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_dsa_range(const llama_kv_cache_context * mctx) : mctx(mctx), n_kv(mctx->get_n_kv()) {}
+    virtual ~llm_graph_input_dsa_range() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ggml_backend_buffer_is_host(range->buffer));
+        GGML_ASSERT(mctx->get_visible_ranges((int32_t *) range->data, n_kv, ubatch));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        return range->ne[1] == params.ubatch.n_tokens && mctx->get_n_kv() == n_kv &&
+               mctx->get_visible_ranges(nullptr, n_kv, &params.ubatch);
+    }
+
+    ggml_tensor * range = nullptr;  // I32 [2, n_tokens]
+
+    const llama_kv_cache_context * mctx;
+    const uint32_t n_kv;
+};
+
+// nullptr: the dense mask is needed, or cheaper
+ggml_tensor * llama_model_nemochonk::graph::build_inp_dsa_range(const llama_kv_cache_context * mctx_attn) {
+    if (dsa_range != nullptr) {
+        return dsa_range;
+    }
+    // a decode step keeps its one dense row
+    if (n_tokens < 32 || !cparams.causal_attn || !mctx_attn->get_visible_ranges(nullptr, mctx_attn->get_n_kv(), &ubatch)) {
+        return nullptr;
+    }
+    auto inp = std::make_unique<llm_graph_input_dsa_range>(mctx_attn);
+    inp->range = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
+    ggml_set_input(inp->range);
+    cb(inp->range, "dsa_range", -1);
+    dsa_range = inp->range;
+    res->add_input(std::move(inp));
+    return dsa_range;
 }
 
 // stores the indexer keys of the ubatch and computes its queries and head weights
@@ -370,15 +430,37 @@ llama_model_nemochonk::graph::dsa_prep llama_model_nemochonk::graph::build_dsa_p
     ggml_tensor * weights = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f/sqrtf(float(dim*heads)));
     weights = ggml_reshape_4d(ctx0, weights, heads, n_tps, 1, n_strm);
 
-    return { q, weights, keys, inp_attn->get_kq_mask() };
+    if (ggml_tensor * range = n_strm == 1 ? build_inp_dsa_range(inp_attn->mctx) : nullptr) {
+        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, keys->ne[2]), 0.0f);
+        if (cparams.flash_attn) {
+            keep = ggml_cast(ctx0, keep, GGML_TYPE_F16);
+        }
+        return { q, weights, keys, range, keep };
+    }
+
+    return { q, weights, keys, inp_attn->get_kq_mask(), nullptr };
 }
 
 // keeps the indexer_top_k best cells of each query's mask row
 ggml_tensor * llama_model_nemochonk::graph::build_dsa_sel(
-        ggml_tensor * q, ggml_tensor * keys, ggml_tensor * weights, ggml_tensor * mask, int il) {
+        const dsa_prep & p, ggml_tensor * q, ggml_tensor * weights, ggml_tensor * mask, int il) {
+    if (p.keep) {
+        // the score of a cell outside the range is -inf, and such a pick is dropped
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, q, p.keys, weights, mask);
+        cb(score, "indexer_score", il);
+
+        ggml_tensor * top_k = ggml_top_k(ctx0, score, hparams.indexer_top_k);
+        cb(top_k, "indexer_top_k", il);
+
+        ggml_tensor * sel = ggml_top_k_mask(ctx0, p.keep, top_k, score, nullptr, nullptr);
+        cb(sel, "indexer_sel", il);
+
+        return sel;
+    }
+
     ggml_tensor * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
 
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, keys, weights, mask_f16);
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, p.keys, weights, mask_f16);
     cb(score, "indexer_score", il);
 
     ggml_tensor * top_k = ggml_top_k(ctx0, score, hparams.indexer_top_k);

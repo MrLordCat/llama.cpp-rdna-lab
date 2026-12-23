@@ -600,6 +600,7 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    bool lent = false;  // R177: a piece of the expert arena, not an allocation of its own
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -607,6 +608,10 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        if (lent) {
+            ggml_cuda_expert_arena_give_back(device, dev_ptr);
+            return;
+        }
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -903,6 +908,203 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// a number per device from the environment: "N" for every device, "ROCm<d>=N" for device d; entries that name another
+// backend ("Vulkan0=128") are ignored
+static std::vector<int> ggml_cuda_env_per_device(const char * v, int def) {
+    std::vector<int> out(GGML_CUDA_MAX_DEVICES, def);
+    if (v == nullptr) {
+        return out;
+    }
+    std::vector<std::string> toks;
+    std::string str(v);
+    for (size_t b = 0; b <= str.size();) {
+        const size_t e = std::min(str.find(',', b), str.size());
+        std::string t = str.substr(b, e - b);
+        t.erase(0, t.find_first_not_of(" \t"));
+        t.erase(t.find_last_not_of(" \t") + 1);
+        if (!t.empty()) {
+            toks.push_back(t);
+        }
+        b = e + 1;
+    }
+    for (const auto & t : toks) {
+        if (t.find('=') == std::string::npos) {
+            std::fill(out.begin(), out.end(), atoi(t.c_str()));
+        }
+    }
+    for (const auto & t : toks) {
+        const size_t eq = t.find('=');
+        if (eq != std::string::npos && t.compare(0, 4, "ROCm") == 0) {
+            const int d = atoi(t.substr(4, eq - 4).c_str());
+            if (d >= 0 && d < GGML_CUDA_MAX_DEVICES) {
+                out[d] = atoi(t.c_str() + eq + 1);
+            }
+        }
+    }
+    return out;
+}
+
+// R177: the expert arena, one VRAM block per device that serves two phases. A prompt streams whole expert tensors and
+// needs a large compute buffer and the prefetch ring; decode needs neither, it needs cached experts. Freeing the one to
+// allocate the other at every turn is no way out on Windows: HIP keeps freed blocks below ~2 GiB committed, and a
+// re-reserve next to a full card took 17 s (R176). So the block stays and changes hands:
+//   - the prompt scheduler's compute buffer (ggml_backend_cuda_expert_arena_buffer_type), the ring slots and the scratch
+//     of the prompt graphs (ggml_backend_cuda_context::prompt_pools) are lent from the top;
+//   - the caches share it from the bottom in rows, a row being one slot of every cache: row = [expert s of tensor 0]
+//     [expert s of tensor 1]... A cache is then a tensor with a wide stride (nb[2] = row), its slot numbers are the
+//     same in both phases, and shrinking the caches only means dropping the slots from some row on;
+//   - during a prompt the caches own the rows below the lowest lent byte, during decode every row.
+// llama_context says which phase it is in (ggml_backend_cuda_expert_arena_set_decode), after both schedulers are idle.
+// GGML_CUDA_EXPERT_ARENA=MiB (per device: "ROCm0=9000,ROCm1=11000"): size; unset or 0: caches with buffers of their own.
+struct ggml_cuda_expert_cache;
+
+struct ggml_cuda_expert_arena {
+    struct span {
+        size_t off;
+        size_t size;
+    };
+    bool                                  failed   = false;
+    ggml_backend_buffer_t                 buf      = nullptr;
+    char *                                base     = nullptr;
+    size_t                                size     = 0;
+    std::vector<span>                     lent;                // by offset
+    std::vector<ggml_cuda_expert_cache *> caches;
+    size_t                                row      = 0;        // bytes of one slot of every cache; 0 = no layout yet
+    size_t                                pad      = 0;        // zeroed bytes behind every expert (row padding)
+    int                                   cap      = 0;        // rows in the block
+    int                                   active   = 0;        // rows the cache states know about
+    ggml_backend_cuda_context *           ctx      = nullptr;  // of the prompt graph that is being launched
+    bool                                  decode   = false;    // the lent part serves the caches
+    bool                                  building = false;
+    uint64_t                              epoch    = 0;        // layouts so far
+
+    int rows() const {
+        if (row == 0) {
+            return 0;
+        }
+        const size_t end = decode || lent.empty() ? size : lent.front().off;
+        return std::min(cap, (int) (end / row));
+    }
+};
+
+static std::mutex             ggml_cuda_expert_arena_mutex;  // lent
+static ggml_cuda_expert_arena ggml_cuda_expert_arenas[GGML_CUDA_MAX_DEVICES];
+
+static size_t ggml_cuda_expert_arena_env(int device) {
+    static const std::vector<int> mib = ggml_cuda_env_per_device(getenv("GGML_CUDA_EXPERT_ARENA"), 0);
+    return device >= 0 && device < GGML_CUDA_MAX_DEVICES && mib[device] > 0 ? (size_t) mib[device] << 20 : 0;
+}
+
+// a piece from the top of the arena; nullptr = there is no arena (create: make it) or it has no room
+static char * ggml_cuda_expert_arena_lend(int device, size_t bytes, bool create) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_expert_arena_mutex);
+    ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[device];
+    if (a.base == nullptr) {
+        const size_t size = create && !a.failed ? ggml_cuda_expert_arena_env(device) : 0;
+        if (size == 0) {
+            return nullptr;
+        }
+        a.buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), size);
+        if (a.buf == nullptr) {
+            a.failed = true;
+            GGML_LOG_WARN("%s: device %d: no VRAM for an expert arena of %.0f MiB, the expert caches get buffers of their own\n",
+                    __func__, device, size / 1024.0 / 1024.0);
+            return nullptr;
+        }
+        ggml_backend_buffer_set_usage(a.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        a.base = (char *) ggml_backend_buffer_get_base(a.buf);
+        a.size = size;
+        GGML_LOG_INFO("%s: device %d: expert arena of %.0f MiB\n", __func__, device, size / 1024.0 / 1024.0);
+    }
+    bytes = GGML_PAD(bytes, (size_t) 64 << 10);
+    size_t hi = a.size;
+    for (size_t i = a.lent.size(); ; i--) {
+        const size_t lo = i > 0 ? a.lent[i - 1].off + a.lent[i - 1].size : 0;
+        if (hi - lo >= bytes) {
+            a.lent.insert(a.lent.begin() + i, { hi - bytes, bytes });
+            return a.base + hi - bytes;
+        }
+        if (i == 0) {
+            return nullptr;
+        }
+        hi = a.lent[i - 1].off;
+    }
+}
+
+// frees the arena once nothing uses it (the last model and the last context are gone)
+static void ggml_cuda_expert_arena_release(int device) {
+    ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[device];
+    ggml_backend_buffer_t buf = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_expert_arena_mutex);
+        if (a.buf != nullptr && a.lent.empty() && a.caches.empty()) {
+            buf = a.buf;
+            const uint64_t epoch = a.epoch;
+            a = {};
+            a.epoch = epoch;
+        }
+    }
+    if (buf != nullptr) {
+        ggml_backend_buffer_free(buf);
+    }
+}
+
+// false = ptr is not a lent piece
+static bool ggml_cuda_expert_arena_give_back(int device, const void * ptr) {
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_expert_arena_mutex);
+        ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[device];
+        const auto it = std::find_if(a.lent.begin(), a.lent.end(), [&](const ggml_cuda_expert_arena::span & s) {
+            return a.base + s.off == (const char *) ptr;
+        });
+        if (it == a.lent.end()) {
+            return false;
+        }
+        a.lent.erase(it);
+    }
+    ggml_cuda_expert_arena_release(device);
+    return true;
+}
+
+static void ggml_cuda_prefetch_release(int device);  // runtime_graph.inc
+
+// compute buffers of the prompt scheduler: from the arena, or as usual when it has no room. The buffer names the normal
+// buffer type, so nothing else has to know
+static ggml_backend_buffer_t ggml_backend_cuda_expert_arena_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    ggml_backend_buffer_type_t normal = ggml_backend_cuda_buffer_type(device);
+    // 1/8 of headroom: the first real ubatch of a prompt planned 6% more than the reserve, and a buffer that is given
+    // back and lent again larger has to go below the ring and the scratch
+    size += GGML_PAD(size / 8, 128);
+    char * ptr = ggml_cuda_expert_arena_lend(device, size, true);
+    if (ptr == nullptr) {
+        ggml_cuda_prefetch_release(device);  // the next prompt graph makes a new ring
+        ptr = ggml_cuda_expert_arena_lend(device, size, false);
+    }
+    if (ptr == nullptr) {
+        GGML_LOG_WARN("%s: device %d: %.1f MiB do not fit the expert arena\n", __func__, device, size / 1024.0 / 1024.0);
+        return ggml_backend_buft_alloc_buffer(normal, size);
+    }
+    auto * ctx = new ggml_backend_cuda_buffer_context(device, ptr);
+    ctx->lent  = true;
+    return ggml_backend_buffer_init(normal, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+// nullptr when no arena is asked for on this device
+static ggml_backend_buffer_type_t ggml_backend_cuda_expert_arena_buffer_type(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (ggml_cuda_expert_arena_env(device) == 0) {
+        return nullptr;
+    }
+    static ggml_backend_buffer_type bufts[GGML_CUDA_MAX_DEVICES];
+    if (bufts[device].context == nullptr) {
+        bufts[device] = *ggml_backend_cuda_buffer_type(device);
+        bufts[device].iface.alloc_buffer = ggml_backend_cuda_expert_arena_alloc_buffer;
+    }
+    return &bufts[device];
 }
 
 // cuda split buffer
@@ -1507,17 +1709,21 @@ static void ggml_backend_cuda_host_direct_clear(ggml_backend_buffer_t buffer, ui
 // R173 P3 step 2: VRAM caches of routed experts, one per host-direct expert tensor (see runtime_graph.inc).
 // The registry lives here so that freeing a host-direct buffer drops the caches of its tensors: a later
 // model could get the same host addresses, and a stale cache would then serve the wrong weights.
-#define GGML_CUDA_EXPERT_CACHE_MAX_IN 128
+#define GGML_CUDA_EXPERT_CACHE_MAX_IN 512
 
 struct ggml_cuda_expert_cache {
     int          device = -1;
     const void * key    = nullptr;  // src0->data of the expert tensor in host memory
     int          n_exp  = 0;
-    int          slots  = 0;
+    int          slots  = 0;        // S, capacity of the state
     size_t       ebytes = 0;
+    size_t       stride = 0;        // from one slot to the next, ebytes without an arena
+    size_t       pad    = 0;        // bytes to zero behind a filled slot (arena; a buffer of its own is padded once)
+    size_t       tsize  = 1;        // bytes of a quantization block
     ggml_backend_buffer_t buf = nullptr;  // device buffer holding w
-    char *       w      = nullptr;  // slots * ebytes in VRAM; nullptr = allocation failed, do not retry
+    char *       w      = nullptr;  // slot 0 in VRAM; nullptr = allocation failed, do not retry
     int32_t *    meta   = nullptr;  // map[n_exp] owner[S] ref[S] use[S] hdr[4] miss_e[IN] miss_s[IN] ids_out[IN]
+    ggml_cuda_expert_arena * arena = nullptr;  // R177: owner of buf; nullptr = the cache owns it
 
     // R173 P6: the expert tensors of one layer (gate, up, down) are routed by the same ids, so their caches form a
     // group with one state, the lead's meta. A grouped cache is only ever stepped together with its whole group:
@@ -1525,8 +1731,8 @@ struct ggml_cuda_expert_cache {
     ggml_cuda_expert_cache * lead    = nullptr;  // the lead points to itself; nullptr = not grouped
     int                      n_group = 0;        // lead only
 
-    // R173 P4: a cache of a disk-tier tensor reads its misses from the file: the step's hdr and miss list are
-    // copied to host_miss, a host function reads those experts into the device's disk staging buffer (in miss
+    // R173 P4: a cache of a disk-tier tensor reads its misses from the file: the step also writes its miss list to
+    // host_miss, a host function reads those experts into the device's disk staging buffer (in miss
     // order), and the fill kernel copies them into their slots. This struct is the host function's argument.
     struct ggml_cuda_disk_file * file      = nullptr;
     uint64_t                     file_off  = 0;        // offset of expert 0 in the file
@@ -1536,6 +1742,7 @@ struct ggml_cuda_expert_cache {
     size_t meta_ints() const { return (size_t) n_exp + 3 * (size_t) slots + 4 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN; }
     int32_t * state() const { return lead ? lead->meta : meta; }
     int32_t * hdr() const { return state() + n_exp + 3 * (size_t) slots; }
+    int in_use() const { return arena ? std::min(slots, arena->active) : slots; }  // slots a step may use now
 };
 
 static std::mutex                                           ggml_cuda_expert_cache_mutex;
@@ -1544,6 +1751,8 @@ static std::vector<std::unique_ptr<ggml_cuda_expert_cache>> ggml_cuda_expert_cac
 static void ggml_cuda_expert_cache_drop_range(int device, const char * lo, const char * hi) {
     std::lock_guard<std::mutex> lock(ggml_cuda_expert_cache_mutex);
     auto & v = ggml_cuda_expert_caches;
+    ggml_cuda_expert_arena & arena = ggml_cuda_expert_arenas[device];
+    const bool had_caches = !arena.caches.empty();
     // a group goes as a whole: its caches share the lead's state
     std::vector<const ggml_cuda_expert_cache *> drop;
     for (const auto & c : v) {
@@ -1556,7 +1765,9 @@ static void ggml_cuda_expert_cache_drop_range(int device, const char * lo, const
         const ggml_cuda_expert_cache * root = (*it)->lead ? (*it)->lead : it->get();
         if (std::find(drop.begin(), drop.end(), root) != drop.end()) {
             ggml_cuda_set_device(device);
-            if ((*it)->buf) {
+            if ((*it)->arena) {
+                arena.caches.erase(std::remove(arena.caches.begin(), arena.caches.end(), it->get()), arena.caches.end());
+            } else if ((*it)->buf) {
                 ggml_backend_buffer_free((*it)->buf);
             }
             if ((*it)->meta) {
@@ -1569,6 +1780,10 @@ static void ggml_cuda_expert_cache_drop_range(int device, const char * lo, const
         } else {
             ++it;
         }
+    }
+    if (had_caches && arena.caches.empty()) {
+        ggml_cuda_prefetch_release(device);  // the ring is the last user of the arena
+        ggml_cuda_expert_arena_release(device);
     }
 }
 
@@ -1722,6 +1937,8 @@ struct ggml_cuda_disk_file {
 #if defined(_WIN32)
     HANDLE h  = INVALID_HANDLE_VALUE;
     HANDLE hu = INVALID_HANDLE_VALUE;  // FILE_FLAG_NO_BUFFERING twin (GGML_CUDA_DISK_UNBUFFERED)
+    const char * view = nullptr;       // the whole file, read-only (GGML_CUDA_DISK_MMAP)
+    uint64_t     size = 0;
 #else
     int fd = -1;
 #endif
@@ -1765,6 +1982,14 @@ static bool ggml_cuda_disk_unbuffered() {
 }
 
 #if defined(_WIN32)
+// R177: reads are copies out of a mapped view of the file. Windows queues ReadFile calls on one synchronous handle, so
+// every thread of both cards together got 7.7 GB/s out of the file cache; a handle per thread gives 11-12, the view
+// 20-22 GB/s (the same cache pages, no system call). GGML_CUDA_DISK_MMAP=0: ReadFile.
+static bool ggml_cuda_disk_mmap() {
+    static const bool on = getenv("GGML_CUDA_DISK_MMAP") == nullptr || atoi(getenv("GGML_CUDA_DISK_MMAP")) != 0;
+    return on;
+}
+
 static bool ggml_cuda_disk_read_unbuffered(HANDLE h, uint64_t off, char * p, size_t n) {
     constexpr size_t   align  = 4096;
     constexpr size_t   bounce = (size_t) 8 << 20;
@@ -1802,6 +2027,13 @@ static bool ggml_cuda_disk_read(const ggml_cuda_disk_file * f, uint64_t off, voi
 #if defined(_WIN32)
     if (f->hu != INVALID_HANDLE_VALUE) {
         return ggml_cuda_disk_read_unbuffered(f->hu, off, p, n);
+    }
+    if (f->view != nullptr) {
+        if (off > f->size || n > f->size - off) {
+            return false;
+        }
+        memcpy(p, f->view + off, n);
+        return true;
     }
 #endif
     while (n > 0) {
@@ -1854,6 +2086,18 @@ static ggml_cuda_disk_file * ggml_cuda_disk_open_locked(const std::string & path
         if (f->hu == INVALID_HANDLE_VALUE) {
             GGML_LOG_WARN("%s: cannot open '%s' unbuffered, using the file cache\n", __func__, path.c_str());
         }
+    } else if (ggml_cuda_disk_mmap()) {
+        LARGE_INTEGER fsize = {};
+        // the view keeps the section alive after its handle is closed
+        HANDLE hm = GetFileSizeEx(f->h, &fsize) ? CreateFileMappingW(f->h, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+        if (hm != nullptr) {
+            f->view = (const char *) MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+            f->size = (uint64_t) fsize.QuadPart;
+            CloseHandle(hm);
+        }
+        if (f->view == nullptr) {
+            GGML_LOG_WARN("%s: cannot map '%s', using ReadFile\n", __func__, path.c_str());
+        }
     }
 #else
     f->fd = open(path.c_str(), O_RDONLY);
@@ -1873,6 +2117,9 @@ static void ggml_cuda_disk_release_locked(ggml_cuda_disk_file * f) {
         return;
     }
 #if defined(_WIN32)
+    if (f->view != nullptr) {
+        UnmapViewOfFile(f->view);
+    }
     CloseHandle(f->h);
     if (f->hu != INVALID_HANDLE_VALUE) {
         CloseHandle(f->hu);

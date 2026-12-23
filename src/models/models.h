@@ -1807,6 +1807,9 @@ struct llama_model_qwen35 : public llama_model_base {
 // LLAMA_QSA_CHUNK (default 1024, 0 = whole ubatch), defined in qwen4exp.cpp
 int64_t llama_qsa_chunk_tokens();
 
+// the same for the indexer attention of NemoChonk; without LLAMA_QSA_CHUNK the slice shrinks as the context grows
+int64_t llama_dsa_chunk_tokens(uint32_t n_ctx_seq);
+
 struct llama_model_nemochonk : public llama_model_base {
     llama_model_nemochonk(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -1821,15 +1824,18 @@ struct llama_model_nemochonk : public llama_model_base {
             ggml_tensor * q       = nullptr;  // [dim, heads, n_tps, n_strm]
             ggml_tensor * weights = nullptr;  // [heads, n_tps, 1, n_strm]
             ggml_tensor * keys    = nullptr;
-            ggml_tensor * mask    = nullptr;
+            ggml_tensor * mask    = nullptr;  // [n_kv, n_tps, 1, n_strm], or I32 [2, n_tokens]: a run of cells per token
+            ggml_tensor * keep    = nullptr;  // [n_kv] zeros, with an I32 mask
         };
         dsa_prep      build_dsa_prep(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
-        ggml_tensor * build_dsa_sel(ggml_tensor * q, ggml_tensor * keys, ggml_tensor * weights, ggml_tensor * mask, int il);
+        ggml_tensor * build_dsa_sel(const dsa_prep & p, ggml_tensor * q, ggml_tensor * weights, ggml_tensor * mask, int il);
+        ggml_tensor * build_inp_dsa_range(const llama_kv_cache_context * mctx_attn);
         ggml_tensor * build_mqa_chunked(llm_graph_input_attn_kv * inp, const dsa_prep & p,
                 ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, float kq_scale, int64_t chunk, int il);
 
         // views of the host mask, one per slice and shared by the layers: each view is one copy per device
         std::vector<ggml_tensor *> mask_slices;
+        ggml_tensor * dsa_range = nullptr;  // one input for all layers
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
 

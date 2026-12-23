@@ -8,9 +8,15 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
     return cuda_ctx->name.c_str();
 }
 
+static void ggml_cuda_prefetch_drain(int device);  // runtime_graph.inc
+
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_cuda_prefetch_drain(cuda_ctx->device);
+    if (ggml_cuda_expert_arenas[cuda_ctx->device].ctx == cuda_ctx) {
+        ggml_cuda_expert_arenas[cuda_ctx->device].ctx = nullptr;
+    }
     delete cuda_ctx;
     delete backend;
 }

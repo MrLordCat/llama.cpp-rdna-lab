@@ -884,6 +884,11 @@ extern "C" {
 // work only with partial states, such as SWA KV cache or recurrent cache (e.g. Mamba)
 #define LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY 1
 
+// llama_state_seq_get_data_ext() only: queue the copy behind the submitted work instead of waiting for it. The data is
+// in dst after the next llama_synchronize() (or any call that implies it), and dst must stay valid until then.
+// Backends that cannot do this fall back to the ordinary blocking copy.
+#define LLAMA_STATE_SEQ_FLAGS_ASYNC (1u << 16)
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

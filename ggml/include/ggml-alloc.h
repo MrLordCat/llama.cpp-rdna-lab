@@ -61,6 +61,14 @@ GGML_API void ggml_gallocr_reserve_n_size(
     const int * node_buffer_ids,
     const int * leaf_buffer_ids,
     size_t * sizes);
+// plans the graph in the buffers that are already allocated, without touching them: work that still runs on them is
+// not disturbed. false = a buffer has to grow: finish that work and call ggml_gallocr_reserve_n
+GGML_API bool ggml_gallocr_reserve_n_in_place(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids);
+
 GGML_API bool ggml_gallocr_reserve_n(
     ggml_gallocr_t galloc,
     struct ggml_cgraph * graph,

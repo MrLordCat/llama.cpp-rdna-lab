@@ -2088,6 +2088,74 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
 }
 
+bool llama_kv_cache::get_visible_ranges(int32_t * dst, uint32_t n_kv, const llama_ubatch * ubatch) const {
+    if (swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch->is_pos_2d()) {
+        return false;
+    }
+    if (ubatch->seq_id == nullptr || ubatch->n_tokens == 0 || ubatch->seq_id[ubatch->n_tokens - 1] == nullptr) {
+        return dst == nullptr;  // the ubatch of a graph reserve names a sequence for its first tokens only
+    }
+
+    // the cells of a sequence: one run with ascending positions
+    struct seq_run {
+        llama_seq_id           seq;
+        const llama_kv_cells * cells;
+        uint32_t               begin;
+        uint32_t               end;
+    };
+    std::vector<seq_run> runs;
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq = ubatch->seq_id[i][0];
+
+        const seq_run * run = nullptr;
+        for (const auto & r : runs) {
+            if (r.seq == seq) {
+                run = &r;
+                break;
+            }
+        }
+        if (run == nullptr) {
+            const auto & cells = v_cells.at(seq_to_stream[seq]);
+
+            seq_run r = { seq, &cells, 0, 0 };
+            llama_pos prev = -1;
+            for (uint32_t j = 0; j < n_kv; ++j) {
+                if (cells.is_empty(j) || !cells.seq_has(j, seq)) {
+                    continue;
+                }
+                const llama_pos pos = cells.pos_get(j);
+                if (r.end == 0) {
+                    r.begin = j;
+                } else if (j != r.end || pos < prev) {
+                    return false;
+                }
+                r.end = j + 1;
+                prev  = pos;
+            }
+            runs.push_back(r);
+            run = &runs.back();
+        }
+        if (dst != nullptr) {
+            // the first cell of a later position ends what the token sees
+            uint32_t lo = run->begin;
+            uint32_t hi = run->end;
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo)/2;
+                if (run->cells->pos_get(mid) > ubatch->pos[i]) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            dst[2*i + 0] = (int32_t) run->begin;
+            dst[2*i + 1] = (int32_t) (lo - run->begin);
+        }
+    }
+
+    return true;
+}
+
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -2986,6 +3054,10 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_kq_mask(dst, ubatch, causal_attn);
+}
+
+bool llama_kv_cache_context::get_visible_ranges(int32_t * dst, uint32_t n_kv, const llama_ubatch * ubatch) const {
+    return kv->get_visible_ranges(dst, n_kv, ubatch);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

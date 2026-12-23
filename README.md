@@ -307,13 +307,14 @@ The result is `build-vulkan/bin/llama-server`. If PowerShell refuses to run scri
 | `q4` | Qwen4-35B-A3B UD-Q4_K_M, faster, less RAM | `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B` | 33 GB |
 | `qwen38` | Qwen3.8-27B, one card | `hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-IQ4_XS*" --local-dir models` | 13 GB |
 | `qwen38` | Qwen3.8-27B, two cards | `hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_M*" --local-dir models` | 15 GB |
+| `nemochonk` | NemoChonk Nano 95B-A7B UD-Q4_K_XL: ROCm build, two 16 GB cards, 64 GB RAM | `hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "UD-Q4_K_XL/*" --local-dir models/NemoChonk-Nano-95B-A7B` | 50 GB |
 
-Keep Qwen4 on an NVMe drive: parts of it are read from disk while it runs.
+Keep Qwen4 and NemoChonk on an NVMe drive: parts of them are read from disk while they run.
 
 ### 4. Run
 
 ```powershell
-.\serve.ps1 q6                  # or q4, qwen38
+.\serve.ps1 q6                  # or q4, qwen38, nemochonk
 .\serve.ps1 q4 -Mtp             # faster writing (MTP), where it pays
 .\serve.ps1 q6 -NoNgram         # without ngram-v2 drafts (on by default)
 .\serve.ps1 q6 -Ctx 65536       # smaller context, more room on the cards

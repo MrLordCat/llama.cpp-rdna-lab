@@ -225,6 +225,12 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+
+    // R177: the causal mask of every token as a run of cells: dst[2*i] = first cell, dst[2*i + 1] = count, over the
+    // first n_kv cells. false = some token sees cells that are not one run (sequences interleaved in one buffer, SWA,
+    // 2D positions), then only the dense mask says it. dst == nullptr only asks.
+    bool get_visible_ranges  (int32_t * dst, uint32_t n_kv, const llama_ubatch * ubatch) const;
+
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
@@ -410,6 +416,7 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+    bool get_visible_ranges  (int32_t * dst, uint32_t n_kv, const llama_ubatch * ubatch) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;

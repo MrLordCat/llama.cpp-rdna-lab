@@ -5,9 +5,9 @@
 | | |
 | --- | --- |
 | State | open |
-| Best result | `llama-bench` ub 4096: prompt 1518 t/s against 885 for upstream; server, 46K prompt: 827 against 537 t/s |
-| Open question | what limits the disk tier at about 6 GB/s: 2, 4 and 8 read threads give the same speed |
-| Next step | "Next", item 1: time the piece reads and check whether the two cards' host functions run in parallel |
+| Goal (user, 2026-12-22) | large context, prompt 2000 t/s, generation 40 t/s: **reached** for long prompts and answers; short agent turns decode at 33 t/s |
+| Best result | server, 256K context: 195K prompt at 2458 t/s, generation 49 t/s, 42 after that prompt (upstream on 46K: 537 and 16.5-19.5) |
+| Next step | "Next", item 1: the MTP block |
 
 Commits: local. Harness: `build_logs/nemochonk/` (git-ignored): `bench.py`, `sweep.py`, `smoke.py`, `kld.py`,
 `pinned.py`, `vramlog.ps1`. Related: [R173](R173_rocm_feature_parity.md) (RAM and disk tiers of the experts).
@@ -88,33 +88,101 @@ Real prompts, answers checked (three short questions and a fact hidden in the lo
 | 32K context, ub 2048, 8/12/8, 64 slots | 14.3K: 525 (upstream 407) | 23-31 (upstream 20.6-22.9) |
 | 64K context, ub 4096, 5/11/12, 64 slots | 46.5K: 827 (upstream 537) | 17-23 (upstream 16.5-19.5) |
 
-The long context needs VRAM for ubatch buffers, which pushes layers to the disk tier: this is why the server is far
-from the 1518 of the benchmark. Going over the WDDM budget (about 15.06 GiB) costs more than the layer it saves.
+These plans had to split VRAM between the prompt (ubatch buffers, streaming ring) and decode (expert caches): decode
+with 64 slots missed 24-27% of the experts on ROCm0 (x4) and 12-19% on ROCm1, and prompts of 27-38 tokens streamed
+whole tensors (4-10 t/s, upstream 15-57). Section 4e replaces them.
 
-Decode with 64 slots misses 24-27% of the experts on ROCm0 (x4) and 12-19% on ROCm1. 32 slots are too few: 17-20 t/s.
+### 4e. The expert arena
 
-**Worse than upstream:** prompts of 27-38 tokens read at 4-10 t/s against 15-57, because whole tensors are streamed
-for a few tokens.
+Prompt and decode never run at the same time, but HIP on Windows keeps freed VRAM (R173 section 3l), so memory cannot
+be handed over by freeing it. `GGML_CUDA_EXPERT_ARENA` makes one permanent block per card instead:
 
-### 4e. A corrupted page in RAM looked like a regression
+- the prompt borrows from the top: its compute buffer (2.7-2.9 GiB at ub 8192), the ring (1.6), the scratch pool;
+- the expert caches own rows from the bottom. A row is one slot of every cache of the card, so a cache is a tensor
+  with a wide stride and its slot numbers do not change when rows are added or dropped at a phase change.
 
-The Qwen4 golden check failed for one prompt on both backends. The code was not the cause: one 16 MiB block of the
-GGUF differed between the Windows file cache and the drive (SHA256 of the two reads), and after the page left the cache
-both gates passed with the same binaries. The damaged bits were not captured. The machine has a history of WHEA 18
-events and runs four mixed DIMMs at 3933 MT/s, so RAM stability is the first suspect, not proven.
-Check with `build_logs/nemochonk/cachecheck.py FILE` before blaming the code for a golden mismatch.
+Plan 5/9/14, ub 8192, f8 KV, 98K context, arena 8200 / 8300 MiB: 321 (ROCm0) and 173 (ROCm1) of 512 experts cached
+in decode, 206 / 116 next to a prompt; peaks 15.01 / 15.0 GiB. The fixes on the way, server, t/s:
+
+| Change | Effect |
+| --- | --- |
+| arena instead of 128 slots | story 33.1 -> 47.6 |
+| visible cells as a range per token instead of a dense mask | pinned host buffer at 98K 3264 -> 192 MiB; ub 8192 no longer crashes |
+| batches up to 256 tokens on the decode scheduler | prompts of 27-38 tokens 6-10 -> 62-84 |
+| the step kernel writes the miss list to pinned memory (a 2 KB copy per disk layer cost 1.7 ms per token) | story 46.0 -> 50.2 |
+| context checkpoints copied in stream order, no extra tail ubatch | 30K prompt 1563 -> 2007 |
+| a new graph layout in the same buffers does not wait for the cards | second 30K prompt on a server 1594 -> 2338 |
+| attention slices shrink as the context grows | compute buffer at 256K the same as at 98K |
+
+Results on the server:
+
+| Context | Arena, MiB | Prompt | Generation, story | Generation after the prompt |
+| --- | --- | --- | --- | --- |
+| 98K | 8200 / 8300 | 60K: 2275 | 50.1 | 44.6 |
+| 256K | 7900 / 7750 | 60K: 2434; 195K: **2458** | 49.1 | 41.8 |
+| 512K | 7400 / 6950 | 293K: **2270** | 47.0 | 39.5 |
+
+The hidden fact was found in every run. Upstream on a 46.5K prompt: 537 and 16.5-19.5.
+
+Correctness with the arena on:
+
+- KLD with f16 KV is identical to the earlier runs to every printed digit: 0.001298 at ub 2048, 0.001259 one token at
+  a time. At ub 128 (the small-batch path) 0.001526, with f8 KV 0.001578; upstream against itself 0.00143.
+- `turns.py`: the same 30K prompt twice, and a prompt restored from a checkpoint against the same prompt read cold,
+  give the same 96 tokens and logprobs bit for bit; so do blocking checkpoints and the build before the layout change.
+
+`q8_0` KV drops this model to the dense attention path (561 t/s): use `f8_e4m3` or f16.
+
+### 4f. An agent session at 256K
+
+Lane `longctx-nemochonk-rocm`, run `20261223T003641Z`: the prompt filled to 235,239 tokens in 99 s (2377 t/s), 8 of 8
+records and 3 of 3 recalls correct. **Tool turns decode at a median of 33 t/s, below the goal of 40.** A turn reads a
+file of about 2K tokens and writes 128-256; long answers after a long prompt reach the 42 t/s of section 4e. The
+likely reason is that the prompt evicts cached experts and the answer ends before the caches are warm again, but this
+is not proven: warming them with the experts of the last prompt tokens (tried, removed) gave no measurable gain. Each
+turn also pays 4.3 s for its partial ubatch.
+
+### 4g. This machine flips bits in RAM
+
+Two symptoms, neither caused by the code as far as the checks below can tell:
+
+- The Qwen4 golden check failed for one prompt on both backends. One 16 MiB block of the GGUF differed between the
+  Windows file cache and the drive; after the page left the cache both gates passed with the same binaries.
+- The same 30K prompt repeated on one server gave other logprobs in 1-3 of 30 rounds (`race2.py`). Turning off the new
+  layout path, the async checkpoints or the ring wrap changed nothing.
+
+| Check | Result |
+| --- | --- |
+| hashes per layer (`hashdiff.py`) | the first wrong layer follows a disk-tier MoE layer in 6 of 6 cases |
+| `GGML_CUDA_PREFETCH_CHECK=1` | 4 of 3000 streamed tensors (2.57 TB) wrong, each in one 4 KiB block of 208,896; the bytes are not a stale piece |
+| `GGML_CUDA_EXPERT_CACHE_CHECK` | 438K cached experts, 0 wrong |
+| `ramcopy.py`: the CPU copies the GGUF from the file cache and compares, no GPU and no HIP | **2 single-bit flips in 4.09 TB**; the copy was wrong, the drive and the file cache agreed |
+
+The disk tier is the only path where the CPU copies terabytes, and the rates are of the same order, so memory errors
+are the best explanation. The last step is open: `race2.py` has to be clean after the memory runs at a lower speed.
+The machine has four mixed DIMMs at 3933 MT/s and a history of WHEA 18 events.
+
+Before blaming the code for a golden mismatch: `cachecheck.py FILE`, then `ramcopy.py 480 8`.
 
 ## 5. Decision
 
-Kept: the port, the padding, the disk pipeline, the slices, the handoff guard, whole-tensor streaming for batches the
-cache cannot serve. Quality gates: `lab gate rocm`, `lab gate vulkan` (Qwen3.8 and Qwen4)
-passed, runs 20261222T200130Z and 20261222T200936Z.
+Kept: the port, the padding, the disk pipeline, the slices, the handoff guard, and everything in 4e. The arena is
+opt-in (`GGML_CUDA_EXPERT_ARENA`); the checkpoint, layout and miss-list changes are on for every model on ROCm.
+`serve.ps1 nemochonk` starts the plan with the arena sized for `-Ctx` (default 256K).
+
+Other models on the final binaries:
+
+- Quality gates (Qwen3.8 and Qwen4): `lab gate rocm` 20261223T025959Z and `lab gate vulkan` 20261223T030811Z passed.
+- Qwen4 Q6 on one card (ROCm0, x4), no arena, 8K / 64K, prompt and generation. The `serve.ps1` plan (6 expert layers in
+  VRAM, 34 in RAM): 1084 / 34.9 and 1196 / 35.6, repeated 1169 / 35.3 and 1198 / 36.0; the README has 1159 / 34 and
+  1179 / 36. With 15 of them on disk: 1144 / 29.8 and 1173 / 30.5. The texts of all three runs are the same, answers
+  4/4 in both layouts, and `GGML_CUDA_EXPERT_CACHE_CHECK` found 0 wrong slots of 110,160.
 
 ## Next
 
-1. Disk tier speed: time the piece reads; check whether the host functions of the two cards run in sequence and
-   whether the file pages stay in the OS cache.
-2. Short prompts: copy only the routed experts that are not in the VRAM cache.
-3. Decode: use the prefetch ring (2 x 816 MiB per card, idle at decode) for cache slots.
-4. A `serve.ps1` plan with the pinned and WDDM limits, and a lab lane.
-5. MTP; validation beyond 64K context.
+1. MTP: the head is a separate file (`mtp-...-Q8_0.gguf`, 3.4 GiB); the fork refuses a GGUF with it.
+2. Decode: with every expert cached a token would still take about 19-20 ms of kernels; fusion of the hyper-connection
+   and delta-net nodes is untouched.
+3. Agent turns (section 4f): find why short answers decode at 33 t/s (count the misses per token first), and make a
+   partial ubatch cheaper: it costs as much as a full one (4.5K new tokens: 994 t/s).
+4. The arena for Qwen4 plans with experts in RAM or on disk.

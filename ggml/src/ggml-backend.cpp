@@ -836,6 +836,7 @@ struct ggml_backend_sched {
 
     // pipeline parallelism support
     int n_copies;
+    bool layout_no_wait; // pipeline parallel on ROCm devices only: see ggml_backend_sched_alloc_splits
     int cur_copy;
     int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
@@ -1546,13 +1547,20 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
         }
 
-        // the re-allocation may cause the split inputs to be moved to a different address
-        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
-        }
+        // R177: a new layout in the same buffers needs no wait on ROCm: device writes are ordered by the stream, and a
+        // split waits for its device before the host writes the split inputs. Without this every ubatch of a prompt
+        // waited for the previous one on all devices once the graph had a different size (a partial ubatch before it),
+        // so the devices worked in turn instead of at the same time.
+        if (!sched->layout_no_wait ||
+                !ggml_gallocr_reserve_n_in_place(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+            // the re-allocation may cause the split inputs to be moved to a different address
+            // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
 
-        ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+            ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
@@ -2042,6 +2050,17 @@ ggml_backend_sched_t ggml_backend_sched_new(
                 GGML_LOG_WARN("ignoring invalid GGML_SCHED_PIPELINE_COPIES=%s (expected 1..%d)\n",
                         copies_env, GGML_SCHED_MAX_COPIES);
             }
+        }
+    }
+
+    // GGML_SCHED_LAYOUT_NO_WAIT=0: always wait for the devices before a new layout
+    {
+        const char * env = getenv("GGML_SCHED_LAYOUT_NO_WAIT");
+        sched->layout_no_wait = parallel && !sched->async_split_copy && !(env != NULL && atoi(env) == 0);
+        for (int i = 0; i < n_backends && sched->layout_no_wait; ++i) {
+            const ggml_backend_dev_t dev = ggml_backend_get_device(backends[i]);
+            sched->layout_no_wait = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                strncmp(ggml_backend_dev_name(dev), "ROCm", 4) == 0;
         }
     }
 

@@ -17,7 +17,7 @@ from typing import Any, Iterable, Mapping
 from . import argv, jsonio, paths, runenv
 
 LANES_DIR = paths.ROOT / "configs" / "lab" / "lanes"
-PRESETS = ("q4", "q6", "qwen38")
+PRESETS = ("q4", "q6", "qwen38", "nemochonk")
 REQUIRE_VALUES = ("devices", "ctx")
 BENCH_DEFAULTS: dict[str, Any] = {
     "levels": "1,3",

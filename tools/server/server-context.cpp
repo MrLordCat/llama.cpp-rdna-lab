@@ -270,7 +270,7 @@ static void server_prompt_checkpoint_update_data(std::vector<uint8_t> & data, ll
 
     // state_seq_get_data_ext() synchronizes internally. Make that wait visible
     // so checkpoint transfer time is not confused with pending graph compute.
-    if (trace) {
+    if (trace && !(flags & LLAMA_STATE_SEQ_FLAGS_ASYNC)) {
         llama_synchronize(ctx);
     }
     const int64_t t_synchronized = trace ? ggml_time_us() : 0;
@@ -321,6 +321,7 @@ static void server_prompt_checkpoint_update_dft(server_prompt_checkpoint & ckpt,
     server_prompt_checkpoint_update_data(ckpt.data_dft, ctx, id, flags);
 }
 
+// the copy is queued behind the submitted ubatches: the data is complete after the next llama_synchronize(ctx)
 static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, llama_context * ctx, int id, int64_t n_tokens, llama_pos pos_min = -1, llama_pos pos_max = -1) {
     if (pos_min == -1) {
         pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), id);
@@ -330,7 +331,7 @@ static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, lla
     }
 
     server_prompt_checkpoint_update_pos(ckpt, n_tokens, pos_min, pos_max);
-    server_prompt_checkpoint_update_tgt(ckpt, ctx, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    server_prompt_checkpoint_update_tgt(ckpt, ctx, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC);
 }
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
@@ -413,8 +414,20 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // a context checkpoint of this slot may still be on its way from the devices. Its memory must not be read, moved or
+    // freed before checkpoints_wait()
+    mutable bool checkpoints_pending = false;
+
+    void checkpoints_wait() const {
+        if (checkpoints_pending) {
+            llama_synchronize(ctx);
+            checkpoints_pending = false;
+        }
+    }
+
     void prompt_save(server_prompt_cache & prompt_cache) const {
         GGML_ASSERT(prompt.data.size() == 0);
+        checkpoints_wait();
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx,     id, 0);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, 0) : 0;
@@ -435,6 +448,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
+        checkpoints_wait();
         bool res = prompt_cache.load(prompt, tokens, ctx, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -784,6 +798,9 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
+            // an idle slot has no checkpoint in flight
+            checkpoints_wait();
+
             // do not keep context of the child slots - the parent's context is enough
             if (task->is_child()) {
                 prompt_clear(false);
@@ -911,6 +928,7 @@ struct server_slot {
 
     void copy_state_to(server_slot & other) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
+        checkpoints_wait();
 
         llama_context_seq_rm(ctx, other.id, -1, -1);
         llama_memory_seq_cp(llama_get_memory(ctx), id, other.id, -1, -1);
@@ -2336,6 +2354,11 @@ private:
 
         server_prompt_checkpoint * cur_ptr = nullptr;
         if (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+            // only the newest two can still be in flight
+            if (slot.prompt.checkpoints.size() <= 2) {
+                slot.checkpoints_wait();
+            }
+
             // Recycle the oldest large vectors instead of freeing and allocating
             // roughly 185 MiB again for every prompt-tail checkpoint.
             const auto & old = slot.prompt.checkpoints.front();
@@ -2353,6 +2376,7 @@ private:
 
         auto & cur = *cur_ptr;
         cur.id_task = id_task;
+        slot.checkpoints_pending = true;
         server_prompt_checkpoint_update(cur, ctx, slot.id, slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
         server_prompt_checkpoint_update_dft(cur, ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -2766,6 +2790,7 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx);
         int32_t n_ubatch = llama_n_ubatch(ctx);
+        const int32_t n_batch_max = n_batch;
 
         float  alora_scale       = -1.0f;
         size_t alora_disabled_id = 0;
@@ -3205,8 +3230,12 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                        // With one ubatch per batch the batch boundaries already lie that close to the end, and a
+                        // checkpoint is made at the last two of them ("near the end of the prompt" below). An extra
+                        // break would only add a partial ubatch, which costs as much as a full one when the experts
+                        // are streamed.
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const int checkpoint_offsets[] = {n_batch_max > n_ubatch ? 4 + n_ubatch : 4, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
@@ -3307,7 +3336,8 @@ private:
                                 0, prompt_tokens - std::min<int64_t>(n_batch, 4));
                         const bool intended_prompt_end_checkpoint =
                                 checkpoint_pos == checkpoint_before_tail ||
-                                checkpoint_pos == checkpoint_before_last;
+                                checkpoint_pos == checkpoint_before_last ||
+                                (n_batch_max <= n_ubatch && checkpoint_pos > checkpoint_before_tail);
                         const bool sufficiently_spaced =
                                 checkpoint_pos > slot.prompt.checkpoints.back().n_tokens +
                                         params_base.checkpoint_min_step;

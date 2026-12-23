@@ -152,6 +152,9 @@ struct llama_context {
 
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+
+    // LLAMA_STATE_SEQ_FLAGS_ASYNC: dst is written by the next synchronize(); 0 = not possible, nothing done
+    size_t state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_load_file(
@@ -273,6 +276,7 @@ private:
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
     uint8_t * state_pinned_staging(size_t size);
+    bool state_pinned_alloc(ggml_backend_buffer_ptr & buf, size_t size);
 
     //
     // members
@@ -409,6 +413,15 @@ private:
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
+
+    // R177: the expert arena of a ROCm device (ggml-cuda, runtime_buffers.inc). The PP scheduler's compute buffers come
+    // from it, and the backend is told which phase follows, so that decode uses their VRAM for cached experts.
+    std::vector<ggml_backend_buffer_type_t> backend_buft_pp;
+    void (*expert_arena_set_decode)(ggml_backend_t backend, bool decode) = nullptr;
+    // tokens of one decode graph that the caches surely serve, 0 = not known yet
+    int  (*expert_arena_batch)(ggml_backend_t backend, int n_used) = nullptr;
+    // the ubatch of a batch short enough to stay on the decode scheduler, 0 = run it as a prompt
+    uint32_t expert_arena_ubatch(uint32_t n_tokens) const;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
     llm_graph_result_ptr gf_res_prev;
@@ -441,6 +454,23 @@ private:
 
     // Reusable backend-pinned host buffer for state checkpoint transfers.
     ggml_backend_buffer_ptr buf_state_staging;
+
+    // state copies queued behind the submitted work: the devices write into pinned staging, the owner of dst gets the
+    // data when the copy is waited for. Two are enough: the older one ends while the newest ubatch is computed
+    struct state_async_copy {
+        ggml_backend_buffer_ptr             buf;
+        std::vector<ggml_backend_event_ptr> events;   // one per device that takes part, in backend order
+        std::vector<bool>                   used;
+        uint8_t *                           dst  = nullptr;   // nullptr = idle
+        size_t                              size = 0;
+
+        struct part { std::string name; size_t offset; size_t size; };
+        std::vector<part> parts;   // LLAMA_CHECKPOINT_HASH=1 only
+    };
+    state_async_copy state_async[2];
+    int              state_async_next = 0;
+
+    void state_async_finish(state_async_copy & copy);
 
     bool has_evaluated_once = false;
 

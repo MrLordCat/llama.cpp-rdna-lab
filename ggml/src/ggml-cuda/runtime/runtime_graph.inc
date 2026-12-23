@@ -3156,7 +3156,14 @@ static void ggml_cuda_disk_read_whole_cb(void * arg) {
 
 static void ggml_cuda_disk_read_piece_cb(void * arg) {
     const auto * p = (const ggml_cuda_disk_piece *) arg;
+    // GGML_TRACE_CUDA_DISK=1 (diagnostics): one line per piece, to see the read speed and whether the cards overlap
+    static const bool trace = getenv("GGML_TRACE_CUDA_DISK") != nullptr;
+    const int64_t t0 = trace ? ggml_time_us() : 0;
     ggml_cuda_disk_read_span(p->src, p->off, p->n, p->dst);
+    if (trace) {
+        fprintf(stderr, "GGML_TRACE_CUDA_DISK: dev=%d bytes=%zu begin_us=%lld end_us=%lld\n", p->src->device, p->n,
+                (long long) t0, (long long) ggml_time_us());
+    }
 }
 
 // host function: the missed experts of one cache step, in miss order, into the device's disk staging buffer
@@ -3214,7 +3221,12 @@ static bool ggml_cuda_host_stage_whole(const ggml_tensor * node, int64_t min_tok
         return false;
     }
     const int64_t n_in = node->src[2]->ne[0] * node->src[2]->ne[1];
-    return n_in > GGML_CUDA_EXPERT_CACHE_MAX_IN && n_in * 2 > node->src[0]->ne[2];
+    const ggml_cuda_expert_arena & arena = ggml_cuda_expert_arenas[ggml_cuda_get_device()];
+    if (arena.base) {
+        // the ring has its place in the arena; a gather or an inline copy would take as much VRAM from the pool
+        return n_in > GGML_CUDA_EXPERT_CACHE_MAX_IN || n_in >= std::min<int64_t>(arena.active, node->src[0]->ne[2]);
+    }
+    return n_in > 128 && n_in * 2 > node->src[0]->ne[2];
 }
 
 // R173 P3: decode-sized MUL_MAT_ID on host-direct experts. The mat-vec kernel reading the routed experts
@@ -3243,13 +3255,17 @@ static __global__ void ggml_cuda_expert_gather_kernel(
 // a cached expert marks its slot referenced; a missing one takes the next slot the clock hand finds
 // unreferenced and unused by this call, evicting its owner, and goes on the miss list. All state stays
 // in VRAM, so the step replays inside a captured graph. n_in < slots guarantees a victim exists.
+// R177: the state is laid out for cap slots, the step uses the first S of them (the expert arena grows and shrinks S).
+// host (or nullptr): coherent pinned memory that also gets hdr[2] and the list of missed experts, for the disk tier. A
+// copy of that list was a command of its own per layer and token, and one above ~1 KB cost 0.1 ms.
 static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__ meta, const char * __restrict__ ids,
-        const size_t ids_nb0, const size_t ids_nb1, const int n_used, const int n_in, const int n_exp, const int S) {
+        const size_t ids_nb0, const size_t ids_nb1, const int n_used, const int n_in, const int n_exp, const int cap, const int S,
+        int32_t * __restrict__ host) {
     // the policy is a serial walk of dependent loads; done on global memory it cost ~1 us per access, so the
-    // block stages map/owner/ref/use (n_exp + 3*S ints) and the ids in LDS, thread 0 walks there, and the block
+    // block stages map/owner/ref/use (n_exp + 3*cap ints) and the ids in LDS, thread 0 walks there, and the block
     // writes the state back
     extern __shared__ int32_t lds[];
-    const int n_state = n_exp + 3 * S;
+    const int n_state = n_exp + 3 * cap;
     int32_t * ids_l   = lds + n_state;
     for (int k = threadIdx.x; k < n_state; k += blockDim.x) {
         lds[k] = meta[k];
@@ -3261,8 +3277,8 @@ static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__
     if (threadIdx.x == 0) {
     int32_t * map     = lds;
     int32_t * owner   = map + n_exp;
-    int32_t * ref     = owner + S;
-    int32_t * use     = ref + S;
+    int32_t * ref     = owner + cap;
+    int32_t * use     = ref + cap;
     int32_t * hdr     = meta + n_state;     // hand, call, n_miss (global)
     int32_t * miss_e  = hdr + 4;
     int32_t * miss_s  = miss_e + GGML_CUDA_EXPERT_CACHE_MAX_IN;
@@ -3270,7 +3286,7 @@ static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__
 
     int call = hdr[1] + 1;
     if (call <= 0) {                        // wrapped: no slot may carry a stale stamp
-        for (int s = 0; s < S; s++) {
+        for (int s = 0; s < cap; s++) {
             use[s] = 0;
         }
         call = 1;
@@ -3301,6 +3317,9 @@ static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__
             map[e]   = s;
             miss_e[n_miss] = e;
             miss_s[n_miss] = s;
+            if (host != nullptr) {
+                host[4 + n_miss] = e;
+            }
             n_miss++;
         }
         ref[s] = 1;
@@ -3309,6 +3328,9 @@ static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__
     }
     hdr[0] = hand;
     hdr[2] = n_miss;
+    if (host != nullptr) {
+        host[2] = n_miss;
+    }
     }
     __syncthreads();
     for (int k = threadIdx.x; k < n_state; k += blockDim.x) {
@@ -3316,11 +3338,53 @@ static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__
     }
 }
 
+// R177: slots [s0, s1) of a cache come or go with the arena rows they live in: what they held is gone either way. New
+// slots are the next victims (grow), a hand beyond the last slot starts over.
+static __global__ void ggml_cuda_expert_cache_resize_kernel(int32_t * __restrict__ meta, const int n_exp, const int cap,
+        const int s0, const int s1, const int grow) {
+    int32_t * owner = meta + n_exp;
+    int32_t * ref   = owner + cap;
+    int32_t * use   = ref + cap;
+    int32_t * hdr   = use + cap;
+    for (int s = s0 + threadIdx.x; s < s1; s += blockDim.x) {
+        const int e = owner[s];
+        if (e >= 0) {
+            meta[e] = -1;
+        }
+        owner[s] = -1;
+        ref[s]   = 0;
+        use[s]   = 0;
+    }
+    if (threadIdx.x == 0) {
+        if (grow) {
+            hdr[0] = s0;
+        } else if (hdr[0] >= s0) {
+            hdr[0] = 0;
+        }
+    }
+}
+
+// copies n bytes and zeroes the pad bytes behind them (both multiples of 16), one of gridDim.y blocks
+static __device__ __forceinline__ void ggml_cuda_expert_copy(const char * __restrict__ src, char * __restrict__ dst,
+        const size_t n_bytes, const size_t pad) {
+    const int4 * s = (const int4 *) src;
+    int4 *       d = (int4 *) dst;
+    const size_t n = n_bytes / sizeof(int4);
+    for (size_t i = (size_t) blockIdx.y * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.y * blockDim.x) {
+        d[i] = s[i];
+    }
+    if (blockIdx.y == 0) {
+        for (size_t i = n + threadIdx.x; i < n + pad / sizeof(int4); i += blockDim.x) {
+            d[i] = make_int4(0, 0, 0, 0);
+        }
+    }
+}
+
 // copies the missed experts from host memory into their slots; launched for the worst case, block x
 // beyond the miss count of this call returns at once. by_miss: src holds the misses in miss order (disk tier)
-// instead of the whole tensor.
+// instead of the whole tensor. S = capacity of the state here and below, slot s starts at s * stride.
 static __global__ void ggml_cuda_expert_cache_fill_kernel(const int32_t * __restrict__ meta, const char * __restrict__ src,
-        char * __restrict__ w, const size_t ebytes, const int n_exp, const int S, const int by_miss) {
+        char * __restrict__ w, const size_t ebytes, const size_t stride, const size_t pad, const int n_exp, const int S, const int by_miss) {
     const int32_t * hdr    = meta + n_exp + 3 * S;
     const int32_t * miss_e = hdr + 4;
     const int32_t * miss_s = miss_e + GGML_CUDA_EXPERT_CACHE_MAX_IN;
@@ -3328,18 +3392,14 @@ static __global__ void ggml_cuda_expert_cache_fill_kernel(const int32_t * __rest
     if (m >= hdr[2]) {
         return;
     }
-    const int4 * s = (const int4 *) (src + (size_t) (by_miss ? m : miss_e[m]) * ebytes);
-    int4 *       d = (int4 *) (w + (size_t) miss_s[m] * ebytes);
-    const size_t n = ebytes / sizeof(int4);
-    for (size_t i = (size_t) blockIdx.y * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.y * blockDim.x) {
-        d[i] = s[i];
-    }
+    ggml_cuda_expert_copy(src + (size_t) (by_miss ? m : miss_e[m]) * ebytes, w + (size_t) miss_s[m] * stride, ebytes, pad);
 }
 
 // the same for the n_ten host-memory tensors of a cache group in one launch: block x = miss * n_ten + tensor. Every
 // pointer is its own argument, the HIP runtime orders launches by the allocations it finds among the arguments.
+// stride 0: each tensor's slots are packed.
 static __global__ void ggml_cuda_expert_cache_fill_group_kernel(const int32_t * __restrict__ meta, const int n_exp, const int S,
-        const int n_ten, const char * s0, char * w0, const size_t b0, const char * s1, char * w1, const size_t b1,
+        const size_t stride, const size_t pad, const int n_ten, const char * s0, char * w0, const size_t b0, const char * s1, char * w1, const size_t b1,
         const char * s2, char * w2, const size_t b2, const char * s3, char * w3, const size_t b3) {
     const int32_t * hdr    = meta + n_exp + 3 * S;
     const int32_t * miss_e = hdr + 4;
@@ -3352,19 +3412,14 @@ static __global__ void ggml_cuda_expert_cache_fill_group_kernel(const int32_t * 
     const char * src    = t == 0 ? s0 : t == 1 ? s1 : t == 2 ? s2 : s3;
     char *       w      = t == 0 ? w0 : t == 1 ? w1 : t == 2 ? w2 : w3;
     const size_t ebytes = t == 0 ? b0 : t == 1 ? b1 : t == 2 ? b2 : b3;
-    const int4 * __restrict__ s = (const int4 *) (src + (size_t) miss_e[m] * ebytes);
-    int4 *       __restrict__ d = (int4 *) (w + (size_t) miss_s[m] * ebytes);
-    const size_t n = ebytes / sizeof(int4);
-    for (size_t i = (size_t) blockIdx.y * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.y * blockDim.x) {
-        d[i] = s[i];
-    }
+    ggml_cuda_expert_copy(src + (size_t) miss_e[m] * ebytes, w + (size_t) miss_s[m] * (stride ? stride : ebytes), ebytes, pad);
 }
 
 // R173: prefill warm-up of the decode cache (the D159 GGML_VK_EXPERT_CACHE_FILL twin). A large batch has the
 // whole expert tensor in VRAM (the P2b copy), so the cache is rebuilt from it: the S experts routed most often by
-// the ubatch (ties: lower id) take slots 0..S-1, VRAM -> VRAM. One block; n_exp <= 1024.
+// the ubatch (ties: lower id) take slots 0..S-1, VRAM -> VRAM. One block; n_exp <= 1024. cap: capacity of the state.
 static __global__ void ggml_cuda_expert_cache_refill_kernel(int32_t * __restrict__ meta, const char * __restrict__ ids,
-        const size_t ids_nb0, const size_t ids_nb1, const int n_used, const int n_tokens, const int n_exp, const int S) {
+        const size_t ids_nb0, const size_t ids_nb1, const int n_used, const int n_tokens, const int n_exp, const int cap, const int S) {
     __shared__ int cnt[1024];
     for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
         cnt[e] = 0;
@@ -3380,9 +3435,9 @@ static __global__ void ggml_cuda_expert_cache_refill_kernel(int32_t * __restrict
     __syncthreads();
     int32_t * map   = meta;
     int32_t * owner = map + n_exp;
-    int32_t * ref   = owner + S;
-    int32_t * use   = ref + S;
-    int32_t * hdr   = use + S;
+    int32_t * ref   = owner + cap;
+    int32_t * use   = ref + cap;
+    int32_t * hdr   = use + cap;
     for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
         const int c = cnt[e];
         int rank = 0;
@@ -3406,15 +3461,13 @@ static __global__ void ggml_cuda_expert_cache_refill_kernel(int32_t * __restrict
 
 // slot s <- expert owner[s] of the VRAM copy of the tensor
 static __global__ void ggml_cuda_expert_cache_copy_all_kernel(const int32_t * __restrict__ meta, const char * __restrict__ src,
-        char * __restrict__ w, const size_t ebytes, const int n_exp) {
+        char * __restrict__ w, const size_t ebytes, const size_t stride, const size_t pad, const int n_exp) {
     const int s = blockIdx.x;
     const int32_t e = meta[n_exp + s];
-    const int4 * a = (const int4 *) (src + (size_t) e * ebytes);
-    int4 *       d = (int4 *) (w + (size_t) s * ebytes);
-    const size_t n = ebytes / sizeof(int4);
-    for (size_t i = (size_t) blockIdx.y * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.y * blockDim.x) {
-        d[i] = a[i];
+    if (e < 0) {
+        return;
     }
+    ggml_cuda_expert_copy(src + (size_t) e * ebytes, w + (size_t) s * stride, ebytes, pad);
 }
 
 // GGML_CUDA_DISK_VERIFY=1 (diagnostics, slow): after a disk-tier cache is filled, the filled slots are copied to
@@ -3433,14 +3486,14 @@ static bool ggml_cuda_disk_verify_on() {
     return on;
 }
 
-// all = 1: every slot (owner list); all = 0: the misses of the last step
+// all > 0: the first all slots (owner list); all = 0: the misses of the last step
 static __global__ void ggml_cuda_disk_verify_gather_kernel(const int32_t * __restrict__ meta, const char * __restrict__ w,
-        const size_t ebytes, const int n_exp, const int S, const int all, char * __restrict__ vbuf, int32_t * __restrict__ vids) {
+        const size_t ebytes, const size_t stride, const int n_exp, const int S, const int all, char * __restrict__ vbuf, int32_t * __restrict__ vids) {
     const int32_t * owner  = meta + n_exp;
     const int32_t * hdr    = meta + n_exp + 3 * S;
     const int32_t * miss_e = hdr + 4;
     const int32_t * miss_s = miss_e + GGML_CUDA_EXPERT_CACHE_MAX_IN;
-    const int count = all ? S : hdr[2];
+    const int count = all ? all : hdr[2];
     const int m = blockIdx.x;
     if (m == 0 && threadIdx.x == 0) {
         vids[0] = count;
@@ -3453,7 +3506,7 @@ static __global__ void ggml_cuda_disk_verify_gather_kernel(const int32_t * __res
     if (threadIdx.x == 0) {
         vids[1 + m] = e;
     }
-    const int4 * a = (const int4 *) (w + (size_t) s * ebytes);
+    const int4 * a = (const int4 *) (w + (size_t) s * stride);
     int4 *       d = (int4 *) (vbuf + (size_t) m * ebytes);
     for (size_t i = threadIdx.x; i < ebytes / sizeof(int4); i += blockDim.x) {
         d[i] = a[i];
@@ -3535,8 +3588,8 @@ static void ggml_cuda_disk_verify(ggml_backend_cuda_context & ctx, const ggml_cu
         *slot = { c, &vb, name };
         arg   = slot.get();
     }
-    ggml_cuda_disk_verify_gather_kernel<<<(unsigned) (all ? c->slots : GGML_CUDA_EXPERT_CACHE_MAX_IN), 256, 0, ctx.stream()>>>(
-        c->state(), c->w, c->ebytes, c->n_exp, c->slots, all, vb.data, vb.ids);
+    ggml_cuda_disk_verify_gather_kernel<<<(unsigned) (all ? c->in_use() : GGML_CUDA_EXPERT_CACHE_MAX_IN), 256, 0, ctx.stream()>>>(
+        c->state(), c->w, c->ebytes, c->stride, c->n_exp, c->slots, all ? c->in_use() : 0, vb.data, vb.ids);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(), ggml_cuda_disk_verify_cb, arg));
 }
@@ -3546,43 +3599,23 @@ static void ggml_cuda_disk_verify(ggml_backend_cuda_context & ctx, const ggml_cu
 // either), "ROCm<N>=S" sets device N, entries naming another backend ("Vulkan0=128") are ignored; 0 turns it off.
 static int ggml_cuda_expert_cache_slots(int device) {
     static const std::vector<int> slots = [] {
-        std::vector<int> s(GGML_CUDA_MAX_DEVICES, 128);
         const char * v = getenv("GGML_CUDA_EXPERT_CACHE_SLOTS");
-        if (v == nullptr) {
-            v = getenv("GGML_VK_EXPERT_CACHE_SLOTS");
-        }
-        if (v == nullptr) {
-            return s;
-        }
-        std::vector<std::string> toks;
-        std::string str(v);
-        for (size_t b = 0; b <= str.size();) {
-            const size_t e = std::min(str.find(',', b), str.size());
-            std::string t = str.substr(b, e - b);
-            t.erase(0, t.find_first_not_of(" \t"));
-            t.erase(t.find_last_not_of(" \t") + 1);
-            if (!t.empty()) {
-                toks.push_back(t);
-            }
-            b = e + 1;
-        }
-        for (const auto & t : toks) {
-            if (t.find('=') == std::string::npos) {
-                std::fill(s.begin(), s.end(), atoi(t.c_str()));
-            }
-        }
-        for (const auto & t : toks) {
-            const size_t eq = t.find('=');
-            if (eq != std::string::npos && t.compare(0, 4, "ROCm") == 0) {
-                const int d = atoi(t.substr(4, eq - 4).c_str());
-                if (d >= 0 && d < GGML_CUDA_MAX_DEVICES) {
-                    s[d] = atoi(t.c_str() + eq + 1);
-                }
-            }
-        }
-        return s;
+        return ggml_cuda_env_per_device(v ? v : getenv("GGML_VK_EXPERT_CACHE_SLOTS"), 128);
     }();
     return device >= 0 && device < GGML_CUDA_MAX_DEVICES ? slots[device] : 128;
+}
+
+// hdr[4] and the missed experts of one step, written by the GPU and read by the host functions of the disk tier
+static int32_t * ggml_cuda_expert_miss_list_alloc() {
+    int32_t * p = nullptr;
+    const size_t size = (4 + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t);
+#if defined(GGML_USE_HIP)
+    CUDA_CHECK(hipHostMalloc((void **) &p, size, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocCoherent));
+#else
+    CUDA_CHECK(cudaHostAlloc((void **) &p, size, cudaHostAllocMapped | cudaHostAllocPortable));
+#endif
+    memset(p, 0, size);
+    return p;
 }
 
 static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) {
@@ -3591,10 +3624,14 @@ static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_con
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(ggml_cuda_expert_cache_mutex);
+    ggml_cuda_expert_arena * arena = ggml_cuda_expert_arenas[ctx.device].base ? &ggml_cuda_expert_arenas[ctx.device] : nullptr;
     for (auto & c : ggml_cuda_expert_caches) {
         if (c->device == ctx.device && c->key == src0->data) {
-            return c->w ? c.get() : nullptr;
+            return c->w || (arena && arena->building) ? c.get() : nullptr;
         }
+    }
+    if (arena && !arena->building) {
+        return nullptr;  // only ggml_cuda_expert_arena_begin adds caches to the arena
     }
     // no allocation while a graph is being captured: that token takes the gather, the next one creates the cache
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -3609,6 +3646,8 @@ static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_con
     c->n_exp  = (int) src0->ne[2];
     c->slots  = std::min(slots_env, c->n_exp);
     c->ebytes = src0->nb[2];
+    c->stride = c->ebytes;
+    c->tsize  = ggml_type_size(src0->type);
     if (ggml_cuda_tensor_is_disk(src0)) {
         ggml_cuda_disk_source * s = ggml_cuda_disk_source_get(src0->data);
         if (s == nullptr) {
@@ -3617,10 +3656,18 @@ static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_con
         c->file     = s->file;
         c->file_off = s->off;
         c->stage    = ggml_cuda_disk_stage_get(ctx.device);
-        CUDA_CHECK(cudaMallocHost((void **) &c->host_miss, (4 + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t)));
+        c->host_miss = ggml_cuda_expert_miss_list_alloc();
     }
     // a regular device buffer, so that a node reading the cached experts looks like one reading VRAM weights
     const size_t row_pad = ggml_cuda_host_stage_row_pad(src0);
+    if (arena) {
+        c->arena = arena;
+        c->buf   = arena->buf;
+        c->pad   = GGML_PAD(row_pad, 16);
+        arena->caches.push_back(c.get());
+        ggml_cuda_expert_caches.push_back(std::move(c));
+        return ggml_cuda_expert_caches.back().get();  // w, stride and state: ggml_cuda_expert_arena_layout
+    }
     c->buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(ctx.device), (size_t) c->slots * c->ebytes + row_pad);
     if (c->buf != nullptr) {
         ggml_backend_buffer_set_usage(c->buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -3694,9 +3741,10 @@ static bool ggml_cuda_host_stage_cache_experts(ggml_backend_cuda_context & ctx, 
         return false;
     }
     ggml_cuda_expert_cache * c = ggml_cuda_expert_cache_get(ctx, src0);
-    if (c == nullptr || n_in >= c->slots || c->lead != nullptr) {
+    if (c == nullptr || n_in >= c->in_use() || c->lead != nullptr) {
         return false;  // a grouped cache is only stepped by ggml_cuda_expert_group_step
     }
+    const int n_slots = c->in_use();
     int32_t * ids_out = c->meta + c->n_exp + 3 * c->slots + 4 + 2 * GGML_CUDA_EXPERT_CACHE_MAX_IN;
 
     const size_t step_lds = ((size_t) c->n_exp + 3 * (size_t) c->slots + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t);
@@ -3704,29 +3752,27 @@ static bool ggml_cuda_host_stage_cache_experts(ggml_backend_cuda_context & ctx, 
         return false;
     }
     ggml_cuda_expert_cache_step_kernel<<<1, 256, step_lds, ctx.stream()>>>(
-        c->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, c->n_exp, c->slots);
+        c->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, c->n_exp, c->slots, n_slots, c->host_miss);
     CUDA_CHECK(cudaGetLastError());
     const char * fill_src = (const char *) src0->data;
     int          by_miss  = 0;
     if (c->file != nullptr) {
-        // R173 P4: hdr and miss list to the host, the misses from the file into the staging buffer, then the fill
-        const int32_t * hdr = c->meta + c->n_exp + 3 * c->slots;
-        CUDA_CHECK(cudaMemcpyAsync(c->host_miss, hdr, (4 + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, ctx.stream()));
+        // R173 P4: the step left the miss list in host_miss; the misses from the file into the staging buffer, then the fill
         CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(), ggml_cuda_disk_read_misses_cb, c));
         fill_src = c->stage;
         by_miss  = 1;
     }
     ggml_cuda_expert_cache_fill_kernel<<<dim3((unsigned) n_in, 32), 256, 0, ctx.stream()>>>(
-        c->meta, fill_src, c->w, c->ebytes, c->n_exp, c->slots, by_miss);
+        c->meta, fill_src, c->w, c->ebytes, c->stride, c->pad, c->n_exp, c->slots, by_miss);
     CUDA_CHECK(cudaGetLastError());
     ggml_cuda_disk_verify(ctx, c, src0->name, 0);
     ggml_cuda_expert_cache_stats(ctx, c, n_in, c->ebytes);
 
     st.copy[0]       = *src0;
     st.copy[0].data  = c->w;
-    st.copy[0].ne[2] = c->slots;
-    st.copy[0].nb[3] = st.copy[0].nb[2] * c->slots;
+    st.copy[0].ne[2] = n_slots;
+    st.copy[0].nb[2] = c->stride;
+    st.copy[0].nb[3] = st.copy[0].nb[2] * n_slots;
     st.orig[0]       = src0;
     node->src[0]     = &st.copy[0];
 
@@ -3855,7 +3901,7 @@ static ggml_cuda_expert_cache * ggml_cuda_expert_group_get(ggml_backend_cuda_con
     ggml_cuda_expert_cache * lead = caches[0];
     for (auto * c : caches) {
         if (c->file != nullptr && lead->host_miss == nullptr) {
-            CUDA_CHECK(cudaMallocHost((void **) &lead->host_miss, (4 + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t)));
+            lead->host_miss = ggml_cuda_expert_miss_list_alloc();
         }
         c->lead = lead;
     }
@@ -3882,15 +3928,16 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
     std::vector<ggml_tensor *>            nodes;
     std::vector<ggml_cuda_expert_cache *> caches;
     ggml_cuda_expert_cache * lead = ggml_cuda_expert_group_get(ctx, cgraph, i, nodes, caches);
-    if (lead == nullptr || n_in >= lead->slots) {
+    if (lead == nullptr || n_in >= lead->in_use()) {
         return false;
     }
+    const int n_slots = lead->in_use();
     const size_t step_lds = ((size_t) lead->n_exp + 3 * (size_t) lead->slots + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t);
     if (step_lds > 48 * 1024) {
         return false;
     }
     ggml_cuda_expert_cache_step_kernel<<<1, 256, step_lds, ctx.stream()>>>(
-        lead->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, lead->n_exp, lead->slots);
+        lead->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, lead->n_exp, lead->slots, n_slots, lead->host_miss);
     CUDA_CHECK(cudaGetLastError());
 
     // host-memory tensors in one launch, then the disk tensors one after another through the device's staging buffer
@@ -3913,13 +3960,11 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
     }
     if (n_ram > 0) {
         ggml_cuda_expert_cache_fill_group_kernel<<<dim3((unsigned) (n_in * n_ram), 32), 256, 0, ctx.stream()>>>(
-            lead->meta, lead->n_exp, lead->slots, n_ram, src[0], dst[0], eb[0], src[1], dst[1], eb[1],
+            lead->meta, lead->n_exp, lead->slots, lead->arena ? lead->stride : 0, lead->pad, n_ram, src[0], dst[0], eb[0], src[1], dst[1], eb[1],
             src[2], dst[2], eb[2], src[3], dst[3], eb[3]);
         CUDA_CHECK(cudaGetLastError());
     }
     if (any_disk) {
-        CUDA_CHECK(cudaMemcpyAsync(lead->host_miss, lead->hdr(), (4 + GGML_CUDA_EXPERT_CACHE_MAX_IN) * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, ctx.stream()));
         for (size_t k = 0; k < nodes.size(); k++) {
             ggml_cuda_expert_cache * c = caches[k];
             if (c->file == nullptr) {
@@ -3927,7 +3972,7 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
             }
             CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(), ggml_cuda_disk_read_misses_cb, c));
             ggml_cuda_expert_cache_fill_kernel<<<dim3((unsigned) n_in, 32), 256, 0, ctx.stream()>>>(
-                lead->meta, c->stage, c->w, c->ebytes, c->n_exp, c->slots, 1);
+                lead->meta, c->stage, c->w, c->ebytes, c->stride, c->pad, c->n_exp, c->slots, 1);
             CUDA_CHECK(cudaGetLastError());
             ggml_cuda_disk_verify(ctx, c, nodes[k]->src[0]->name, 0);
         }
@@ -3950,8 +3995,9 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
         ggml_tensor * w = &patch.copies.back();
         w->buffer = caches[k]->buf;
         w->data   = caches[k]->w;
-        w->ne[2]  = caches[k]->slots;
-        w->nb[3]  = w->nb[2] * caches[k]->slots;
+        w->ne[2]  = n_slots;
+        w->nb[2]  = caches[k]->stride;
+        w->nb[3]  = w->nb[2] * n_slots;
         patch.entries.push_back({ n, n->src[0], ids });
         n->src[0] = w;
         n->src[2] = ids_c;
@@ -4038,14 +4084,15 @@ static void ggml_cuda_host_stage_warm(ggml_backend_cuda_context & ctx, ggml_tens
             ids->ne[2] == 1 && src0->view_src == nullptr && ggml_is_contiguous(src0) && src0->ne[3] == 1 &&
             src0->ne[2] <= 1024 && src0->nb[2] % 16 == 0 && ((uintptr_t) src0->data) % 16 == 0 &&
             !ggml_cuda_tensor_is_host_direct(ids) && !ggml_cuda_tensor_is_disk(ids)) {
-        if (ggml_cuda_expert_cache * c = ggml_cuda_expert_cache_get(ctx, src0)) {
+        ggml_cuda_expert_cache * c = ggml_cuda_expert_cache_get(ctx, src0);
+        if (c != nullptr && c->in_use() > 0) {
             // the caches of a group are refilled one after another from the same ids, so each refill of the shared
             // state gives the same slots
             ggml_cuda_expert_cache_refill_kernel<<<1, 256, 0, ctx.stream()>>>(
-                c->state(), (const char *) ids->data, ids->nb[0], ids->nb[1], (int) ids->ne[0], (int) ids->ne[1], c->n_exp, c->slots);
+                c->state(), (const char *) ids->data, ids->nb[0], ids->nb[1], (int) ids->ne[0], (int) ids->ne[1], c->n_exp, c->slots, c->in_use());
             CUDA_CHECK(cudaGetLastError());
-            ggml_cuda_expert_cache_copy_all_kernel<<<dim3((unsigned) c->slots, 16), 256, 0, ctx.stream()>>>(
-                c->state(), (const char *) st.copy[0].data, c->w, c->ebytes, c->n_exp);
+            ggml_cuda_expert_cache_copy_all_kernel<<<dim3((unsigned) c->in_use(), 16), 256, 0, ctx.stream()>>>(
+                c->state(), (const char *) st.copy[0].data, c->w, c->ebytes, c->stride, c->pad, c->n_exp);
             CUDA_CHECK(cudaGetLastError());
             ggml_cuda_disk_verify(ctx, c, src0->name, 1);
         }
@@ -4114,6 +4161,15 @@ static bool ggml_cuda_prefetch_candidate(const ggml_tensor * node, int64_t min_t
     return true;
 }
 
+static void ggml_cuda_expert_arena_sync(ggml_backend_cuda_context & ctx);
+
+static void ggml_cuda_prefetch_free_slot(ggml_cuda_expert_prefetch & pf, int device, int s) {
+    if (pf.slot[s] && !ggml_cuda_expert_arena_give_back(device, pf.slot[s])) {
+        CUDA_CHECK(cudaFree(pf.slot[s]));
+    }
+    pf.slot[s] = nullptr;
+}
+
 // stream, events and a ring of 2..N slots of at least `bytes`; false when the device cannot have two
 static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, size_t bytes) {
     if (pf.failed) {
@@ -4134,10 +4190,7 @@ static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cud
     CUDA_CHECK(cudaStreamSynchronize(pf.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     for (int s = 0; s < GGML_CUDA_EXPERT_PREFETCH_MAX; s++) {
-        if (pf.slot[s]) {
-            CUDA_CHECK(cudaFree(pf.slot[s]));
-            pf.slot[s] = nullptr;
-        }
+        ggml_cuda_prefetch_free_slot(pf, ctx.device, s);
         pf.freed_rec[s] = false;
     }
     pf.size      = 0;
@@ -4146,15 +4199,27 @@ static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cud
     pf.next_slot = 0;
     const size_t sz = GGML_PAD(bytes, 1 << 20);
     // two slots are needed; slots beyond two only deepen the prefetch, so a card short of VRAM keeps fewer
+    // R177: next to an expert arena the ring lives in it, and only there: VRAM outside is not planned for
+    const bool arena = ggml_cuda_expert_arenas[ctx.device].base != nullptr;
     int n = 0;
-    while (n < depth && cudaMalloc((void **) &pf.slot[n], sz) == cudaSuccess) {
+    while (n < depth) {
+        if (arena) {
+            pf.slot[n] = ggml_cuda_expert_arena_lend(ctx.device, sz, false);
+        } else if (cudaMalloc((void **) &pf.slot[n], sz) != cudaSuccess) {
+            pf.slot[n] = nullptr;
+        }
+        if (pf.slot[n] == nullptr) {
+            break;
+        }
         n++;
     }
     (void) cudaGetLastError();
+    if (arena) {
+        ggml_cuda_expert_arena_sync(ctx);  // the caches lose the rows under the ring
+    }
     if (n < 2) {
         for (int s = 0; s < n; s++) {
-            CUDA_CHECK(cudaFree(pf.slot[s]));
-            pf.slot[s] = nullptr;
+            ggml_cuda_prefetch_free_slot(pf, ctx.device, s);
         }
         pf.failed = true;
         GGML_LOG_WARN("%s: device %d: no VRAM for the expert prefetch ring (2 x %.1f MiB), copies stay synchronous\n",
@@ -4237,6 +4302,448 @@ static void ggml_cuda_prefetch_enqueue(ggml_backend_cuda_context & ctx, ggml_cud
     CUDA_CHECK(cudaEventRecord(pf.ready[s], pf.stream));
 }
 
+// R177: the next ubatch of a long prompt streams the same tensors, so once the last one of a graph is in flight the ring
+// goes on with the first ones of the next graph. The link used to idle through the layers in VRAM before the first
+// streamed one (0.7 s of 2.6 s per 4096 tokens of NemoChonk). GGML_CUDA_EXPERT_PREFETCH_WRAP=0: off; N: smallest batch.
+static int64_t ggml_cuda_prefetch_wrap_tokens() {
+    static const int64_t n = [] {
+        const char * v = getenv("GGML_CUDA_EXPERT_PREFETCH_WRAP");
+        const int64_t t = v ? (int64_t) atoll(v) : 1024;
+        return t > 0 ? t : INT64_MAX;
+    }();
+    return n;
+}
+
+// start of a graph: keep copies left over from the previous graph only if this one begins with them. Any other graph
+// waits for them, because the disk reads of its expert caches use the same staging buffer.
+static void ggml_cuda_prefetch_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, bool captured) {
+    ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[ctx.device];
+    if (pf.n_pending == 0) {
+        return;
+    }
+    if (!captured) {
+        const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
+        for (int j = 0; j < cgraph->n_nodes; j++) {
+            if (ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
+                if (cgraph->nodes[j]->src[0]->data == pf.pending_key[0]) {
+                    return;
+                }
+                break;
+            }
+        }
+    }
+    for (int k = 0; k < pf.n_pending; k++) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[pf.pending_slot[k]], 0));
+    }
+    pf.n_pending = 0;
+}
+
+// before a context of the device goes away: no copy may still read the weights or the model file
+static void ggml_cuda_prefetch_drain(int device) {
+    ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[device];
+    if (pf.stream == nullptr) {
+        return;
+    }
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaStreamSynchronize(pf.stream));  // waits for the reads on rstream too
+    pf.n_pending = 0;
+}
+
+// the ring back to where it came from; the next prompt makes a new one
+static void ggml_cuda_prefetch_release(int device) {
+    ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[device];
+    ggml_cuda_prefetch_drain(device);
+    for (int s = 0; s < GGML_CUDA_EXPERT_PREFETCH_MAX; s++) {
+        ggml_cuda_prefetch_free_slot(pf, device, s);
+        pf.freed_rec[s] = false;
+    }
+    pf.size      = 0;
+    pf.n_slots   = 0;
+    pf.next_slot = 0;
+    pf.failed    = false;
+}
+
+// R177: the expert arena (see runtime_buffers.inc), device side. Brings the cache states to the rows the caches own now
+static void ggml_cuda_expert_arena_sync(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx.device];
+    const int rows = a.rows();
+    if (rows == a.active) {
+        return;
+    }
+    for (const ggml_cuda_expert_cache * c : a.caches) {
+        if (c->meta == nullptr || (c->lead != nullptr && c->lead != c)) {
+            continue;
+        }
+        const int s0 = std::min(c->slots, std::min(rows, a.active));
+        const int s1 = std::min(c->slots, std::max(rows, a.active));
+        if (s0 < s1) {
+            ggml_cuda_expert_cache_resize_kernel<<<1, 256, 0, ctx.stream()>>>(c->meta, c->n_exp, c->slots, s0, s1, rows > a.active);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+    a.active = rows;
+}
+
+// scratch for a prompt graph, launched so far or not: the caches lose the rows under it before its first use
+static char * ggml_cuda_expert_arena_scratch(int device, size_t bytes) {
+    ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[device];
+    if (a.ctx == nullptr || a.decode) {
+        return nullptr;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(a.ctx->stream(), &cap));
+    if (cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    char * ptr = ggml_cuda_expert_arena_lend(device, bytes, false);
+    if (ptr != nullptr) {
+        ggml_cuda_expert_arena_sync(*a.ctx);
+    }
+    return ptr;
+}
+
+// caches for the expert tensors of the graph that have none yet. The rows get a new shape, so every cache starts empty.
+static void ggml_cuda_expert_arena_layout(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx.device];
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    a.building = true;
+    std::vector<ggml_tensor *>            nodes;
+    std::vector<ggml_cuda_expert_cache *> caches;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && ggml_cuda_expert_cacheable(cgraph->nodes[i]) &&
+                ggml_cuda_expert_group_get(ctx, cgraph, i, nodes, caches) == nullptr) {
+            ggml_cuda_expert_cache_get(ctx, cgraph->nodes[i]->src[0]);
+        }
+    }
+    a.building = false;
+
+    // the row is a multiple of every quantization block, because the matmuls count their strides in blocks
+    size_t row = 0, unit = 256;
+    int n_exp = 0;
+    a.pad = 0;
+    for (const auto * c : a.caches) {
+        a.pad = std::max(a.pad, c->pad);
+        n_exp = std::max(n_exp, c->n_exp);
+    }
+    for (const auto * c : a.caches) {
+        row += GGML_PAD(c->ebytes + a.pad, 256);
+        size_t x = unit, y = c->tsize;
+        while (y != 0) {
+            const size_t r = x % y;
+            x = y;
+            y = r;
+        }
+        unit = unit / x * c->tsize;
+    }
+    a.row    = (row + unit - 1) / unit * unit;
+    a.cap    = (int) std::min<size_t>(a.size / a.row, n_exp);
+    a.active = 0;
+    a.epoch++;
+    size_t off = 0;
+    for (auto * c : a.caches) {
+        if (c->meta) {
+            CUDA_CHECK(cudaFree(c->meta));
+            c->meta = nullptr;
+        }
+        c->slots  = std::min(a.cap, c->n_exp);
+        c->stride = a.row;
+        c->pad    = a.pad;
+        c->w      = a.base + off;
+        off      += GGML_PAD(c->ebytes + a.pad, 256);
+        CUDA_CHECK(cudaMalloc((void **) &c->meta, c->meta_ints() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemsetAsync(c->meta, 0xFF, ((size_t) c->n_exp + c->slots) * sizeof(int32_t), ctx.stream()));
+        CUDA_CHECK(cudaMemsetAsync(c->meta + c->n_exp + c->slots, 0,
+                                   (c->meta_ints() - c->n_exp - c->slots) * sizeof(int32_t), ctx.stream()));
+    }
+    const bool   decode = a.decode;
+    a.decode = false;
+    const int    rows_pp = a.rows();
+    a.decode = decode;
+    GGML_LOG_INFO("%s: device %d: %zu expert tensors, rows of %.1f MiB, %d of %d experts cached in decode, %d next to a prompt\n",
+            __func__, ctx.device, a.caches.size(), a.row / 1024.0 / 1024.0, a.cap, n_exp, rows_pp);
+}
+
+// GGML_CUDA_EXPERT_CACHE_CHECK=N (diagnostics, synchronizes): before every Nth graph of a device, a checksum of every
+// filled slot of every expert cache against the weights in RAM or in the file, the zeroed padding included. A cached
+// expert that is not an exact copy changes the output without any other sign.
+static __global__ void ggml_cuda_expert_check_kernel(const char * __restrict__ w, const size_t stride, const size_t n_bytes,
+        unsigned long long * __restrict__ out) {
+    const uint32_t * p = (const uint32_t *) (w + (size_t) blockIdx.x * stride);
+    unsigned long long h = 0;
+    for (size_t i = (size_t) blockIdx.y * blockDim.x + threadIdx.x; i < n_bytes / 4; i += (size_t) gridDim.y * blockDim.x) {
+        h += (unsigned long long) p[i] * (2 * i + 1);
+    }
+    atomicAdd(&out[blockIdx.x], h);
+}
+
+static void ggml_cuda_expert_cache_check(ggml_backend_cuda_context & ctx) {
+    static const int every = [] {
+        const char * v = getenv("GGML_CUDA_EXPERT_CACHE_CHECK");
+        return v ? atoi(v) : 0;
+    }();
+    static int64_t graphs[GGML_CUDA_MAX_DEVICES] = {};
+    if (every <= 0 || graphs[ctx.device]++ % every != 0) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::map<const void *, std::vector<uint64_t>> sums;  // by expert tensor; 0 = not computed yet
+    static int64_t checked = 0, bad = 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<std::mutex> lock_caches(ggml_cuda_expert_cache_mutex);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    unsigned long long * dev = nullptr;
+    CUDA_CHECK(cudaMalloc((void **) &dev, 1024 * sizeof(*dev)));
+    for (const auto & c : ggml_cuda_expert_caches) {
+        const int n = c->device == ctx.device && c->w != nullptr && c->state() != nullptr ? std::min(1024, c->in_use()) : 0;
+        if (n <= 0) {
+            continue;
+        }
+        std::vector<int32_t>            owner(n);
+        std::vector<unsigned long long> got(n);
+        CUDA_CHECK(cudaMemsetAsync(dev, 0, n * sizeof(*dev), ctx.stream()));
+        ggml_cuda_expert_check_kernel<<<dim3((unsigned) n, 16), 256, 0, ctx.stream()>>>(c->w, c->stride, c->ebytes + (c->arena ? c->pad : 0), dev);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(got.data(), dev, n * sizeof(*dev), cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(owner.data(), c->state() + c->n_exp, n * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        auto & ref = sums[c->key];
+        ref.resize(c->n_exp, 0);
+        std::vector<char> tmp(c->ebytes), cur;
+        auto load = [&](int e) {
+            if (c->file != nullptr) {
+                return ggml_cuda_disk_read(c->file, c->file_off + (uint64_t) e * c->ebytes, tmp.data(), c->ebytes);
+            }
+            memcpy(tmp.data(), (const char *) c->key + (size_t) e * c->ebytes, c->ebytes);
+            return true;
+        };
+        for (int s = 0; s < n; s++) {
+            const int e = owner[s];
+            if (e < 0 || e >= c->n_exp) {
+                continue;
+            }
+            if (ref[e] == 0) {
+                if (!load(e)) {
+                    continue;
+                }
+                for (size_t i = 0; i < c->ebytes / 4; i++) {
+                    ref[e] += (uint64_t) ((const uint32_t *) tmp.data())[i] * (2 * i + 1);
+                }
+            }
+            checked++;
+            if (ref[e] == got[s] || ++bad > 40) {
+                continue;
+            }
+            // where, and how much of it
+            cur.resize(c->ebytes);
+            CUDA_CHECK(cudaMemcpyAsync(cur.data(), c->w + (size_t) s * c->stride, c->ebytes, cudaMemcpyDeviceToHost, ctx.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            size_t n_diff = 0, first = 0, last = 0;
+            if (load(e)) {
+                for (size_t i = 0; i < c->ebytes; i++) {
+                    if (cur[i] != tmp[i]) {
+                        first = n_diff++ == 0 ? i : first;
+                        last  = i;
+                    }
+                }
+            }
+            GGML_LOG_ERROR("%s: device %d graph %lld: %s cache %p slot %d of %d expert %d: %zu of %zu bytes differ, %zu..%zu\n",
+                    __func__, ctx.device, (long long) graphs[ctx.device] - 1, c->file ? "disk" : "RAM", c->key, s, n, e, n_diff, c->ebytes, first, last);
+        }
+    }
+    CUDA_CHECK(cudaFree(dev));
+    GGML_LOG_INFO("%s: device %d graph %lld: %lld slots checked so far, %lld bad\n", __func__, ctx.device,
+            (long long) graphs[ctx.device] - 1, (long long) checked, (long long) bad);
+}
+
+// Before a graph (outside a capture)
+static void ggml_cuda_expert_arena_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx.device];
+    ctx.prompt_graph = false;
+    a.ctx            = nullptr;
+    if (a.base == nullptr || ggml_cuda_expert_cache_slots(ctx.device) <= 0) {
+        return;
+    }
+    bool fresh = false;
+    bool lent  = false;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        lent = lent || ((const char *) n->data >= a.base && (const char *) n->data < a.base + a.size);
+        if (n->op == GGML_OP_MUL_MAT_ID && !fresh && ggml_cuda_expert_cacheable(n)) {
+            fresh = std::none_of(a.caches.begin(), a.caches.end(), [&](const ggml_cuda_expert_cache * c) { return c->key == n->src[0]->data; });
+        }
+    }
+    if (a.decode && lent) {
+        // a prompt graph although nobody announced the prompt
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        a.decode = false;
+    }
+    if (lent) {
+        ctx.prompt_graph = true;
+        a.ctx            = &ctx;
+    }
+    if (fresh) {
+        ggml_cuda_expert_arena_layout(ctx, cgraph);
+    }
+    ggml_cuda_expert_arena_sync(ctx);
+}
+
+// Tokens one decode graph may hold so that the caches of the device surely have a slot for each of their n_used experts;
+// 0 = not known before the first graph
+static int ggml_backend_cuda_expert_arena_batch(ggml_backend_t backend, int n_used) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return INT32_MAX;
+    }
+    const ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[((ggml_backend_cuda_context *) backend->context)->device];
+    if (a.base == nullptr) {
+        return INT32_MAX;
+    }
+    int slots = a.caches.empty() ? 0 : GGML_CUDA_EXPERT_CACHE_MAX_IN + 1;
+    for (const auto * c : a.caches) {
+        slots = std::min(slots, c->slots);
+    }
+    return std::max(0, slots - 1) / std::max(1, n_used);
+}
+
+// phase of the context that owns the prompt buffer in the arena; the caller has both of its schedulers idle
+static void ggml_backend_cuda_expert_arena_set_decode(ggml_backend_t backend, bool decode) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx->device];
+    if (a.base == nullptr || a.decode == decode) {
+        return;
+    }
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+    ggml_cuda_prefetch_drain(ctx->device);
+    a.decode = decode;
+}
+
+// GGML_CUDA_PREFETCH_CHECK=1 (diagnostics): a checksum per 4 KiB of every streamed disk tensor in its ring slot against
+// the file. A wrong block is looked up among the blocks that share its place in the staging buffer, which tells an old
+// or a too new piece from damaged bytes.
+constexpr size_t GGML_CUDA_CHECK_BLOCK = 4096;
+static __global__ void ggml_cuda_prefetch_check_kernel(const char * __restrict__ src, const size_t n_bytes, uint64_t * __restrict__ out) {
+    const size_t block = (size_t) blockIdx.y * gridDim.x + blockIdx.x;
+    __shared__ uint64_t part[256];
+    const uint32_t * p   = (const uint32_t *) (src + block * GGML_CUDA_CHECK_BLOCK);
+    const size_t     end = block * GGML_CUDA_CHECK_BLOCK < n_bytes ? (n_bytes - block * GGML_CUDA_CHECK_BLOCK) / 4 : 0;
+    uint64_t h = 0;
+    for (size_t i = threadIdx.x; i < GGML_CUDA_CHECK_BLOCK / 4 && i < end; i += blockDim.x) {
+        h += (uint64_t) p[i] * (2 * i + 1);
+    }
+    part[threadIdx.x] = h;
+    __syncthreads();
+    for (int s = 128; s > 0; s /= 2) {
+        if ((int) threadIdx.x < s) {
+            part[threadIdx.x] += part[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && end > 0) {
+        out[block] = part[0];
+    }
+}
+
+struct ggml_cuda_prefetch_check_arg {
+    const ggml_cuda_disk_source * src;
+    const uint64_t *              got;  // pinned
+    std::string                   name;
+};
+static std::map<const ggml_cuda_disk_source *, std::vector<uint64_t>> ggml_cuda_prefetch_check_ref;
+static std::mutex ggml_cuda_prefetch_check_mutex;
+
+static void ggml_cuda_prefetch_check_cb(void * p) {
+    std::unique_ptr<ggml_cuda_prefetch_check_arg> a((ggml_cuda_prefetch_check_arg *) p);
+    static std::atomic<int64_t> n_checked{0}, n_bad{0};
+    std::lock_guard<std::mutex> lock(ggml_cuda_prefetch_check_mutex);
+    const auto & ref = ggml_cuda_prefetch_check_ref[a->src];
+    std::vector<size_t> bad;
+    for (size_t b = 0; b < ref.size(); b++) {
+        if (a->got[b] != ref[b]) {
+            bad.push_back(b);
+        }
+    }
+    if (++n_checked % 1000 == 0) {
+        GGML_LOG_INFO("prefetch check: %lld tensors, %lld bad\n", (long long) n_checked.load(), (long long) n_bad.load());
+    }
+    if (bad.empty()) {
+        return;
+    }
+    n_bad++;
+    const size_t step = a->src->pieces.empty() ? 0 : a->src->pieces[0].n;
+    std::map<std::string, int> origin;
+    for (const size_t b : bad) {
+        const size_t off = b * GGML_CUDA_CHECK_BLOCK;
+        std::string  is  = "unknown bytes";
+        for (const auto & [src, r] : ggml_cuda_prefetch_check_ref) {
+            if (src->device != a->src->device || step == 0) {
+                continue;
+            }
+            for (size_t q = (off / step) % GGML_CUDA_DISK_PIPE_SLOTS; q < src->pieces.size(); q += GGML_CUDA_DISK_PIPE_SLOTS) {
+                const size_t o = q * step + off % step;
+                if (o / GGML_CUDA_CHECK_BLOCK < r.size() && r[o / GGML_CUDA_CHECK_BLOCK] == a->got[b] && !(src == a->src && o == off)) {
+                    is = (src == a->src ? "this tensor, piece " : "tensor " + std::to_string(src->off) + ", piece ") + std::to_string(q);
+                }
+            }
+        }
+        origin["piece " + std::to_string(step ? off / step : 0) + " holds " + is]++;
+    }
+    GGML_LOG_ERROR("prefetch check: device %d %s (file offset %llu): %zu of %zu blocks wrong, %zu..%zu\n", a->src->device, a->name.c_str(),
+            (unsigned long long) a->src->off, bad.size(), ref.size(), bad.front(), bad.back());
+    for (const auto & [what, n] : origin) {
+        GGML_LOG_ERROR("prefetch check:   %d blocks: %s\n", n, what.c_str());
+    }
+}
+
+static void ggml_cuda_prefetch_check(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * slot) {
+    static const bool on = getenv("GGML_CUDA_PREFETCH_CHECK") != nullptr && atoi(getenv("GGML_CUDA_PREFETCH_CHECK")) != 0;
+    if (!on || !ggml_cuda_tensor_is_disk(src0)) {
+        return;
+    }
+    const ggml_cuda_disk_source * ds = ggml_cuda_disk_source_get(src0->data);
+    const size_t n_blocks = (ds->size + GGML_CUDA_CHECK_BLOCK - 1) / GGML_CUDA_CHECK_BLOCK;
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_prefetch_check_mutex);
+        auto & ref = ggml_cuda_prefetch_check_ref[ds];
+        if (ref.empty()) {
+            ref.resize(n_blocks);
+            std::vector<std::thread> th;
+            for (int t = 0; t < 8; t++) {
+                th.emplace_back([&, t] {
+                    std::vector<uint32_t> buf(GGML_CUDA_CHECK_BLOCK / 4);
+                    for (size_t b = t; b < n_blocks; b += 8) {
+                        const size_t n = std::min(GGML_CUDA_CHECK_BLOCK, ds->size - b * GGML_CUDA_CHECK_BLOCK);
+                        GGML_ASSERT(ggml_cuda_disk_read(ds->file, ds->off + b * GGML_CUDA_CHECK_BLOCK, buf.data(), n));
+                        for (size_t i = 0; i < n / 4; i++) {
+                            ref[b] += (uint64_t) buf[i] * (2 * i + 1);
+                        }
+                    }
+                });
+            }
+            for (auto & t : th) {
+                t.join();
+            }
+        }
+    }
+    static uint64_t * dev[GGML_CUDA_MAX_DEVICES] = {}, * got[GGML_CUDA_MAX_DEVICES] = {};
+    const int d = ctx.device;
+    if (dev[d] == nullptr) {
+        CUDA_CHECK(cudaMalloc((void **) &dev[d], (n_blocks + 256) * sizeof(uint64_t)));
+#if defined(GGML_USE_HIP)
+        CUDA_CHECK(hipHostMalloc((void **) &got[d], (n_blocks + 256) * sizeof(uint64_t), hipHostMallocCoherent));
+#else
+        CUDA_CHECK(cudaHostAlloc((void **) &got[d], (n_blocks + 256) * sizeof(uint64_t), 0));
+#endif
+    }
+    ggml_cuda_prefetch_check_kernel<<<dim3(256, (unsigned) ((n_blocks + 255) / 256)), 256, 0, ctx.stream()>>>(slot, ds->size, dev[d]);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(got[d], dev[d], n_blocks * sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(), ggml_cuda_prefetch_check_cb,
+                new ggml_cuda_prefetch_check_arg{ ds, got[d], src0->name }));
+}
+
 static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
         ggml_tensor * node, ggml_cuda_host_stage & st, int64_t min_tokens) {
     static const bool enabled = [] {
@@ -4253,6 +4760,12 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     }
     ggml_tensor * src0 = node->src[0];
     ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[ctx.device];
+    if (ggml_cuda_expert_arenas[ctx.device].decode) {
+        // the ring is the caches' now, and this graph has more experts than they serve: end their phase
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        ggml_cuda_expert_arenas[ctx.device].decode = false;
+        ggml_cuda_expert_arena_sync(ctx);
+    }
     if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0))) {
         return false;
     }
@@ -4272,11 +4785,17 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
         ggml_cuda_prefetch_enqueue(ctx, pf, src0, s);
     }
     CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[s], 0));
+    ggml_cuda_prefetch_check(ctx, src0, pf.slot[s]);
 
     // keep the next n_slots - 1 nodes of this graph that will want a copy in flight; the slot of this node is the one
     // round robin hands out last, after them
+    // (R177: past the end of the graph, the first nodes of the next one)
     int ahead = 0;
-    for (int j = i + 1; j < cgraph->n_nodes && ahead < pf.n_slots - 1; j++) {
+    // an uneven ubatch is the tail of its prompt: decode follows, which would wait for copies it has no use for
+    const int64_t n_tok  = ggml_cuda_host_stage_tokens(node);
+    const int     n_scan = n_tok >= ggml_cuda_prefetch_wrap_tokens() && n_tok % 256 == 0 ? cgraph->n_nodes + i : cgraph->n_nodes;
+    for (int jj = i + 1; jj < n_scan && ahead < pf.n_slots - 1; jj++) {
+        const int j = jj % cgraph->n_nodes;
         if (!ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
             continue;
         }
@@ -5987,7 +6506,8 @@ static void ggml_cuda_timeline_sync(int dev, int64_t h_begin, int64_t h_end) {
 // R177: whether an expert node of the graph routes more experts than its VRAM cache serves in one step, so that it
 // reads whole tensors from RAM or disk
 static bool ggml_cuda_graph_streams_experts(const ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph) {
-    const int slots = ggml_cuda_expert_cache_slots(ctx->device);
+    const ggml_cuda_expert_arena & arena = ggml_cuda_expert_arenas[ctx->device];
+    const int slots = arena.base ? arena.active : ggml_cuda_expert_cache_slots(ctx->device);
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * n = cgraph->nodes[i];
         if (n->op != GGML_OP_MUL_MAT_ID || !(ggml_cuda_tensor_is_host_direct(n->src[0]) || ggml_cuda_tensor_is_disk(n->src[0]))) {
@@ -6003,7 +6523,6 @@ static bool ggml_cuda_graph_streams_experts(const ggml_backend_cuda_context * ct
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    cuda_ctx->d149_slow_graph = ggml_cuda_graph_streams_experts(cuda_ctx, cgraph);
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_D143_FP8_Q4K)
     if (ggml_cuda_d143_graph_poisoned(*cuda_ctx)) return GGML_STATUS_FAILED;
 #endif
@@ -6043,6 +6562,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // R173 P2c: pending decode block cache resets go into the stream before this graph
     ggml_cuda_kv_pool_cache_graph_begin(*cuda_ctx, cgraph);
+    ggml_cuda_expert_arena_begin(*cuda_ctx, cgraph);
+    ggml_cuda_expert_cache_check(*cuda_ctx);
+    cuda_ctx->d149_slow_graph = ggml_cuda_graph_streams_experts(cuda_ctx, cgraph);
 
 #ifdef USE_CUDA_GRAPH
 #if defined(GGML_USE_HIP) && defined(_WIN32)
@@ -6076,6 +6598,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 if (graph->kvpc_epoch != ep) {
                     graph->kvpc_epoch  = ep;
                     properties_changed = true;
+                }
+                // R177: the number of cached experts and their addresses are constants of the captured kernels
+                const ggml_cuda_expert_arena & arena = ggml_cuda_expert_arenas[cuda_ctx->device];
+                if (graph->arena_epoch != arena.epoch || graph->arena_active != arena.active) {
+                    graph->arena_epoch  = arena.epoch;
+                    graph->arena_active = arena.active;
+                    properties_changed  = true;
                 }
             }
 #if defined(GGML_USE_HIP) && defined(_WIN32)
@@ -6122,6 +6651,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
     warmup_after = graph->warmup_complete;
 #endif // USE_CUDA_GRAPH
+    ggml_cuda_prefetch_graph_begin(*cuda_ctx, cgraph, use_cuda_graph);
 
     if (ggml_cuda_graph_trace_state_enabled()) {
         const ggml_tensor * first = cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;

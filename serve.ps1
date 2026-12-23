@@ -18,10 +18,11 @@
   .\serve.ps1 q4 -Mtp       # Qwen4 Q4 with MTP (ngram-v2 drafts are on by default; -NoNgram turns them off)
   .\serve.ps1 qwen38 -DryRun
   .\serve.ps1 q6 -Devices Vulkan2 -Ctx 65536
+  .\serve.ps1 nemochonk     # NemoChonk Nano 95B-A7B, 256K context: two 16 GB cards, 64 GB RAM, the ROCm build
   .\serve.ps1 q4 -Json      # the plan as one JSON object (for scripts), nothing started
 #>
 param(
-    [Parameter(Position = 0)][ValidateSet('q6', 'q4', 'qwen38')][string]$Model = 'q6',
+    [Parameter(Position = 0)][ValidateSet('q6', 'q4', 'qwen38', 'nemochonk')][string]$Model = 'q6',
     [int]$Ctx = 0,
     [switch]$Mtp,
     [switch]$NoNgram,
@@ -60,10 +61,24 @@ $presets = @{
             file = 'models/Qwen3.8-27B-UD-IQ4_XS.gguf'; file2 = 'models/Qwen3.8-27B-UD-Q4_K_M.gguf'
             hf = 'hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-IQ4_XS*" --local-dir models'
             hf2 = 'hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_M*" --local-dir models' }
+    # R177: a measured layout, not a search. fix: MiB per card besides the arena and the context (weights, recurrent
+    # state, decode buffers, what the runtime holds), perK: MiB per 1K of context (f8 KV, indexer keys, decode buffer)
+    nemochonk = @{ name = 'NemoChonk-Nano-95B-A7B UD-Q4_K_XL'; moe = $true; ts = @(17, 24)
+            ram = '17|18|19|20|22|23|24|25|27'; disk = '7|8|9|10|12|13|14|15|28|29|30|32|33|34'
+            fix = @(6968, 6735); perK = @(2.11, 3.37)
+            file = 'models/NemoChonk-Nano-95B-A7B/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf'
+            hf = 'hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "UD-Q4_K_XL/*" --local-dir models/NemoChonk-Nano-95B-A7B' }
 }
 $p = $presets[$Model]
 
 # --------------------------------------------------------------------------- binary
+if (-not $Bin -and $Model -eq 'nemochonk') {
+    # the plan needs the expert arena of the ROCm build
+    $found = Get-ChildItem -Directory -Filter 'build-rocm*' | Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName 'bin/llama-server.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $found) { throw 'the nemochonk plan needs a ROCm build (build-rocm*/bin/llama-server.exe), or pass -Bin <path>' }
+    $Bin = $found
+}
 if (-not $Bin) {
     foreach ($c in @('build-vulkan/bin/llama-server.exe', 'build/bin/llama-server.exe')) { if (Test-Path $c) { $Bin = $c; break } }
     if (-not $Bin) {
@@ -243,7 +258,38 @@ function Find-Plan([bool]$mtp) {
 }
 
 $cardLines = @()
-if ($p.moe) {
+if ($Model -eq 'nemochonk') {
+    # R177: 5 expert layers in VRAM, 9 in pinned RAM (14.3 GiB: HIP on Windows fails near 24 GiB per process), 14 read
+    # from the mapped file. What is left of each card is one block (the expert arena): the prompt borrows it for its
+    # buffers, decode caches experts in all of it. Two RX 9070 XT (x4 + x8), 64 GB: prompts 2000-2450 t/s from 30K to
+    # 195K tokens, decode 48-50 t/s, 42 after a 195K prompt.
+    if ($n -ne 2 -or $gpus[0].dev -notlike 'ROCm*') { throw 'the nemochonk plan is for two 16 GB cards on the ROCm build' }
+    if ($ramMiB -lt 60000) { throw "the nemochonk plan pins 15 GB of RAM and needs as much again as file cache: 64 GB, this machine has $([int]($ramMiB / 1024)) GB" }
+    if ($Ctx -le 0) { $Ctx = 262144 }
+    $ctxK = $Ctx / 1024.0
+    if ($Mtp) { $Mtp = $false; $notes += 'MTP is off: the MTP block of this model is not supported yet' }
+    if (-not $Devices) { $gpus = @($gpus | Sort-Object dev) }   # the RAM layers belong on the card with the wider link
+    $ts = $p.ts
+    $batch = 8192; $ubatch = 8192
+    $arena = @()
+    foreach ($i in 0, 1) {
+        $g = $gpus[$i]
+        # the WDDM budget of a 16 GB card is 15421 MiB; past it the driver moves buffers to RAM and prompts run 2-10x
+        # slower. The plan aims 41 MiB under it
+        $room = [math]::Min(15380, $g.total - 700) - $(if ($g.others -ge 64) { [int](1.25 * $g.others) } else { 0 })
+        $a = [int][math]::Floor(($room - $p.fix[$i] - $p.perK[$i] * $ctxK) / 50) * 50
+        # below that the prompt buffers (2.9 GiB and headroom), the ring (1.6) and a useful cache do not fit
+        if ($a -lt 6000) { throw "$($g.dev): $a MiB left for the expert arena, the plan needs 6000; lower -Ctx or close programs that use this card" }
+        $arena += "$($g.dev)=$a"
+        $cardLines += "{0}: {1} layers, expert arena {2:N0} MiB" -f $g.dev, $ts[$i], $a
+    }
+    $env_.LLAMA_VK_EXPERTS_HOST = "blk[.]($($p.ram))[.]ffn_(up|down)_exps"
+    $env_.LLAMA_VK_EXPERTS_DISK = "blk[.]($($p.disk))[.]ffn_(up|down)_exps"
+    $env_.GGML_CUDA_EXPERT_ARENA = $arena -join ','
+    $env_.GGML_CUDA_EXPERT_PREFETCH_DEPTH = '2'
+    $tier = 'experts: 5 layers in VRAM, 9 in RAM, 14 on disk'
+    $notes += 'the first prompt after a start reads the disk layers from the drive (~20 s once); later ones find them in the file cache'
+} elseif ($p.moe) {
     if ($Ctx -le 0) { $Ctx = 98304 }
     $ctxK = $Ctx / 1024.0
     $mtpCost = 0

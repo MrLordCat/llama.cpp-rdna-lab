@@ -14,6 +14,7 @@
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama.h"
+#include "models/models.h"
 
 #include <cinttypes>
 #include <cmath>
@@ -690,6 +691,32 @@ llama_context::llama_context(
             backend_buf_exp_size.push_back(0);
         }
 
+        backend_buft_pp = backend_buft;
+        if (params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && !hparams.no_alloc) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                auto * dev = ggml_backend_get_device(backend_ptrs[i]);
+                auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                auto * get_buft = reg ? (ggml_backend_buffer_type_t (*)(ggml_backend_dev_t))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_expert_arena_buffer_type") : nullptr;
+                if (ggml_backend_buffer_type_t buft = get_buft ? get_buft(dev) : nullptr) {
+                    backend_buft_pp[i] = buft;
+                    expert_arena_set_decode = (decltype(expert_arena_set_decode))
+                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_expert_arena_set_decode");
+                    expert_arena_batch = (decltype(expert_arena_batch))
+                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_expert_arena_batch");
+                }
+            }
+            if (expert_arena_set_decode != nullptr) {
+                // the PP buffers serve decode where they are; freeing them would only cost a new reserve per prompt
+                sched_drop_inactive_pp = false;
+                // room for the slices of a short prompt, see expert_arena_ubatch
+                if (getenv("LLAMA_TG_SCHED_MAX_SEQ_TOKENS") == nullptr) {
+                    sched_tg_max_seq_tokens = std::max(sched_tg_max_seq_tokens, std::min(32u, cparams.n_ubatch));
+                }
+                LLAMA_LOG_INFO("%s: the PP compute buffers live in the expert arena and stay reserved\n", __func__);
+            }
+        }
+
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
 
         // TODO: move these checks to ggml_backend_sched
@@ -779,6 +806,15 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    for (auto & copy : state_async) {
+        if (copy.dst != nullptr) {
+            // the owner of dst may be gone: wait for the devices, drop the data
+            for (const auto & backend : backends) {
+                ggml_backend_synchronize(backend.get());
+            }
+            copy.dst = nullptr;
+        }
+    }
     if (!model.hparams.no_alloc) {
         // Ensure the PP scheduler is in `sched` for buffer size validation
         // (backend_buf_exp_size was recorded from the PP scheduler)
@@ -817,6 +853,31 @@ void llama_context::sched_release_inactive_pp() {
     gf_res_prev_tg.reset();
 
     LLAMA_LOG_DEBUG("%s: released inactive PP scheduler; it will be rebuilt before the next PP batch\n", __func__);
+}
+
+// R177: with an expert arena a prompt graph streams every expert tensor and takes the VRAM of the cached experts, a few
+// seconds and a cold cache even for a short message. Up to LLAMA_EXPERT_ARENA_SMALL_BATCH tokens (default 256, 0 = off)
+// a batch runs on the decode scheduler instead, in slices whose experts surely fit the caches.
+uint32_t llama_context::expert_arena_ubatch(uint32_t n_tokens) const {
+    static const uint32_t n_max = [] {
+        const char * e = getenv("LLAMA_EXPERT_ARENA_SMALL_BATCH");
+        return e != nullptr ? (uint32_t) std::max(0, atoi(e)) : 256u;
+    }();
+    // a verify of drafts (up to n_rs_seq + 1 rows) must stay one ubatch: the rollback drops what the last one kept
+    if (expert_arena_batch == nullptr || (!sched_tg && !sched_is_tg) || n_tokens <= 1 || n_tokens > n_max ||
+            (cparams.n_rs_seq > 0 && n_tokens <= cparams.n_rs_seq + 1)) {
+        return 0;
+    }
+    int n = (int) sched_tg_max_seq_tokens;
+    for (auto * backend : backend_ptrs) {
+        // only backends of the arena's registry know the function's argument
+        auto * dev = ggml_backend_get_device(backend);
+        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg != nullptr && ggml_backend_reg_get_proc_address(reg, "ggml_backend_expert_arena_batch") != nullptr) {
+            n = std::min(n, expert_arena_batch(backend, (int) model.hparams.n_expert_used));
+        }
+    }
+    return (uint32_t) std::max(0, n);
 }
 
 bool llama_context::tg_graph_slots_active(const llama_ubatch & ubatch) const {
@@ -898,7 +959,7 @@ void llama_context::sched_reserve() {
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
-    sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+    sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft_pp.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -1102,7 +1163,7 @@ void llama_context::sched_reserve() {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
-                sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+                sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft_pp.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp_reserve, mctx.get());
             }
             if (!gf) {
@@ -1295,6 +1356,11 @@ void llama_context::synchronize() {
 
     if (llama_decode_timeline_enabled()) {
         llama_decode_timeline_sync_us += ggml_time_us() - t_sync_start_us;
+    }
+
+    // the older copy first: both may have the same destination
+    for (int i = 0; i < 2; i++) {
+        state_async_finish(state_async[(state_async_next + i) % 2]);
     }
 
     // Output copies and all queued ubatches are complete before validation.
@@ -2307,6 +2373,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         sched_release_inactive_pp();
 
+        if (expert_arena_set_decode != nullptr) {
+            // cheap when the phase is the same; on a change both schedulers were synchronized above
+            for (auto * backend : backend_ptrs) {
+                expert_arena_set_decode(backend, sched_is_tg);
+            }
+        }
+
         if (trace_timing) {
             t_switch_us = ggml_time_us() - t_start_us;
         }
@@ -2872,8 +2945,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
     embd_seq.clear();
     output_swaps.clear();
 
+    const uint32_t n_ubatch_arena = expert_arena_ubatch(n_tokens_all);
+
     const bool uses_tg_scheduler =
-        (sched_tg || sched_is_tg) && n_tokens_all <= sched_tg_max_seq_tokens;
+        (sched_tg || sched_is_tg) && (n_tokens_all <= sched_tg_max_seq_tokens || n_ubatch_arena > 0);
     // R176: the graphs gain or lose the top-k tail, or need a larger k than the reserve: reserve both schedulers
     // again (a kept NextN TG scheduler was reserved without it)
     if (logits_topk_reserve_enabled() && logits_topk_capacity(graph_logits_topk()) != sched_reserved_logits_topk &&
@@ -2939,7 +3014,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     while (true) {
         // V174 fix 4: the ubatch the PP scheduler was reserved for (smaller after a failed reserve)
-        mctx = memory->init_batch(*balloc, n_ubatch_run > 0 ? std::min(n_ubatch_run, cparams.n_ubatch) : cparams.n_ubatch, output_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_arena > 0 ? n_ubatch_arena :
+                n_ubatch_run > 0 ? std::min(n_ubatch_run, cparams.n_ubatch) : cparams.n_ubatch, output_all);
         if (!mctx) {
             return -2;
         }
@@ -3594,6 +3670,17 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
         res += 24u*(llama_memory_hybrid_idx_context::KPOOL_NEW_SLICES_MAX - 1)*n_qsa;
     }
+    if (model.arch == LLM_ARCH_NEMOCHONK) {
+        // R177: the attention layers run in slices, about 20 nodes each
+        const int64_t chunk = llama_dsa_chunk_tokens(cparams.n_ctx_seq);
+        uint32_t n_attn = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+            n_attn += model.hparams.is_recr(il) ? 0u : 1u;
+        }
+        if (chunk > 0) {
+            res += 24u*(uint32_t) (n_tokens/chunk + 1)*n_attn;
+        }
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
@@ -4111,8 +4198,15 @@ uint8_t * llama_context::state_pinned_staging(size_t size) {
         return nullptr;
     }
 
-    if (buf_state_staging && ggml_backend_buffer_get_size(buf_state_staging.get()) >= size) {
-        return static_cast<uint8_t *>(ggml_backend_buffer_get_base(buf_state_staging.get()));
+    if (!state_pinned_alloc(buf_state_staging, size)) {
+        return nullptr;
+    }
+    return static_cast<uint8_t *>(ggml_backend_buffer_get_base(buf_state_staging.get()));
+}
+
+bool llama_context::state_pinned_alloc(ggml_backend_buffer_ptr & buf, size_t size) {
+    if (buf && ggml_backend_buffer_get_size(buf.get()) >= size) {
+        return true;
     }
 
     ggml_backend_buffer_type_t host_buft = nullptr;
@@ -4127,20 +4221,187 @@ uint8_t * llama_context::state_pinned_staging(size_t size) {
         }
     }
     if (!host_buft) {
-        return nullptr;
+        return false;
     }
 
     ggml_backend_buffer_ptr next(ggml_backend_buft_alloc_buffer(host_buft, size));
     if (!next || ggml_backend_buffer_get_type(next.get()) != host_buft) {
         LLAMA_LOG_WARN("%s: backend-pinned host allocation failed for %.2f MiB; using pageable checkpoint memory\n",
                 __func__, size / 1024.0 / 1024.0);
-        return nullptr;
+        return false;
     }
 
     LLAMA_LOG_INFO("%s: allocated %.2f MiB backend-pinned checkpoint staging buffer\n",
             __func__, size / 1024.0 / 1024.0);
-    buf_state_staging = std::move(next);
-    return static_cast<uint8_t *>(ggml_backend_buffer_get_base(buf_state_staging.get()));
+    buf = std::move(next);
+    return true;
+}
+
+void llama_context::state_async_finish(state_async_copy & copy) {
+    if (copy.dst == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < copy.events.size(); i++) {
+        if (copy.used[i]) {
+            ggml_backend_event_synchronize(copy.events[i].get());
+        }
+    }
+    std::memcpy(copy.dst, ggml_backend_buffer_get_base(copy.buf.get()), copy.size);
+    // diagnostics: two runs of one prompt must give the same line for every layer of every checkpoint. The first layer
+    // that does not names the ubatch, the device and the place where a run went wrong
+    for (const auto & part : copy.parts) {
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0; i + 8 <= part.size; i += 8) {
+            uint64_t w;
+            std::memcpy(&w, copy.dst + part.offset + i, 8);
+            h = (h ^ w) * 1099511628211ull;
+        }
+        LLAMA_LOG_INFO("checkpoint hash: %s %016" PRIx64 "\n", part.name.c_str(), h);
+    }
+    copy.parts.clear();
+    copy.dst = nullptr;
+}
+
+// collects the tensor ranges only; the headers go straight to the staging buffer
+class llama_io_write_collect : public llama_io_write_i {
+public:
+    struct range {
+        const ggml_tensor * tensor;
+        uint8_t *           ptr;
+        size_t              offset;
+        size_t              size;
+    };
+
+    llama_io_write_collect(uint8_t * p, size_t len) : ptr(p), left(len) {}
+
+    void write(const void * src, size_t size) override {
+        advance(size);
+        memcpy(ptr - size, src, size);
+    }
+
+    void write_tensor(const ggml_tensor * tensor, size_t offset, size_t size) override {
+        advance(size);
+        ranges.push_back({ tensor, ptr - size, offset, size });
+    }
+
+    size_t n_bytes() override {
+        return written;
+    }
+
+    std::vector<range> ranges;
+
+private:
+    void advance(size_t size) {
+        if (size > left) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        ptr     += size;
+        left    -= size;
+        written += size;
+    }
+
+    uint8_t * ptr;
+    size_t    left;
+    size_t    written = 0;
+};
+
+size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    // LLAMA_CHECKPOINT_ASYNC=0: the blocking copy
+    static const bool enabled = [] {
+        const char * v = std::getenv("LLAMA_CHECKPOINT_ASYNC");
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }();
+    if (!enabled || size == SIZE_MAX || dst == nullptr) {
+        return 0;
+    }
+
+    // ROCm only: there a copy to pinned memory is ordered by the stream behind the submitted graphs
+    bool has_rocm = false;
+    for (const auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.async || !props.caps.events || std::strncmp(ggml_backend_dev_name(dev), "ROCm", 4) != 0) {
+            return 0;
+        }
+        has_rocm = true;
+    }
+    if (!has_rocm) {
+        return 0;
+    }
+
+    state_async_copy & copy = state_async[state_async_next];
+    state_async_finish(copy);
+    if (!state_pinned_alloc(copy.buf, size)) {
+        return 0;
+    }
+
+    llama_io_write_collect io((uint8_t *) ggml_backend_buffer_get_base(copy.buf.get()), size);
+    size_t written = 0;
+    try {
+        written = state_seq_write_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+
+    // a range in host memory (recurrent state of a CPU layer) has no stream: the blocking copy takes such a state
+    std::vector<size_t> owner(io.ranges.size(), SIZE_MAX);
+    for (size_t r = 0; r < io.ranges.size(); r++) {
+        const ggml_tensor * t = io.ranges[r].tensor;
+        const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+        const ggml_backend_dev_t    dev    = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
+        if (dev == nullptr || ggml_backend_buffer_is_host(buffer)) {
+            return 0;
+        }
+        for (size_t b = 0; b < backends.size(); b++) {
+            if (ggml_backend_get_device(backends[b].get()) == dev) {
+                owner[r] = b;
+                break;
+            }
+        }
+        if (owner[r] == SIZE_MAX) {
+            return 0;
+        }
+    }
+
+    copy.events.resize(backends.size());
+    copy.used.assign(backends.size(), false);
+    for (size_t r = 0; r < io.ranges.size(); r++) {
+        const size_t b = owner[r];
+        if (!copy.events[b]) {
+            copy.events[b].reset(ggml_backend_event_new(ggml_backend_get_device(backends[b].get())));
+            if (!copy.events[b]) {
+                return 0;
+            }
+        }
+        copy.used[b] = true;
+    }
+    for (size_t r = 0; r < io.ranges.size(); r++) {
+        const auto & range = io.ranges[r];
+        ggml_backend_tensor_get_async(backends[owner[r]].get(), range.tensor, range.ptr, range.offset, range.size);
+    }
+    for (size_t b = 0; b < backends.size(); b++) {
+        if (copy.used[b]) {
+            ggml_backend_event_record(copy.events[b].get(), backends[b].get());
+        }
+    }
+
+    static const bool hash = std::getenv("LLAMA_CHECKPOINT_HASH") != nullptr;
+    if (hash) {
+        for (const auto & range : io.ranges) {
+            copy.parts.push_back({ ggml_get_name(range.tensor),
+                    (size_t) (range.ptr - (uint8_t *) ggml_backend_buffer_get_base(copy.buf.get())), range.size });
+        }
+    }
+
+    copy.dst  = dst;
+    copy.size = written;
+    state_async_next = (state_async_next + 1) % 2;
+    return written;
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
@@ -5315,6 +5576,14 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) {
+        flags &= ~LLAMA_STATE_SEQ_FLAGS_ASYNC;
+        const size_t written = ctx->state_seq_get_data_async(seq_id, dst, size, flags);
+        if (written > 0) {
+            return written;
+        }
+    }
+
     ctx->synchronize();
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);

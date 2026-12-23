@@ -639,8 +639,9 @@ static size_t ggml_gallocr_max_chunk_size(ggml_backend_buffer_type_t buft, size_
         return MIN(env_max_chunk, max_buffer_size);
     }
 
+    // (R177: a ROCm expert arena reports its own limit: its buffers are pieces of one block, chunks only fragment it)
     const char * name = ggml_backend_buft_name(buft);
-    if (name != NULL && strncmp(name, "ROCm", 4) == 0 && !ggml_env_is_enabled("GGML_ROCM_COMPUTE_VBUFFER_SINGLE_CHUNK")) {
+    if (backend_max == 0 && name != NULL && strncmp(name, "ROCm", 4) == 0 && !ggml_env_is_enabled("GGML_ROCM_COMPUTE_VBUFFER_SINGLE_CHUNK")) {
         return MIN((size_t) GGML_ROCM_COMPUTE_VBUFFER_MAX_CHUNK_SIZE, max_buffer_size);
     }
 
@@ -978,7 +979,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 }
 
 static bool ggml_gallocr_reserve_n_impl(
-        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids,
+        bool no_alloc, bool in_place) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
     // add 25% margin to avoid hash collisions
     min_hash_size += min_hash_size / 4;
@@ -1081,6 +1083,9 @@ static bool ggml_gallocr_reserve_n_impl(
                 realloc = true;
             }
         }
+        if (realloc && in_place) {
+            return false;
+        }
         if (realloc) {
             // R176: a buffer that has to grow keeps every chunk at least at its current size, and the chunks the
             // new plan does not use: graphs that alternate between plans (a partial ubatch, a verify of another
@@ -1143,7 +1148,7 @@ static bool ggml_gallocr_reserve_n_impl(
 
 void ggml_gallocr_reserve_n_size(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, size_t * sizes) {
-    GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true));
+    GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true, /*in_place =*/ false));
     for (int i = 0; i < galloc->n_buffers; i++) {
         sizes[i] = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
@@ -1153,7 +1158,11 @@ void ggml_gallocr_reserve_n_size(
 }
 
 bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
-    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false, /*in_place =*/ false);
+}
+
+bool ggml_gallocr_reserve_n_in_place(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false, /*in_place =*/ true);
 }
 
 bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
