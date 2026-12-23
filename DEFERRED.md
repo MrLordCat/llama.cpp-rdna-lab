@@ -61,7 +61,7 @@ clock on the output card ([D169](docs/research/experiments/D169_ngram_v2.md) §1
 
 | What | Why it waits | Read | Closes with |
 | --- | --- | --- | --- |
-| **`serve.sh` on real Linux** | only its awk plan was exercised, through Git bash on Windows (`build_logs/deferred-1220/test_serve_plan.sh`: the one-card plans with and without `-Mtp`, 64 and 32 GB); there is no Linux machine, and the WSL on this PC has no distribution (the user asked on 2026-12-20 to remove it) | [serve.sh](serve.sh), `build_logs/d169-ngram/serve_awk_test.sh` | one dry run and one start on a Linux box |
+| **`serve.sh` on real Linux** | only its awk plan was exercised, through Git bash on Windows (`build_logs/deferred-1220/test_serve_plan.sh`: the one-card plans with and without `-Mtp`, 64 and 32 GB); there is no Linux machine, and the WSL on this PC has no distribution (the user asked on 2026-12-20 to remove it). It has no expert arena for one ROCm card either ([R180](docs/research/experiments/R180_one_card_expert_arena.md)) | [serve.sh](serve.sh), `build_logs/d169-ngram/serve_awk_test.sh` | one dry run and one start on a Linux box |
 
 Closed on 2026-12-20: the Q3_K_S lane and its 2000 t/s objective, by user decision
 ([QWEN_SPEED_RESEARCH.md](QWEN_SPEED_RESEARCH.md)); bench2 runs `ngram-v2` and `ngram-v2-mtp` now

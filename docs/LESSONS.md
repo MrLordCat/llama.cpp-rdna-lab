@@ -53,6 +53,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   others is no baseline.
 - Compare one card with two only within one harness: `llama-bench` does not sample, the server does.
 - Decode depends on the length of the answer. State how many tokens a number covers.
+- Repeat a long prompt with other text: the same text finds its PLE rows in the file cache and hides 0.3-0.5 s per 4096
+  tokens. Also try a short prompt first, it leaves other buffer layouts behind (R180).
 - The first run after a model switch or a new binary is slower (cold file mapping, on Vulkan also shader compilation: 4.2 s
   against 0.04). Discard it.
 - Sampling as a model card recommends it (temp 1.0) costs MTP up to 18% of decode against the bench default.

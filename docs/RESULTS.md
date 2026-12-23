@@ -26,11 +26,12 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 | 2 cards | Qwen3.8-27B Q4_K_M | 1512 / 34 | 1431 / 29 | VRAM |
 | 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1473 / 61 | 1503 / 58 | VRAM |
 | 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2482 / 36 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
-| 1 card | Qwen4-35B-A3B Q4 | 1704 / 48 | 1667 / 52 | KV and 29 of 40 expert layers in RAM |
-| 1 card | Qwen4-35B-A3B Q6 | 1179 / 36 | 1155 / 40 | KV and 34 of 40 expert layers in RAM |
+| 1 card | Qwen4-35B-A3B Q4 | **1758 / 63** | 1667 / 52 | KV and 29 of 40 expert layers in RAM |
+| 1 card | Qwen4-35B-A3B Q6 | **1213 / 46** | 1155 / 40 | KV and 34 of 40 expert layers in RAM |
 | 1 card | Qwen3.8-27B IQ4_XS, MTP, 31K prompt | does not fit | 866 / 57 | VRAM, 48K context |
 
-- Measured on 2026-12-20, NemoChonk on 2026-12-23. The prompt is the same text for all: 64K tokens, 53K for NemoChonk.
+- Measured on 2026-12-20; NemoChonk and the one-card Qwen4 rows on ROCm on 2026-12-23. The latter wrote 48 and 36 t/s before
+  the expert arena ([R180](research/experiments/R180_one_card_expert_arena.md)). The prompt is the same text for all: 64K tokens, 53K for NemoChonk.
 - **One slow slot.** One card of this machine runs at PCIe 4.0 x4 because of a hardware fault, and the one-card rows use
   it. On the x8 card, Vulkan read and wrote 2582 / 71 (Q4) and 1980 / 61 (Q6) on 2026-12-15, with the cards tuned a few
   percent above stock.
@@ -282,7 +283,8 @@ Qwen4 Q4 and Qwen3.8 rows again after §3x):
 - Qwen3.8 at 64K writes 34 against 29 because the ngram drafts found text to copy only in ROCm's answer:
   the two builds round differently and write different near-tie texts. Without drafts, earlier the same
   day: 30.1 against 28.6.
-- The one-card rows use the x4 card and were measured earlier the same day. ROCm's plan keeps 60 instead of
+- Since 2026-12-23 ROCm writes 58-63 (Q4) and 45-46 t/s (Q6) on one card ([R180](research/experiments/R180_one_card_expert_arena.md)).
+- The one-card rows use the x4 card and were measured earlier the same day. ROCm's plan kept 60 instead of
   64 expert slots and the texts differ, so their writing speeds do not compare. On a fixed text with equal
   slots ROCm is within +4% / -6% of Vulkan (R173 §3o).
 - Quality: the ROCm build reads prompts as close to upstream as the Vulkan fork or closer (KLD at f16:

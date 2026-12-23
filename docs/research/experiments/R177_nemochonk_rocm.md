@@ -190,4 +190,4 @@ Other models on the final binaries:
    and delta-net nodes is untouched.
 3. Agent turns (section 4f): find why short answers decode at 33-36 t/s (count the misses per token first), and make a
    partial ubatch cheaper: it costs as much as a full one (4.5K new tokens: 994 t/s).
-4. The arena for Qwen4 plans with experts in RAM or on disk.
+4. The arena for Qwen4 plans with experts in RAM or on disk: done for one card in [R180](R180_one_card_expert_arena.md).

@@ -419,6 +419,20 @@ if ($Model -eq 'nemochonk') {
             }
         }
         $kv = $one.kv; $kr = $one.kr; $kd = $one.kd
+        if ($gpus[0].dev -like 'ROCm*' -and $kv -lt $p.L) {
+            if ($Mtp) {
+                $notes += 'on one ROCm card Qwen4 wrote faster without -Mtp (Q4, 8K prompt: 75 t/s without, 38 with it; R180)'
+            } else {
+                # R180: what the layers above leave of the card is one block, the expert arena (R177): prompts borrow it for
+                # their buffers, answers cache experts in all of it. Q4 100 slots per layer instead of 60 (52 -> 75 t/s), Q6 88.
+                # 1040: recurrent state, decode buffers, the block cache of the KV and what the runtime holds (two plans)
+                $arena = [int][math]::Floor(($gpus[0].free - $margin - $dense - $kv * $p.E - $ctxK * $p.idx - 1040) / 50) * 50
+                if ($arena -ge 4000) {
+                    $env_.GGML_CUDA_EXPERT_ARENA = "$($gpus[0].dev)=$arena"
+                    $cardLines += "{0}: expert arena {1:N0} MiB" -f $gpus[0].dev, $arena
+                }
+            }
+        }
         if ($kr -gt 0) { $env_.LLAMA_VK_EXPERTS_HOST = 'blk[.](' + ((0..($kr - 1)) -join '|') + ')[.]ffn_.*_exps' }
         if ($kd -gt 0) {
             $env_.LLAMA_VK_EXPERTS_DISK = 'blk[.](' + (($kr..($kr + $kd - 1)) -join '|') + ')[.]ffn_.*_exps'
