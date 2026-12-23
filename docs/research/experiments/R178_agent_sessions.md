@@ -98,10 +98,10 @@ Qwen4-35B-A3B Q4, ROCm, `serve q4`, one run per cell. All models and Vulkan: [RE
 
 ### With MTP
 
-Lanes `agent-q4-mtp-rocm`, `agent-q4-mtp-vulkan`, `agent-qwen38-mtp-rocm`; numbers in RESULTS. Qwen4 passes at 128K on both
-backends and at 368K on Vulkan. Two defects:
+Lanes `agent-q4-mtp-rocm`, `agent-q4-mtp-vulkan`, `agent-qwen38-mtp-rocm`; numbers in RESULTS. Qwen4 passes at 128K and
+256K on both backends, Qwen3.8 at 128K. One defect fixed, one limit accepted:
 
-- **Crash, Qwen3.8 + MTP, ROCm, 128K.** Access violation (0xC0000005) in a worker thread of `amdhip64_7.dll`, always in the
+- **Crash, Qwen3.8 + MTP, ROCm, 128K (fixed).** Access violation (0xC0000005) in a worker thread of `amdhip64_7.dll`, always in the
   fourth request. Intermittent, so one run that finishes proves nothing:
 
 | Arm | Sessions | Crashed |
@@ -112,14 +112,23 @@ backends and at 368K on Vulkan. Two defects:
 | `GGML_ALLOC_BY_SIZE=0` | 1 | 0 |
 | `GGML_ALLOC_TRACE_MIB=4000` | 1 | 0 |
 
-  Asynchronous checkpoints and the layout without a wait are not the cause. Whether the plan by size is involved, and whether
-  the crash is older than this note, is not known.
-- **VRAM plans.** Qwen3.8 + MTP at 240K spills 1453 MiB (twice, `--size quick`), Qwen4 + MTP at 368K on ROCm 841 MiB.
-  `serve.ps1` plans too little for MTP on ROCm near its largest context.
+  None of these arms was the cause. Small host inputs are copied to the card by a kernel (`k_h2d_stage_copy`, R172 K12) out of
+  an 8 MiB pinned ring. It takes a second pair of pointers for the last bytes; for a size divisible by 16 there are none, and
+  the pointers were one past the end. When a stage ended exactly at the end of the ring, that address belonged to the next
+  allocation. HIP looks up the allocation of every pointer argument, used or not, and waits for its memory on the kernel's
+  card; a neighbour without memory there is a null pointer in the queue thread. In one session the neighbour was a 512 MiB
+  buffer of the other card.
+
+  Proof: a temporary switch that put every stage at the end of the ring crashed the server during the first read with the
+  old pointers (same address `amdhip64_7.dll+0x455384`, same third argument) and passed `--size quick` with the fixed ones.
+  `--size medium` passes too, and so does the ROCm gate (12/12). The bug came with `15f395f53` and is not specific to MTP or
+  to Qwen3.8; the published `409ae7d6e` has the same code (read, not run). Rule: never pass a kernel a pointer outside its
+  buffer, even an unused one.
+- **VRAM limit.** Qwen3.8 + MTP at 240K spilled 1453 MiB (twice, `--size quick`), Qwen4 + MTP at 368K on ROCm 841 MiB. These
+  contexts are too close to the limit to be worth fitting: the MTP lanes run one tier lower, 256K and 128K.
 
 ## Next
 
-0. The two defects of "With MTP": first a dump of all threads at the crash, then the same session on `409ae7d6e`.
 1. NemoChonk: a turn of 257-2000 new tokens starts after 4.2 s whatever its size, because the prompt path streams every
    expert layer over PCIe once per ubatch. Streaming only the experts that a short ubatch routes to would shorten it.
 2. A side request at 475K waits 2 s while the main chat is saved to RAM, and the next turn 1.6 s while it is loaded.

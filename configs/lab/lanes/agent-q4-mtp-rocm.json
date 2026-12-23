@@ -1,6 +1,6 @@
 {
   "lane": "agent-q4-mtp-rocm",
-  "description": "Agent session (lab agent) at 128K and 368K (at 475K the plan has no room for MTP): Qwen4-35B-A3B Q4, two cards, ROCm build-rocm102, serve plan q4 -Mtp as users run it.",
+  "description": "Agent session (lab agent) at 128K and 256K (at 475K the plan has no room for MTP, so the tier below): Qwen4-35B-A3B Q4, two cards, ROCm build-rocm102, serve plan q4 -Mtp as users run it.",
   "binary": "build-rocm102/bin/llama-server.exe",
   "plan": {
     "serve": {
@@ -22,7 +22,7 @@
   "agent": {
     "sizes": {
       "max": {
-        "ctx": 376832
+        "ctx": 262144
       }
     }
   }

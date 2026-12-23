@@ -210,24 +210,22 @@ one run per row:
 | Qwen4-35B-A3B Q4 | ROCm | yes | 128K | 101,945 in 23.0 s | 4435 t/s | 0.33 / 4.37 s | 1.25 s | 121 / 123 t/s | 395 t/s | 788 | 49 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | 128K | 101,945 in 22.9 s | 4458 t/s | 0.35 / 4.47 s | 1.63 s | 90 / 93 t/s | 363 t/s | 85 | 62 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 128K | 101,945 in 23.0 s | 4441 t/s | 0.42 / 6.70 s | 1.55 s | 127 / 123 t/s | 392 t/s | 848 | 54 s |
-| Qwen4-35B-A3B Q4 | ROCm | yes | 368K | 346,890 in 89.3 s | 3889 t/s | 0.76 / 7.29 s | 2.67 s | 94 / 90 t/s | 355 t/s | 4,805 | 86 s |
-| Qwen4-35B-A3B Q4 | Vulkan | yes | 368K | 346,890 in 89.2 s | 3890 t/s | 0.48 / 8.41 s | 1.95 s | 102 / 99 t/s | 349 t/s | 137 | 70 s |
+| Qwen4-35B-A3B Q4 | ROCm | yes | 256K | 232,608 in 52.1 s | 4468 t/s | 0.36 / 5.55 s | 1.43 s | 113 / 110 t/s | 375 t/s | 3,433 | 58 s |
+| Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 232,608 in 55.2 s | 4215 t/s | 0.53 / 6.05 s | 1.80 s | 108 / 110 t/s | 362 t/s | 5,063 | 63 s |
 | Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456,460 in 119.7 s | 3818 t/s | 0.46 / 6.35 s | 1.95 s | 72 / 75 t/s | 314 t/s | 1,227 | 81 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456,460 in 120.1 s | 3804 t/s | 0.55 / 6.47 s | 2.41 s | 66 / 65 t/s | 298 t/s | 1,486 | 89 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 101,776 in 80.7 s | 1261 t/s | 0.81 / 21.14 s | 5.03 s | 29 / 27 t/s | 162 t/s | 85 | 192 s |
-| Qwen3.8-27B Q4_K_M | ROCm | yes (1) | 128K | 101,776 in 84.1 s | 1210 t/s | 1.04 / 20.99 s | 4.06 s | 58 / 49 t/s | 193 t/s | 1,388 | 128 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 83.4 s | 1221 t/s | 1.13 / 20.98 s | 4.36 s | 58 / 48 t/s | 193 t/s | 1,672 | 135 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 232,603 in 283.0 s | 822 t/s | 1.13 / 42.53 s | 7.69 s | 23 / 23 t/s | 116 t/s | 3,425 | 274 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.5 s | 2492 t/s | 4.19 / 9.11 s | 8.09 s | 40 / 42 t/s | 40 t/s | 3,702 | 362 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 88.1 s | 2407 t/s | 4.35 / 11.09 s | 8.26 s | 37 / 40 t/s | 37 t/s | 3,523 | 373 s |
 
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
-- MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. 368K is close to the largest Qwen4 context that keeps MTP and the f8
-  KV (376K on ROCm, 408K on Vulkan); at 475K the plan turns MTP off. On ROCm the 368K run spilled 841 MiB against a limit
-  of 512 and counts as failed in the bench; its answers were right.
-- (1) Qwen3.8 with MTP on ROCm: 4 of 7 sessions at 128K ended in a server crash (access violation inside `amdhip64_7.dll`)
-  while the fourth request was answered; the row is a session that finished. The cause is open. Its 240K plan spills 1.4 GiB, so
-  there is no row for it ([R178](research/experiments/R178_agent_sessions.md), "Next").
+- MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs
+  one context tier lower: 256K for Qwen4 (at 475K the plan turns MTP off), 128K for Qwen3.8.
+- Qwen3.8 with MTP on ROCm crashed in part of the earlier sessions. The cause, a pointer past the end of the staging buffer,
+  is fixed ([R178](research/experiments/R178_agent_sessions.md), "With MTP"); the row is from a session after the fix.
 - NemoChonk reasons before every answer (`reasoning_effort` low); its answers are 2-4 times longer.
 - NemoChonk at 128K: the bench reported a late first word, because the limit for every model was 3 s plus 2 ms per new token.
   The limit of this model starts at 5 s now; its fixed cost of about 4.2 s is an open item of R178, not a broken cache.

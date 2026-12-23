@@ -619,8 +619,12 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
             const int   n16    = a16 ? (int) (nbytes / 16) : 0;
             const int   n_tail = (int) (nbytes - (size_t) n16 * 16);
             const int   n_thr  = std::max(n16, n_tail);
+            // R178: without a tail the pointers must stay inside their buffers. HIP looks up the allocation of every
+            // pointer argument, used or not: a stage that ends exactly at the end of the ring gave the address of
+            // the next allocation, and one that has no memory on this device crashed the queue thread.
+            const size_t tail_off = n_tail > 0 ? (size_t) n16 * 16 : 0;
             k_h2d_stage_copy<<<(n_thr + 255) / 256, 256, 0, ctx->stream()>>>((const uint4 *) stage, (uint4 *) dst->data, n16,
-                stage + (size_t) n16 * 16, (char *) dst->data + (size_t) n16 * 16, n_tail);
+                stage + tail_off, (char *) dst->data + tail_off, n_tail);
             CUDA_CHECK(cudaGetLastError());
             return true;
         }

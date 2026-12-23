@@ -42,23 +42,21 @@ RX 9070 XT 16 GB at stock settings.
 | Qwen4-35B-A3B Q4 | ROCm | yes | 128K | 102K | 4435 | 23 s | 0.3 s / 4 s | 123 | 49 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | 128K | 102K | 4458 | 23 s | 0.4 s / 4 s | 93 | 62 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 128K | 102K | 4441 | 23 s | 0.4 s / 7 s | 123 | 54 s |
-| Qwen4-35B-A3B Q4 | ROCm | yes | 368K | 347K | 3889 | 89 s | 0.8 s / 7 s | 90 | 86 s |
-| Qwen4-35B-A3B Q4 | Vulkan | yes | 368K | 347K | 3890 | 89 s | 0.5 s / 8 s | 99 | 70 s |
+| Qwen4-35B-A3B Q4 | ROCm | yes | 256K | 233K | 4468 | 52 s | 0.4 s / 6 s | 110 | 58 s |
+| Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 233K | 4215 | 55 s | 0.5 s / 6 s | 110 | 63 s |
 | Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456K | 3818 | 2 min 00 s | 0.5 s / 6 s | 75 | 81 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456K | 3804 | 2 min 00 s | 0.6 s / 6 s | 65 | 89 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1261 | 81 s | 0.8 s / 21 s | 27 | 3 min 12 s |
-| Qwen3.8-27B Q4_K_M | ROCm | yes (1) | 128K | 102K | 1210 | 84 s | 1.0 s / 21 s | 49 | 2 min 08 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1221 | 83 s | 1.1 s / 21 s | 48 | 2 min 15 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 822 | 4 min 43 s | 1.1 s / 43 s | 23 | 4 min 34 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2492 | 33 s | 4.2 s / 9 s | 42 | 6 min 02 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2407 | 88 s | 4.4 s / 11 s | 40 | 6 min 13 s |
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
-- **MTP** (`-Mtp`) writes about 1.3x faster with Qwen4 and 1.8x with Qwen3.8 at 128K. It takes VRAM: with 8-bit KV the
-  largest context is about 376K on ROCm and 408K on Vulkan for Qwen4, and 240K for Qwen3.8. At 475K the script turns it
-  off. At 368K on ROCm it ran 0.8 GB over the VRAM budget; prefer Vulkan there. NemoChonk has no MTP support yet.
-- **(1) Known problem:** the ROCm server crashed in 4 of 7 sessions of Qwen3.8 with MTP at 128K. The row is a session
-  that finished. Until this is fixed, run Qwen3.8 on ROCm without `-Mtp`.
+- **MTP** (`-Mtp`) writes about 1.3x faster with Qwen4 and 1.8x with Qwen3.8 at 128K. It takes VRAM, so
+  use it up to 256K with Qwen4 and up to 128K with Qwen3.8 on these two cards. At 475K the script turns it off.
+  NemoChonk has no MTP support yet.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the
   client cleared three old tool results, when 16-20K tokens have to be read again.
 - **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at
