@@ -69,6 +69,15 @@ static bool qsa_kv_type_ok(ggml_type t) {
 #endif
 }
 
+// R181: length of the index list. A dense mask (a context below the indexer's top-k) lists every cell; only the short
+// contexts of qsa_short_host_kv get here with one.
+static int64_t qsa_list_len(const ggml_tensor * dst) {
+    const int64_t n = ggml_cuda_fattn_qsa_sparse_n_kv_max(dst);
+    return n > 0 ? n : dst->src[1]->ne[1];
+}
+
+static bool qsa_short_host_kv(const ggml_tensor * dst);
+
 bool ggml_cuda_fattn_qsa_sparse_supported(int cc, const ggml_tensor * dst) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_FA_SPARSE");
@@ -123,6 +132,9 @@ bool ggml_cuda_fattn_qsa_sparse_supported(int cc, const ggml_tensor * dst) {
         return false;
     }
 
+    if (qsa_short_host_kv(dst)) {
+        return true;
+    }
     const int64_t n_kv_max = ggml_cuda_fattn_qsa_sparse_n_kv_max(dst);
     if (n_kv_max <= 0) {
         return false;
@@ -1155,6 +1167,15 @@ static int kvpc_slots_env() {
 }
 
 // header + reference bits -> 0, slot -> block and block -> slot -> -1
+// largest batch that goes through the cache row by row
+static int kvpc_max_rows() {
+    static const int rows = [] {
+        const char * env = getenv("GGML_CUDA_KV_POOL_CACHE_ROWS");
+        return env ? atoi(env) : 8;
+    }();
+    return rows;
+}
+
 static void kvpc_reset(const ggml_cuda_kv_pool_cache & c, cudaStream_t stream) {
     CUDA_CHECK(cudaMemsetAsync(c.meta, 0, (size_t) c.slot_off() * sizeof(int32_t), stream));
     CUDA_CHECK(cudaMemsetAsync(c.meta + c.slot_off(), 0xFF, (size_t) (c.miss_off() - c.slot_off()) * sizeof(int32_t), stream));
@@ -1357,6 +1378,22 @@ static bool kvpc_ok(const ggml_tensor * Q, const ggml_tensor * K, const ggml_ten
            (size_t) (V->ne[2] - 1) * V->nb[2] + ggml_row_size(V->type, V->ne[0]) <= (size_t) V->nb[1];
 }
 
+// R181: decode over a short host-resident context. The sparse path starts at KV >= 2x its list, because in VRAM the dense
+// kernels are faster below that. From host memory they read the whole context over PCIe for every token (10 ms of 27 at
+// 3K cells on an x4 link), while the block cache holds all of it. Decided from the shapes and the buffers only, so the
+// allocation size and the launch agree.
+static bool qsa_short_host_kv(const ggml_tensor * dst) {
+    const ggml_tensor * Q  = dst->src[0];
+    const int64_t       KV = dst->src[1]->ne[1];
+    if (kvpc_max_rows() <= 0 || Q->ne[1] > kvpc_max_rows() || KV < 512) {
+        return false;
+    }
+    const int64_t n = qsa_list_len(dst);
+    ggml_tensor q1 = *Q;
+    q1.ne[1] = 1;
+    return n <= KVPC_MAXN && kvpc_ok(&q1, dst->src[1], dst->src[2], dst->src[3], (int) n);
+}
+
 void ggml_cuda_flash_attn_ext_qsa_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -1369,10 +1406,30 @@ void ggml_cuda_flash_attn_ext_qsa_sparse(ggml_backend_cuda_context & ctx, ggml_t
     const int     KV       = (int) K->ne[1];
     const int     n_tokens = (int) Q->ne[1];
     const int     ne3      = (int) Q->ne[3];
-    const int     n_kv_max = (int) ggml_cuda_fattn_qsa_sparse_n_kv_max(dst);
+    const int     n_kv_max = (int) qsa_list_len(dst);
+    const int     n_blk_max = std::min(n_kv_max, KV/4 + 1);  // 4-cell blocks the list can touch
     GGML_ASSERT(n_kv_max > 0);
 
     const size_t mts = ggml_type_size(mask->type);
+
+    // R181: the verify of a few drafts over host-resident K/V runs row by row, so that every row reads through the block
+    // cache. In place each row fetched all its selected cells over PCIe. One row at a time also keeps the cache simple: a
+    // later row may evict blocks of an earlier one, whose attention is already in the stream.
+    if (n_tokens > 1 && n_tokens <= kvpc_max_rows()) {
+        ggml_tensor q1 = *Q, m1 = *mask, d1 = *dst;
+        q1.ne[1] = m1.ne[1] = d1.ne[2] = 1;
+        if (kvpc_ok(&q1, K, V, &m1, n_kv_max) && kvpc_get(ctx, K, V, n_blk_max) != nullptr) {
+            d1.src[0] = &q1;
+            d1.src[3] = &m1;
+            for (int t = 0; t < n_tokens; t++) {
+                q1.data = (char *) Q->data    + t*Q->nb[1];
+                m1.data = (char *) mask->data + t*mask->nb[1];
+                d1.data = (char *) dst->data  + t*dst->nb[2];
+                ggml_cuda_flash_attn_ext_qsa_sparse(ctx, &d1);
+            }
+            return;
+        }
+    }
 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
 
@@ -1415,7 +1472,7 @@ void ggml_cuda_flash_attn_ext_qsa_sparse(ggml_backend_cuda_context & ctx, ggml_t
     ggml_cuda_pool_alloc<int32_t> idx_cache(ctx.pool());
     bool pool_cache = false;
     if (kvpc_ok(Q, K, V, mask, n_kv_max)) {
-        if (ggml_cuda_kv_pool_cache * c = kvpc_get(ctx, K, V, n_kv_max)) {
+        if (ggml_cuda_kv_pool_cache * c = kvpc_get(ctx, K, V, n_blk_max)) {
             idx_cache.alloc((size_t) n_kv_max);
             kvpc_update<<<1, KVPC_WG, 0, stream>>>(idx.get(), (const half *) mask->data, c->meta, idx_cache.get(), c->mask,
                 n_kv_max, c->slots, c->n_blocks, c->ref_off(), c->slot_off(), c->map_off(), c->miss_off());

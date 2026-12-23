@@ -7,7 +7,7 @@
 | State | done, 2026-12-23; on in the one-card `serve.ps1` plans of a ROCm build, without `-Mtp` |
 | Best result | writing after an 8K prompt: Q4 51.7 -> 75.0 t/s, Q6 41.7 -> 55-59; prompts as fast as before |
 | Also fixed | a long prompt after a short first one read 14-17% slower wherever the prompt scheduler is kept |
-| Next step | `-Mtp` on one card: why it writes slower than plain decode here |
+| Next step | none; `-Mtp` on one card is answered in [R181](R181_host_kv_short_context.md) |
 
 Harness: `build_logs/nemochonk/{qarena,qseq,qprobs}.py` (git-ignored). Related:
 [R177](R177_nemochonk_rocm.md) section 4e (the arena), [R173](R173_rocm_feature_parity.md), [R179](R179_expert_selection.md).
@@ -76,7 +76,7 @@ A trap for benchmarks: a repeated prompt hides this cost, because its table rows
 ## 6. MTP
 
 On one ROCm card `-Mtp` writes slower than plain decode with these texts, before and after: Q4 at 8K 38.5 against 51.7, with
-an arena of 5750 MiB 48.4 against 75.0. One turn with both took 6 s instead of 2, unexplained. So the plan with `-Mtp` has no
-arena and prints a note. Vulkan's result is different (D169 section 16).
+an arena of 5750 MiB 48.4 against 75.0. One turn with both took 6 s instead of 2, unexplained. [R181](R181_host_kv_short_context.md)
+found part of the reason and `serve.ps1` now turns `-Mtp` off there. Vulkan's result is different (D169 section 16).
 
 `serve.sh` has no arena: nothing here was run on Linux.

@@ -406,6 +406,12 @@ if ($Model -eq 'nemochonk') {
         }
         $one = & $planOne 0
         if ($one.kv -lt 0) { throw "this card has $($gpus[0].free) MiB free; $($p.name) needs at least $($one.need) MiB" }
+        if ($Mtp -and $gpus[0].dev -like 'ROCm*') {
+            # R181: plain decode with the expert arena is faster. Q4: prose 73 t/s against 60 with MTP, a code edit with 98% of
+            # the drafts accepted 55 against 55; Q6 55 / 45 and 40 / 43. A verify of 3 rows misses 4 experts per layer.
+            $Mtp = $false
+            $notes += 'MTP is off: on one ROCm card Qwen4 writes prose 14-18% slower with it, and edits no more than 7% faster (R181)'
+        }
         if ($Mtp) {
             # D164 (32 GB): the MTP block, its draft context and KV (the KV in RAM: 0.27 MiB per 1K) take VRAM from
             # the experts, and where that put layers on disk Qwen4 Q4 wrote 53.6 t/s with MTP, 62.2 without. With no
@@ -420,17 +426,13 @@ if ($Model -eq 'nemochonk') {
         }
         $kv = $one.kv; $kr = $one.kr; $kd = $one.kd
         if ($gpus[0].dev -like 'ROCm*' -and $kv -lt $p.L) {
-            if ($Mtp) {
-                $notes += 'on one ROCm card Qwen4 wrote faster without -Mtp (Q4, 8K prompt: 75 t/s without, 38 with it; R180)'
-            } else {
-                # R180: what the layers above leave of the card is one block, the expert arena (R177): prompts borrow it for
-                # their buffers, answers cache experts in all of it. Q4 100 slots per layer instead of 60 (52 -> 75 t/s), Q6 88.
-                # 1040: recurrent state, decode buffers, the block cache of the KV and what the runtime holds (two plans)
-                $arena = [int][math]::Floor(($gpus[0].free - $margin - $dense - $kv * $p.E - $ctxK * $p.idx - 1040) / 50) * 50
-                if ($arena -ge 4000) {
-                    $env_.GGML_CUDA_EXPERT_ARENA = "$($gpus[0].dev)=$arena"
-                    $cardLines += "{0}: expert arena {1:N0} MiB" -f $gpus[0].dev, $arena
-                }
+            # R180: what the layers above leave of the card is one block, the expert arena (R177): prompts borrow it for
+            # their buffers, answers cache experts in all of it. Q4 100 slots per layer instead of 60 (52 -> 75 t/s), Q6 88.
+            # 1040: recurrent state, decode buffers, the block cache of the KV and what the runtime holds (two plans)
+            $arena = [int][math]::Floor(($gpus[0].free - $margin - $dense - $kv * $p.E - $ctxK * $p.idx - 1040) / 50) * 50
+            if ($arena -ge 4000) {
+                $env_.GGML_CUDA_EXPERT_ARENA = "$($gpus[0].dev)=$arena"
+                $cardLines += "{0}: expert arena {1:N0} MiB" -f $gpus[0].dev, $arena
             }
         }
         if ($kr -gt 0) { $env_.LLAMA_VK_EXPERTS_HOST = 'blk[.](' + ((0..($kr - 1)) -join '|') + ')[.]ffn_.*_exps' }

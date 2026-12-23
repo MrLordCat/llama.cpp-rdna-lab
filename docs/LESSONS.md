@@ -95,6 +95,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   the last answer. Warm-up at the tail of the queue saves 24% of the misses and is close to the best possible policy; LFU
   is worse, predicting layer l+1 from layer l finds under 1% (D159).
 - Experts read from disk come out of the file cache at 9-12 GB/s: RAM beyond the pinned limit for free.
+- With KV in RAM measure at 2-4K tokens too. Short contexts take other attention kernels, and a lane at 8K or 64K never sees
+  them: Q6 on two cards wrote at 69 instead of 102 t/s there (R181).
 - Large ubatches need VRAM (about 2.5 GB per card from 1024 to 4096 without slices), which eats what moving experts out saved.
 - Only weights may be read from host memory while the queue runs. CPU compute memory is reused earlier, which once
   produced wrong answers that any debug callback made disappear (D159).
