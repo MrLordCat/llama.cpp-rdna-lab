@@ -30,7 +30,7 @@ The scripts enable ngram-mod drafts by default, except for plans with experts
 in RAM and no MTP. MTP is optional: for example, `.\serve.ps1 q4 -Mtp` or
 `./serve.sh q4 --mtp`. The scripts leave MTP off for Qwen4 Q6 on two cards,
 where it does not fit the full model, and for Qwen4 on one card. See the
-[README results](../README.md#results) for the measured trade-offs.
+[detailed results](RESULTS.md#current-tables) for the measured trade-offs.
 
 The runtime source whitelist is limited to the Qwen family, NemoChonk and
 BitNet/Ternary Bonsai. Qwen3.5/3.6 benchmark lanes are historical. Other architecture names

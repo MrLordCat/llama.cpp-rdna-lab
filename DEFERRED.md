@@ -19,7 +19,7 @@ dropped the undervolt; at stock the Qwen3.8 ROCm texts are stable, R173 §3u).
 | --- | --- | --- | --- |
 | **R1: the README tables on the second machine** (one card, 32 GB, where the one-card MTP rule was measured), with the one-card plan's host side on 32 GB (V174 fix 5: the host compute buffer, the disk ring and the staging come off `pinCap`, and on 32 GB the plans move one or two layers from RAM to disk; made on 2026-12-20, not run there) | that machine is not set up | [D165](docs/research/experiments/D165_decode_research_plan.md) §4 phase 5, [V174](docs/research/experiments/V174_one_card_oom_external_report.md) §10.4 | `build_logs/d165-decode/readme_run.ps1` on it, plain and MTP, at 98K and 131K |
 | **R2: RPC over 2.5 GbE** - round trips and bytes per decode token, MTP over RPC, and what upstream changed in `ggml-rpc` since the fork's rpc-vulkan work | needs both machines | [D165](docs/research/experiments/D165_decode_research_plan.md) §4 phase 5, [rpc-vulkan/](docs/research/rpc-vulkan/) | a paired run with the second machine as the RPC server |
-| **Prefill without the x4 lane** | one card is stuck at PCIe 4.0 x4 until the CPU or the board is replaced; the README keeps the old x8 numbers in brackets | [README](README.md) machine section | re-run the README lanes after the swap |
+| **Prefill without the x4 lane** | one card is stuck at PCIe 4.0 x4 until the CPU or the board is replaced; RESULTS.md keeps the old x8 numbers in brackets | [RESULTS](docs/RESULTS.md#current-tables) machine note | re-run the README lanes after the swap |
 
 ## 2. ROCm and the 12-12...12-15 Vulkan work
 

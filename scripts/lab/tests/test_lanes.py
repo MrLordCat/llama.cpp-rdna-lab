@@ -54,6 +54,7 @@ def _fake_git_state(root=None):
     }
 
 EXPECTED_LANES = {
+    "readme-nemochonk",
     "readme-q4",
     "readme-q4-1card",
     "readme-q4-mtp",

@@ -2,10 +2,10 @@
 
 **Актуально на 2026-12-15.** Страница начиналась как план от 2026-05-17; старые этапы ниже сохранены для истории.
 NextN MTP работает с Qwen3.8 и Qwen4 на Vulkan и ROCm; запуск Qwen4 Q4: `.\serve.ps1 q4 -Mtp` или `./serve.sh q4 --mtp`.
-На двух картах в замерах 8K/64K ускорение записи Qwen4 Q4 около 1.2–1.3x, Qwen3.8 — около 1.7–2.1x (замеры 12-15 в README);
+На двух картах в замерах 8K/64K ускорение записи Qwen4 Q4 около 1.2–1.3x, Qwen3.8 — около 1.7–2.1x (замеры 12-15 в [RESULTS](docs/RESULTS.md#current-tables));
 по умолчанию рядом с MTP включён драфтер `ngram-v2` (D169), `--spec-type ngram-mod` выбирает прежний.
 Скрипты оставляют MTP выключенным для Qwen4 Q6 на двух картах и для Qwen4 на одной карте. Нужен GGUF с NextN tensors.
-Результаты и условия: [README](README.md#results), [D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md), [D165](docs/research/experiments/D165_decode_research_plan.md); D148 упоминается в [D152](docs/research/experiments/D152_upstream_sync_ple_mtp_hnorm.md).
+Результаты и условия: [README](README.md#results), [RESULTS](docs/RESULTS.md#current-tables), [D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md), [D165](docs/research/experiments/D165_decode_research_plan.md); D148 упоминается в [D152](docs/research/experiments/D152_upstream_sync_ple_mtp_hnorm.md).
 
 ## Что такое MTP
 

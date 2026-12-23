@@ -5,8 +5,8 @@
 | | |
 | --- | --- |
 | State | open |
-| Goal (user, 2026-12-22) | large context, prompt 2000 t/s, generation 40 t/s: **reached** for long prompts and answers; short agent turns decode at 33 t/s |
-| Best result | server, 256K context: 195K prompt at 2458 t/s, generation 49 t/s, 42 after that prompt (upstream on 46K: 537 and 16.5-19.5) |
+| Goal (user, 2026-12-22) | large context, prompt 2000 t/s, generation 40 t/s: **reached** for long prompts and long answers; the first 256 tokens after a long prompt run at 36 t/s, agent turns at 33 |
+| Best result | server, 256K context: 195K prompt at 2458 t/s, generation 49 t/s, 42 over 1,500 tokens after that prompt (upstream on 46K: 537 and 16.5-19.5) |
 | Next step | "Next", item 1: the MTP block |
 
 Commits: local. Harness: `build_logs/nemochonk/` (git-ignored): `bench.py`, `sweep.py`, `smoke.py`, `kld.py`,
@@ -122,6 +122,11 @@ Results on the server:
 | 256K | 7900 / 7750 | 60K: 2434; 195K: **2458** | 49.1 | 41.8 |
 | 512K | 7400 / 6950 | 293K: **2270** | 47.0 | 39.5 |
 
+The story is 700 tokens after a 34-token prompt; "after the prompt" is the mean of 1,360-1,500 tokens. **The length
+matters:** the README lane (`readme-nemochonk`, 256K plan) gives 1411 / 33.7 on 6,609 tokens with 128 written and
+2482 / 35.7 on 53,322 tokens with 256 written, answers 4/4. As the first long prompt after a start the second one gives
+2273 / 35.8, 2276 / 35.9 and 2269 / 35.9 (three runs).
+
 The hidden fact was found in every run. Upstream on a 46.5K prompt: 537 and 16.5-19.5.
 
 Correctness with the arena on:
@@ -183,6 +188,6 @@ Other models on the final binaries:
 1. MTP: the head is a separate file (`mtp-...-Q8_0.gguf`, 3.4 GiB); the fork refuses a GGUF with it.
 2. Decode: with every expert cached a token would still take about 19-20 ms of kernels; fusion of the hyper-connection
    and delta-net nodes is untouched.
-3. Agent turns (section 4f): find why short answers decode at 33 t/s (count the misses per token first), and make a
+3. Agent turns (section 4f): find why short answers decode at 33-36 t/s (count the misses per token first), and make a
    partial ubatch cheaper: it costs as much as a full one (4.5K new tokens: 994 t/s).
 4. The arena for Qwen4 plans with experts in RAM or on disk.
