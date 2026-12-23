@@ -2300,14 +2300,42 @@ void server_prompt_cache::disk_worker() {
     }
 }
 
+bool server_prompt_cache::park_to_host(server_prompt_data & data) {
+    const size_t size = llama_state_park_get_data(ctx_park, data.park_id, nullptr, 0);
+    try {
+        data.main.resize(size);
+    } catch (const std::bad_alloc & e) {
+        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
+    }
+    const bool ok = size > 0 && data.main.size() == size &&
+        llama_state_park_get_data(ctx_park, data.park_id, data.main.data(), size) == size;
+    if (!ok) {
+        data.main.clear();
+    }
+    llama_state_park_drop(ctx_park, data.park_id);
+    data.park_id   = 0;
+    data.park_size = 0;
+    return ok;
+}
+
+std::list<server_prompt>::iterator server_prompt_cache::erase(std::list<server_prompt>::iterator it) {
+    if (it->data.park_id > 0) {
+        llama_state_park_drop(ctx_park, it->data.park_id);
+    }
+    return states.erase(it);
+}
+
 void server_prompt_cache::disk_push(server_prompt && prompt) {
-    if (!disk_enabled() || prompt.data.main.empty()) {
+    if (!disk_enabled() || (prompt.data.main.empty() && prompt.data.park_id == 0)) {
         return;
     }
 
     const llama_tokens & tokens = prompt.tokens.get_tokens();
     if (tokens.empty() || std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
         // media chunks cannot be rebuilt from token ids
+        return;
+    }
+    if (prompt.data.park_id > 0 && !park_to_host(prompt.data)) {
         return;
     }
 
@@ -2502,25 +2530,24 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt * server_prompt_cache::alloc(server_prompt & prompt, size_t state_size_main, size_t state_size_drft, int64_t n_keep) {
-    // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size()) {
-            SRV_WRN("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
+bool server_prompt_cache::contains(const server_tokens & tokens) const {
+    for (const auto & state : states) {
+        if (state.tokens.get_common_prefix(tokens) == tokens.size()) {
+            return true;
         }
     }
+    return false;
+}
 
-    // next, remove any cached prompts that are fully contained in the current prompt
+server_prompt * server_prompt_cache::alloc(server_prompt & prompt, size_t state_size_main, size_t state_size_drft, int64_t n_keep) {
+    // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
         const int len = it->tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->tokens.size()) {
             SRV_WRN(" - removing obsolete cached prompt with length %d\n", len);
 
-            it = states.erase(it);
+            it = erase(it);
         } else {
             ++it;
         }
@@ -2590,7 +2617,9 @@ std::list<server_prompt>::iterator server_prompt_cache::cheapest() {
     return best;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot, bool & found) {
+    found = false;
+
     const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
@@ -2654,7 +2683,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     // restore the sequence state of a cache entry into the slot (the slot's prompt carries no state data)
     auto restore = [&](const server_prompt_data & src) {
-        {
+        if (src.park_id > 0) {
+            if (!llama_state_unpark(ctx_main, src.park_id)) {
+                SRV_WRN("failed to restore parked state %d\n", src.park_id);
+
+                return false;
+            }
+        } else {
             const auto & data = src.main;
 
             const size_t size = data.size();
@@ -2762,6 +2797,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         src.data.clear();
         prompt = std::move(src);
+        found  = true;
 
         return true;
     }
@@ -2783,6 +2819,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             /*.data        =*/ {},
             /*.checkpoints =*/ p_best->checkpoints,
         };
+        found = true;
 
         return true;
     }
@@ -2791,6 +2828,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_WRN(" - found better prompt with f_keep = %.3f, sim = %.3f\n", f_keep_best, sim_best);
 
         if (!restore(it_best->data)) {
+            if (it_best->data.park_id > 0) {
+                erase(it_best); // it will not come back
+            }
             return false;
         }
 
@@ -2801,6 +2841,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         std::vector<uint8_t>().swap(it_best->data.drft);
 
         prompt = std::move(*it_best);
+        found  = true;
 
         states.erase(it_best);
     }
@@ -2808,11 +2849,22 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
-void server_prompt_cache::update() {
+void server_prompt_cache::update(uint32_t n_tokens_next) {
+    for (auto & state : states) {
+        if (state.data.park_id > 0) {
+            state.data.park_size = llama_state_park_size(ctx_park, state.data.park_id, n_tokens_next);
+        }
+    }
+
     // always keep at least one state, regardless of the limits - unless it can move to the disk tier
     const size_t n_keep = disk_enabled() ? 0 : 1;
 
     if (limit_size > 0) {
+        // R183: the host copies that the active prompt still has go first, they only make the next switch cheaper
+        if (ctx_park && size() + llama_state_park_size(ctx_park, 0, 0) > limit_size) {
+            llama_state_park_drop(ctx_park, 0);
+        }
+
         while (states.size() > n_keep && size() > limit_size) {
             if (states.empty()) {
                 break;
@@ -2824,7 +2876,7 @@ void server_prompt_cache::update() {
                     disk_enabled() ? "moving to disk" : "removing", it->n_tokens(), it->size() / (1024.0 * 1024.0));
 
             disk_push(std::move(*it));
-            states.erase(it);
+            erase(it);
         }
     }
 
@@ -2847,7 +2899,7 @@ void server_prompt_cache::update() {
                     it->n_tokens(), it->size() / (1024.0 * 1024.0));
 
             disk_push(std::move(*it));
-            states.erase(it);
+            erase(it);
         }
     }
 

@@ -269,6 +269,16 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
 
     if (mem_idx && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         mem_idx->state_write(io, seq_id, flags);
+        state_write_stale(io, seq_id, mem_idx_stale);
+    }
+}
+
+// R183: the rows carry the pooled keys, so a restore needs only the position from which they are stale
+void llama_memory_hybrid_idx::state_write_stale(llama_io_write_i & io, llama_seq_id seq_id, const stale_pos_t & stale) const {
+    for (llama_seq_id s = 0; s < (llama_seq_id) mem_idx->get_n_seq_max(); ++s) {
+        if (seq_id < 0 || s == seq_id) {
+            io.write(&stale[s], sizeof(stale[s]));
+        }
     }
 }
 
@@ -300,10 +310,78 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             }
         }
 
-        // the layout is host bookkeeping that the restore does not carry: rebuild it and re-pool the restored
-        // sequence from its raw keys on the next ubatch
-        mem_idx_stale_set(seq_id, 0);
+        // the layout is host bookkeeping that the restore does not carry: rebuild it on the next ubatch. The pooled
+        // keys came with their rows (R183: pooling them again from the raw keys gave slightly other values, so a
+        // restored chat answered with other logits than one that never left)
+        for (llama_seq_id s = 0; s < (llama_seq_id) mem_idx->get_n_seq_max(); ++s) {
+            if (seq_id < 0 || s == seq_id) {
+                io.read(&mem_idx_stale[s], sizeof(mem_idx_stale[s]));
+            }
+        }
+        kpool_lay.reset();
     }
+}
+
+bool llama_memory_hybrid_idx::park_ready(llama_seq_id seq_id) const {
+    return llama_memory_hybrid::park_ready(seq_id) && (!mem_idx || mem_idx->park_ready(seq_id));
+}
+
+void llama_memory_hybrid_idx::park(int32_t id, llama_seq_id seq_id, llama_pos p_keep, const llama_range_copy_fn & copy) {
+    llama_memory_hybrid::park(id, seq_id, p_keep, copy);
+
+    if (mem_idx) {
+        mem_idx->park(id, seq_id, p_keep, copy);
+        // the rows that the sequence keeps hold valid pooled keys: only its layout is scanned again
+        parked_lay[id] = { std::move(kpool_lay), mem_idx_stale };
+    }
+}
+
+bool llama_memory_hybrid_idx::unpark(int32_t id) {
+    // a state that only one of the caches still has is lost
+    if (mem_idx && (!mem_idx->get_parked().has(id) || !get_mem_attn()->get_parked().has(id))) {
+        park_drop(id);
+        return false;
+    }
+    if (!llama_memory_hybrid::unpark(id)) {
+        return false;
+    }
+    if (mem_idx) {
+        const auto it = parked_lay.find(id);
+        GGML_ASSERT(it != parked_lay.end() && mem_idx->unpark(id));
+        kpool_lay     = std::move(it->second.lay);
+        mem_idx_stale = it->second.stale;
+        parked_lay.erase(it);
+    }
+    return true;
+}
+
+void llama_memory_hybrid_idx::park_drop(int32_t id) {
+    llama_memory_hybrid::park_drop(id);
+    if (mem_idx) {
+        mem_idx->park_drop(id);
+        parked_lay.erase(id);
+    }
+}
+
+size_t llama_memory_hybrid_idx::park_size(int32_t id, uint32_t n_rows) const {
+    return llama_memory_hybrid::park_size(id, n_rows) + (mem_idx ? mem_idx->park_size(id, n_rows) : 0);
+}
+
+void llama_memory_hybrid_idx::park_clean_drop() {
+    llama_memory_hybrid::park_clean_drop();
+    if (mem_idx) {
+        mem_idx->park_clean_drop();
+    }
+}
+
+bool llama_memory_hybrid_idx::park_write(int32_t id, llama_io_write_i & io) const {
+    if (!llama_memory_hybrid::park_write(id, io) || (mem_idx && !mem_idx->park_write(id, io))) {
+        return false;
+    }
+    if (mem_idx) {
+        state_write_stale(io, mem_idx->get_parked().seq_get(id), parked_lay.at(id).stale);
+    }
+    return true;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
@@ -1036,9 +1114,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 }
                 nrep[i_new] = gcell(sq, rep);
                 if (npos != nullptr) {
-                    // a pooled key is rotated to the M-RoPE position of its first member
+                    // a pooled key is rotated to the M-RoPE position of its first member. R183: read from the attention
+                    // cache, which has the same cells: the indexer cache has no rope, so its state leaves the 2D part
+                    // of a position out, and a pool across the end of a restored chat got the wrong rotation
                     const uint32_t c = sq.cells[j].second;
-                    const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
+                    const auto &   e = mem->get_mem_attn()->get_cells(s).ext_get(c);
                     npos_at(i_new, 0) = sq.cells[j].first;
                     npos_at(i_new, 1) = e.y;
                     npos_at(i_new, 2) = e.x;
@@ -1081,6 +1161,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             nrep[i] = pad_cell;
         }
     }
+    // the graph writes the pooled keys into these rows, also outside the cells of this ubatch
+    mem->get_mem_idx()->get_parked().touch(nrep, n_new_g);
 
     const uint32_t n_pool_real = (uint32_t) pool_end.size();
     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {

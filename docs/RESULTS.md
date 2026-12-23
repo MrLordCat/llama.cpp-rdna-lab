@@ -214,13 +214,13 @@ one run per row:
 
 | Model | Build | MTP | Context | First prompt | Reading | Next answer starts: median / worst | Tool call, tool, first word | Writing: short / long answer | A file written back | Read again | Work |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 101,945 in 22.7 s | 4507 t/s | 0.33 / 4.28 s | 1.40 s | 94 / 94 t/s | 363 t/s | 85 | 58 s |
+| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 101,945 in 22.3 s | 4577 t/s | 0.26 / 4.24 s | 1.27 s | 96 / 96 t/s | 416 t/s | 85 | 55 s |
 | Qwen4-35B-A3B Q4 | ROCm | yes | 128K | 101,945 in 23.0 s | 4435 t/s | 0.33 / 4.37 s | 1.25 s | 121 / 123 t/s | 395 t/s | 788 | 49 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | 128K | 101,945 in 22.9 s | 4458 t/s | 0.35 / 4.47 s | 1.63 s | 90 / 93 t/s | 363 t/s | 85 | 62 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 128K | 101,945 in 23.0 s | 4441 t/s | 0.42 / 6.70 s | 1.55 s | 127 / 123 t/s | 392 t/s | 848 | 54 s |
 | Qwen4-35B-A3B Q4 | ROCm | yes | 256K | 232,608 in 52.1 s | 4468 t/s | 0.36 / 5.55 s | 1.43 s | 113 / 110 t/s | 375 t/s | 3,433 | 58 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 232,608 in 55.2 s | 4215 t/s | 0.53 / 6.05 s | 1.80 s | 108 / 110 t/s | 362 t/s | 5,063 | 63 s |
-| Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456,460 in 119.7 s | 3818 t/s | 0.46 / 6.35 s | 1.95 s | 72 / 75 t/s | 314 t/s | 1,227 | 81 s |
+| Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456,460 in 119.0 s | 3839 t/s | 0.43 / 6.35 s | 1.78 s | 75 / 76 t/s | 357 t/s | 1,227 | 75 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456,460 in 120.1 s | 3804 t/s | 0.55 / 6.47 s | 2.41 s | 66 / 65 t/s | 298 t/s | 1,486 | 89 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 101,776 in 80.7 s | 1261 t/s | 0.81 / 21.14 s | 5.03 s | 29 / 27 t/s | 162 t/s | 85 | 192 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 83.4 s | 1221 t/s | 1.13 / 20.98 s | 4.36 s | 58 / 48 t/s | 193 t/s | 1,672 | 135 s |
@@ -235,12 +235,13 @@ one run per row:
 - Qwen3.8 with MTP on ROCm crashed in part of the earlier sessions. The cause, a pointer past the end of the staging buffer,
   is fixed ([R178](research/experiments/R178_agent_sessions.md), "With MTP"); the row is from a session after the fix.
 - NemoChonk reasons before every answer (`reasoning_effort` low); its answers are 2-4 times longer.
-- The NemoChonk rows and the first row were measured again after [R182](research/experiments/R182_arena_rows_after_a_turn.md): the
+- The two Qwen4 rows on ROCm without MTP were measured again after [R183](research/experiments/R183_side_requests.md), the other rows
+  are older. In those two sessions the title request now starts after 0.18 s (before: 0.79 s at 128K, 2.29 s at 475K) and
+  the turn after the side requests after 0.23 and 0.45 s (0.76 and 1.88 s).
+- The NemoChonk rows were measured again after [R182](research/experiments/R182_arena_rows_after_a_turn.md): the
   same within the spread of one run. Before the expert selection of [R179](research/experiments/R179_expert_selection.md)
   NemoChonk's median wait for the first word was 4.2-4.4 s.
-- ROCm, Qwen4 at 475K: the bench reported 631 MiB of spill against a limit of 512, because its reference sample was taken
-  before the compute buffers existed. From the sample after the load the growth is 502 MiB. The bench waits for that sample
-  now; the other rows are inside the limit.
+- ROCm, Qwen4 at 475K: shared memory grows by 440 MiB during the session, against a limit of 512.
 
 Before the fixes of R178 a Qwen4 turn started after 0.54 s at 128K (worst 27 s) and after about 1.5 s at 475K, where the
 session did not finish. The older bench (`lab longctx`, 2026-12-22,

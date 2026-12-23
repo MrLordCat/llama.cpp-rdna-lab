@@ -685,6 +685,10 @@ struct llama_model {
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
+    // R183: what the state of a sequence must carry besides the memory of its context
+    virtual void state_seq_write(llama_io_write_i & io, llama_seq_id seq_id) const { GGML_UNUSED(io); GGML_UNUSED(seq_id); }
+    virtual void state_seq_read (llama_io_read_i  & io, llama_seq_id seq_id) const { GGML_UNUSED(io); GGML_UNUSED(seq_id); }
+
 protected:
     llama_model_params params;
 

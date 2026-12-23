@@ -6,6 +6,7 @@
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "llama-state-copy.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -156,6 +157,13 @@ struct llama_context {
     // LLAMA_STATE_SEQ_FLAGS_ASYNC: dst is written by the next synchronize(); 0 = not possible, nothing done
     size_t state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+
+    // R183: parked states, see llama_state_park
+    int32_t state_park         (llama_seq_id seq_id, llama_pos p_keep);
+    bool    state_unpark       (int32_t id);
+    void    state_park_drop    (int32_t id);
+    size_t  state_park_size    (int32_t id, uint32_t n_rows) const;
+    size_t  state_park_get_data(int32_t id, uint8_t * dst, size_t size);
 
     bool state_load_file(
             const char * filepath,
@@ -481,6 +489,23 @@ private:
     int              state_async_next = 0;
 
     void state_async_finish(state_async_copy & copy);
+
+    llama_state_copy state_copy { backends };
+
+    int32_t state_park_last = 0;
+
+    // the parked states: their rows are in the memory
+    struct state_parked_info {
+        llama_seq_id         seq_id = 0;
+        std::vector<uint8_t> data;     // what the model adds (llama_model::state_seq_write)
+        std::vector<uint8_t> copy;     // the whole state, LLAMA_STATE_PARK_VERIFY=1 only
+    };
+    std::map<int32_t, state_parked_info> state_parked;
+
+    bool     state_park_write(int32_t id, llama_io_write_i & io) const;
+    // LLAMA_STATE_PARK_VERIFY=1. id_park > 0: a parked state
+    std::vector<uint8_t> state_copy_get(llama_seq_id seq_id, int32_t id_park);
+    void state_verify(llama_seq_id seq_id, int32_t id_park, const std::vector<uint8_t> & ref, const char * what);
 
     bool has_evaluated_once = false;
 

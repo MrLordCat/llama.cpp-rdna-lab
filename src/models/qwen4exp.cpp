@@ -1798,6 +1798,35 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 // Multipliers reach ~2^45, so the hash runs host-side: ggml has no int64 and no xor.
 // Predecessors reset at EOS; positions before the sequence start read as EOS.
 
+void llama_model_qwen4exp::state_seq_write(llama_io_write_i & io, llama_seq_id seq_id) const {
+    const auto it = ple_hist.find(seq_id);
+
+    const llama_pos next_pos = it != ple_hist.end() ? it->second.next_pos : -1;
+    const uint32_t  n_toks   = it != ple_hist.end() ? (uint32_t) it->second.toks.size() : 0;
+
+    io.write(&next_pos, sizeof(next_pos));
+    io.write(&n_toks,   sizeof(n_toks));
+    if (n_toks > 0) {
+        io.write(it->second.toks.data(), n_toks*sizeof(llama_token));
+    }
+}
+
+void llama_model_qwen4exp::state_seq_read(llama_io_read_i & io, llama_seq_id seq_id) const {
+    ple_history h;
+    uint32_t    n_toks = 0;
+
+    io.read(&h.next_pos, sizeof(h.next_pos));
+    io.read(&n_toks,     sizeof(n_toks));
+    if (h.next_pos < 0 ? n_toks != 0 : n_toks > (uint32_t) h.next_pos) {
+        throw std::runtime_error("invalid token history of the per-layer embeddings");
+    }
+    h.toks.resize(n_toks);
+    if (n_toks > 0) {
+        io.read(h.toks.data(), n_toks*sizeof(llama_token));
+    }
+    ple_hist[seq_id] = std::move(h);
+}
+
 class llm_graph_input_ple : public llm_graph_input_i {
 public:
     llm_graph_input_ple(const llama_model_qwen4exp & pmodel) : pmodel(pmodel) {}
@@ -1946,15 +1975,6 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
         }
         h.toks.push_back(tok_of(i));
         h.next_pos = pos + 1;
-    }
-
-    // D148: keep enough tokens for any rollback (bounded by n_rs_seq), trimmed in amortized steps
-    const size_t n_keep = (size_t) (n_gram - 1) + 256;
-    for (auto & kv : hist_map) {
-        auto & toks = kv.second.toks;
-        if (toks.size() > 2*n_keep) {
-            toks.erase(toks.begin(), toks.end() - n_keep);
-        }
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));

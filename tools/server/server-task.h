@@ -604,13 +604,20 @@ struct server_prompt_data {
     std::vector<uint8_t> main;
     std::vector<uint8_t> drft;
 
+    // R183: the main state is parked in the context (llama_state_park) and main is empty. park_size is the host memory
+    // of the rows that other prompts have written over; server_prompt_cache::update() keeps it up to date
+    int32_t park_id   = 0;
+    size_t  park_size = 0;
+
     size_t size() const {
-        return main.size() + drft.size();
+        return main.size() + drft.size() + park_size;
     }
 
     void clear() {
         main.clear();
         drft.clear();
+        park_id   = 0;
+        park_size = 0;
     }
 };
 
@@ -661,6 +668,9 @@ struct server_prompt_cache {
 
     std::list<server_prompt> states;
 
+    // R183: the context of the parked states
+    llama_context * ctx_park = nullptr;
+
     // in bytes, 0 = no limit
     size_t limit_size = 0;
 
@@ -671,15 +681,20 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
+    // whether an entry holds all of these tokens
+    bool contains(const server_tokens & tokens) const;
+
     // the checkpoints up to n_keep tokens are copied from prompt, the later ones are moved out of it
     server_prompt * alloc(server_prompt & prompt, size_t state_size_main, size_t state_size_drft, int64_t n_keep);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
+    // found: an entry replaced the prompt and the state of the slot (false with the result true: the slot had the best one)
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot, bool & found);
 
     // the state to give up when the cache is over a limit
     std::list<server_prompt>::iterator cheapest();
 
-    void update();
+    // n_tokens_next: the length of the prompt that takes the slot, it overwrites that many rows of the parked states
+    void update(uint32_t n_tokens_next = UINT32_MAX);
 
     //
     // D160: disk tier. Prompts that leave the RAM cache are written to one file each and indexed by their
@@ -720,6 +735,11 @@ struct server_prompt_cache {
     void disk_flush();
 
 private:
+    std::list<server_prompt>::iterator erase(std::list<server_prompt>::iterator it);
+
+    // the main state of an entry that is parked moves to host memory; false: it is gone
+    bool park_to_host(server_prompt_data & data);
+
     size_t disk_size_locked() const;
 
     // write one prompt to its file and index it (writer thread, takes disk_mtx itself)

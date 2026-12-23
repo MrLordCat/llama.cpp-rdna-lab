@@ -43,10 +43,10 @@
 #define LLAMA_FILE_MAGIC_GGSQ 0x67677371u // 'ggsq'
 
 #define LLAMA_SESSION_MAGIC   LLAMA_FILE_MAGIC_GGSN
-#define LLAMA_SESSION_VERSION 9
+#define LLAMA_SESSION_VERSION 10
 
 #define LLAMA_STATE_SEQ_MAGIC   LLAMA_FILE_MAGIC_GGSQ
-#define LLAMA_STATE_SEQ_VERSION 2
+#define LLAMA_STATE_SEQ_VERSION 3
 
 #ifdef __cplusplus
 extern "C" {
@@ -909,6 +909,28 @@ extern "C" {
                           size_t   size,
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
+
+    // Fork (R183): set the state of a sequence aside ("park" it) without copying all of it. Its KV rows stay in the
+    // cache, and only the rows that another sequence overwrites later are copied to host memory first. The sequence
+    // itself goes on with its positions below p_keep. Any number of states can be parked.
+    // Returns an id > 0, or 0 when the memory of this context cannot do it (more than one sequence, SWA, transposed V):
+    // use llama_state_seq_get_data_ext then.
+    LLAMA_API int32_t llama_state_park(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p_keep);
+
+    // The parked state becomes the state of its sequence again and leaves the parked ones; what the sequence held is
+    // dropped. false: the state is gone (llama_memory_clear with data, no host memory), the sequence is undefined.
+    LLAMA_API bool    llama_state_unpark(struct llama_context * ctx, int32_t id);
+
+    // Give a parked state up. id 0: the host copies of its rows that the active sequence still has from its time as a
+    // parked state (they make parking it again cheaper)
+    LLAMA_API void    llama_state_park_drop(struct llama_context * ctx, int32_t id);
+
+    // Host memory that a parked state takes once the first n_rows rows of the cache are overwritten (0: now, UINT32_MAX:
+    // at most). id 0: what the copies above take now
+    LLAMA_API size_t  llama_state_park_size(struct llama_context * ctx, int32_t id, uint32_t n_rows);
+
+    // A parked state in the format of llama_state_seq_get_data_ext (flags 0); dst NULL: only its size. 0: it is gone
+    LLAMA_API size_t  llama_state_park_get_data(struct llama_context * ctx, int32_t id, uint8_t * dst, size_t size);
 
     //
     // Decoding

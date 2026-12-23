@@ -3965,99 +3965,19 @@ private:
 
 class llama_io_write_buffer : public llama_io_write_i {
 public:
-    llama_io_write_buffer(
-            uint8_t * p, size_t len,
-            const std::vector<ggml_backend_ptr> & backends) : ptr(p), buf_size(len), backends(backends) {}
+    llama_io_write_buffer(uint8_t * p, size_t len, llama_state_copy & copy) : ptr(p), buf_size(len), copy(copy) {}
 
     ~llama_io_write_buffer() {
-        const char * batch_env = std::getenv("LLAMA_CHECKPOINT_BATCH_READ");
-        const bool use_batch = batch_env == nullptr || batch_env[0] == '\0' || std::strcmp(batch_env, "0") != 0;
-
-        if (!use_batch || winfos.size() < 2) {
-            for (const auto & info : winfos) {
-                ggml_backend_tensor_get(info.tensor, info.ptr, info.offset, info.size);
-            }
-            return;
-        }
-
-        struct backend_batch {
-            ggml_backend_t backend = nullptr;
-            std::vector<const write_info *> entries;
-        };
-        std::vector<backend_batch> batches;
-        std::vector<const write_info *> fallback;
-
-        for (const auto & info : winfos) {
-            ggml_backend_t owner = nullptr;
-            const ggml_backend_buffer_t buffer = info.tensor->view_src
-                    ? info.tensor->view_src->buffer
-                    : info.tensor->buffer;
-            const ggml_backend_dev_t device = ggml_backend_buft_get_device(
-                    ggml_backend_buffer_get_type(buffer));
-            for (const auto & backend : backends) {
-                if (ggml_backend_get_device(backend.get()) == device) {
-                    owner = backend.get();
-                    break;
-                }
-            }
-
-            if (!owner) {
-                fallback.push_back(&info);
-                continue;
-            }
-
-            auto it = std::find_if(batches.begin(), batches.end(), [owner](const backend_batch & batch) {
-                return batch.backend == owner;
-            });
-            if (it == batches.end()) {
-                batches.push_back({ owner, {} });
-                it = std::prev(batches.end());
-            }
-            it->entries.push_back(&info);
-        }
-
-        if (std::getenv("LLAMA_CHECKPOINT_TIMING")) {
-            LLAMA_LOG_INFO("checkpoint batch route: tensors=%zu backends=%zu fallback=%zu\n",
-                    winfos.size(), batches.size(), fallback.size());
-        }
-
-        // Submit every device before waiting so dual-GPU D2H transfers can
-        // overlap. Pinned checkpoint staging makes these copies truly async.
-        for (const auto & batch : batches) {
-            for (const write_info * info : batch.entries) {
-                ggml_backend_tensor_get_async(
-                        batch.backend, info->tensor, info->ptr, info->offset, info->size);
-            }
-        }
-        for (const auto & batch : batches) {
-            ggml_backend_synchronize(batch.backend);
-        }
-        for (const write_info * info : fallback) {
-            ggml_backend_tensor_get(info->tensor, info->ptr, info->offset, info->size);
-        }
+        copy.copy(ranges, true);
     }
 
     void write(const void * src, size_t size) override {
-        if (size > buf_size) {
-            throw std::runtime_error("unexpectedly reached end of buffer");
-        }
-        memcpy(ptr, src, size);
-        ptr += size;
-        size_written += size;
-        buf_size -= size;
+        memcpy(advance(size), src, size);
     }
 
     void write_tensor(const ggml_tensor * tensor, size_t offset, size_t size) override {
-        if (size > buf_size) {
-            throw std::runtime_error("unexpectedly reached end of buffer");
-        }
-
         // save the write for later during destruction
-        winfos.push_back({tensor, ptr, size, offset});
-
-        ptr += size;
-        size_written += size;
-        buf_size -= size;
+        ranges.push_back({ const_cast<ggml_tensor *>(tensor), offset, size, advance(size) });
     }
 
     size_t n_bytes() override {
@@ -4065,125 +3985,35 @@ public:
     }
 
 private:
+    uint8_t * advance(size_t size) {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        uint8_t * res = ptr;
+        ptr += size;
+        size_written += size;
+        buf_size -= size;
+        return res;
+    }
+
     uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
-    const std::vector<ggml_backend_ptr> & backends;
-
-    struct write_info {
-        const ggml_tensor * tensor;
-        uint8_t * ptr;
-        size_t size;
-        size_t offset;
-    };
-    std::vector<write_info> winfos;
+    llama_state_copy & copy;
+    std::vector<llama_tensor_range> ranges;
 };
 
-class llama_io_read_buffer : public llama_io_read_i {
+class llama_io_read_buffer : public llama_io_read_ranges {
 public:
-    llama_io_read_buffer(
-            const uint8_t * p, size_t len,
-            const std::vector<ggml_backend_ptr> & backends) : ptr(p), buf_size(len), backends(backends) {}
+    llama_io_read_buffer(const uint8_t * p, size_t len, llama_state_copy & copy) :
+        llama_io_read_ranges(const_cast<uint8_t *>(p), len), copy(copy) {}
 
     ~llama_io_read_buffer() {
-        struct backend_batch {
-            ggml_backend_t backend = nullptr;
-            std::vector<const read_info *> entries;
-        };
-        std::vector<backend_batch> batches;
-        std::vector<const read_info *> fallback;
-
-        for (const auto & info : rinfos) {
-            ggml_backend_t owner = nullptr;
-            const ggml_backend_buffer_t buffer = info.tensor->view_src
-                    ? info.tensor->view_src->buffer
-                    : info.tensor->buffer;
-            const ggml_backend_dev_t device = ggml_backend_buft_get_device(
-                    ggml_backend_buffer_get_type(buffer));
-            for (const auto & backend : backends) {
-                if (ggml_backend_get_device(backend.get()) == device) {
-                    owner = backend.get();
-                    break;
-                }
-            }
-
-            if (!owner) {
-                fallback.push_back(&info);
-                continue;
-            }
-
-            auto it = std::find_if(batches.begin(), batches.end(), [owner](const backend_batch & batch) {
-                return batch.backend == owner;
-            });
-            if (it == batches.end()) {
-                batches.push_back({ owner, {} });
-                it = std::prev(batches.end());
-            }
-            it->entries.push_back(&info);
-        }
-
-        if (std::getenv("LLAMA_CHECKPOINT_TIMING")) {
-            LLAMA_LOG_INFO("checkpoint restore route: tensors=%zu backends=%zu fallback=%zu\n",
-                    rinfos.size(), batches.size(), fallback.size());
-        }
-
-        // Submit all devices before waiting so dual-GPU H2D transfers can run
-        // concurrently. Backends without async set support retain the generic
-        // synchronous behavior.
-        for (const auto & batch : batches) {
-            for (const read_info * info : batch.entries) {
-                ggml_backend_tensor_set_async(
-                        batch.backend, info->tensor, info->ptr, info->offset, info->size);
-            }
-        }
-        for (const auto & batch : batches) {
-            ggml_backend_synchronize(batch.backend);
-        }
-        for (const read_info * info : fallback) {
-            ggml_backend_tensor_set(info->tensor, info->ptr, info->offset, info->size);
-        }
-    }
-
-    void read(void * dst, size_t size) override {
-        if (size > buf_size) {
-            throw std::runtime_error("unexpectedly reached end of buffer");
-        }
-        memcpy(dst, ptr, size);
-        ptr += size;
-        size_read += size;
-        buf_size -= size;
-    }
-
-    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        if (size > buf_size) {
-            throw std::runtime_error("unexpectedly reached end of buffer");
-        }
-
-        // save for later during destruction
-        rinfos.push_back({tensor, ptr, size, offset});
-
-        ptr += size;
-        size_read += size;
-        buf_size -= size;
-    }
-
-    size_t n_bytes() override {
-        return size_read;
+        finish([this](const std::vector<llama_tensor_range> & ranges, bool to_host) { copy.copy(ranges, to_host); });
     }
 
 private:
-    const uint8_t * ptr;
-    size_t buf_size = 0;
-    size_t size_read = 0;
-    const std::vector<ggml_backend_ptr> & backends;
-
-    struct read_info {
-        ggml_tensor * tensor;
-        const uint8_t * ptr;
-        size_t size;
-        size_t offset;
-    };
-    std::vector<read_info> rinfos;
+    llama_state_copy & copy;
 };
 
 class llama_io_write_file : public llama_io_write_i {
@@ -4463,13 +4293,13 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
         const size_t staging_size = size == SIZE_MAX ? state_get_size() : size;
         uint8_t * staging = state_pinned_staging(staging_size);
         if (!staging) {
-            llama_io_write_buffer io(dst, size, backends);
+            llama_io_write_buffer io(dst, size, state_copy);
             return state_write_data(io);
         }
 
         size_t written = 0;
         {
-            llama_io_write_buffer io(staging, size, backends);
+            llama_io_write_buffer io(staging, size, state_copy);
             written = state_write_data(io);
         }
         std::memcpy(dst, staging, written);
@@ -4485,12 +4315,12 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
         const size_t staging_size = size == SIZE_MAX ? state_get_size() : size;
         uint8_t * staging = state_pinned_staging(staging_size);
         if (!staging) {
-            llama_io_read_buffer io(src, size, backends);
+            llama_io_read_buffer io(src, size, state_copy);
             return state_read_data(io);
         }
 
         std::memcpy(staging, src, staging_size);
-        llama_io_read_buffer io(staging, staging_size, backends);
+        llama_io_read_buffer io(staging, staging_size, state_copy);
         return state_read_data(io);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
@@ -4513,13 +4343,13 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         const size_t staging_size = size == SIZE_MAX ? state_seq_get_size(seq_id, flags) : size;
         uint8_t * staging = state_pinned_staging(staging_size);
         if (!staging) {
-            llama_io_write_buffer io(dst, size, backends);
+            llama_io_write_buffer io(dst, size, state_copy);
             return state_seq_write_data(io, seq_id, flags);
         }
 
         size_t written = 0;
         {
-            llama_io_write_buffer io(staging, size, backends);
+            llama_io_write_buffer io(staging, size, state_copy);
             written = state_seq_write_data(io, seq_id, flags);
         }
         std::memcpy(dst, staging, written);
@@ -4535,15 +4365,166 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         const size_t staging_size = size == SIZE_MAX ? state_seq_get_size(seq_id, flags) : size;
         uint8_t * staging = state_pinned_staging(staging_size);
         if (!staging) {
-            llama_io_read_buffer io(src, size, backends);
+            llama_io_read_buffer io(src, size, state_copy);
             return state_seq_read_data(io, seq_id, flags);
         }
 
         std::memcpy(staging, src, staging_size);
-        llama_io_read_buffer io(staging, staging_size, backends);
+        llama_io_read_buffer io(staging, staging_size, state_copy);
         return state_seq_read_data(io, seq_id, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+std::vector<uint8_t> llama_context::state_copy_get(llama_seq_id seq_id, int32_t id_park) {
+    llama_io_write_ranges io;
+    if (id_park > 0) {
+        state_park_write(id_park, io);
+    } else {
+        state_seq_write_data(io, seq_id, 0);
+    }
+    const auto data = io.finish([this](const std::vector<llama_tensor_range> & ranges, bool to_host) { state_copy.copy(ranges, to_host); });
+    return std::vector<uint8_t>(data.get(), data.get() + io.n_bytes());
+}
+
+void llama_context::state_verify(llama_seq_id seq_id, int32_t id_park, const std::vector<uint8_t> & ref, const char * what) {
+    // the second read tells a wrong state from bytes that got lost on their way here
+    for (int i = 0; i < 2; ++i) {
+        const auto cur = state_copy_get(seq_id, id_park);
+        if (cur == ref) {
+            LLAMA_LOG_INFO("%s: %s: same bytes%s\n", __func__, what, i > 0 ? " in a second read" : "");
+            return;
+        }
+        size_t n_bytes = 0;
+        size_t n_bits  = 0;
+        size_t first   = SIZE_MAX;
+        size_t last    = 0;
+        for (size_t j = 0; j < std::min(cur.size(), ref.size()); ++j) {
+            uint8_t x = cur[j] ^ ref[j];
+            if (x != 0) {
+                n_bytes++;
+                first = std::min(first, j);
+                last  = j;
+            }
+            for (; x != 0; x &= x - 1) {
+                n_bits++;
+            }
+        }
+        LLAMA_LOG_ERROR("%s: %s: state %d has other bytes: %zu bytes, %zu bits, at %zu-%zu of %zu (size before: %zu)\n",
+                __func__, what, id_park, n_bytes, n_bits, first, last, cur.size(), ref.size());
+    }
+}
+
+// LLAMA_STATE_PARK_VERIFY=1: the state must have the same bytes before it is parked, in its parked form and when it is back
+static bool llama_state_park_verify() {
+    static const bool verify = std::getenv("LLAMA_STATE_PARK_VERIFY") != nullptr;
+    return verify;
+}
+
+bool llama_context::state_park_write(int32_t id, llama_io_write_i & io) const {
+    if (!memory->park_write(id, io)) {
+        return false;
+    }
+    const auto & rest = state_parked.at(id).data;
+    io.write(rest.data(), rest.size());
+    return true;
+}
+
+int32_t llama_context::state_park(llama_seq_id seq_id, llama_pos p_keep) {
+    // LLAMA_STATE_PARK=0: the caller copies the whole state instead
+    static const bool enabled = [] {
+        const char * v = std::getenv("LLAMA_STATE_PARK");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    if (!enabled || d143_poisoned || !memory || !memory->park_ready(seq_id)) {
+        return 0;
+    }
+    synchronize();
+
+    const int32_t id = ++state_park_last;
+
+    std::vector<uint8_t> copy;
+    if (llama_state_park_verify()) {
+        copy = state_copy_get(seq_id, 0);
+    }
+    try {
+        memory->park(id, seq_id, p_keep, [this](const std::vector<llama_tensor_range> & ranges, bool to_host) { state_copy.copy(ranges, to_host); });
+
+        llama_io_write_ranges io;
+        model.state_seq_write(io, seq_id);
+        state_parked[id] = { seq_id, io.head_get(), std::move(copy) };
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: cannot park the state of sequence %d: %s\n", __func__, seq_id, err.what());
+        state_park_drop(id);
+        return 0;
+    }
+    if (llama_state_park_verify()) {
+        state_verify(seq_id, id, state_parked.at(id).copy, "parked");
+    }
+    return id;
+}
+
+bool llama_context::state_unpark(int32_t id) {
+    const auto it = state_parked.find(id);
+    if (it == state_parked.end()) {
+        return false;
+    }
+    synchronize();
+
+    if (llama_state_park_verify() && memory->park_size(id, UINT32_MAX) > 0) {
+        state_verify(0, id, it->second.copy, "before the return");
+    }
+    try {
+        if (!memory->unpark(id)) {
+            state_park_drop(id);
+            return false;
+        }
+        llama_io_read_ranges io(it->second.data.data(), it->second.data.size());
+        model.state_seq_read(io, it->second.seq_id);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: cannot restore a parked state: %s\n", __func__, err.what());
+        state_park_drop(id);
+        return false;
+    }
+    if (llama_state_park_verify()) {
+        state_verify(it->second.seq_id, 0, it->second.copy, "back");
+    }
+    state_parked.erase(it);
+    return true;
+}
+
+void llama_context::state_park_drop(int32_t id) {
+    if (!memory) {
+        return;
+    }
+    if (id == 0) {
+        memory->park_clean_drop();
+    } else {
+        memory->park_drop(id);
+        state_parked.erase(id);
+    }
+}
+
+size_t llama_context::state_park_size(int32_t id, uint32_t n_rows) const {
+    return memory ? memory->park_size(id, n_rows) : 0;
+}
+
+size_t llama_context::state_park_get_data(int32_t id, uint8_t * dst, size_t size) {
+    if (!memory) {
+        return 0;
+    }
+    try {
+        if (dst == nullptr) {
+            llama_io_write_dummy io;
+            return state_park_write(id, io) ? io.n_bytes() : 0;
+        }
+        synchronize();
+        llama_io_write_buffer io(dst, size, state_copy);
+        return state_park_write(id, io) ? io.n_bytes() : 0;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving a parked state: %s\n", __func__, err.what());
         return 0;
     }
 }
@@ -4688,6 +4669,10 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
     if (memory != nullptr) {
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
         memory->state_write(io);
+
+        for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+            model.state_seq_write(io, s);
+        }
     }
 
     return io.n_bytes();
@@ -4714,6 +4699,10 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
         memory->state_read(io);
+
+        for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+            model.state_seq_read(io, s);
+        }
     }
 
     return io.n_bytes();
@@ -4722,20 +4711,25 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (llama_d143_batch_guard_enabled()) synchronize();
         if (d143_poisoned) throw std::runtime_error("D143 numeric failure: recreate context before serializing sequence state");
-    GGML_UNUSED(seq_id);
 
     if (memory) {
         memory->state_write(io, seq_id, flags);
+
+        if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+            model.state_seq_write(io, seq_id);
+        }
     }
 
     return io.n_bytes();
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    GGML_UNUSED(seq_id);
-
     if (memory) {
         memory->state_read(io, seq_id, flags);
+
+        if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+            model.state_seq_read(io, seq_id);
+        }
     }
 
     return io.n_bytes();
@@ -5647,6 +5641,26 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+int32_t llama_state_park(llama_context * ctx, llama_seq_id seq_id, llama_pos p_keep) {
+    return ctx->state_park(seq_id, p_keep);
+}
+
+bool llama_state_unpark(llama_context * ctx, int32_t id) {
+    return ctx->state_unpark(id);
+}
+
+void llama_state_park_drop(llama_context * ctx, int32_t id) {
+    ctx->state_park_drop(id);
+}
+
+size_t llama_state_park_size(llama_context * ctx, int32_t id, uint32_t n_rows) {
+    return ctx->state_park_size(id, n_rows);
+}
+
+size_t llama_state_park_get_data(llama_context * ctx, int32_t id, uint8_t * dst, size_t size) {
+    return ctx->state_park_get_data(id, dst, size);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

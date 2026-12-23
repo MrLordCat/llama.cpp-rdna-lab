@@ -200,6 +200,64 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     mem_recr->state_read(io, seq_id, flags);
 }
 
+bool llama_memory_hybrid::park_ready(llama_seq_id seq_id) const {
+    return mem_attn->park_ready(seq_id);
+}
+
+void llama_memory_hybrid::park(int32_t id, llama_seq_id seq_id, llama_pos p_keep, const llama_range_copy_fn & copy) {
+    llama_io_write_ranges io;
+    mem_recr->state_write(io, seq_id);
+
+    parked_recr recr;
+    recr.seq_id = seq_id;
+    recr.size   = io.n_bytes();
+    recr.data   = io.finish(copy);
+
+    mem_attn->park(id, seq_id, p_keep, copy);
+
+    parked[id]  = std::move(recr);
+    parked_copy = copy;
+}
+
+bool llama_memory_hybrid::unpark(int32_t id) {
+    const auto it = parked.find(id);
+    if (it == parked.end()) {
+        return false;
+    }
+    if (!mem_attn->unpark(id)) {
+        parked.erase(it);
+        return false;
+    }
+    llama_io_read_ranges io(it->second.data.get(), it->second.size);
+    mem_recr->state_read(io, it->second.seq_id);
+    io.finish(parked_copy);
+    parked.erase(it);
+    return true;
+}
+
+void llama_memory_hybrid::park_drop(int32_t id) {
+    mem_attn->park_drop(id);
+    parked.erase(id);
+}
+
+size_t llama_memory_hybrid::park_size(int32_t id, uint32_t n_rows) const {
+    const auto it = parked.find(id);
+    return mem_attn->park_size(id, n_rows) + (it != parked.end() ? it->second.size : 0);
+}
+
+void llama_memory_hybrid::park_clean_drop() {
+    mem_attn->park_clean_drop();
+}
+
+bool llama_memory_hybrid::park_write(int32_t id, llama_io_write_i & io) const {
+    const auto it = parked.find(id);
+    if (it == parked.end() || !mem_attn->park_write(id, io)) {
+        return false;
+    }
+    io.write(it->second.data.get(), it->second.size);
+    return true;
+}
+
 llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {
     return mem_attn.get();
 }

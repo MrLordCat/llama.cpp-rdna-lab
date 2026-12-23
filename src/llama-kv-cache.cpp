@@ -650,6 +650,7 @@ void llama_kv_cache::clear(bool data) {
     }
 
     if (data) {
+        parked.reset();
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
@@ -1113,6 +1114,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         // apply K-shift if needed
         if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
+            parked.touch_range(0, get_size()); // the graph writes every row
             ggml_backend_sched_reset(sched);
 
             auto * res = lctx->get_gf_res_reserve();
@@ -2359,51 +2361,107 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
-        cell_ranges_t cr { s, {} };
+        state_write_cells(io, s, v_cells[s], seq_id, 0);
+    }
+}
 
-        uint32_t cell_count = 0;
+void llama_kv_cache::state_write_cells(llama_io_write_i & io, uint32_t strm, const llama_kv_cells & cells, llama_seq_id seq_id, int32_t id_park) const {
+    cell_ranges_t cr { strm, {} };
 
-        const auto & cells = v_cells[s];
+    uint32_t cell_count = 0;
 
-        // Count the number of cells with the specified seq_id
-        // Find all the ranges of cells with this seq id (or all, when -1)
-        uint32_t cell_range_begin = cells.size();
+    // Count the number of cells with the specified seq_id
+    // Find all the ranges of cells with this seq id (or all, when -1)
+    uint32_t cell_range_begin = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id))) {
-                ++cell_count;
-                if (cell_range_begin == cells.size()) {
-                    cell_range_begin = i;
-                }
-            } else {
-                if (cell_range_begin != cells.size()) {
-                    cr.data.emplace_back(cell_range_begin, i);
-                    cell_range_begin = cells.size();
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id))) {
+            ++cell_count;
+            if (cell_range_begin == cells.size()) {
+                cell_range_begin = i;
+            }
+        } else {
+            if (cell_range_begin != cells.size()) {
+                cr.data.emplace_back(cell_range_begin, i);
+                cell_range_begin = cells.size();
+            }
+        }
+    }
+
+    if (cell_range_begin != cells.size()) {
+        cr.data.emplace_back(cell_range_begin, cells.size());
+    }
+
+    // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count
+    uint32_t cell_count_check = 0;
+    for (const auto & range : cr.data) {
+        cell_count_check += range.second - range.first;
+    }
+    GGML_ASSERT(cell_count == cell_count_check);
+
+    io.write(&cell_count, sizeof(cell_count));
+
+    // skip empty streams
+    if (cell_count == 0) {
+        return;
+    }
+
+    state_write_meta(io, cr, cells, seq_id);
+    state_write_data(io, cr, id_park);
+}
+
+bool llama_kv_cache::park_ready(llama_seq_id seq_id) const {
+    // one sequence that owns every cell, and rows that are contiguous in the tensors
+    if (n_stream != 1 || n_seq_max != 1 || swa_type != LLAMA_SWA_TYPE_NONE || !sc_info.empty()) {
+        return false;
+    }
+    for (const auto & layer : layers) {
+        if (v_trans && layer.v) {
+            return false;
+        }
+    }
+    const auto & cells = v_cells[0];
+    return cells.get_used() > 0 && cells.seq_n(seq_id) == cells.get_used() && !cells.get_has_shift();
+}
+
+void llama_kv_cache::park(int32_t id, llama_seq_id seq_id, llama_pos p_keep, const llama_range_copy_fn & copy) {
+    if (!parked.initialized()) {
+        std::vector<llama_kv_park::row_tensor> rows;
+        for (const auto & layer : layers) {
+            for (ggml_tensor * t : { layer.k_stream[0], layer.k_scale_stream[0], layer.v_stream[0] }) {
+                if (t) {
+                    rows.push_back({ t, ggml_row_size(t->type, t->ne[0]) });
                 }
             }
         }
-
-        if (cell_range_begin != cells.size()) {
-            cr.data.emplace_back(cell_range_begin, cells.size());
-        }
-
-        // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count
-        uint32_t cell_count_check = 0;
-        for (const auto & range : cr.data) {
-            cell_count_check += range.second - range.first;
-        }
-        GGML_ASSERT(cell_count == cell_count_check);
-
-        io.write(&cell_count, sizeof(cell_count));
-
-        // skip empty streams
-        if (cell_count == 0) {
-            continue;
-        }
-
-        state_write_meta(io, cr, seq_id);
-        state_write_data(io, cr);
+        parked.init(std::move(rows), get_size(), copy);
     }
+    parked.park(id, v_cells[0], v_heads[0], seq_id, p_keep);
+}
+
+bool llama_kv_cache::unpark(int32_t id) {
+    return parked.unpark(id, v_cells[0], v_heads[0]);
+}
+
+void llama_kv_cache::park_drop(int32_t id) {
+    parked.drop(id);
+}
+
+size_t llama_kv_cache::park_size(int32_t id, uint32_t n_rows) const {
+    return parked.size(id, n_rows);
+}
+
+void llama_kv_cache::park_clean_drop() {
+    parked.clean_drop();
+}
+
+bool llama_kv_cache::park_write(int32_t id, llama_io_write_i & io) const {
+    if (!parked.has(id)) {
+        return false;
+    }
+    io.write(&n_stream, sizeof(n_stream));
+    state_write_cells(io, 0, parked.cells_get(id), parked.seq_get(id), id);
+    return true;
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -2444,9 +2502,7 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
     }
 }
 
-void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
-    const auto & cells = v_cells[cr.strm];
-
+void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, const llama_kv_cells & cells, llama_seq_id seq_id) const {
     for (const auto & range : cr.data) {
         for (uint32_t i = range.first; i < range.second; ++i) {
             std::vector<llama_seq_id> seq_ids;
@@ -2477,8 +2533,16 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, int32_t id_park) const {
     const auto & cells = v_cells[cr.strm];
+
+    const auto write_rows = [&](const ggml_tensor * t, uint32_t row0, uint32_t row1, size_t row_size) {
+        if (id_park > 0) {
+            parked.write_rows(io, id_park, t, row0, row1);
+        } else {
+            io.write_tensor(t, row0*row_size, (row1 - row0)*row_size);
+        }
+    };
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
     const uint32_t n_layer = layers.size();
@@ -2505,9 +2569,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         // Read each range of cells of k_size length and write out
         for (const auto & range : cr.data) {
-            const size_t range_size = range.second - range.first;
-            const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            write_rows(k, range.first, range.second, k_size_row);
         }
 
         // D131 R9: scale rows follow the K rows (same range walk)
@@ -2519,8 +2581,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             io.write(&s_size_row, sizeof(s_size_row));
 
             for (const auto & range : cr.data) {
-                const size_t range_size = range.second - range.first;
-                io.write_tensor(k_scale, range.first * s_size_row, range_size * s_size_row);
+                write_rows(k_scale, range.first, range.second, s_size_row);
             }
         }
     }
@@ -2546,9 +2607,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             // Read each range of cells of v_size length and write out
             for (const auto & range : cr.data) {
-                const size_t range_size = range.second - range.first;
-                const size_t buf_size = range_size * v_size_row;
-                io.write_tensor(v, range.first * v_size_row, buf_size);
+                write_rows(v, range.first, range.second, v_size_row);
             }
         }
     } else {
@@ -2732,6 +2791,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         LLAMA_LOG_ERROR("%s: incompatible V transposition\n", __func__);
         return false;
     }
+
+    parked.touch(sinfo.idxs[0].data(), sinfo.idxs[0].size());
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
     for (const auto & layer : layers) {
@@ -2967,6 +3028,10 @@ bool llama_kv_cache_context::apply() {
         kv->update(lctx, do_shift, sc_info);
 
         return true;
+    }
+
+    for (const auto & idxs : sinfos[i_cur].idxs) {
+        kv->get_parked().touch(idxs.data(), idxs.size());
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);

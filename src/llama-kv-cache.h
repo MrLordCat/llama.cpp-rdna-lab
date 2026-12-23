@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-park.h"
 #include "llama-memory.h"
 
 #include <unordered_map>
@@ -144,6 +145,19 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+
+    // parked states (R183)
+
+    bool   park_ready     (llama_seq_id seq_id) const override;
+    void   park           (int32_t id, llama_seq_id seq_id, llama_pos p_keep, const llama_range_copy_fn & copy) override;
+    bool   unpark         (int32_t id) override;
+    void   park_drop      (int32_t id) override;
+    size_t park_size      (int32_t id, uint32_t n_rows) const override;
+    void   park_clean_drop() override;
+    bool   park_write     (int32_t id, llama_io_write_i & io) const override;
+
+    // every write into the tensors goes through this first
+    llama_kv_park & get_parked() { return parked; }
 
     //
     // llama_kv_cache specific API
@@ -295,6 +309,8 @@ private:
 
     std::vector<llama_kv_cells> v_cells;
 
+    llama_kv_park parked;
+
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
@@ -332,8 +348,10 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
     };
 
-    void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    // id_park > 0: cells and rows of a parked state
+    void state_write_cells(llama_io_write_i & io, uint32_t strm, const llama_kv_cells & cells, llama_seq_id seq_id, int32_t id_park) const;
+    void state_write_meta (llama_io_write_i & io, const cell_ranges_t & cr, const llama_kv_cells & cells, llama_seq_id seq_id) const;
+    void state_write_data (llama_io_write_i & io, const cell_ranges_t & cr, int32_t id_park) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);

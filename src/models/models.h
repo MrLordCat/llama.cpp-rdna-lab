@@ -1854,11 +1854,17 @@ struct llama_model_qwen4exp : public llama_model_base {
     // was reset or rewound, and the hash falls back to EOS padding.
     // D148: toks holds the tokens at positions [next_pos - toks.size(), next_pos), more than the
     // n-gram window, so a rewind (MTP rollback of rejected drafts) still finds its predecessors.
+    // R183: all of them, so that a rewind to any context checkpoint does too, and they are part of the
+    // sequence state: a chat that came back from the prompt cache hashed its first tokens with EOS in front.
     struct ple_history {
         llama_pos                next_pos = -1;
         std::vector<llama_token> toks;
     };
     mutable std::unordered_map<llama_seq_id, ple_history> ple_hist;
+
+    void state_seq_write(llama_io_write_i & io, llama_seq_id seq_id) const override;
+    void state_seq_read (llama_io_read_i  & io, llama_seq_id seq_id) const override;
+
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 

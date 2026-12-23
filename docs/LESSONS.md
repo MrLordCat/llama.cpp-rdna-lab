@@ -26,7 +26,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - **PCIe.** Lanes 8-15 of the CPU do not work: with two cards the lower slot is x4 (7.2 GB/s), the upper x8 (14.4 GB/s).
   Accepted until the CPU or the board is replaced. Card numbers can swap after a reboot.
 - **Pinned memory.** Vulkan gets about half of the RAM; HIP about 24 GiB per process.
-- **RAM flips bits.** Four mixed DIMMs at 3933 MT/s: 2 flips in 4.09 TB of plain CPU copies. A damaged page of a GGUF in the
+- **RAM flips bits.** Four mixed DIMMs at 3933 MT/s: 2 flips in 4.09 TB of plain CPU copies, 3 in 0.64 TB of KV states read
+  from the cards (R183). A damaged page of a GGUF in the
   file cache once failed the gate on both backends. Before blaming code for one different golden or logprob:
   `python -I build_logs/nemochonk/cachecheck.py <gguf>` (cached against unbuffered SHA-256),
   `uv run --no-project --with numpy python -I build_logs/nemochonk/ramcopy.py 480 8`, then repeat the gate once. The final
@@ -105,6 +106,18 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - A new cache or prefetch path is compared with the old one bit for bit: `build_logs/nemochonk/seltest.py`.
 - The PLE table (`per_layer_token_embd`) lives on the CPU; Q6 streams it from the drive (`LLAMA_PLE_STREAM=1`, never with
   `--no-mmap`). It is very sensitive to quantization: only q8_0 keeps Q6 quality (D155, D156).
+
+## Sequence states and the prompt cache
+
+- **A restored chat must answer like one that never left.** Compare exact logprobs of the next turn with and without a side
+  request (`build_logs/nemochonk/parktest.py`); the text alone hides small faults for a long time. Everything a turn depends
+  on belongs into the state, also what lives in the model or is derived from the rows: Qwen4's PLE history, the pooled
+  keys, the 2D positions (R183).
+- State copies need a stream of their own. In the stream of the graphs they wait for the graphs in flight and break the
+  overlap of the two cards (a 43K prompt 13.6 s instead of 8.8, R183).
+- Every write into the KV tensors must go through `llama_kv_park::touch` first, also writes outside the cells of the
+  ubatch (pooled keys, K-shift). Test with `LLAMA_STATE_PARK_VERIFY=1` on a chat of 100K tokens. One differing bit is
+  RAM, more is a bug.
 
 ## Qwen4 graph and MTP
 

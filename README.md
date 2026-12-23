@@ -38,13 +38,13 @@ RX 9070 XT 16 GB at stock settings.
 
 | Model | Build | MTP | Context | First prompt, tokens | Reading it, t/s | Time | Next answer starts: typical / worst | Writing, t/s | Work after the first prompt |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 102K | 4507 | 23 s | 0.3 s / 4 s | 94 | 58 s |
+| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 102K | 4577 | 22 s | 0.3 s / 4 s | 96 | 55 s |
 | Qwen4-35B-A3B Q4 | ROCm | yes | 128K | 102K | 4435 | 23 s | 0.3 s / 4 s | 123 | 49 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | 128K | 102K | 4458 | 23 s | 0.4 s / 4 s | 93 | 62 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 128K | 102K | 4441 | 23 s | 0.4 s / 7 s | 123 | 54 s |
 | Qwen4-35B-A3B Q4 | ROCm | yes | 256K | 233K | 4468 | 52 s | 0.4 s / 6 s | 110 | 58 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 233K | 4215 | 55 s | 0.5 s / 6 s | 110 | 63 s |
-| Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456K | 3818 | 2 min 00 s | 0.5 s / 6 s | 75 | 81 s |
+| Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456K | 3839 | 1 min 59 s | 0.4 s / 6 s | 76 | 75 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456K | 3804 | 2 min 00 s | 0.6 s / 6 s | 65 | 89 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1261 | 81 s | 0.8 s / 21 s | 27 | 3 min 12 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1221 | 83 s | 1.1 s / 21 s | 48 | 2 min 15 s |
@@ -59,6 +59,8 @@ RX 9070 XT 16 GB at stock settings.
   NemoChonk has no MTP support yet.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the
   client cleared three old tool results, when 16-20K tokens have to be read again.
+- **Side requests** (a chat title, a subagent) do not push the main chat out: at 475K a title starts after 0.2 s and the next turn of
+  the chat after 0.5 s ([R183](docs/research/experiments/R183_side_requests.md)).
 - **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at
   300-360 t/s ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. A request with 300-2000 new tokens starts after 2.3-4.3 s,

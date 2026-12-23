@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-io.h"
 
 #include <map>
 #include <memory>
@@ -9,9 +10,6 @@
 struct llama_ubatch;
 
 class llama_batch_allocr;
-
-class llama_io_write_i;
-class llama_io_read_i;
 
 struct llama_memory_params {
     // kv cache
@@ -124,6 +122,30 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    //
+    // R183: parked states, see llama_state_park in llama.h and llama_kv_park. id is > 0 and chosen by the caller
+    //
+
+    // whether the state of seq_id can be parked now
+    virtual bool park_ready(llama_seq_id seq_id) const { GGML_UNUSED(seq_id); return false; }
+
+    virtual void park(int32_t id, llama_seq_id seq_id, llama_pos p_keep, const llama_range_copy_fn & copy) {
+        GGML_UNUSED(id); GGML_UNUSED(seq_id); GGML_UNUSED(p_keep); GGML_UNUSED(copy);
+        GGML_ABORT("this memory type has no parked states");
+    }
+
+    // false: there is no such state (any more); the active sequence is untouched then
+    virtual bool unpark(int32_t id) { GGML_UNUSED(id); return false; }
+
+    virtual void park_drop(int32_t id) { GGML_UNUSED(id); }
+
+    // host memory for the whole state; id 0: for the host copies that the active sequence keeps
+    virtual size_t park_size(int32_t id, uint32_t n_rows) const { GGML_UNUSED(id); GGML_UNUSED(n_rows); return 0; }
+    virtual void   park_clean_drop() {}
+
+    // the state in the format of state_write; false: there is no such state
+    virtual bool park_write(int32_t id, llama_io_write_i & io) const { GGML_UNUSED(id); GGML_UNUSED(io); return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

@@ -94,6 +94,16 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    // parked states (R183): the indexer rows stay in the cache like the attention rows, and the pool layout moves out
+    // with them, so a state that returns pools nothing again
+    bool   park_ready     (llama_seq_id seq_id) const override;
+    void   park           (int32_t id, llama_seq_id seq_id, llama_pos p_keep, const llama_range_copy_fn & copy) override;
+    bool   unpark         (int32_t id) override;
+    void   park_drop      (int32_t id) override;
+    size_t park_size      (int32_t id, uint32_t n_rows) const override;
+    void   park_clean_drop() override;
+    bool   park_write     (int32_t id, llama_io_write_i & io) const override;
+
     //
     // llama_memory_hybrid_idx specific API
     //
@@ -154,6 +164,14 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    void state_write_stale(llama_io_write_i & io, llama_seq_id seq_id, const stale_pos_t & stale) const;
+
+    struct parked_layout {
+        std::unique_ptr<kpool_layout> lay;
+        stale_pos_t                   stale;
+    };
+    std::map<int32_t, parked_layout> parked_lay;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {

@@ -456,33 +456,57 @@ struct server_slot {
 
     // tokens_next: the prompt that takes the slot. The checkpoints behind its common prefix are of no use to the slot any
     // more, so they move to the cache instead of being copied (32 of them are 2.3 GiB); null keeps them all
-    void prompt_save(server_prompt_cache & prompt_cache, const server_tokens * tokens_next = nullptr) {
+    // R183: the state is parked in the context if it can (only the rows that the next prompts overwrite are copied), and the
+    // slot goes on with the common prefix, or with nothing for null. can_park: false when the slot needs later rows too
+    void prompt_save(server_prompt_cache & prompt_cache, const server_tokens * tokens_next = nullptr, bool can_park = true) {
         GGML_ASSERT(prompt.data.size() == 0);
         checkpoints_wait();
 
-        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx,     id, 0);
-        const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, 0) : 0;
-        const size_t cur_size     = cur_size_tgt + cur_size_dft;
-
-        SRV_WRN(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
-                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
-
-        const int64_t n_shared = tokens_next ? (int64_t) prompt.tokens.get_common_prefix(*tokens_next) : INT64_MAX;
-
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, n_shared);
-        if (cur == nullptr) {
+        if (prompt_cache.contains(prompt.tokens)) {
+            SRV_WRN("%s", " - prompt is already in the cache, skipping\n");
             return;
         }
 
-        llama_state_seq_get_data_ext(ctx, cur->data.main.data(), cur_size_tgt, id, 0);
+        const int64_t n_shared = tokens_next ? (int64_t) prompt.tokens.get_common_prefix(*tokens_next) : INT64_MAX;
+
+        const int32_t park_id   = can_park ? llama_state_park(ctx, id, tokens_next ? prompt.tokens.pos_next(n_shared) : 0) : 0;
+        const size_t  park_size = park_id > 0 ? llama_state_park_size(ctx, park_id, UINT32_MAX) : 0;
+
+        const size_t cur_size_tgt = park_id > 0 ? 0 : llama_state_seq_get_size_ext(ctx, id, 0);
+        const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, 0) : 0;
+        const size_t cur_size     = park_size + cur_size_tgt + cur_size_dft;
+
+        SRV_WRN(" - %s prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n", park_id > 0 ? "parking" : "saving",
+                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
+
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, n_shared);
+        if (cur == nullptr) {
+            if (park_id > 0) {
+                llama_state_park_drop(ctx, park_id);
+                prompt_clear(false);
+            }
+            return;
+        }
+
+        if (park_id > 0) {
+            cur->data.park_id   = park_id;
+            cur->data.park_size = park_size;
+        } else {
+            llama_state_seq_get_data_ext(ctx, cur->data.main.data(), cur_size_tgt, id, 0);
+        }
         if (ctx_dft) {
             llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, 0);
         }
+        prompt_parked = park_id > 0;
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
         checkpoints_wait();
-        bool res = prompt_cache.load(prompt, tokens, ctx, ctx_dft, id);
+        bool found = false;
+        bool res = prompt_cache.load(prompt, tokens, ctx, ctx_dft, id, found);
+        if (found) {
+            prompt_parked = false;
+        }
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -504,6 +528,17 @@ struct server_slot {
             llama_context_seq_rm(ctx_dft, id, -1, -1);
         }
         prompt.tokens.clear();
+        prompt_parked = false;
+    }
+
+    // R183: the state of this prompt is parked, and the slot's memory has only the rows in front of the next prompt. True from
+    // prompt_save() until that prompt starts; a task that ends before it must not leave the slot like this
+    bool prompt_parked = false;
+
+    void prompt_drop_parked() {
+        if (prompt_parked) {
+            prompt_clear(true);
+        }
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -838,6 +873,7 @@ struct server_slot {
             if (task->is_child()) {
                 prompt_clear(false);
             }
+            prompt_drop_parked();
 
             reset();
 
@@ -1460,6 +1496,7 @@ private:
             }
 
             prompt_cache = std::make_unique<server_prompt_cache>(cache_ram_mib, n_ctx);
+            prompt_cache->ctx_park = ctx;
 
             if (cache_disk) {
                 // files of another model, context layout or build are not read back: the state layout depends on them
@@ -1716,14 +1753,15 @@ private:
 
                 // don't save the slot's state if its context is empty
                 if (tokens.size() > 0) {
-                    ret->prompt_save(*prompt_cache, &task.tokens);
+                    // --cache-reuse also takes rows behind the common prefix
+                    ret->prompt_save(*prompt_cache, &task.tokens, task.params.n_cache_reuse == 0);
                 }
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear(false);
                 }
 
-                prompt_cache->update();
+                prompt_cache->update(task.tokens.size());
 
                 SRV_WRN("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
             }
@@ -2480,6 +2518,7 @@ private:
                             break; // drop the task
                         }
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
+                        slot->prompt_drop_parked();
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
                     }
@@ -3138,6 +3177,7 @@ private:
                         slot.n_prompt_tokens_processed = 0;
 
                         slot.prompt.tokens.keep_first(n_past);
+                        slot.prompt_parked = false;
 
                         // send initial 0% progress update if needed
                         // this is to signal the client that the request has started processing
