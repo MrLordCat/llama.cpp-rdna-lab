@@ -66,7 +66,7 @@ RX 9070 XT 16 GB at stock settings.
 - All sessions in the table recalled every hidden record and made every tool call as asked. Measured on 2026-12-23, one
   run each.
 
-One card, Qwen4 Q6, a 64K prompt on every plan and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
+One card, Qwen4 Q6, the L3 bench (a 64K prompt on every plan) and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
 How the bench works and what it fixed: [R178](docs/research/experiments/R178_agent_sessions.md).
 
 ## Quality

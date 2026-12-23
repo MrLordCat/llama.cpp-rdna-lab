@@ -10,7 +10,11 @@ the headline numbers; this file keeps the settings behind them.
 
 ## Current tables
 
-### 64K prompt, every plan (2026-12-20)
+### L3: 64K prompt, every plan (2026-12-20)
+
+The quick speed check, kept next to the [agent sessions](#agent-sessions) of the README: one prompt and one answer per run, so
+it covers every plan, one-card plans included, and compares builds and versions directly. Run it with
+`python -I scripts/lab/lab.py lane <readme-lane> --levels 3`. These numbers are older than the R178 changes.
 
 Tokens per second, reading / writing: one long prompt, then 256 tokens of answer (`lab lane readme-*`), the `serve` plans, 8-bit KV, stock cards.
 

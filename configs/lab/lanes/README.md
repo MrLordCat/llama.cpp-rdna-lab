@@ -83,6 +83,9 @@ cards can swap after a device restart; pass the x8 card (`--devices Vulkan1` or
 (`build-rocm102`); `serve.ps1` reads the device names from the binary that
 will run.
 
+The `readme-*` lanes stay in use: their L3 (64K prompt) is the quick speed check of every plan. Its table is in
+`docs/RESULTS.md`; the main README shows the agent sessions.
+
 `agent-q4-rocm`, `agent-q4-vulkan`, `agent-qwen38-rocm` and `agent-nemochonk-rocm` are for `lab agent`, the agent
 session bench. They run the serve plan as users get it: no `defaults`, so warmup, the prompt cache, context
 checkpoints and ngram-v2 stay as the plan has them. The context comes from the size of the run: 131,072 for
