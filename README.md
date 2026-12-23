@@ -38,7 +38,7 @@ RX 9070 XT 16 GB at stock settings.
 
 | Model | Build | MTP | Context | First prompt, tokens | Reading it, t/s | Time | Next answer starts: typical / worst | Writing, t/s | Work after the first prompt |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 102K | 4477 | 23 s | 0.3 s / 4 s | 94 | 58 s |
+| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 102K | 4507 | 23 s | 0.3 s / 4 s | 94 | 58 s |
 | Qwen4-35B-A3B Q4 | ROCm | yes | 128K | 102K | 4435 | 23 s | 0.3 s / 4 s | 123 | 49 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | 128K | 102K | 4458 | 23 s | 0.4 s / 4 s | 93 | 62 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 128K | 102K | 4441 | 23 s | 0.4 s / 7 s | 123 | 54 s |
@@ -49,8 +49,8 @@ RX 9070 XT 16 GB at stock settings.
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1261 | 81 s | 0.8 s / 21 s | 27 | 3 min 12 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1221 | 83 s | 1.1 s / 21 s | 48 | 2 min 15 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 822 | 4 min 43 s | 1.1 s / 43 s | 23 | 4 min 34 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2506 | 32 s | 2.6 s / 9 s | 42 | 5 min 30 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2400 | 88 s | 2.7 s / 11 s | 40 | 6 min 15 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2502 | 32 s | 2.4 s / 9 s | 43 | 5 min 30 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2413 | 88 s | 2.8 s / 12 s | 40 | 6 min 06 s |
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
