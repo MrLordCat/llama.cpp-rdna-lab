@@ -334,6 +334,35 @@ static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, lla
     server_prompt_checkpoint_update_tgt(ckpt, ctx, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC);
 }
 
+// R178: the checkpoint to give up when the list is full. Dropping the oldest one, as before, left an agent chat without
+// any point before its last 16 requests, so that a client which clears an old tool result had the server read the whole
+// conversation again (119K tokens, 27 s; two minutes at 475K). The one whose loss costs least goes instead: without it
+// an edit in front of the next checkpoint has to start at the previous one, and that gap counts relative to the text
+// behind it, which has to be read anyway. The first checkpoint (a system prompt with its tools) and those of the last two
+// requests stay.
+static std::list<server_prompt_checkpoint>::iterator server_checkpoint_victim(std::list<server_prompt_checkpoint> & list, int64_t n_prompt) {
+    constexpr size_t  n_newest = 4;     // two per request
+    constexpr int64_t n_near   = 32768; // this close to the end the gaps count in full
+
+    if (list.size() < n_newest + 3) {
+        return list.begin();
+    }
+    auto best = list.begin();
+    double best_cost = -1.0;
+    auto prev = list.begin();
+    auto it   = std::next(prev);
+    for (size_t i = 1; i + n_newest < list.size(); i++, prev = it, ++it) {
+        const int64_t gap  = std::next(it)->n_tokens - prev->n_tokens;
+        const int64_t rest = std::max<int64_t>(0, n_prompt - prev->n_tokens);
+        const double  cost = (double) gap/(double) (rest + n_near);
+        if (best_cost < 0.0 || cost < best_cost) {
+            best_cost = cost;
+            best      = it;
+        }
+    }
+    return best;
+}
+
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
     SLOT_STATE_IDLE,
@@ -425,7 +454,9 @@ struct server_slot {
         }
     }
 
-    void prompt_save(server_prompt_cache & prompt_cache) const {
+    // tokens_next: the prompt that takes the slot. The checkpoints behind its common prefix are of no use to the slot any
+    // more, so they move to the cache instead of being copied (32 of them are 2.3 GiB); null keeps them all
+    void prompt_save(server_prompt_cache & prompt_cache, const server_tokens * tokens_next = nullptr) {
         GGML_ASSERT(prompt.data.size() == 0);
         checkpoints_wait();
 
@@ -436,7 +467,9 @@ struct server_slot {
         SRV_WRN(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        const int64_t n_shared = tokens_next ? (int64_t) prompt.tokens.get_common_prefix(*tokens_next) : INT64_MAX;
+
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, n_shared);
         if (cur == nullptr) {
             return;
         }
@@ -1674,7 +1707,7 @@ private:
 
                 // don't save the slot's state if its context is empty
                 if (tokens.size() > 0) {
-                    ret->prompt_save(*prompt_cache);
+                    ret->prompt_save(*prompt_cache, &task.tokens);
                 }
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
@@ -2359,15 +2392,14 @@ private:
                 slot.checkpoints_wait();
             }
 
-            // Recycle the oldest large vectors instead of freeing and allocating
+            // Recycle its large vectors instead of freeing and allocating
             // roughly 185 MiB again for every prompt-tail checkpoint.
-            const auto & old = slot.prompt.checkpoints.front();
+            const auto old = server_checkpoint_victim(slot.prompt.checkpoints, slot.task ? slot.task->n_tokens() : slot.prompt.n_tokens());
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    old.pos_min, old.pos_max, old.n_tokens, (float) old.size() / 1024 / 1024);
+                    old->pos_min, old->pos_max, old->n_tokens, (float) old->size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.splice(
-                    slot.prompt.checkpoints.end(), slot.prompt.checkpoints, slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.splice(slot.prompt.checkpoints.end(), slot.prompt.checkpoints, old);
             cur_ptr = &slot.prompt.checkpoints.back();
             cur_ptr->clear();
         } else {

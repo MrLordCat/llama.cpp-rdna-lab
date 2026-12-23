@@ -621,6 +621,8 @@ struct server_prompt {
 
     std::list<server_prompt_checkpoint> checkpoints;
 
+    int64_t t_saved = 0; // when it was put into the prompt cache, us
+
     size_t size() const {
         size_t res = data.size();
 
@@ -639,7 +641,8 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             data,
-            checkpoints
+            checkpoints,
+            t_saved,
         };
     }
 };
@@ -668,9 +671,13 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // the checkpoints up to n_keep tokens are copied from prompt, the later ones are moved out of it
+    server_prompt * alloc(server_prompt & prompt, size_t state_size_main, size_t state_size_drft, int64_t n_keep);
 
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
+
+    // the state to give up when the cache is over a limit
+    std::list<server_prompt>::iterator cheapest();
 
     void update();
 

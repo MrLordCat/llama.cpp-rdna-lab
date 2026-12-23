@@ -55,48 +55,43 @@ struct context {
 
     // src is optional, used for error reporting
     context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
-        env = mk_val<value_object>();
-        env->has_builtins = false; // context object has no builtins
-        env->insert("true",  mk_val<value_bool>(true));
-        env->insert("True",  mk_val<value_bool>(true));
-        env->insert("false", mk_val<value_bool>(false));
-        env->insert("False", mk_val<value_bool>(false));
-        env->insert("none",  mk_val<value_none>());
-        env->insert("None",  mk_val<value_none>());
+        env["true"]  = mk_val<value_bool>(true);
+        env["True"]  = mk_val<value_bool>(true);
+        env["false"] = mk_val<value_bool>(false);
+        env["False"] = mk_val<value_bool>(false);
+        env["none"]  = mk_val<value_none>();
+        env["None"]  = mk_val<value_none>();
         current_time = std::time(nullptr);
     }
     ~context() = default;
 
-    context(const context & parent) : context() {
-        // inherit variables (for example, when entering a new scope)
-        auto & pvar = parent.env->as_ordered_object();
-        for (const auto & pair : pvar) {
-            set_val(pair.first, pair.second);
-        }
-        current_time = parent.current_time;
-        is_get_stats = parent.is_get_stats;
-        src = parent.src;
-    }
+    // inherit variables (for example, when entering a new scope); the values are shared with the parent
+    context(const context & parent) = default;
 
     value get_val(const std::string & name) {
-        value default_val = mk_val<value_undefined>(name);
-        return env->at(name, default_val);
+        const auto it = env.find(name);
+        return it != env.end() ? it->second : mk_val<value_undefined>(name);
     }
 
     void set_val(const std::string & name, const value & val) {
-        env->insert(name, val);
+        env[name] = val;
     }
 
     void set_val(const value & name, const value & val) {
-        env->insert(name, val);
+        env[name->as_string().str()] = val;
     }
 
     void print_vars() const {
-        printf("Context Variables:\n%s\n", value_to_json(env, 2).c_str());
+        auto vars = mk_val<value_object>();
+        for (const auto & [name, val] : env) {
+            vars->insert(name, val);
+        }
+        printf("Context Variables:\n%s\n", value_to_json(vars, 2).c_str());
     }
 
 private:
-    value_object env;
+    // a plain map: with a value_object every read of a variable allocated two values and hashed one of them
+    std::unordered_map<std::string, value> env;
 };
 
 /**
@@ -604,7 +599,7 @@ static void gather_string_parts_recursive(const value & val, value_string & part
         std::string str_val = val->as_string().str();
         parts->val_str.append(str_val);
     } else if (is_val<value_array>(val)) {
-        auto items = cast_val<value_array>(val)->as_array();
+        const auto & items = cast_val<value_array>(val)->as_array();
         for (const auto & item : items) {
             gather_string_parts_recursive(item, parts);
         }
@@ -629,14 +624,15 @@ struct runtime {
         gather_string_parts_recursive(val, parts);
         // join consecutive parts with the same type
         auto & p = parts->val_str.parts;
-        for (size_t i = 1; i < p.size(); ) {
-            if (p[i].is_input == p[i - 1].is_input) {
-                p[i - 1].val += p[i].val;
-                p.erase(p.begin() + i);
+        std::vector<string_part> joined;
+        for (auto & part : p) {
+            if (!joined.empty() && joined.back().is_input == part.is_input) {
+                joined.back().val += part.val;
             } else {
-                i++;
+                joined.push_back(std::move(part));
             }
         }
+        p = std::move(joined);
         return parts;
     }
 };

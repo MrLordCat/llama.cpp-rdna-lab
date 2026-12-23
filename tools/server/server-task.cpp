@@ -2502,7 +2502,7 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft) {
+server_prompt * server_prompt_cache::alloc(server_prompt & prompt, size_t state_size_main, size_t state_size_drft, int64_t n_keep) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->tokens.get_common_prefix(prompt.tokens);
@@ -2552,10 +2552,42 @@ server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t 
             /*.main =*/ std::move(state_data_main),
             /*.drft =*/ std::move(state_data_drft),
         },
-        /*.checkpoints =*/ prompt.checkpoints,
+        /*.checkpoints =*/ {},
+        /*.t_saved     =*/ ggml_time_us(),
     };
+    for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end();) {
+        const auto next = std::next(it);
+        if (it->n_tokens <= n_keep) {
+            cur.checkpoints.push_back(*it);
+        } else {
+            cur.checkpoints.splice(cur.checkpoints.end(), prompt.checkpoints, it);
+        }
+        it = next;
+    }
 
     return &cur;
+}
+
+// R178: the state whose loss costs the least: its tokens would have to be read again, less likely the longer nobody
+// asked for it. The oldest state went first before, so two side requests of an agent (a title, a subagent) dropped the
+// main chat: 217K tokens, 90 s until the next answer. The newest state, the chat the slot has just left, counts four times
+std::list<server_prompt>::iterator server_prompt_cache::cheapest() {
+    const int64_t t_now = ggml_time_us();
+
+    auto   best      = states.end();
+    double best_cost = 0.0;
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        const double t_min = (double) (t_now - it->t_saved)/60e6;
+        double cost = (double) it->n_tokens()/(1.0 + t_min/5.0);
+        if (std::next(it) == states.end()) {
+            cost *= 4.0;
+        }
+        if (best == states.end() || cost < best_cost) {
+            best      = it;
+            best_cost = cost;
+        }
+    }
+    return best;
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot) {
@@ -2786,11 +2818,13 @@ void server_prompt_cache::update() {
                 break;
             }
 
-            SRV_WRN(" - cache size limit reached, %s oldest entry (size = %.3f MiB)\n",
-                    disk_enabled() ? "moving to disk the" : "removing", states.front().size() / (1024.0 * 1024.0));
+            const auto it = cheapest();
 
-            disk_push(std::move(states.front()));
-            states.pop_front();
+            SRV_WRN(" - cache size limit reached, %s an entry (%d tokens, size = %.3f MiB)\n",
+                    disk_enabled() ? "moving to disk" : "removing", it->n_tokens(), it->size() / (1024.0 * 1024.0));
+
+            disk_push(std::move(*it));
+            states.erase(it);
         }
     }
 
@@ -2806,12 +2840,14 @@ void server_prompt_cache::update() {
                 break;
             }
 
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, %s oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, disk_enabled() ? "moving to disk the" : "removing",
-                    states.front().size() / (1024.0 * 1024.0));
+            const auto it = cheapest();
 
-            disk_push(std::move(states.front()));
-            states.pop_front();
+            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, %s an entry (%d tokens, size = %.3f MiB)\n",
+                    limit_tokens, limit_tokens_cur, disk_enabled() ? "moving to disk" : "removing",
+                    it->n_tokens(), it->size() / (1024.0 * 1024.0));
+
+            disk_push(std::move(*it));
+            states.erase(it);
         }
     }
 

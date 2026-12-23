@@ -1111,13 +1111,15 @@ static void ggml_cuda_gdn_prologue_build(const ggml_cgraph * cg, ggml_cuda_gdn_p
         // the raw inputs are now read by the GDN, later than by the node that read them before: no node launched
         // between that reader and the GDN may write them (abs order: SCALE q, RMS_NORM q, SCALE k, RMS_NORM k, MUL,
         // SOFTPLUS, ADD, SIGMOID; the readers are RMS_NORM q, RMS_NORM k, ADD and SIGMOID)
+        // R178: nor may the GDN itself: for the allocator the raw inputs are free by then, so its result can lie on
+        // them, and one head would write what another one still reads
         const ggml_tensor * raws[4]   = { p.q_raw, p.k_raw, p.alpha, p.beta };
         const int           reader[4] = { idx[1], idx[3], idx[6], idx[7] };
         bool clobbered = false;
         for (int q = 0; q < 4 && !clobbered; q++) {
             const char * r0 = (const char *) raws[q]->data;
             const char * r1 = r0 + ggml_nbytes(raws[q]);
-            for (int j = reader[q] + 1; j < gi && !clobbered; j++) {
+            for (int j = reader[q] + 1; j <= gi && !clobbered; j++) {
                 const ggml_tensor * n = cg->nodes[j];
                 bool replaced = false;
                 for (int k = 0; k < n_abs; k++) {

@@ -11,8 +11,11 @@
 // D148 (upstream #31669) [TAG_RECURRENT_REPLAY]: with rs_replay a ubatch of 2..n_rs_seq+1 tokens per seq stays
 // pending (its gdn inputs and conv columns are kept) so that a rollback only drops pending tokens; the next
 // ubatch replays the kept ones first. Shared by find_slot and the graphs.
-static inline bool llama_rs_replay_keep(uint32_t n_rs_seq, int64_t n_seq_tokens) {
-    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) n_rs_seq + 1;
+// R178: only a verify of drafts, where every token has an output, is rolled back. The short end of a prompt was kept
+// too: a context checkpoint made after it saved the pending inputs, 2.6 MiB per token of Qwen4-35B-A3B (up to 234 MiB
+// instead of 71). With several sequences a ubatch can mix a verify and a prompt, so there it stays pending.
+static inline bool llama_rs_replay_keep(uint32_t n_rs_seq, int64_t n_seq_tokens, int64_t n_seqs, int64_t n_outputs) {
+    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) n_rs_seq + 1 && (n_seqs > 1 || n_outputs == n_seq_tokens*n_seqs);
 }
 
 //

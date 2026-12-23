@@ -47,7 +47,8 @@ struct string {
     // mark this string as input if other has ALL parts as input
     void mark_input_based_on(const string & other);
 
-    string append(const string & other);
+    // by reference: a copy of the accumulated string per call made a render quadratic in the number of messages
+    string & append(const string & other);
 
     // in-place transformations
 

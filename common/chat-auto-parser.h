@@ -64,6 +64,8 @@ struct generation_params {
     bool                                  enable_thinking       = true;
     std::chrono::system_clock::time_point now                   = std::chrono::system_clock::now();
     std::string                           generation_prompt;
+    // the prompt when it is already rendered from these parameters (R178), else empty
+    std::string                           rendered_prompt;
     json                                  extra_context;
     bool                                  add_bos       = false;
     bool                                  add_eos       = false;

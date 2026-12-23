@@ -440,15 +440,15 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 }
 
 // D148: see llm_graph_input_rs::rep_active
-static bool llm_rs_rep_active(const llama_memory_recurrent_context * mctx, const llama_ubatch & ubatch, uint32_t n_rs_seq) {
+static bool llm_rs_rep_active(const llama_memory_recurrent_context * mctx, const llama_ubatch & ubatch, uint32_t n_rs_seq, int64_t n_outputs) {
     if (!mctx->get_rs_replay()) {
         return false;
     }
-    // a ubatch that stays pending (2..n_rs_seq+1 tokens per seq) always takes the replay path. D169 v2.2: a decode
+    // a ubatch that stays pending (a verify, llama_rs_replay_keep) always takes the replay path. D169 v2.2: a decode
     // token takes it only with kept tokens to replay, as a prompt ubatch does. With nothing kept the window is the
     // committed one and the plain gdn op gives the same state; with ngram v2 (n_rs_seq 63) the replay graph of
     // every decode token cost 1% (the conv window gathered from a 67-column history, the 64-slot pending inputs)
-    if (llama_rs_replay_keep(n_rs_seq, ubatch.n_seq_tokens)) {
+    if (llama_rs_replay_keep(n_rs_seq, ubatch.n_seq_tokens, ubatch.n_seqs, n_outputs)) {
         return true;
     }
     for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
@@ -506,7 +506,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     // D147 (upstream 7b74cb92d): the graph reads the cache only when the states are in place
     res &= rs_in_place == mctx->get_rs_in_place();
     // D148
-    res &= rep_active == llm_rs_rep_active(mctx, params.ubatch, params.cparams.n_rs_seq);
+    res &= rep_active == llm_rs_rep_active(mctx, params.ubatch, params.cparams.n_rs_seq, params.n_outputs);
 
     return res;
 }
@@ -829,7 +829,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     // D147 (upstream 7b74cb92d)
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
-    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq); // D148
+    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq, params.n_outputs); // D148
 
     return res;
 }
@@ -877,7 +877,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     // D147 (upstream 7b74cb92d)
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
-    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq); // D148
+    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq, params.n_outputs); // D148
 
     return res;
 }
@@ -966,7 +966,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     // D147 (upstream 7b74cb92d)
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
-    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq); // D148
+    res &= inp_rs->rep_active == llm_rs_rep_active(mctx->get_recr(), params.ubatch, params.cparams.n_rs_seq, params.n_outputs); // D148
 
     return res;
 }
@@ -2877,7 +2877,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
-    const llama_memory_recurrent_context * mctx_cur) {
+    const llama_memory_recurrent_context * mctx_cur,
+    int64_t n_outputs) {
 
     auto inp = std::make_unique<llm_graph_input_rs>(mctx_cur);
 
@@ -2903,7 +2904,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     // D148 (upstream #31669): replay inputs, built for every ubatch so that the graph shape stays stable
     inp->has_rep    = mctx_cur->get_rs_replay();
-    inp->rep_active = llm_rs_rep_active(mctx_cur, ubatch, cparams.n_rs_seq);
+    inp->rep_active = llm_rs_rep_active(mctx_cur, ubatch, cparams.n_rs_seq, n_outputs);
     if (inp->has_rep) {
         // the widest conv window of the model: the delta-net conv, or the PLE n-gram conv (qwen4exp)
         const int64_t n_conv_r = hparams.ssm_d_conv - 1;
@@ -2934,7 +2935,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 llm_graph_input_rs * llm_graph_context::build_rs_inp() const {
     const auto * mctx_cur = static_cast<const llama_memory_recurrent_context *>(mctx);
 
-    auto inp = build_rs_inp_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    auto inp = build_rs_inp_impl(ctx0, ubatch, hparams, cparams, mctx_cur, n_outputs);
 
     return (llm_graph_input_rs *) res->add_input(std::move(inp));
 }
@@ -3005,7 +3006,7 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
 llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
-    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
+    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr(), n_outputs);
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
@@ -3016,7 +3017,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
 llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
-    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
+    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr(), n_outputs);
     auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
@@ -3027,7 +3028,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
 llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_iswa_context *>(mctx);
 
-    auto inp_rs = build_rs_inp_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
+    auto inp_rs = build_rs_inp_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_recr(), n_outputs);
 
     // build iswa attention input
     const auto * attn_ctx = mctx_cur->get_attn();

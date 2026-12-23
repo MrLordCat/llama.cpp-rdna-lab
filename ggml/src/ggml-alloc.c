@@ -11,6 +11,7 @@
 #include <string.h>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX_FREE_BLOCKS 256
 
 // V174: GGML_ALLOC_TRACE_MIB=<n> logs every graph reserve and each allocation and free of a tensor of n MiB or more,
@@ -550,8 +551,18 @@ struct hash_node {
     int n_children;
     int n_views;
     int buffer_id;
+    int block; // 1 + index of its plan_block, 0 = none
     struct buffer_address addr;
     bool allocated;
+};
+
+// R178: one allocation of the last plan and the graph nodes between which it is alive (both ends included)
+struct plan_block {
+    struct ggml_dyn_tallocr * alloc;
+    size_t size; // aligned
+    int    start;
+    int    end;
+    struct buffer_address addr;
 };
 
 struct tensor_alloc {
@@ -583,6 +594,11 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    struct plan_block * blocks; // [n_blocks], see ggml_gallocr_plan_by_size
+    int n_blocks;
+    int max_blocks;
+    int cur_node; // 1 + index of the node being planned, 0 = leafs and inputs
 };
 
 #define GGML_ROCM_COMPUTE_VBUFFER_MAX_CHUNK_SIZE (256ull * 1024ull * 1024ull)
@@ -729,6 +745,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
+    free(galloc->blocks);
     free(galloc);
 }
 
@@ -747,6 +764,22 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor 
     return t->data != NULL // tensor data already set externally
         || t->buffer // tensor on external buffer (but not yet allocated)
         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
+}
+
+static int ggml_gallocr_add_block(ggml_gallocr_t galloc, struct ggml_dyn_tallocr * alloc, size_t size, struct buffer_address addr) {
+    if (galloc->n_blocks == galloc->max_blocks) {
+        galloc->max_blocks = MAX(1024, galloc->max_blocks * 2);
+        galloc->blocks = realloc(galloc->blocks, sizeof(struct plan_block) * galloc->max_blocks);
+        GGML_ASSERT(galloc->blocks != NULL);
+    }
+    galloc->blocks[galloc->n_blocks++] = (struct plan_block) {
+        /*.alloc = */ alloc,
+        /*.size  = */ aligned_offset(NULL, size, alloc->alignment),
+        /*.start = */ galloc->cur_node,
+        /*.end   = */ INT_MAX,
+        /*.addr  = */ addr,
+    };
+    return galloc->n_blocks;
 }
 
 // free the extra space at the end if the new tensor is smaller
@@ -816,6 +849,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                             assert(view_src_hn->addr.chunk == p_hn->addr.chunk && view_src_hn->addr.offset == p_hn->addr.offset);
                             hn->buffer_id = p_hn->buffer_id;
                             hn->addr = p_hn->addr;
+                            hn->block = view_src_hn->block;
                             p_hn->allocated = false; // avoid freeing the parent
                             view_src_hn->allocated = false;
                             ggml_gallocr_free_extra_space(galloc, node, view_src);
@@ -825,6 +859,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                         AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
                         hn->buffer_id = p_hn->buffer_id;
                         hn->addr = p_hn->addr;
+                        hn->block = p_hn->block;
                         p_hn->allocated = false; // avoid freeing the parent
                         ggml_gallocr_free_extra_space(galloc, node, parent);
                         return;
@@ -838,6 +873,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         size_t size = ggml_backend_buft_get_alloc_size(buft, node);
         hn->buffer_id = buffer_id;
         hn->addr = ggml_dyn_tallocr_alloc(alloc, size, node);
+        hn->block = ggml_gallocr_add_block(galloc, alloc, size, hn->addr);
     }
 }
 
@@ -865,6 +901,9 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
 
     ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
     hn->allocated = false;
+    if (hn->block > 0) {
+        galloc->blocks[hn->block - 1].end = galloc->cur_node;
+    }
 }
 
 static int get_node_buffer_id(const int * node_buffer_ids, int i) {
@@ -875,6 +914,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     // clear hash tables
     ggml_hash_set_reset(&galloc->hash_set);
     memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
+    galloc->n_blocks = 0;
+    galloc->cur_node = 0;
 
     // allocate leafs
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
@@ -920,6 +961,7 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
+        galloc->cur_node = i + 1;
 
         // allocate parents (only leafs need to be allocated at this point)
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -978,6 +1020,300 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
+// R178: the plan above places tensors in graph order, so its size depends on the order in which tensors of different
+// sizes come and go. A graph that is smaller than the reserved one in every tensor can still need a larger buffer: a
+// prompt tail of 819 tokens grew the compute buffers of a 1024-token reserve from 342 to 408 MiB (Qwen4, slices of 128),
+// and on a full card under WDDM such a new buffer lands in shared memory. All lifetimes are known once the graph is
+// planned, so the same tensors can be placed again, the largest first, into the chunks that already exist.
+struct plan_order {
+    double key;
+    int    start;
+    int    block;
+};
+
+static int ggml_plan_order_cmp(const void * pa, const void * pb) {
+    const struct plan_order * a = (const struct plan_order *) pa;
+    const struct plan_order * b = (const struct plan_order *) pb;
+    if (a->key != b->key) {
+        return a->key > b->key ? -1 : 1;
+    }
+    if (a->start != b->start) {
+        return a->start < b->start ? -1 : 1;
+    }
+    return a->block < b->block ? -1 : a->block > b->block;
+}
+
+// place the blocks in the given order, each into the smallest hole that is free during its whole life
+// used[c]: the size of chunk c that the plan needs
+// returns the position in the order of the first block that does not fit, -1 when all of them do
+static int ggml_plan_place_once(struct plan_block * blocks, const struct plan_order * order, int n,
+        const size_t * caps, int n_chunks, int * placed /* [n_chunks*n] */, size_t * used, int64_t * budget) {
+    int n_placed[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+    for (int c = 0; c < n_chunks; c++) {
+        used[c] = 0;
+    }
+
+    for (int k = 0; k < n; k++) {
+        struct plan_block * b = &blocks[order[k].block];
+        if (b->size == 0) {
+            b->addr = (struct buffer_address) { 0, 0 };
+            continue;
+        }
+
+        int    best_chunk = -1;
+        size_t best_off   = 0;
+        size_t best_hole  = SIZE_MAX;
+        bool   best_inner = false; // a hole between two blocks is better than the free end of a chunk
+
+        for (int c = 0; c < n_chunks; c++) {
+            const int * list = placed + (size_t) c*n;
+            size_t off = 0;
+            *budget -= n_placed[c];
+            for (int i = 0; i < n_placed[c]; i++) {
+                const struct plan_block * o = &blocks[list[i]];
+                if (o->end < b->start || o->start > b->end) {
+                    continue;
+                }
+                if (o->addr.offset > off) {
+                    const size_t hole = o->addr.offset - off;
+                    if (hole >= b->size && (!best_inner || hole < best_hole)) {
+                        best_chunk = c;
+                        best_off   = off;
+                        best_hole  = hole;
+                        best_inner = true;
+                    }
+                }
+                off = MAX(off, o->addr.offset + o->size);
+            }
+            if (!best_inner && caps[c] >= off && caps[c] - off >= b->size && caps[c] - off < best_hole) {
+                best_chunk = c;
+                best_off   = off;
+                best_hole  = caps[c] - off;
+            }
+        }
+        if (best_chunk < 0) {
+            return k;
+        }
+
+        b->addr = (struct buffer_address) { best_chunk, best_off };
+        used[best_chunk] = MAX(used[best_chunk], best_off + b->size);
+
+        // keep the list of the chunk sorted by offset
+        int * list = placed + (size_t) best_chunk*n;
+        int lo = 0;
+        int hi = n_placed[best_chunk];
+        while (lo < hi) {
+            const int mid = (lo + hi)/2;
+            if (blocks[list[mid]].addr.offset < best_off) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        memmove(list + lo + 1, list + lo, sizeof(int)*(n_placed[best_chunk] - lo));
+        list[lo] = order[k].block;
+        n_placed[best_chunk]++;
+    }
+
+    return -1;
+}
+
+// the order is by size; if that finds no plan, by size times life, then by life. A block that does not fit goes to the
+// front of the order and the plan starts again: the few blocks that are hard to place get their holes first
+// budget: the steps that may still be spent on this graph
+static bool ggml_plan_place(struct plan_block * blocks, struct plan_order * order, int n, int n_nodes,
+        const size_t * caps, int n_chunks, int * placed, size_t * used, int64_t * budget) {
+    for (int kind = 0; kind < 3; kind++) {
+        for (int k = 0; k < n; k++) {
+            const struct plan_block * b = &blocks[order[k].block];
+            const double size = (double) b->size;
+            const double life = (double) (MIN(b->end, n_nodes) - b->start + 1);
+            order[k].key   = kind == 0 ? size : kind == 1 ? size*life : life;
+            order[k].start = b->start;
+        }
+        qsort(order, n, sizeof(struct plan_order), ggml_plan_order_cmp);
+
+        for (int attempt = 0; attempt < 32 && *budget > 0; attempt++) {
+            const int k = ggml_plan_place_once(blocks, order, n, caps, n_chunks, placed, used, budget);
+            if (k < 0) {
+                return true;
+            }
+            if (k == 0) {
+                return false;
+            }
+            const struct plan_order failed = order[k];
+            memmove(order + 1, order, sizeof(struct plan_order)*k);
+            order[0] = failed;
+        }
+    }
+    return false;
+}
+
+// the largest number of bytes that are alive at the same time: no plan can be smaller
+static size_t ggml_plan_peak(const struct plan_block * blocks, int n_blocks, const struct ggml_dyn_tallocr * alloc, int n_nodes) {
+    int64_t * delta = (int64_t *) calloc((size_t) n_nodes + 2, sizeof(int64_t));
+    GGML_ASSERT(delta != NULL);
+    for (int i = 0; i < n_blocks; i++) {
+        if (blocks[i].alloc == alloc) {
+            delta[blocks[i].start] += (int64_t) blocks[i].size;
+            if (blocks[i].end != INT_MAX) {
+                delta[blocks[i].end + 1] -= (int64_t) blocks[i].size;
+            }
+        }
+    }
+    int64_t cur  = 0;
+    int64_t peak = 0;
+    for (int i = 0; i <= n_nodes; i++) {
+        cur += delta[i];
+        peak = MAX(peak, cur);
+    }
+    free(delta);
+    return (size_t) peak;
+}
+
+// GGML_ALLOC_BY_SIZE: 0 = off, 1 = when the plan does not fit the existing chunks (default), 2 = always (for tests)
+static int ggml_alloc_by_size(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char * e = getenv("GGML_ALLOC_BY_SIZE");
+        mode = e != NULL && e[0] != '\0' ? atoi(e) : 1;
+    }
+    return mode;
+}
+
+#define GGML_PLAN_BUDGET_FIT  (32ll*1000*1000)  // steps to fit a graph into the existing chunks (about 0.1 s)
+#define GGML_PLAN_BUDGET_SIZE (256ll*1000*1000) // steps to size a new buffer
+#define GGML_PLAN_MIN_GAIN    (8ull*1024*1024)  // a new buffer keeps the first plan (tensors close together) for less
+
+// plan buffer i again if the plan of ggml_gallocr_alloc_graph_impl needs larger chunks than the buffer has. A buffer
+// that has to be allocated (the first reserve, or a graph that is really larger) gets the smallest of a few sizes from
+// 1/16 above the peak that holds the graph, if that saves GGML_PLAN_MIN_GAIN: at 475K context 368 instead of 416 MiB
+static void ggml_gallocr_plan_by_size(ggml_gallocr_t galloc, int i, int n_nodes) {
+    struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[i];
+    if (ggml_alloc_by_size() == 0 || alloc->n_chunks == 0) {
+        return;
+    }
+
+    size_t caps[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+    size_t used[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+    size_t cap_size = 0;
+    int    n_caps   = 0;
+    if (galloc->buffers[i] != NULL) {
+        while (n_caps < GGML_VBUFFER_MAX_CHUNKS && galloc->buffers[i]->chunks[n_caps] != NULL) {
+            caps[n_caps] = ggml_vbuffer_chunk_size(galloc->buffers[i], n_caps);
+            cap_size += caps[n_caps++];
+        }
+    }
+
+    // grow_size: the size of the buffer with the first plan
+    bool   fits      = true;
+    size_t grow_size = 0;
+    for (int c = 0; c < MAX(n_caps, alloc->n_chunks); c++) {
+        const size_t need = ggml_dyn_tallocr_max_size(alloc, c);
+        fits = fits && c < n_caps && need <= caps[c];
+        grow_size += MAX(caps[c], need);
+    }
+    if (fits && ggml_alloc_by_size() < 2) {
+        return;
+    }
+
+    int    n         = 0;
+    size_t max_block = 0;
+    struct plan_order     * order  = (struct plan_order *)     malloc(sizeof(struct plan_order)     * MAX(galloc->n_blocks, 1));
+    struct buffer_address * old    = (struct buffer_address *) malloc(sizeof(struct buffer_address) * MAX(galloc->n_blocks, 1));
+    int                   * placed = NULL;
+    GGML_ASSERT(order != NULL && old != NULL);
+    for (int b = 0; b < galloc->n_blocks; b++) {
+        old[b] = galloc->blocks[b].addr;
+        if (galloc->blocks[b].alloc == alloc) {
+            order[n++] = (struct plan_order) { 0.0, 0, b };
+            max_block  = MAX(max_block, galloc->blocks[b].size);
+        }
+    }
+    placed = (int *) malloc(sizeof(int) * (size_t) MAX(n, 1) * GGML_VBUFFER_MAX_CHUNKS);
+    GGML_ASSERT(placed != NULL);
+
+    const size_t peak     = ggml_plan_peak(galloc->blocks, galloc->n_blocks, alloc, n_nodes);
+    int          n_chunks = n_caps;
+    int64_t      budget   = GGML_PLAN_BUDGET_FIT;
+    bool         grown    = false;
+
+    bool ok = n_caps > 0 && peak <= cap_size &&
+        ggml_plan_place(galloc->blocks, order, n, n_nodes, caps, n_chunks, placed, used, &budget);
+
+    if (!ok && !fits) {
+        budget = GGML_PLAN_BUDGET_SIZE;
+        for (int k = 1; k <= 8 && !ok && budget > 0; k++) {
+            const size_t target = aligned_offset(NULL, MAX(peak + peak/16*k, max_block), alloc->alignment);
+            if (target + (ggml_alloc_by_size() == 2 ? 0 : GGML_PLAN_MIN_GAIN) >= grow_size) {
+                break;
+            }
+            if (target <= cap_size) {
+                continue;
+            }
+            // extend the last chunk to the limit of a chunk, then add chunks
+            size_t new_caps[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+            size_t left = target - cap_size;
+            n_chunks = n_caps;
+            memcpy(new_caps, caps, sizeof(caps));
+            for (int c = MAX(n_caps - 1, 0); c < GGML_VBUFFER_MAX_CHUNKS && left > 0; c++) {
+                const size_t limit = MAX(alloc->max_chunk_size, max_block);
+                const size_t add   = new_caps[c] >= limit ? 0 : MIN(left, limit - new_caps[c]);
+                new_caps[c] += add;
+                left        -= add;
+                n_chunks     = MAX(n_chunks, c + 1);
+            }
+            ok = left == 0 && ggml_plan_place(galloc->blocks, order, n, n_nodes, new_caps, n_chunks, placed, used, &budget);
+            if (ok) {
+                grown = true;
+                // the whole target is allocated: smaller graphs get the same room above their peak
+                memcpy(used, new_caps, sizeof(used));
+            }
+        }
+    }
+
+    if (ggml_alloc_trace_min() != 0) {
+        size_t new_size = 0;
+        for (int c = 0; ok && c < n_chunks; c++) {
+            new_size += used[c];
+        }
+        GGML_LOG_INFO("ggml_alloc_trace: plan %s: %.1f MiB (%s), by size %.1f MiB (%s), peak %.1f MiB, buffer %.1f MiB, %d blocks, %lld steps\n",
+            ggml_backend_buft_name(galloc->bufts[i]), grow_size / 1048576.0, fits ? "fits" : "does not fit",
+            new_size / 1048576.0, !ok ? "no plan" : grown ? "new" : "fits", peak / 1048576.0, cap_size / 1048576.0, n,
+            (long long) ((grown || (!ok && !fits) ? GGML_PLAN_BUDGET_SIZE : GGML_PLAN_BUDGET_FIT) - budget));
+    }
+
+    if (ok) {
+        for (size_t h = 0; h < galloc->hash_set.size; h++) {
+            struct hash_node * hn = &galloc->hash_values[h];
+            if (hn->block > 0 && galloc->blocks[hn->block - 1].alloc == alloc) {
+                hn->addr = galloc->blocks[hn->block - 1].addr;
+            }
+        }
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+            if (c < n_chunks) {
+                if (alloc->chunks[c] == NULL) {
+                    alloc->chunks[c] = calloc(1, sizeof(struct tallocr_chunk));
+                    GGML_ASSERT(alloc->chunks[c] != NULL);
+                }
+                alloc->chunks[c]->max_size = used[c];
+            } else {
+                free(alloc->chunks[c]);
+                alloc->chunks[c] = NULL;
+            }
+        }
+        alloc->n_chunks = n_chunks;
+    } else {
+        for (int b = 0; b < galloc->n_blocks; b++) {
+            galloc->blocks[b].addr = old[b];
+        }
+    }
+
+    free(placed);
+    free(old);
+    free(order);
+}
+
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids,
         bool no_alloc, bool in_place) {
@@ -1007,6 +1343,17 @@ static bool ggml_gallocr_reserve_n_impl(
         ggml_alloc_trace_diff(graph);
     }
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+
+    // a buffer type that is used several times has one allocator and one buffer
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        bool seen = false;
+        for (int j = 0; j < i; j++) {
+            seen = seen || galloc->buf_tallocs[j] == galloc->buf_tallocs[i];
+        }
+        if (!seen) {
+            ggml_gallocr_plan_by_size(galloc, i, graph->n_nodes);
+        }
+    }
 
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {

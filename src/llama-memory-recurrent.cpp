@@ -668,6 +668,11 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
     }
 
+    int64_t n_outputs = 0; // as llama_context::decode counts them for the graph
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        n_outputs += ubatch.output == nullptr || ubatch.output[i] != 0;
+    }
+
     // update the pos of the used seqs
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const uint32_t i = s*n_seq_tokens;
@@ -686,7 +691,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // D148 (upstream #31669): replay what the last ubatch left pending, then keep this ubatch
             // pending if it can be rolled back (llama_rs_replay_keep, must match the graph)
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
-            cell.rs_pend = llama_rs_replay_keep(n_rs_seq, n_seq_tokens) ? n_seq_tokens : 0;
+            cell.rs_pend = llama_rs_replay_keep(n_rs_seq, n_seq_tokens, n_seqs, n_outputs) ? n_seq_tokens : 0;
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {

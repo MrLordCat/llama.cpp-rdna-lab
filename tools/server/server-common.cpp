@@ -9,10 +9,15 @@
 
 #include "server-common.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <random>
 #include <sstream>
-#include <fstream>
-#include <cstdlib>
+#include <string_view>
 
 static bool server_env_flag_enabled(const char * name, bool default_value = false) {
     const char * value = std::getenv(name);
@@ -658,6 +663,264 @@ json json_get_nested_values(const std::vector<std::string> & paths, const json &
     return result;
 }
 
+// R178: a chat client sends the whole conversation with every request, and tokenizing it takes 0.6 s at 460K tokens
+// although only the last message is new. A long prompt is cut in front of every occurrence of the special token that
+// starts a message (the anchor), and the tokens of the pieces are kept for the next requests.
+//
+// The tokens are those of the uncut text: a special token ends the text fragment before it, and a BPE vocab tokenizes
+// every fragment on its own (llama_vocab::impl::tokenize). is_anchor() makes sure that every occurrence of the anchor's
+// text is that token: no other special token can take a part of it, and it does not strip the text in front of it.
+//
+// LLAMA_SERVER_TOKEN_CACHE=0 turns the cache off, =verify compares every result with the uncut text.
+class prompt_token_cache {
+public:
+    static constexpr size_t MIN_TEXT  = 16*1024;        // shorter prompts take a few milliseconds
+    static constexpr size_t MAX_BYTES = 64*1024*1024;   // a conversation of 460K tokens takes 4 MiB
+
+    llama_tokens tokenize(const llama_vocab * vocab, const std::string & text, bool add_special) {
+        static const std::string mode = [] {
+            const char * e = std::getenv("LLAMA_SERVER_TOKEN_CACHE");
+            return std::string(e ? e : "");
+        }();
+        if (mode == "0" || text.size() < MIN_TEXT || llama_vocab_type(vocab) != LLAMA_VOCAB_TYPE_BPE ||
+                (add_special && llama_vocab_get_add_eos(vocab))) {
+            return common_tokenize(vocab, text, add_special, true);
+        }
+
+        llama_token anchor;
+        std::string anchor_text;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (vocab_cur != vocab || vocab_n_tokens != llama_vocab_n_tokens(vocab)) {
+                vocab_cur      = vocab;
+                vocab_n_tokens = llama_vocab_n_tokens(vocab);
+                anchor_cur     = LLAMA_TOKEN_NULL;
+                n_searches     = 0;
+                drop_all();
+            }
+            anchor      = anchor_cur;
+            anchor_text = anchor_cur_text;
+        }
+
+        if (anchor == LLAMA_TOKEN_NULL) {
+            llama_tokens tokens = common_tokenize(vocab, text, add_special, true);
+            std::lock_guard<std::mutex> lock(mutex);
+            if (vocab_cur == vocab && anchor_cur == LLAMA_TOKEN_NULL && n_searches < 4) {
+                n_searches++;
+                find_anchor(vocab, text, tokens);
+            }
+            return tokens;
+        }
+
+        llama_tokens tokens;
+        if (!tokenize_pieces(vocab, text, add_special, anchor, anchor_text, tokens)) {
+            return common_tokenize(vocab, text, add_special, true);
+        }
+        if (mode == "verify") {
+            const llama_tokens want = common_tokenize(vocab, text, add_special, true);
+            const bool same = want == tokens;
+            LOG_WRN("token cache: %zu tokens, %s\n", want.size(), same ? "same as the uncut text" : "DIFFERENT from the uncut text");
+            if (!same) {
+                return want;
+            }
+        }
+        return tokens;
+    }
+
+private:
+    struct entry {
+        llama_tokens tokens;
+        uint64_t     used = 0;
+    };
+
+    std::mutex mutex;
+
+    const llama_vocab * vocab_cur      = nullptr;
+    int32_t             vocab_n_tokens = 0;
+    llama_token         anchor_cur     = LLAMA_TOKEN_NULL;
+    std::string         anchor_cur_text;
+    int                 n_searches     = 0; // prompts looked at for an anchor
+
+    std::map<std::string, entry, std::less<>> pieces;
+    size_t   n_bytes   = 0;
+    uint64_t n_request = 0;
+
+    void drop_all() {
+        pieces.clear();
+        n_bytes = 0;
+    }
+
+    static bool is_anchor(const llama_vocab * vocab, llama_token id, const std::vector<llama_token> & specials) {
+        const std::string text = llama_vocab_get_text(vocab, id);
+        if (text.empty() || (llama_vocab_get_attr(vocab, id) & LLAMA_TOKEN_ATTR_LSTRIP)) {
+            return false;
+        }
+        for (const llama_token other : specials) {
+            const std::string o = llama_vocab_get_text(vocab, other);
+            if (other != id && o.find(text) != std::string::npos) {
+                return false; // the longer token wins
+            }
+            // the end of one is the start of the other, the anchor itself included
+            for (size_t k = 1; k < std::min(o.size(), text.size()); k++) {
+                if (o.compare(o.size() - k, k, text, 0, k) == 0 || text.compare(text.size() - k, k, o, 0, k) == 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // the control token that cuts this prompt into the most pieces, the first of them in the text on a tie
+    void find_anchor(const llama_vocab * vocab, const std::string & text, const llama_tokens & tokens) {
+        std::vector<llama_token> specials;
+        for (llama_token id = 0; id < vocab_n_tokens; id++) {
+            if (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) {
+                specials.push_back(id);
+            }
+        }
+        std::vector<std::pair<size_t, llama_token>> found; // count, token in the order of the text
+        std::map<llama_token, size_t> index;
+        for (const llama_token id : tokens) {
+            const auto it = index.find(id);
+            if (it != index.end()) {
+                found[it->second].first++;
+            } else if (llama_vocab_is_control(vocab, id)) {
+                index.emplace(id, found.size());
+                found.emplace_back(1, id);
+            }
+        }
+        std::stable_sort(found.begin(), found.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        for (const auto & [count, id] : found) {
+            if (count < 2 || !is_anchor(vocab, id, specials)) {
+                continue;
+            }
+            anchor_cur      = id;
+            anchor_cur_text = llama_vocab_get_text(vocab, id);
+            LOG_INF("token cache: prompts are cut at '%s' (%zu pieces of %zu tokens)\n", anchor_cur_text.c_str(), count + 1, tokens.size());
+
+            // keep the pieces of this prompt; the head may hold a BOS token, so it is left out
+            const std::vector<size_t> cuts = find_all(text, anchor_cur_text);
+            if (cuts.size() != count) {
+                return; // cannot happen with a valid anchor; the next request fills the cache instead
+            }
+            size_t pos = 0;
+            n_request++;
+            for (size_t i = 0; i < cuts.size(); i++) {
+                while (tokens[pos] != id) {
+                    pos++;
+                }
+                size_t end = pos + 1;
+                while (end < tokens.size() && tokens[end] != id) {
+                    end++;
+                }
+                const size_t len = (i + 1 < cuts.size() ? cuts[i + 1] : text.size()) - cuts[i];
+                store(text.substr(cuts[i], len), llama_tokens(tokens.begin() + pos, tokens.begin() + end));
+                pos = end;
+            }
+            return;
+        }
+    }
+
+    static std::vector<size_t> find_all(const std::string & text, const std::string & what) {
+        std::vector<size_t> out;
+        for (size_t pos = text.find(what); pos != std::string::npos; pos = text.find(what, pos + what.size())) {
+            out.push_back(pos);
+        }
+        return out;
+    }
+
+    void store(std::string && piece, llama_tokens && tokens) {
+        const size_t size = piece.size() + tokens.size()*sizeof(llama_token);
+        const auto [it, inserted] = pieces.try_emplace(std::move(piece));
+        if (inserted) {
+            it->second.tokens = std::move(tokens);
+            n_bytes += size;
+        }
+        it->second.used = n_request;
+    }
+
+    bool tokenize_pieces(const llama_vocab * vocab, const std::string & text, bool add_special, llama_token anchor,
+            const std::string & anchor_text, llama_tokens & out) {
+        const std::vector<size_t> cuts = find_all(text, anchor_text);
+        if (cuts.empty()) {
+            return false;
+        }
+        out = common_tokenize(vocab, text.substr(0, cuts[0]), add_special, true);
+
+        const std::string_view view(text);
+        const auto piece = [&](size_t i) {
+            return view.substr(cuts[i], (i + 1 < cuts.size() ? cuts[i + 1] : text.size()) - cuts[i]);
+        };
+
+        std::vector<llama_tokens> parts(cuts.size());
+        std::vector<size_t>       misses;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (vocab_cur != vocab || anchor_cur != anchor) {
+                return false;
+            }
+            n_request++;
+            for (size_t i = 0; i < cuts.size(); i++) {
+                const auto it = pieces.find(piece(i));
+                if (it != pieces.end()) {
+                    it->second.used = n_request;
+                    parts[i] = it->second.tokens;
+                } else {
+                    misses.push_back(i);
+                }
+            }
+        }
+        for (const size_t i : misses) {
+            parts[i] = common_tokenize(vocab, std::string(piece(i)), false, true);
+            if (parts[i].empty() || parts[i][0] != anchor) {
+                return false;
+            }
+        }
+        size_t n_tokens = out.size();
+        for (const auto & part : parts) {
+            n_tokens += part.size();
+        }
+        out.reserve(n_tokens);
+        for (const auto & part : parts) {
+            out.insert(out.end(), part.begin(), part.end());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (vocab_cur == vocab && anchor_cur == anchor) {
+                for (const size_t i : misses) {
+                    store(std::string(piece(i)), std::move(parts[i]));
+                }
+                shrink();
+            }
+        }
+        return true;
+    }
+
+    // the pieces that were not used for the longest time go first
+    void shrink() {
+        if (n_bytes <= MAX_BYTES) {
+            return;
+        }
+        std::vector<std::pair<uint64_t, decltype(pieces)::iterator>> order;
+        for (auto it = pieces.begin(); it != pieces.end(); ++it) {
+            order.emplace_back(it->second.used, it);
+        }
+        std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        for (const auto & [used, it] : order) {
+            if (n_bytes <= MAX_BYTES/4*3) {
+                break;
+            }
+            n_bytes -= it->first.size() + it->second.tokens.size()*sizeof(llama_token);
+            pieces.erase(it);
+        }
+    }
+};
+
+static llama_tokens tokenize_prompt(const llama_vocab * vocab, const std::string & text, bool add_special, bool parse_special) {
+    static prompt_token_cache cache;
+    return parse_special ? cache.tokenize(vocab, text, add_special) : common_tokenize(vocab, text, add_special, parse_special);
+}
+
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special) {
     // If `add_bos` is true, we only add BOS, when json_prompt is a string,
     // or the first element of the json_prompt array is a string.
@@ -687,8 +950,7 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
             }
         }
     } else {
-        auto s = json_prompt.template get<std::string>();
-        prompt_tokens = common_tokenize(vocab, s, add_special, parse_special);
+        prompt_tokens = tokenize_prompt(vocab, json_prompt.template get_ref<const std::string &>(), add_special, parse_special);
     }
 
     return prompt_tokens;

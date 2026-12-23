@@ -21,6 +21,9 @@
 #include <exception>
 #include <functional>
 
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -2100,12 +2103,13 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     return std::nullopt;
 }
 
-static std::string common_chat_templates_generation_prompt(const common_chat_template & tmpl, const autoparser::generation_params & inputs) {
+// the prompt with the generation prompt is returned in gen_prompt
+static std::string common_chat_templates_generation_prompt(const common_chat_template & tmpl, const autoparser::generation_params & inputs, std::string & gen_prompt) {
     autoparser::generation_params params = inputs;
     params.add_generation_prompt = false;
     std::string no_gen_prompt    = common_chat_template_direct_apply_impl(tmpl, params);
     params.add_generation_prompt = true;
-    std::string gen_prompt       = common_chat_template_direct_apply_impl(tmpl, params);
+    gen_prompt                   = common_chat_template_direct_apply_impl(tmpl, params);
 
     size_t prefix_len = 0;
     size_t min_size = std::min(no_gen_prompt.size(), gen_prompt.size());
@@ -2113,6 +2117,25 @@ static std::string common_chat_templates_generation_prompt(const common_chat_tem
         prefix_len++;
     }
     return gen_prompt.substr(prefix_len);
+}
+
+// The differential analysis of a template renders dozens of small chats, ~10-20 ms, and depends on the template only
+static std::shared_ptr<const autoparser::autoparser> common_chat_template_analysis(const common_chat_template & tmpl) {
+    static std::mutex mutex;
+    static std::map<std::string, std::shared_ptr<const autoparser::autoparser>> cache;
+
+    const std::string key = tmpl.source() + '\0' + tmpl.bos_token() + '\0' + tmpl.eos_token();
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = cache.find(key);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+    auto analysis = std::make_shared<autoparser::autoparser>();
+    analysis->analyze_template(tmpl);
+    std::lock_guard<std::mutex> lock(mutex);
+    return cache.emplace(key, std::move(analysis)).first->second;
 }
 
 static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
@@ -2153,11 +2176,24 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         workaround::func_args_not_string(params.messages);
     }
 
-    params.generation_prompt = common_chat_templates_generation_prompt(tmpl, params);
+    std::string gen_prompt;
+    params.generation_prompt = common_chat_templates_generation_prompt(tmpl, params, gen_prompt);
 
     params.extra_context = common_chat_extra_context();
     for (auto el : inputs.chat_template_kwargs) {
         params.extra_context[el.first] = json::parse(el.second);
+    }
+
+    // R178: the prompt of a long conversation takes tens of milliseconds to render, so take the one rendered above when
+    // the extra context cannot change it: the template never names the variable, or it had the same value
+    if (params.add_generation_prompt) {
+        bool same = true;
+        for (const auto & [name, val] : params.extra_context.items()) {
+            same = same && (src.find(name) == std::string::npos || (name == "enable_thinking" && val == json(params.enable_thinking)));
+        }
+        if (same) {
+            params.rendered_prompt = std::move(gen_prompt);
+        }
     }
 
     if (!inputs.json_schema.empty()) {
@@ -2200,8 +2236,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
     try {
         LOG_DBG("%s: using differential autoparser\n", __func__);
-        struct autoparser::autoparser autoparser;
-        autoparser.analyze_template(tmpl);
+        const auto analysis = common_chat_template_analysis(tmpl);
+        const auto & autoparser = *analysis;
         auto auto_params = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
         auto_params.supports_thinking = autoparser.reasoning.mode != autoparser::reasoning_mode::NONE;
         if (auto_params.supports_thinking) {

@@ -550,6 +550,7 @@ static void test_buffer_size_zero() {
 
 // Test re-using gallocr for a different graph. The new graph has the same
 // total size, but one of the chunks is larger, so reallocation is required.
+// R176: a buffer that grows keeps its other chunks, and a chunk that grows gets 1/16 headroom.
 static void test_reallocation() {
     dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
     ggml_gallocr_ptr galloc;
@@ -579,7 +580,7 @@ static void test_reallocation() {
         bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
         GGML_ASSERT(result);
         check_all_allocated(graph);
-        GGML_ASSERT(backend.context->allocated_total() == 40);
+        GGML_ASSERT(backend.context->allocated_total() == 24 + (20 + 20 / 16));
     }
 }
 
@@ -620,6 +621,74 @@ static void test_reallocation_unread_leaf() {
     }
 }
 
+// R178: graphs with one structure at different sizes, like a ubatch and its shorter last part. The reserve is made for
+// the largest one, so no smaller one may need a larger buffer, whatever the order its tensors come and go in.
+static void noop_custom(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(dst);
+    GGML_UNUSED(ith);
+    GGML_UNUSED(nth);
+    GGML_UNUSED(userdata);
+}
+
+static void test_smaller_graphs_keep_buffer(size_t max_buffer_size) {
+    const int n_nodes = 80;
+    for (uint32_t seed = 1; seed <= 30; seed++) {
+        dummy_backend    backend = dummy_backend_init(max_buffer_size, /*align*/ 32);
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+        size_t           reserved = 0;
+
+        for (int scale = 1024; scale > 0; scale -= 31) {
+            ggml_init_params params{};
+            params.mem_size = 4 * n_nodes * ggml_tensor_overhead() + ggml_graph_overhead();
+            params.no_alloc = true;
+            ggml_context_ptr ctx_ptr(ggml_init(params));
+            ggml_context *   ctx   = ctx_ptr.get();
+            ggml_cgraph *    graph = ggml_new_graph(ctx);
+
+            uint32_t rnd  = seed;
+            auto     next = [&](uint32_t n) {
+                rnd = rnd * 1664525u + 1013904223u;
+                return (rnd >> 8) % n;
+            };
+
+            std::vector<ggml_tensor *> live = { make_input_1d(ctx, 4 * scale) };
+            for (int i = 0; i < n_nodes; i++) {
+                // a few sizes grow with the batch, the others are fixed; one in eight is large
+                const int64_t base = next(8) == 0 ? 256 + next(1024) : 1 + next(64);
+                const int64_t ne   = next(4) == 0 ? base : std::max<int64_t>(1, base * scale / 16);
+                ggml_tensor * src[2] = { live[next(live.size())], live[next(live.size())] };
+                ggml_tensor * t = ggml_custom_4d(ctx, GGML_TYPE_F32, ne, 1, 1, 1, src, 2, noop_custom, 1, nullptr);
+                ggml_format_name(t, "n%d", i);
+                ggml_build_forward_expand(graph, t);
+                if (live.size() < 6) {
+                    live.push_back(t);
+                } else {
+                    live[next(live.size())] = t;
+                }
+            }
+            // the largest graph has the most nodes: with equal counts the plan of the reserve is used as it is
+            for (int i = 0; i < (scale == 1024 ? 3 : scale % 3); i++) {
+                ggml_tensor * src[1] = { live[i] };
+                ggml_build_forward_expand(graph, ggml_custom_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1, src, 1, noop_custom, 1, nullptr));
+            }
+
+            const bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
+            GGML_ASSERT(result);
+            check_all_allocated(graph);
+            check_no_overlap(graph);
+            for (int i = 0; i < ggml_graph_n_nodes(graph); i++) {
+                ggml_tensor * t      = ggml_graph_node(graph, i);
+                const size_t  offset = (char *) t->data - (char *) ggml_backend_buffer_get_base(t->buffer);
+                GGML_ASSERT(offset + ggml_nbytes(t) <= ggml_backend_buffer_get_size(t->buffer));
+            }
+            if (reserved == 0) {
+                reserved = backend.context->allocated_total();
+            }
+            GGML_ASSERT(backend.context->allocated_total() == reserved);
+        }
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -642,5 +711,7 @@ int main() {
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
     run("test_reallocation_unread_leaf", test_reallocation_unread_leaf);
+    run("test_smaller_graphs_keep_buffer(SIZE_MAX)", []() { test_smaller_graphs_keep_buffer(SIZE_MAX); });
+    run("test_smaller_graphs_keep_buffer(512K)", []() { test_smaller_graphs_keep_buffer(512 * 1024); });
     return 0;
 }

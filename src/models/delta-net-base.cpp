@@ -646,7 +646,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay_at(
     cb(conv_input, "conv_input", il);
 
     // keep: the new tokens stay pending behind the window, else commit the last state_cols columns
-    const int64_t n_dst = llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens) ? state_cols + n_seq_tokens : state_cols;
+    const int64_t n_dst = llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens, n_seqs, n_outputs) ? state_cols + n_seq_tokens : state_cols;
 
     ggml_tensor * tail = ggml_view_3d(ctx0, conv_input, n_dst, channels, n_seqs,
             conv_input->nb[1], conv_input->nb[2],
@@ -698,7 +698,7 @@ ggml_tensor * llm_build_delta_net_base::build_gdn_replay(
 
     if (!inp->rep_active) {
         // D148: a prompt ubatch with nothing to replay: the plain gdn op (the replay variants are slower)
-        GGML_ASSERT(!llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens));
+        GGML_ASSERT(!llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens, n_seqs, n_outputs));
         // fused: the k heads are not repeated under rs_replay
         auto attn_out = build_delta_net_fused(q, k, v, g, b, s, il);
         cb(attn_out.first, "attn_output", il);
@@ -719,7 +719,7 @@ ggml_tensor * llm_build_delta_net_base::build_gdn_replay(
     ggml_tensor * pv  = gather(spv,  cv);
     ggml_tensor * pgb = gather(spgb, cgb);
 
-    const bool keep = llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens);
+    const bool keep = llama_rs_replay_keep(cparams.n_rs_seq, n_seq_tokens, n_seqs, n_outputs);
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
