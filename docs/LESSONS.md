@@ -1,0 +1,166 @@
+# Lessons: machine, measuring, traps
+
+Knowledge that is not obvious from the code and cost runs to find. Moved here on 2026-12-23 from the agents' private
+memory. The rules everyone must follow are in [AGENTS.md](../AGENTS.md); speeds are in [RESULTS.md](RESULTS.md); variables in
+[ENV_VARS.md](research/ENV_VARS.md); open work in [DEFERRED.md](../DEFERRED.md). Read the section you need, not the whole file.
+
+Add an entry only if it is final and would be hit again. A result of one study belongs in its note.
+
+- [Machine and memory limits](#machine-and-memory-limits)
+- [Measuring](#measuring)
+- [ROCm on Windows](#rocm-on-windows)
+- [Experts and KV outside VRAM](#experts-and-kv-outside-vram)
+- [Qwen4 graph and MTP](#qwen4-graph-and-mtp)
+- [Quality checks](#quality-checks)
+- [Build](#build)
+- [Vulkan (paused)](#vulkan-paused)
+- [Other](#other)
+
+## Machine and memory limits
+
+- **WDDM budget.** 15,419-15,421 MiB of 16,304 per card. Past it prompts get 2-10x slower. The card with the output layer must
+  stay inside it (305 MiB over gave 1708, 3559 or 4805 t/s from run to run); the other card ran at full speed 326 MiB over,
+  but not when a desktop lives on it (128 MiB over cut prompts 4x). `serve.ps1` knows this (D168).
+- **Slow prompt at normal decode speed means spilled VRAM**, not a slow kernel. Memory counters of a fast and a slow run can
+  be equal to the MiB, because they do not show which heap a buffer is in.
+- **PCIe.** Lanes 8-15 of the CPU do not work: with two cards the lower slot is x4 (7.2 GB/s), the upper x8 (14.4 GB/s).
+  Accepted until the CPU or the board is replaced. Card numbers can swap after a reboot.
+- **Pinned memory.** Vulkan gets about half of the RAM; HIP about 24 GiB per process.
+- **RAM flips bits.** Four mixed DIMMs at 3933 MT/s: 2 flips in 4.09 TB of plain CPU copies. A damaged page of a GGUF in the
+  file cache once failed the gate on both backends. Before blaming code for one different golden or logprob:
+  `python -I build_logs/nemochonk/cachecheck.py <gguf>` (cached against unbuffered SHA-256),
+  `uv run --no-project --with numpy python -I build_logs/nemochonk/ramcopy.py 480 8`, then repeat the gate once. The final
+  proof (the same tests with slower RAM) is open.
+- **Crashes** come at the start or exit of a GPU server, not under load: WHEA 18 (CPU) and `dxgmms2.sys`. Read the System log
+  before blaming code, prefer one server with many requests over many restarts, and ask before repeating a test that rebooted
+  the machine.
+- **A hard-killed GPU server** can leave all GPU work 3.4x slower without an error until the driver is reset
+  (Win+Ctrl+Shift+B) or the machine reboots.
+- **Undervolt** is dropped for good: the hot spot reached 100 C and hipBLAS gave rare wrong results with it (R173 3t).
+- Binaries built on the older Ryzen 7700 machine use AVX-512 and die here with 0xC000001D.
+- A sawtooth in VRAM use is the prompt scheduler giving its buffer back (`LLAMA_TG_DROP_PP_SCHED=0` keeps it). Counters that grow
+  1-2 MiB per request and stop near +230 MiB are the driver, not a leak (D169 section 10).
+
+## Measuring
+
+- Do not poll `\GPU Engine(*)` counters during a run: decode halves. `\GPU Adapter Memory` and `\GPU Process Memory` are safe.
+- `serve.ps1 -Json`, `-DryRun` and `lab ... --dry-run` list the devices, which is GPU discovery: only while no server runs.
+- Remove `AMD_LOG_LEVEL` and other `AMD_`/`HIP_`/`GGML_`/`LLAMA_` variables from the shell first. A left-over log level cost
+  11-18% of prompt speed.
+- Timing code inside a kernel (`clock64`) is not neutral and hits two variants differently (up to -32%). Keep it behind a
+  compile-time flag and repeat the comparison without it.
+- Compare neighbours within one session: heat and background move absolute numbers by 3-10% over a series. A run after six
+  others is no baseline.
+- Compare one card with two only within one harness: `llama-bench` does not sample, the server does.
+- Decode depends on the length of the answer. State how many tokens a number covers.
+- The first run after a model switch or a new binary is slower (cold file mapping, on Vulkan also shader compilation: 4.2 s
+  against 0.04). Discard it.
+- Sampling as a model card recommends it (temp 1.0) costs MTP up to 18% of decode against the bench default.
+- `llama-bench`: `-fa` takes 0 or 1, `-dev` and `-ts` separate with `/` (a comma starts a sweep), traces need `-v`. It is
+  useless for Qwen4 Q6, which spills there.
+- ROCm trace per node: `GGML_HIP_DISABLE_GRAPHS=1 GGML_TRACE_CUDA_NODE_TIMING=1` plus `_EVENTS=1`. `GGML_TRACE_CUDA_TIMELINE=1`
+  ties GPU events to host time. Without `_SYNC`, `GGML_TRACE_MMVQ_TIMING` shows only the launch.
+- `bench2`: success is the line `bench2: DONE`, not the exit code; 98K lanes need `--task-hard-timeout 180`; never
+  `--no-start`; `--spec-type` adds up when it is given twice.
+
+## ROCm on Windows
+
+- **Idle cards are slow cards** (D145). A card without commands for a few ms runs the next graph of small kernels 15-20% slower,
+  and a layer split idles each card for half a token. An empty kernel every 50 us fixes it (`GGML_HIP_KEEPALIVE_US`, on with two
+  or more devices). Power settings, ULPS, HAGS and ASPM did not help.
+- **A graph starts only after its predecessor finished** (D149). The runtime processes `hipGraphLaunch` once the work before it
+  is done, 1.6-2 ms before the GPU starts, and every dependency between queues is resolved on the host. So the first kernel of
+  the next card's graph spins on a flag in coherent pinned memory that the other card's last kernel sets
+  (`GGML_ROCM_SPIN_HANDOFF`, 1 s limit): Qwen4 72.8 -> 79.3 t/s. A graph that may take longer must not use it.
+- **Every pointer argument is looked up, used or not.** A pointer one past the end of a buffer belongs to the next
+  allocation; if that has no memory on the kernel's card, the queue thread dies in `amdhip64_7.dll` (R178). `gdb` hides this
+  crash; a vectored exception handler that prints registers found it.
+- **Freed VRAM stays committed** below about 2 GiB, and the runtime holds ~230 MB more than Vulkan. Keep one block and lend
+  it out (the expert arena, R177) instead of freeing and allocating. Growing pinned buffers must grow geometrically.
+- A layer split serializes a token: the second card adds memory, not decode speed. `-sm row` gave 1.4 t/s, peer copies do
+  not exist on RDNA4 under Windows (D104, D138).
+- fp8 matrix units are 1.9x faster than f16 alone, but attention waits for its operands, so f8 KV saves memory, not time, in
+  decode. A wrong attention kernel can ruin the prompt without any effect on speed: always compare tokens.
+- q8_0 KV drops NemoChonk to dense attention (561 t/s); use `f8_e4m3`. NVFP4 files ran at 79 t/s on ROCm 7.2.
+- Bit-exact kernels under `-ffast-math`: `#pragma clang fp reassociate(off)`, `fmaf`, and `asm volatile("" : "+v"(v))`.
+- `small` is a macro in the Windows headers.
+
+## Experts and KV outside VRAM
+
+- A miss of the expert cache costs link speed, about 61 us per expert at 31 GB/s and 130 us at 14.6; an expert from a cold
+  drive about 1 ms. Decode loss is misses times that price, so slots and the x8 card decide.
+- The answer uses other experts than the prompt: 3.2-3.7 of 8 shared with the last prompt tokens, 4.8-5.1 with the end of
+  the last answer. Warm-up at the tail of the queue saves 24% of the misses and is close to the best possible policy; LFU
+  is worse, predicting layer l+1 from layer l finds under 1% (D159).
+- Experts read from disk come out of the file cache at 9-12 GB/s: RAM beyond the pinned limit for free.
+- Large ubatches need VRAM (about 2.5 GB per card from 1024 to 4096 without slices), which eats what moving experts out saved.
+- Only weights may be read from host memory while the queue runs. CPU compute memory is reused earlier, which once
+  produced wrong answers that any debug callback made disappear (D159).
+- A new cache or prefetch path is compared with the old one bit for bit: `build_logs/nemochonk/seltest.py`.
+- The PLE table (`per_layer_token_embd`) lives on the CPU; Q6 streams it from the drive (`LLAMA_PLE_STREAM=1`, never with
+  `--no-mmap`). It is very sensitive to quantization: only q8_0 keeps Q6 quality (D155, D156).
+
+## Qwen4 graph and MTP
+
+These notes replace the missing D147-D149 reports.
+
+- A condition on `cont` in `qwen4exp.cpp` must test `ubatch.n_tokens > 1`, not `ggml_is_contiguous`. The last prompt layer
+  narrows to the output rows, the topology changes and the allocator takes 115 ms per ubatch (prompt -35%).
+- Rebuilding the hyper-connection block for a SCALE-SIGMOID-SCALE fusion: decode 0%, prompt -35%. Rejected.
+- A second `tok_embd` on the output card for the draft costs 0.5 GB and dropped MTP from 90 to 23 t/s, hence
+  `LLAMA_QWEN4EXP_MTP_EMBD_COPY` is off.
+- After a change of the k-pool layout run with `LLAMA_KPOOL_VERIFY=1`.
+- Duplicate expert ids of a row collapse in the `MUL_MAT_ID` prepass; buffers sized for `n_tokens * n_used` then have an
+  unwritten tail. Reading it as row numbers crashed HIP.
+- Rejected drafts are rolled back by replay on the device for `qwen4exp` and `qwen35` (`LLAMA_RS_REPLAY=0`: state snapshots);
+  `qwen35moe` still uses snapshots.
+- The MTP window: a row of the tail costs ~1 ms because the draft context decodes it. The device handoff has a limited
+  number of rows; a tail of 913 aborted the server.
+- After a context checkpoint is restored, the MTP carry-over must be reset (`common/speculative.cpp`). The break for a
+  checkpoint must not cut the draft window (`server-context.cpp`): acceptance 57 -> 83%.
+- Check MTP output on a prompt that must continue. On a finished sentence greedy decoding may stop or go on, both correct.
+- In views of the K-scale cache the stream offset is `row_size(n_blk) * kv_size * s0`.
+- The 682 MiB of Qwen3.8 in RAM are its input layer, not a missing offload.
+
+## Quality checks
+
+- Qwen4 is chaotic (top-k of the indexer and of the router): upstream against itself at another ubatch gives KLD 0.016. Judge
+  a change against that floor, not against zero. Qwen3.8's floor is 0.0012 (D163, D171).
+- With `--kl-divergence` the tool reports the base PPL about 0.2% too low; compare with the reference's own final estimate.
+- MTP verification is judged with `llama-perplexity -ub 3` against a Q6 reference.
+- An early greedy divergence is a signal, not "expected quantization": a bug that cost 37% of quality was visible at token 5.
+- Nonsense with one KV type only: compare cache bytes with the other backend. It was an index error once.
+- Upstream's `quantize_mmq_q8_1` summed unquantized activations; ours does not (`GGML_CUDA_MMQ_SUM_UNQUANTIZED=1`: old way).
+- The system numpy (MinGW) crashes at random on import. Use C++ or `uv run --with numpy`.
+
+## Build
+
+- `build-rocm102` is shared: look for new strings in `ggml-hip.dll`, `llama.dll`, `llama-common.dll`. The Vulkan build is static.
+- ROCm needs the Visual Studio Build Tools 2022 (`rc.exe`). In any shell that starts a server the SDK `bin` comes first, or
+  the process ends with 0xC0000135 and `serve.ps1` reports "no discrete GPU found". `scripts/lab/env.ps1` sets it up.
+- `third_party/rocwmma` is used by `build-rocm102` although the SDK has its own.
+- PowerShell 5.1 writes `git diff > file` as UTF-16. In PowerShell a function named `R` is hidden by the alias `r`.
+
+## Vulkan (paused)
+
+Kept for the day the work goes on; see AGENTS.md, "Current focus".
+
+- Decode of Qwen4 is bound by launches and barriers, not bytes (D157): 2065 dispatch groups and 1433 barriers per token, about
+  1.35 us per barrier. Rejected: large workgroups for mat-vec (-8 to -12%), more rows per group.
+- `vkQueueSubmit` costs 15-60 us, so command buffer replay makes at most two calls per graph (D165).
+- The keepalive needs a queue of its own, or it waits behind the graph of the other card (D168).
+- A shader can wait for the host in the middle of a command buffer only through `VK_AMD_device_coherent_memory` (2-8 us per
+  exchange). Ordinary host-visible memory is cached by the GPU. `atomicAdd(x, 0)` as a read hangs it.
+- `unary_mul.comp` needs `precise`, or the fused result differs by 1-2 ulp from the separate one (D169 section 17).
+- `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` is set in every harness: placement of buffers was unpredictable without it.
+- MTP with a quantized KV keeps the last 8-12 layers in f16; `LLAMA_VK_MTP_KV_LAST_F16=N` overrides that.
+- `.spvasm`: run `spirv-as --target-env=spv1.5` and `spirv-val`; ninja misses an edit within the same second, `touch` the file.
+- The backend is one translation unit: `GGML_VULKAN_LTO` compiles it in parallel (65 -> 27 s for an edit).
+
+## Other
+
+- GUI 2.0 does not reload code; restart it. The form state lives in `build_logs/gui2/*-state.json`, not in the URL. A device scan
+  without a backend hint must ask both backends.
+- RPC: client and server must come from the same build. The size of a quantized tensor is asked from the server
+  (q3_K and q6_K are padded there). A NULL mask means full attention. Status and levers: `docs/research/rpc-vulkan/`.
+- The disk prompt cache and the state of the QSA indexer in saved sequences: D160.

@@ -34,7 +34,13 @@ tiers are active work of R173, not deferred.
 
 ## 3. Vulkan, deferred on purpose
 
-Nothing is deferred here. Closed on 2026-12-20: G2 ported, bit-exact here and no speed change (D165 §8.17);
+All Vulkan work is paused since 2026-12-23 by user decision (AGENTS.md, "Current focus").
+
+| What | Why it waits | Read | Closes with |
+| --- | --- | --- | --- |
+| **Expert selection for short prompts** - load only the experts a batch needs, as ROCm does | Vulkan is paused | [R179](docs/research/experiments/R179_expert_selection.md) | a port, bit-identical in `seltest.py`, with the first-word times of one-card Qwen4 Q6 |
+
+Closed on 2026-12-20: G2 ported, bit-exact here and no speed change (D165 §8.17);
 replay rollback for `qwen35moe` dropped, the fork has no such model (D169 §14); `-np 2` on the dense model
 measured (D169 §15); the one-card drafter lanes measured and `-Mtp` kept on one card where it puts no layer
 on disk (D169 §16); ub 4096 on Q6 rejected and `-ts 22,20` is the plan's own pick now (D168, 2026-12-20);

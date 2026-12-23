@@ -42,6 +42,7 @@ read once at backend init (some cached per pipeline family).
 | Var | Purpose |
 | --- | --- |
 | `GGML_CUDA_GRAPH_OPT` / `GGML_CUDA_DISABLE_FUSION` | graph optimization / fusion toggles |
+| `GGML_CUDA_FUSION_SKIP=NAME[,NAME...]` / `GGML_CUDA_FUSION_TRACE=1` | diagnostics: refuse fusions by name (prefix match; a composite that uses the refused part goes too) / log each fusion name once when it first fires. The names are in `ggml-cuda/runtime/runtime_graph.inc` |
 | `GGML_CUDA_ALLOW_RDNA4_GRAPH_OPT` | enable RDNA4-specific graph optimizations |
 | `GGML_HIP_DISABLE_GRAPHS` | disable HIP graphs entirely |
 | `GGML_CUDA_WDDM_STRICT_GLOBAL` / `GGML_CUDA_NO_WDDM_BUDGET` | WDDM memory budget controls |

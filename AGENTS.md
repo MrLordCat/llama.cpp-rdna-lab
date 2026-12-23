@@ -25,6 +25,36 @@ Do not hard-code an absolute path in new scripts. Older notes name
 `D:\GitHub\llama.cpp-with-GUI`, `C:\Users\Chris\...` or a `D:\GitHub\llama.cpp-gui2`
 worktree: those are earlier machines and checkouts, historical only.
 
+## Current focus (user, 2026-12-23)
+
+- **ROCm only.** Do not change, tune, port to or benchmark Vulkan until the user says so. An idea for Vulkan goes to
+  `DEFERRED.md`. A change of shared code (`src/`, `common/`, the ggml core, the server) must still build there, no more.
+- Main model: Qwen4-35B-A3B (`qwen4exp`, Q4 and Q6). Control: Qwen3.8-27B Q4_K_M. NemoChonk Nano 95B-A7B has its own goal: a
+  large context, prompts at 2000 t/s, writing at 40 t/s, without paying in quality.
+- Where the work stands: the newest `R###` note, its "Next" list, and `DEFERRED.md`.
+
+## Working rules of the user
+
+- Work on `master` only, no new branches. Commit locally when a stage is done. Push only on an explicit command; one
+  command covers one push.
+- The GPUs are free unless the user says otherwise; no permission is needed for a normal benchmark. Ask before a single GPU run
+  longer than 10 minutes. Never run the full `test-backend-ops`, only `-o`/`-p` selections.
+- No long chains of runs. The cheapest check that can fail comes first, long ones only when it passed. Name the duration in
+  advance, show each result, write documents while a run goes on. The full gate runs once, before the commit.
+- What does not fit in VRAM runs one context tier lower (475K, 256K, 128K). No plans at the edge without a separate command.
+- Do not spend time on a ROCm gap whose cause is how Windows allocates VRAM.
+- Do not copy upstream by default. Something missing is a chance to build it better for this machine; upstream is the
+  reference for correct output.
+- Every adopted change gets a fresh neighbouring measurement and a correctness check, recorded in `docs/research/`.
+- The main README keeps the main results only (agent sessions). Details and the L3 table (64K prompt, `readme-*` lanes) stay
+  in `docs/RESULTS.md`; keep both. A new model gets a `readme-*` and an `agent-*` lane.
+- Show live output of long commands (`| Tee-Object`), not an empty terminal.
+- The cards run at stock voltage.
+- Replies to people outside are written as "I": the project has one author. Draft them, do not post.
+- Closed, do not reopen: turboquant, Q4_K16, DFlash, Q3_K_S, release v0.1.0, ROCm 7.x.
+- Facts about the machine, traps of measuring and of the code: [docs/LESSONS.md](docs/LESSONS.md). Read the section that
+  fits the task before starting; put new final lessons there, not into the agents' memory.
+
 ## Supported backends
 
 Only these local compute backends are supported:
@@ -45,7 +75,8 @@ removed backends. `ggml/src/ggml-cuda` is retained only as the CUDA-compatible
 source layer compiled by `ggml-hip`; its native CUDA CMake entry point is
 intentionally removed. Read `docs/SUPPORTED_BACKENDS.md`.
 
-NaN+
+## Supported models and tools
+
 - Runtime model implementations are deliberately limited to the entire Qwen
   family (`qwen`, Qwen2/3/3.5/4-exp, MoE, Next and VL variants) and BitNet,
   which is the loader used by `Ternary-Bonsai-27B-PQ2_0.gguf`.
@@ -158,12 +189,7 @@ scripts/bench2.py
 
 ## Performance policy
 
-- The primary production and performance model is Qwen3.8-27B Q4_K_M
-  (rebased from Qwen3.6 2026-08-14; same qwen35 architecture family). The
-  safe baseline is the dual-ROCm 49K lane from D089. Qwen4-35B-A3B runs next
-  to it on Vulkan (README). The Q3_K_S lane and its `2000 prompt tok/s`
-  objective were closed on 2026-12-20 by user decision
-  (`QWEN_SPEED_RESEARCH.md`).
+- The models and their goals are in "Current focus" above.
 - Preserve model-scoped targets: a number measured on one model or quant is
   not a claim for another.
 - MTP performance is measured against an adjacent `spec=none` decode baseline.
