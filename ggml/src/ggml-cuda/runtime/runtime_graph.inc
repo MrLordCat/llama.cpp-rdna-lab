@@ -3993,6 +3993,9 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
     if (step_lds > 48 * 1024) {
         return false;
     }
+#if defined(GGML_USE_HIP)
+    ggml_cuda_lmoe_legacy_step(ctx, lead);
+#endif
     ggml_cuda_expert_trace(ctx, node->src[0], ids);
     const int64_t t0 = ggml_cuda_expert_cache_stats_begin(ctx);
     bool feed = false;
@@ -4109,6 +4112,165 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
     }
     return true;
 }
+
+#if defined(GGML_USE_HIP)
+// R185: MUL_MAT_ID(up) -> SCALE -> TANH -> SCALE -> RELU -> SQR -> MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs ->
+// n-1 ADDs (NemoChonk, build_moe_ffn) in the four launches of latent-moe.cu. Experts behind a cache: the ones it does not hold are
+// computed on the CPU (runtime_expert_cpu.inc). Returns the number of nodes after i it computed too, 0 = none, not even i.
+// GGML_CUDA_LATENT_MOE=0: off.
+static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = ggml_cuda_expert_cpu_env("GGML_CUDA_LATENT_MOE", 1) != 0;
+    ggml_tensor * up = cgraph->nodes[i];
+    if (!enabled || up->op != GGML_OP_MUL_MAT_ID || up->src[0]->type != GGML_TYPE_MXFP4 ||
+            ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_RDNA3) {
+        return 0;
+    }
+    const ggml_tensor * x   = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    if (n_used < 2 || n_used * n_tok > GGML_LMOE_MAX_IN || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            x->type != GGML_TYPE_F32 || x->ne[0] != GGML_LMOE_N_IN || x->ne[1] != 1 || x->ne[2] != n_tok || x->ne[3] != 1 ||
+            up->src[0]->ne[0] != GGML_LMOE_N_IN || up->src[0]->ne[1] != GGML_LMOE_N_FF || up->src[0]->nb[1] != GGML_LMOE_ROW_UP) {
+        return 0;
+    }
+    const int count = (int) (8 + n_used + (n_used - 1));
+    if (i + count > cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor ** n = cgraph->nodes + i;
+    const auto unary = [&](int k, ggml_unary_op op) { return n[k]->op == GGML_OP_UNARY && ggml_get_unary_op(n[k]) == op; };
+    if (n[1]->op != GGML_OP_SCALE || !unary(2, GGML_UNARY_OP_TANH) || n[3]->op != GGML_OP_SCALE || !unary(4, GGML_UNARY_OP_RELU) ||
+            n[5]->op != GGML_OP_SQR || n[6]->op != GGML_OP_MUL_MAT_ID || n[7]->op != GGML_OP_MUL) {
+        return 0;
+    }
+    for (int k = 1; k < 6; k++) {
+        if (n[k]->src[0] != n[k - 1] || n[k]->type != GGML_TYPE_F32) {
+            return 0;
+        }
+    }
+    ggml_tensor *       down = n[6];
+    const ggml_tensor * mul  = n[7];
+    const ggml_tensor * w    = mul->src[1];
+    if (down->src[1] != n[5] || down->src[2] != ids || down->src[0]->type != GGML_TYPE_MXFP4 || down->src[0]->ne[0] != GGML_LMOE_N_FF ||
+            down->src[0]->ne[1] != GGML_LMOE_N_IN || down->src[0]->nb[1] != GGML_LMOE_ROW_DOWN || mul->src[0] != down || w->type != GGML_TYPE_F32 ||
+            w->ne[0] != 1 || w->ne[1] != n_used || w->ne[2] != n_tok || w->ne[3] != 1) {
+        return 0;
+    }
+    if (ggml_get_op_params_f32(n[1], 1) != 0.0f || ggml_get_op_params_f32(n[3], 1) != 0.0f) {
+        return 0;  // a bias
+    }
+    // the views by rank, then ((v0 + v1) + v2) + ...
+    for (int64_t k = 0; k < n_used; k++) {
+        const ggml_tensor * v = n[8 + k];
+        if (v->op != GGML_OP_VIEW || v->src[0] != mul || v->ne[0] != GGML_LMOE_N_IN || v->ne[1] != n_tok || v->ne[2] != 1 || v->ne[3] != 1 ||
+                v->nb[1] != mul->nb[2] || v->view_offs != mul->view_offs + (size_t) k * mul->nb[1]) {
+            return 0;
+        }
+    }
+    for (int64_t k = 0; k + 1 < n_used; k++) {
+        const ggml_tensor * a = n[8 + n_used + k];
+        if (a->op != GGML_OP_ADD || a->type != GGML_TYPE_F32 || a->src[0] != (k == 0 ? n[8] : n[8 + n_used + k - 1]) || a->src[1] != n[9 + k]) {
+            return 0;
+        }
+    }
+    ggml_op ops[8 + 2 * GGML_LMOE_MAX_IN];
+    for (int k = 0; k < count; k++) {
+        ops[k] = n[k]->op;
+    }
+    const int out_idx = i + count - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &out_idx, 1)) {
+        return 0;
+    }
+    ggml_tensor * out = cgraph->nodes[out_idx];
+
+    ggml_lmoe_call c;
+    c.x          = (const char *) x->data;
+    c.x_stride   = x->nb[2];
+    c.ids        = (const char *) ids->data;
+    c.ids_nb0    = ids->nb[0];
+    c.ids_nb1    = ids->nb[1];
+    c.w          = (const char *) w->data;
+    c.w_nb0      = w->nb[1];
+    c.w_nb1      = w->nb[2];
+    c.n_used     = (int) n_used;
+    c.n_tok      = (int) n_tok;
+    c.inv_limit  = ggml_get_op_params_f32(n[1], 0);
+    c.limit      = ggml_get_op_params_f32(n[3], 0);
+    c.dst        = (char *) out->data;
+    c.dst_stride = out->nb[1];
+
+    ggml_lmoe_weights lw;
+    ggml_cuda_expert_cache * lead = nullptr;
+    const auto in_vram = [&](const ggml_tensor * t) {
+        const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        return buf != nullptr && buf->buft == ggml_backend_cuda_buffer_type(ctx.device);
+    };
+    if (in_vram(up->src[0]) && in_vram(down->src[0])) {
+        lw.up          = (const char *) up->src[0]->data;
+        lw.down        = (const char *) down->src[0]->data;
+        lw.stride_up   = up->src[0]->nb[2];
+        lw.stride_down = down->src[0]->nb[2];
+    } else {
+        if (!ggml_cuda_expert_cpu_enabled() || !ggml_cuda_expert_cacheable(up) || !ggml_cuda_expert_cacheable(down)) {
+            return 0;
+        }
+        std::vector<ggml_tensor *>            nodes;
+        std::vector<ggml_cuda_expert_cache *> caches;
+        lead = ggml_cuda_expert_group_get(ctx, cgraph, i, nodes, caches);
+        if (lead == nullptr || caches.size() != 2 || nodes[0] != up || nodes[1] != down || caches[0] != lead) {
+            return 0;
+        }
+        if (!lead->lmoe_job) {
+            if (lead->slots > ggml_cuda_lmoe_job::FILLED) {
+                return 0;
+            }
+            auto job = std::make_shared<ggml_cuda_lmoe_job>(lead->n_exp, ctx.stream());
+            job->up   = caches[0];
+            job->down = caches[1];
+            for (int k = 0; k < 2; k++) {
+                ggml_lmoe_zero_pad(caches[k]->w, caches[k]->stride, caches[k]->pad, 0, caches[k]->in_use(), ctx.stream());
+                job->pinned[k] = caches[k]->file == nullptr;
+                job->src[k]    = (const uint8_t *) caches[k]->key;
+                if (!job->pinned[k]) {
+                    const char * view = ggml_cuda_disk_view(caches[k]->file);
+                    if (view == nullptr) {
+                        return 0;
+                    }
+                    job->src[k] = (const uint8_t *) view + caches[k]->file_off;
+                }
+            }
+            lead->lmoe_job = std::move(job);
+        }
+        lead->lmoe_job->ctx = &ctx;
+        lw.up          = caches[0]->w;
+        lw.down        = caches[1]->w;
+        lw.stride_up   = caches[0]->stride;
+        lw.stride_down = caches[1]->stride;
+        lw.meta        = lead->meta;
+        lw.want        = lead->lmoe_job->want_dev();
+        lw.filled      = lead->lmoe_job->filled_dev;
+        lw.n_exp       = lead->n_exp;
+        lw.cap         = lead->slots;
+        lw.slots       = lead->in_use();
+        lw.job         = (uint64_t) (uintptr_t) lead->lmoe_job.get();
+    }
+    if (!ggml_lmoe_call_ok(lw, c)) {
+        return 0;
+    }
+    int64_t t0 = 0;
+    if (lead != nullptr) {
+        ggml_cuda_expert_trace(ctx, up->src[0], ids);
+        t0 = ggml_cuda_expert_cache_stats_begin(ctx);
+    }
+    ggml_lmoe_launch(ggml_cuda_lmoe_get(ctx)->s, lw, c, ctx.stream());
+    if (lead != nullptr) {
+        ggml_cuda_expert_cache_stats(ctx, lead, n_used * n_tok, 2 * GGML_LMOE_EXPERT, t0);
+    }
+    ggml_cuda_fusion_trace("LATENT_MOE");
+    return count - 1;
+}
+#endif
 
 static bool ggml_cuda_host_stage_gather_experts(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st) {
     const bool enabled = ggml_cuda_expert_gather_enabled();
@@ -4292,7 +4454,7 @@ static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cud
     }
     const int depth = ggml_cuda_expert_prefetch_depth();
     if (pf.stream == nullptr) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&pf.stream, cudaStreamNonBlocking));
+        pf.stream = ggml_cuda_stream_apart({ ctx.stream() });
         for (int s = 0; s < depth; s++) {
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.ready[s], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.freed[s], cudaEventDisableTiming));
@@ -4354,9 +4516,9 @@ static int ggml_cuda_prefetch_take_slot(ggml_cuda_expert_prefetch & pf) {
     return s;
 }
 
-static void ggml_cuda_prefetch_disk_streams(ggml_cuda_expert_prefetch & pf) {
+static void ggml_cuda_prefetch_disk_streams(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf) {
     if (pf.rstream == nullptr) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&pf.rstream, cudaStreamNonBlocking));
+        pf.rstream = ggml_cuda_stream_apart({ ctx.stream(), pf.stream });
         for (int k = 0; k < GGML_CUDA_DISK_PIPE_SLOTS; k++) {
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.filled[k], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.copied[k], cudaEventDisableTiming));
@@ -4365,8 +4527,8 @@ static void ggml_cuda_prefetch_disk_streams(ggml_cuda_expert_prefetch & pf) {
 }
 
 // the tensor from its file through the staging buffer to dst, read and copy overlapping
-static void ggml_cuda_prefetch_disk_pipeline(ggml_cuda_expert_prefetch & pf, ggml_cuda_disk_source * ds, char * stage, char * dst) {
-    ggml_cuda_prefetch_disk_streams(pf);
+static void ggml_cuda_prefetch_disk_pipeline(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, ggml_cuda_disk_source * ds, char * stage, char * dst) {
+    ggml_cuda_prefetch_disk_streams(ctx, pf);
     if (ds->pieces.empty()) {
         // twice as many pieces as slots; a piece fits its slot because the staging holds the largest disk tensor
         const size_t slot = (ggml_cuda_disk_stages[ds->device].size / GGML_CUDA_DISK_PIPE_SLOTS) & ~(size_t) 4095;
@@ -4587,7 +4749,7 @@ static void ggml_cuda_prefetch_selected(ggml_backend_cuda_context & ctx, ggml_cu
         GGML_ABORT("ggml_cuda: disk tier: %s is not a whole registered tensor", src0->name);
     }
     char * stage = ggml_cuda_disk_stage_get(ctx.device);
-    ggml_cuda_prefetch_disk_streams(pf);
+    ggml_cuda_prefetch_disk_streams(ctx, pf);
     const size_t slot = (ggml_cuda_disk_stages[ctx.device].size / GGML_CUDA_DISK_PIPE_SLOTS) & ~(size_t) 4095;
     const size_t per  = std::min(slot, n / (2 * GGML_CUDA_DISK_PIPE_SLOTS)) / eb;
     GGML_ASSERT(per > 0);
@@ -4629,7 +4791,7 @@ static void ggml_cuda_prefetch_enqueue(ggml_backend_cuda_context & ctx, ggml_cud
         const bool pipeline = ggml_cuda_disk_pipeline_enabled();
         ds->dst = ggml_cuda_disk_stage_get(ctx.device);
         if (pipeline && n >= GGML_CUDA_DISK_PIPE_MIN) {
-            ggml_cuda_prefetch_disk_pipeline(pf, ds, ds->dst, pf.slot[s]);
+            ggml_cuda_prefetch_disk_pipeline(ctx, pf, ds, ds->dst, pf.slot[s]);
         } else {
             CUDA_CHECK(cudaLaunchHostFunc(pf.stream, ggml_cuda_disk_read_whole_cb, ds));
             CUDA_CHECK(cudaMemcpyAsync(pf.slot[s], ds->dst, n, cudaMemcpyHostToDevice, pf.stream));
@@ -4712,7 +4874,13 @@ static void ggml_cuda_expert_arena_sync(ggml_backend_cuda_context & ctx) {
     if (rows == a.active) {
         return;
     }
+    ggml_cuda_lmoe_settle(ctx, true);
     for (const ggml_cuda_expert_cache * c : a.caches) {
+#if defined(GGML_USE_HIP)
+        if (rows > a.active && c->lead != nullptr && c->lead->lmoe_job != nullptr) {
+            ggml_lmoe_zero_pad(c->w, c->stride, c->pad, std::min(c->slots, a.active), std::min(c->slots, rows), ctx.stream());
+        }
+#endif
         if (c->meta == nullptr || (c->lead != nullptr && c->lead != c)) {
             continue;
         }
@@ -4748,6 +4916,7 @@ static char * ggml_cuda_expert_arena_scratch(int device, size_t bytes) {
 static void ggml_cuda_expert_arena_layout(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
     ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx.device];
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    ggml_cuda_lmoe_settle(ctx, true);
     a.building = true;
     std::vector<ggml_tensor *>            nodes;
     std::vector<ggml_cuda_expert_cache *> caches;
@@ -4791,6 +4960,7 @@ static void ggml_cuda_expert_arena_layout(ggml_backend_cuda_context & ctx, const
         c->stride = a.row;
         c->pad    = a.pad;
         c->w      = a.base + off;
+        c->lmoe_job.reset();  // its tickets start again with the state
         off      += GGML_PAD(c->ebytes + a.pad, 256);
         CUDA_CHECK(cudaMalloc((void **) &c->meta, c->meta_ints() * sizeof(int32_t)));
         CUDA_CHECK(cudaMemsetAsync(c->meta, 0xFF, ((size_t) c->n_exp + c->slots) * sizeof(int32_t), ctx.stream()));
@@ -4830,9 +5000,10 @@ static void ggml_cuda_expert_cache_check(ggml_backend_cuda_context & ctx) {
     static std::mutex mutex;
     static std::map<const void *, std::vector<uint64_t>> sums;  // by expert tensor; 0 = not computed yet
     static int64_t checked = 0, bad = 0;
+    ggml_cuda_lmoe_settle(ctx, true);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     std::lock_guard<std::mutex> lock(mutex);
     std::lock_guard<std::mutex> lock_caches(ggml_cuda_expert_cache_mutex);
-    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     unsigned long long * dev = nullptr;
     CUDA_CHECK(cudaMalloc((void **) &dev, 1024 * sizeof(*dev)));
     for (const auto & c : ggml_cuda_expert_caches) {
@@ -5351,7 +5522,7 @@ static void ggml_cuda_kv_prefetch_plan(ggml_backend_cuda_context & ctx, const gg
     }
 
     if (pf.stream == nullptr) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&pf.stream, cudaStreamNonBlocking));
+        pf.stream = ggml_cuda_stream_apart({ ctx.stream() });
         CUDA_CHECK(cudaEventCreateWithFlags(&pf.start, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&pf.ready, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&pf.freed, cudaEventDisableTiming));
@@ -6327,12 +6498,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 // R173 P6: cached host experts of a decode-sized batch, one step per layer; the nodes then run as on VRAM
+                int latent_moe = 0;  // R185
                 if (node->op == GGML_OP_MUL_MAT_ID && stream_ctx.concurrent_events.empty()) {
-                    ggml_cuda_expert_group_step(*cuda_ctx, cgraph, i, expert_patch);
+#if defined(GGML_USE_HIP)
+                    latent_moe = ggml_cuda_try_latent_moe(*cuda_ctx, cgraph, i);
+#endif
+                    if (latent_moe == 0 && ggml_cuda_expert_group_step(*cuda_ctx, cgraph, i, expert_patch)) {
+#if defined(GGML_USE_HIP)
+                        latent_moe = ggml_cuda_try_latent_moe(*cuda_ctx, cgraph, i);  // now on VRAM weights
+#endif
+                    }
                 }
                 // R173 P2b: a staged node runs alone, so no fusion reads the host copy behind its back
                 ggml_cuda_host_stage host_stage;
-                const bool host_staged = ggml_cuda_host_stage_begin(*cuda_ctx, node, host_stage, cgraph, i, &kv_keep);
+                const bool host_staged = latent_moe == 0 && ggml_cuda_host_stage_begin(*cuda_ctx, node, host_stage, cgraph, i, &kv_keep);
                 // R172 K8: matmuls of this node (or of its fused group) may reuse the q8_1 copy of a graph src1
                 cuda_ctx->q8_cgraph = host_staged ? nullptr : cgraph;
                 cuda_ctx->q8_node   = i;
@@ -6341,7 +6520,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if ((gdn_pro >= 0 || gdn_state_out != nullptr) && host_staged) {
                     GGML_ABORT("ggml_cuda: %s: a GDN with a prologue or a fused state copy cannot be host-staged", node->name);
                 }
-                int nodes_to_skip = (host_staged || gdn_pro >= 0 || gdn_state_out != nullptr || li_gi >= 0) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = latent_moe > 0 ? latent_moe : (host_staged || gdn_pro >= 0 || gdn_state_out != nullptr || li_gi >= 0) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                 if (li_gi >= 0 && host_staged) {
                     GGML_ABORT("ggml_cuda: %s: an indexer reading its keys by index cannot be host-staged", node->name);
                 }
@@ -6365,7 +6544,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
                 // R173 P4: a disk-tier tensor has no readable address; a kernel reaching one would fault the GPU
-                for (int k = host_staged ? 1 : 0; k <= nodes_to_skip; k++) {
+                for (int k = host_staged ? 1 : 0; latent_moe == 0 && k <= nodes_to_skip; k++) {
                     if (ggml_cuda_node_reads_disk(cgraph->nodes[i + k])) {
                         GGML_ABORT("ggml_cuda: %s (%s) reads a disk-tier tensor without staging",
                                    cgraph->nodes[i + k]->name, ggml_op_name(cgraph->nodes[i + k]->op));
@@ -6933,7 +7112,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_expert_arena_begin(*cuda_ctx, cgraph);
     ggml_cuda_expert_cache_check(*cuda_ctx);
     ggml_cuda_expert_feed_busy(cuda_ctx, true);
+    ggml_cuda_lmoe_busy(cuda_ctx, true);
     cuda_ctx->d149_slow_graph = ggml_cuda_graph_streams_experts(cuda_ctx, cgraph);
+    if (cuda_ctx->d149_slow_graph) {
+        ggml_cuda_lmoe_settle(*cuda_ctx, false);  // R185: whole tensors refill the caches
+    }
 
 #ifdef USE_CUDA_GRAPH
 #if defined(GGML_USE_HIP) && defined(_WIN32)
@@ -7146,6 +7329,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         r172_pp_begin(cuda_ctx);  // R172 PP diagnostic
     }
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+#if defined(GGML_USE_HIP)
+    if (cuda_ctx->lmoe != nullptr && !cuda_ctx->d149_slow_graph) {
+        ggml_cuda_lmoe_loader::get(cuda_ctx->device).dirty = true;
+    }
+#endif
     if (r172_ns_enabled() && use_cuda_graph && cgraph->n_nodes > 1000) {
         r172_ns_report(cuda_ctx, cgraph);  // R172 NS diagnostic
     }

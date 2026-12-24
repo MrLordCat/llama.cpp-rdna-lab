@@ -41,6 +41,8 @@ worktree: those are earlier machines and checkouts, historical only.
   longer than 10 minutes. Never run the full `test-backend-ops`, only `-o`/`-p` selections.
 - No long chains of runs. The cheapest check that can fail comes first, long ones only when it passed. Name the duration in
   advance, show each result, write documents while a run goes on. The full gate runs once, before the commit.
+- A mismatch or a drop in speed is searched with the shortest run that shows it: a difference from the first token needs a request of a few tokens,
+  a slower prompt one lane level. Full agent sessions and the gate only run when the small tests show no error and no regression.
 - What does not fit in VRAM runs one context tier lower (475K, 256K, 128K). No plans at the edge without a separate command.
 - Do not spend time on a ROCm gap whose cause is how Windows allocates VRAM.
 - Do not copy upstream by default. Something missing is a chance to build it better for this machine; upstream is the

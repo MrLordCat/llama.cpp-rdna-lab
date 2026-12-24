@@ -113,7 +113,7 @@ Two causes of slow drafts went as well:
 
 ## Next
 
-1. Compute a missing expert on the CPU, straight from the mapped file: 3 KB over PCIe instead of 3.2 MB, and the expert goes to the
+1. Done in [R185](R185_experts_on_the_cpu.md): compute a missing expert on the CPU, straight from the mapped file: 3 KB over PCIe instead of 3.2 MB, and the expert goes to the
    cache in the background. The simulation gives about 80 t/s without MTP and 100 with it. The CPU result has to equal the GPU's
    bit for bit, or the text depends on what the cache holds.
 2. Share one compute buffer between the graph slots: up to 0.6 GB for the expert cache with MTP.

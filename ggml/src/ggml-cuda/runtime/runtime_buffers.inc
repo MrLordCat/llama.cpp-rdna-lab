@@ -1722,6 +1722,7 @@ struct ggml_cuda_expert_cache {
     ggml_backend_buffer_t buf = nullptr;  // device buffer holding w
     char *       w      = nullptr;  // slot 0 in VRAM; nullptr = allocation failed, do not retry
     int32_t *    meta   = nullptr;  // map[n_exp] owner[S] ref[S] use[S] hdr[4] miss_e[IN] miss_s[IN] ids_out[IN]
+                                    // want[S] last ticket (R185, latent-moe.cu)
     ggml_cuda_expert_arena * arena = nullptr;  // R177: owner of buf; nullptr = the cache owns it
 
     // R173 P6: the expert tensors of one layer (gate, up, down) are routed by the same ids, so their caches form a
@@ -1738,8 +1739,9 @@ struct ggml_cuda_expert_cache {
     int32_t *                    host_miss = nullptr;  // pinned: hdr[4] miss_e[IN]
     char *                       stage     = nullptr;  // pinned, mapped: the device's disk staging buffer
     std::shared_ptr<struct ggml_cuda_feed_job> feed_job;  // R184, lead only: the group's disk tensors for the feeder
+    std::shared_ptr<struct ggml_cuda_lmoe_job> lmoe_job;  // R185, lead only: missing experts are computed on the CPU
 
-    size_t meta_ints() const { return (size_t) n_exp + 3 * (size_t) slots + 4 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN; }
+    size_t meta_ints() const { return (size_t) n_exp + 4 * (size_t) slots + 5 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN; }
     int32_t * state() const { return lead ? lead->meta : meta; }
     int32_t * hdr() const { return state() + n_exp + 3 * (size_t) slots; }
     int in_use() const { return arena ? std::min(slots, arena->active) : slots; }  // slots a step may use now
@@ -2021,6 +2023,16 @@ static bool ggml_cuda_disk_read_unbuffered(HANDLE h, uint64_t off, char * p, siz
     return true;
 }
 #endif
+
+// the whole file in memory, nullptr when it is not mapped
+static const char * ggml_cuda_disk_view(const ggml_cuda_disk_file * f) {
+#if defined(_WIN32)
+    return f->hu != INVALID_HANDLE_VALUE ? nullptr : f->view;
+#else
+    (void) f;
+    return nullptr;
+#endif
+}
 
 static bool ggml_cuda_disk_read(const ggml_cuda_disk_file * f, uint64_t off, void * dst, size_t n) {
     char * p = (char *) dst;

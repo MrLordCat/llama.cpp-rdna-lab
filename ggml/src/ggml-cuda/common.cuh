@@ -1506,6 +1506,9 @@ struct ggml_backend_cuda_context {
     // R184: mailbox of the expert feeder (runtime_expert_feed.inc), made by the first decode step on the disk tier
     struct ggml_cuda_expert_feed * expert_feed = nullptr;
 
+    // R185: scratch and mailbox of the NemoChonk experts (runtime_expert_cpu.inc)
+    struct ggml_cuda_lmoe * lmoe = nullptr;
+
     char * h2d_ring     = nullptr;
     size_t h2d_ring_cap = 0;
     size_t h2d_ring_off = 0;

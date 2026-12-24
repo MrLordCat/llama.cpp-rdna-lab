@@ -222,6 +222,10 @@ The memory lands in `ROCm<N>_Host_Direct`. The kernels' own switches:
 | `GGML_CUDA_EXPERT_CACHE_CHECK=N` | diagnostics (synchronizes): before every Nth graph of a device, a checksum of every filled expert cache slot against the weights in RAM or in the file (R177) |
 | `GGML_CUDA_PREFETCH_CHECK=1` | diagnostics: a checksum per 4 KiB of every streamed disk tensor in its VRAM slot against the file; a wrong block is looked up among the pieces that share its staging memory, which tells a stale copy from damaged bytes (R177) |
 | `GGML_CUDA_EXPERT_CACHE_STATS=N` | diagnostics: hit and miss counts every N cache steps, one step per layer with grouped caches and one per tensor without, and the time of a step without a miss and per miss (synchronizes; run with `GGML_HIP_DISABLE_GRAPHS=1`) |
+| `GGML_CUDA_EXPERT_CPU=0` | R185, NemoChonk on ROCm: experts that are not in VRAM are fetched before the card computes them, as before; default on (needs AVX2 and FMA): the CPU computes them, same bits, and they are copied to the cache in the background |
+| `GGML_CUDA_EXPERT_CPU_THREADS=N` | CPU threads for that (default 6, at most half of the logical processors) |
+| `GGML_CUDA_EXPERT_CPU_STATS=N` | diagnostics: a line every N requests: experts, time per expert, background copies |
+| `GGML_CUDA_LATENT_MOE=0` | R185: the MoE of NemoChonk in about 18 launches with the general kernels instead of four of its own; also turns the CPU experts off |
 | `GGML_CUDA_EXPERT_FEED=0` | R184: experts of the disk tier that the decode cache misses are copied by host functions on the stream, as before; default on: CPU threads copy them in pieces while the fill kernel already waits on the card (NemoChonk writes 20-25% faster, same texts) |
 | `GGML_CUDA_EXPERT_FEED_THREADS=N` | CPU threads of that copy (default 2; 3 and 5 were no faster) |
 | `GGML_CUDA_EXPERT_TRACE=FILE` | diagnostics (synchronizes): the experts of every decode cache step, for simulations of cache policies (R184) |

@@ -67,6 +67,7 @@
 #include "ggml-cuda/q8-reuse.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/latent-moe.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -81,6 +82,7 @@
 #include <cfloat>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <initializer_list>
 #include <limits>
 #include <map>

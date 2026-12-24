@@ -282,6 +282,12 @@ if (GGML_HIP_FAST_MATH)
         target_compile_options(ggml-hip PRIVATE
             "$<$<COMPILE_LANGUAGE:HIP>:${_ggml_hip_fast_math_options}>")
     endif()
+    # R185: latent-moe.cu gives the same bits as latent-moe-cpu.cpp, so its arithmetic must stay as written
+    set(_ggml_hip_exact_sources ${GGML_SOURCES_ROCM})
+    list(FILTER _ggml_hip_exact_sources INCLUDE REGEX "(^|/)latent-moe\\.cu$")
+    if (_ggml_hip_exact_sources)
+        set_property(SOURCE ${_ggml_hip_exact_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
+    endif()
 endif()
 
 if (GGML_STATIC)

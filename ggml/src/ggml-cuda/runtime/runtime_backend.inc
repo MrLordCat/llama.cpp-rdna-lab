@@ -19,6 +19,11 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
         ggml_cuda_expert_feed_free(cuda_ctx);
     }
+    if (cuda_ctx->lmoe != nullptr) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        ggml_cuda_lmoe_free(cuda_ctx);
+    }
     if (ggml_cuda_expert_arenas[cuda_ctx->device].ctx == cuda_ctx) {
         ggml_cuda_expert_arenas[cuda_ctx->device].ctx = nullptr;
     }
@@ -854,11 +859,13 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
         ggml_cuda_timeline_sync(cuda_ctx->device, t0, ggml_time_us());
         ggml_cuda_expert_feed_busy(cuda_ctx, false);
+        ggml_cuda_lmoe_busy(cuda_ctx, false);
         return;
     }
 #endif
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
     ggml_cuda_expert_feed_busy(cuda_ctx, false);
+    ggml_cuda_lmoe_busy(cuda_ctx, false);
 
     GGML_UNUSED(backend);
 }

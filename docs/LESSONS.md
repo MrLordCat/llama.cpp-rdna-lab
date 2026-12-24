@@ -27,7 +27,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   Accepted until the CPU or the board is replaced. Card numbers can swap after a reboot.
 - **Pinned memory.** Vulkan gets about half of the RAM; HIP about 24 GiB per process.
 - **RAM flips bits.** Four mixed DIMMs at 3933 MT/s: 2 flips in 4.09 TB of plain CPU copies, 3 in 0.64 TB of KV states read
-  from the cards (R183). A damaged page of a GGUF in the
+  from the cards (R183). About one start of NemoChonk in ten computes slightly other numbers until it is restarted, probably a weight damaged
+  while loading (R185): repeat a mismatch in a new process before you look for a bug. A damaged page of a GGUF in the
   file cache once failed the gate on both backends. Before blaming code for one different golden or logprob:
   `python -I build_logs/nemochonk/cachecheck.py <gguf>` (cached against unbuffered SHA-256),
   `uv run --no-project --with numpy python -I build_logs/nemochonk/ramcopy.py 480 8`, then repeat the gate once. The final
@@ -75,6 +76,11 @@ Add an entry only if it is final and would be hit again. A result of one study b
   is done, 1.6-2 ms before the GPU starts, and every dependency between queues is resolved on the host. So the first kernel of
   the next card's graph spins on a flag in coherent pinned memory that the other card's last kernel sets
   (`GGML_ROCM_SPIN_HANDOFF`, 1 s limit): Qwen4 72.8 -> 79.3 t/s. A graph that may take longer must not use it.
+- **A card has four hardware queues, dealt to the streams in turn.** Copies on a stream that shares the queue of the graphs stop
+  the graph for milliseconds, and one new stream moves all later ones: the prompt lost 15% that way. A stream for background copies is made with
+  `ggml_cuda_stream_apart`, which tests it (R185).
+- **Commands of a stream are ordered only if they touch the same allocation.** A copy into another buffer can overtake; wait for the
+  event of the first one. Copies below 4 KiB take 0.12 ms longer (R185).
 - **Every pointer argument is looked up, used or not.** A pointer one past the end of a buffer belongs to the next
   allocation; if that has no memory on the kernel's card, the queue thread dies in `amdhip64_7.dll` (R178). `gdb` hides this
   crash; a vectored exception handler that prints registers found it.
@@ -94,8 +100,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
   drive about 1 ms. Decode loss is misses times that price, so slots and the x8 card decide.
 - Do not put a host function between two kernels of a decode graph: the stream stops for it. A kernel that waits for a flag
   while CPU threads copy costs only the copy (the expert feeder, -20% per token, R184).
-- With experts outside VRAM a draft token is not free: it brings its own misses (+5 to 9 ms per token on NemoChonk). Judge MTP in an
-  agent session, where every turn starts with cold caches; short tasks showed +8%, the session nothing (R184).
+- With experts outside VRAM a draft token is not free: it brings its own misses (+5 to 9 ms per token on NemoChonk, +3 to 4 since the CPU
+  computes them). Judge MTP in an agent session, where every turn starts with cold caches (R184, R185).
+- Send the input of a missing expert to the CPU, not the expert to the card: 3 KB instead of 3.2 MB, about 0.1 ms with 6 threads. Both sides
+  need the same arithmetic to the bit, or the text depends on the cache (R185).
 - The answer uses other experts than the prompt: 3.2-3.7 of 8 shared with the last prompt tokens, 4.8-5.1 with the end of
   the last answer. Warm-up at the tail of the queue saves 24% of the misses and is close to the best possible policy; LFU
   is worse, predicting layer l+1 from layer l finds under 1% (D159).
