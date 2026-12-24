@@ -103,6 +103,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   while CPU threads copy costs only the copy (the expert feeder, -20% per token, R184).
 - With experts outside VRAM a draft token is not free: it brings its own misses (+5 to 9 ms per token on NemoChonk, +3 to 4 since the CPU
   computes them). Judge MTP in an agent session, where every turn starts with cold caches (R184, R185).
+- Do not shorten the vocabulary of the drafts. The first 64K tokens hold 98% of code but 72% of Russian text with Qwen4, so one language pays
+  for another. Ruled out in R184, tried again in R187: read the "will not help" lists of the notes before you start.
 - Send the input of a missing expert to the CPU, not the expert to the card: 3 KB instead of 3.2 MB, about 0.1 ms with 6 threads. Both sides
   need the same arithmetic to the bit, or the text depends on the cache (R185).
 - The answer uses other experts than the prompt: 3.2-3.7 of 8 shared with the last prompt tokens, 4.8-5.1 with the end of

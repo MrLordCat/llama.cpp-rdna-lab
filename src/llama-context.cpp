@@ -681,6 +681,18 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // R187: with MTP the target keeps one decode graph per draft width, and every step of n_kv rebuilt them all
+        // (8 graphs, 15-20 ms each, per 256 tokens). Other contexts keep the step of 256: another n_kv adds the same
+        // numbers in another order, so their reference answers would move for nothing
+        if (auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+            const bool many_graphs = model.arch == LLM_ARCH_NEMOCHONK && tg_graph_slots_max > 0;
+            const uint32_t n_pad = llama_env_u32_clamped("LLAMA_KV_DECODE_PAD", many_graphs ? 1024u : 0u, 0u, 65536u);
+            mem->get_mem_attn()->set_decode_pad(n_pad);
+            if (auto * idx = mem->get_mem_idx()) {
+                idx->set_decode_pad(n_pad);
+            }
+        }
     }
 
     // init backends

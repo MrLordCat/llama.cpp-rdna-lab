@@ -188,6 +188,16 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // R187: a decode graph is rebuilt (and re-captured on ROCm) each time n_kv grows, 15-20 ms for every draft width in
+    // use. Batches of up to 32 tokens then grow n_kv in steps of n cells, rounded up to a power of two as GGML_PAD needs
+    // it; the extra cells are masked. 0 = as other batches
+    void set_decode_pad(uint32_t n) {
+        n_pad_decode = n > 0 ? 256 : 0;
+        while (n_pad_decode < n) {
+            n_pad_decode *= 2;
+        }
+    }
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -278,6 +288,8 @@ private:
 
     // required padding
     const uint32_t n_pad = 1;
+
+    uint32_t n_pad_decode = 0;
 
     // SWA
     const uint32_t n_swa = 0;
