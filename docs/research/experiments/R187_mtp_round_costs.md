@@ -8,7 +8,7 @@
 | Adopted | decode graphs grow their view of the KV cache in steps of 1024 cells instead of 256: 74.0 -> 76.3 t/s on five short tasks |
 | MTP gain | 76.3 t/s against 67.8 without MTP (R185): +13%. Qwen3.8 gains about 80% |
 | Rejected | drafts from a part of the vocabulary: faster on English and code, slower on Russian |
-| Next step | "Next", item 2: the small operations around the linear attention |
+| Next step | none here; all items of "Next" are closed in [R188](R188_mtp_draft_race.md) and [R189](R189_nemochonk_small_ops.md) |
 
 Related: [R184](R184_nemochonk_mtp.md) (the head, the draft length rule), [R185](R185_experts_on_the_cpu.md) (missing experts on the CPU).
 Harness (git-ignored, `build_logs/nemochonk/`): `mtpacc.py`, `mtplane.py` (MTP on a Qwen lane), `lowrank.py`, `draftsim3.py`, and in
@@ -92,7 +92,7 @@ not touch Qwen3.8. **Found and fixed in [R188](R188_mtp_draft_race.md)**; later 
 
 1. ~~Let the cards overlap: while card 1 finishes a round, card 0 already starts the next one on the drafted continuation, about 100 t/s with
    MTP.~~ The estimate was wrong: it took the draft steps as free. The simulation in [R188](R188_mtp_draft_race.md) gives +0.1%.
-2. One kernel for the small operations around the linear attention. The merge of R172 (K7) does not match NemoChonk, which updates
+2. (Done in [R189](R189_nemochonk_small_ops.md): +7-10%.) One kernel for the small operations around the linear attention. The merge of R172 (K7) does not match NemoChonk, which updates
    the state three times per token, so 9-14 small kernels per layer run on their own. Estimated 0.6 ms per token without MTP and 1 ms
    per round with it, about 4% each.
 3. ~~The repeatability of Qwen3.8 with MTP (section 4).~~ Fixed in R188.

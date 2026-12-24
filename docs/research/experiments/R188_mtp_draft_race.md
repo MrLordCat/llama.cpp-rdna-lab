@@ -99,4 +99,4 @@ Russian, so the table of R184 needs no variant per model or language.
 1. A cheaper draft step without a smaller vocabulary: split the output matrix by rows over both cards. Both compute half of it at the same
    time and the host merges the two lists of best tokens. The result is exact. Estimated, not measured: about 6% with MTP on NemoChonk and
    Qwen3.8, 3-5% without.
-2. One kernel for the small operations around the linear attention (R187, "Next", item 2).
+2. The small operations around the linear attention: done in [R189](R189_nemochonk_small_ops.md).

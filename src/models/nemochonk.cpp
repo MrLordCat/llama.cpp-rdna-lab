@@ -219,14 +219,28 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         sum = ggml_reshape_2d(ctx0, sum, n_embd, streams->ne[1]/n_embd);
         return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
     };
-    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update, ggml_tensor * mixed) {
         ggml_tensor * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         ggml_tensor * u = ggml_reshape_2d(ctx0, update,  1, streams->ne[1]);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        streams = ggml_add(ctx0, mixed ? mixed : build_lora_mm(mix, streams), build_lora_mm(w, u));
+    };
+    // R189: a small batch mixes the streams for the next write as soon as they are written, before the block between the two
+    // writes. A backend can then do write, mix and read in one step. Prompts keep the order that needs less memory.
+    const bool mix_early = n_tokens <= 32;
+    auto mix_now = [&](ggml_tensor * mix) -> ggml_tensor * {
+        if (!mix_early) {
+            return nullptr;
+        }
+        ggml_tensor * mixed = build_lora_mm(mix, streams);
+        ggml_build_forward_expand(gf, mixed);
+        return mixed;
     };
 
     for (int il = 0; il < n_main; ++il) {
         const auto & l = model.layers[il];
+        const bool per_output = il == n_main - 1 && inp_out_ids && !nextn_all_rows;
+
+        ggml_tensor * mixed = per_output ? nullptr : mix_now(l.hc_attn_mix);
 
         ggml_tensor * cur = read(l.hc_attn_read, l.attn_norm, il);
         cb(cur, "attn_norm", il);
@@ -243,7 +257,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         }
         cb(cur, "attn_out", il);
 
-        if (il == n_main - 1 && inp_out_ids && !nextn_all_rows) {
+        if (per_output) {
             // everything below is per token
             cur     = ggml_get_rows(ctx0, cur, inp_out_ids);
             streams = ggml_reshape_2d(ctx0, streams, n_stream*n_embd, n_tokens);
@@ -254,11 +268,15 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             }
         }
 
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
+        write(l.hc_attn_mix, l.hc_attn_write, cur, mixed);
 
         if (l.ffn_norm) {
-            cur = read(l.hc_ffn_read, l.ffn_norm, il);
+            mixed = mix_now(l.hc_ffn_mix);
+            cur   = read(l.hc_ffn_read, l.ffn_norm, il);
             cb(cur, "ffn_norm", il);
+            if (mix_early) {
+                ggml_build_forward_expand(gf, cur);
+            }
 
             if (routed) {
                 cur = build_moe(cur, routed, il);
@@ -272,7 +290,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             }
             cb(cur, "ffn_out", il);
 
-            write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+            write(l.hc_ffn_mix, l.hc_ffn_write, cur, mixed);
         }
         cb(streams, "l_out", il);
     }
@@ -681,6 +699,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     const auto kv_head = mctx_cur->get_head();
 
+    // R189: in a small batch the matmuls that feed the small operations run first, so that these operations are neighbours and a
+    // backend can merge them. Prompts keep the order that needs less memory.
+    ggml_tensor * beta  = build_lora_mm(l.ssm_beta, x);
+    ggml_tensor * alpha = ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b);
+    ggml_tensor * gate  = build_lora_mm(l.wqkv_gate, x);
+    if (n_tokens <= 32) {
+        ggml_build_forward_expand(gf, beta);
+        ggml_build_forward_expand(gf, alpha);
+        ggml_build_forward_expand(gf, gate);
+    }
+
     ggml_tensor * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
     qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
     qkv = ggml_reshape_3d(ctx0, qkv, n_ch, t, s);
@@ -721,8 +750,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     ggml_tensor * k = l2_norm(part(h*d, d, r));
     ggml_tensor * u = part(h*d*(1 + r), v, r);
 
-    ggml_tensor * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    ggml_tensor * g    = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
+    beta = ggml_sigmoid(ctx0, beta);
+    ggml_tensor * g = ggml_softplus(ctx0, alpha);
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
@@ -764,7 +793,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     GGML_ASSERT(ggml_is_contiguous(out) || s == 1);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wqkv_gate, x)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, gate));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     cb(out, "attn_out_norm", il);

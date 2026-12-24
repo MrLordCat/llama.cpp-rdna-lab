@@ -225,6 +225,7 @@ The memory lands in `ROCm<N>_Host_Direct`. The kernels' own switches:
 | `GGML_CUDA_EXPERT_CPU=0` | R185, NemoChonk on ROCm: experts that are not in VRAM are fetched before the card computes them, as before; default on (needs AVX2 and FMA): the CPU computes them, same bits, and they are copied to the cache in the background |
 | `GGML_CUDA_EXPERT_CPU_THREADS=N` | CPU threads for that (default 6, at most half of the logical processors) |
 | `GGML_CUDA_EXPERT_CPU_STATS=N` | diagnostics: a line every N requests: experts, time per expert, background copies |
+| `GGML_CUDA_HC_STREAMS_FUSE=0` / `GGML_CUDA_GDP_FUSE=0` / `GGML_CUDA_MULTI_CPY_FUSE=0` | R189: turn off the merges of small operations in decode graphs: the residual streams of NemoChonk, the operations around its linear attention, neighbouring small copies (also Qwen4 with MTP). Same bits either way; together they make NemoChonk 7-10% faster |
 | `GGML_CUDA_LATENT_MOE=0` | R185: the MoE of NemoChonk in about 18 launches with the general kernels instead of four of its own; also turns the CPU experts off |
 | `GGML_CUDA_EXPERT_FEED=0` | R184: experts of the disk tier that the decode cache misses are copied by host functions on the stream, as before; default on: CPU threads copy them in pieces while the fill kernel already waits on the card (NemoChonk writes 20-25% faster, same texts) |
 | `GGML_CUDA_EXPERT_FEED_THREADS=N` | CPU threads of that copy (default 2; 3 and 5 were no faster) |

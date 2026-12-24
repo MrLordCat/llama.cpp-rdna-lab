@@ -68,6 +68,8 @@
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/latent-moe.cuh"
+#include "ggml-cuda/hc-streams.cuh"
+#include "ggml-cuda/gdp.cuh"
 #include "ggml.h"
 
 #include <algorithm>

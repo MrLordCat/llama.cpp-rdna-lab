@@ -97,7 +97,12 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - fp8 matrix units are 1.9x faster than f16 alone, but attention waits for its operands, so f8 KV saves memory, not time, in
   decode. A wrong attention kernel can ruin the prompt without any effect on speed: always compare tokens.
 - q8_0 KV drops NemoChonk to dense attention (561 t/s); use `f8_e4m3`. NVFP4 files ran at 79 t/s on ROCm 7.2.
-- Bit-exact kernels under `-ffast-math`: `#pragma clang fp reassociate(off)`, `fmaf`, and `asm volatile("" : "+v"(v))`.
+- Bit-exact kernels under `-ffast-math`: `#pragma clang fp reassociate(off)`, `fmaf`, and `asm volatile("" : "+v"(v))`. Pin a value only where
+  the original wrote it to memory: inside one expression of the original the compiler reorders too (`silu(x) * y`, R189).
+- **Price small operations before you merge them:** launch them a second time into a scratch buffer. Text and expert misses stay the same, the slowdown is
+  their cost. A launch removed from a captured graph saved about 2 us on NemoChonk (R189).
+- A merge needs neighbours, and the allocator puts its output on inputs that other tokens still read. Reorder the graph in the model code (small batches
+  only, prompts pay with memory) and let one workgroup read everything before it writes (R189).
 - `small` is a macro in the Windows headers.
 
 ## Experts and KV outside VRAM

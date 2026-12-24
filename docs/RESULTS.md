@@ -229,7 +229,7 @@ one run per row:
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 83.4 s | 1221 t/s | 1.13 / 20.98 s | 4.36 s | 58 / 48 t/s | 193 t/s | 1,672 | 135 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 232,603 in 283.0 s | 822 t/s | 1.13 / 42.53 s | 7.69 s | 23 / 23 t/s | 116 t/s | 3,425 | 274 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.5 s | 2492 t/s | 2.34 / 8.91 s | 6.26 s | 60 / 62 t/s | 61 t/s | 4,217 | 237 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 80,680 in 33.0 s | 2462 t/s | 2.39 / 9.08 s | 6.62 s | 67 / 70 t/s | 83 t/s | 3,849 | 223 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 80,680 in 32.4 s | 2504 t/s | 2.58 / 9.08 s | 6.45 s | 73 / 78 t/s | 89 t/s | 3,922 | 218 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 87.6 s | 2418 t/s | 2.65 / 11.93 s | 6.79 s | 57 / 58 t/s | 57 t/s | 3,988 | 260 s |
 
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
@@ -243,7 +243,8 @@ one run per row:
   are older. In those two sessions the title request now starts after 0.18 s (before: 0.79 s at 128K, 2.29 s at 475K) and
   the turn after the side requests after 0.23 and 0.45 s (0.76 and 1.88 s).
 - The NemoChonk rows are from 2026-12-24, with missing experts computed on the CPU ([R185](research/experiments/R185_experts_on_the_cpu.md)).
-  The MTP session missed one of three late recalls. The plain rows wrote 49 / 52 and 45 / 48 t/s after
+  The MTP row is from after [R189](research/experiments/R189_nemochonk_small_ops.md), which merged small operations; before it that session wrote
+  67 / 70 t/s and missed one of three late recalls. The plain rows are from before R189; short tests write 7-10% faster since then. They wrote 49 / 52 and 45 / 48 t/s after
   [R184](research/experiments/R184_nemochonk_mtp.md), 40 / 43 and 37 / 40 before it. Before the expert selection of [R179](research/experiments/R179_expert_selection.md)
   NemoChonk's median wait for the first word was 4.2-4.4 s.
 - ROCm, Qwen4 at 475K: shared memory grows by 440 MiB during the session, against a limit of 512.
