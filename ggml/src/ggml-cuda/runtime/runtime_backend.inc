@@ -672,6 +672,19 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     if (backend_src != backend_dst) {
         // copy on src stream
         if (cuda_ctx_src->device == cuda_ctx_dst->device) {
+            // R188: dst can still be in use by the work queued on its own stream. The copy of the hidden rows into the
+            // MTP draft graph overwrote the inputs of the catch-up graph before it, in the same compute buffer.
+            // An idle stream needs no event (0.1 ms each on Windows HIP).
+            ggml_cuda_set_device(cuda_ctx_dst->device);
+            if (cudaStreamQuery(cuda_ctx_dst->stream()) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (!cuda_ctx_dst->copy_event) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
+                }
+                CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
+            }
+
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
         } else {
 #ifdef GGML_CUDA_NO_PEER_COPY

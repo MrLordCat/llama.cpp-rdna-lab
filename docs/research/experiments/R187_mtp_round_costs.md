@@ -8,7 +8,7 @@
 | Adopted | decode graphs grow their view of the KV cache in steps of 1024 cells instead of 256: 74.0 -> 76.3 t/s on five short tasks |
 | MTP gain | 76.3 t/s against 67.8 without MTP (R185): +13%. Qwen3.8 gains about 80% |
 | Rejected | drafts from a part of the vocabulary: faster on English and code, slower on Russian |
-| Next step | "Next", item 1: the two cards work one after the other |
+| Next step | "Next", item 2: the small operations around the linear attention |
 
 Related: [R184](R184_nemochonk_mtp.md) (the head, the draft length rule), [R185](R185_experts_on_the_cpu.md) (missing experts on the CPU).
 Harness (git-ignored, `build_logs/nemochonk/`): `mtpacc.py`, `mtplane.py` (MTP on a Qwen lane), `lowrank.py`, `draftsim3.py`, and in
@@ -86,15 +86,13 @@ in 14% of the steps. Fitted to sample texts it misses 3%, but then the samples d
 **Qwen3.8 with MTP does not always repeat itself.** Three runs with the same settings at 98K: one of the five texts differed in each
 comparison (the review from character 837, the code from character 749). One of the runs also wrote out the draft vectors. Qwen4 with MTP (two runs) and NemoChonk with MTP gave the same texts.
 With `LLAMA_TG_GRAPH_SLOTS=3` all five differ, although the setting should not change a number. The change of this note does
-not touch Qwen3.8. The cause is not known.
+not touch Qwen3.8. **Found and fixed in [R188](R188_mtp_draft_race.md)**; later runs showed that Qwen4 had it too.
 
 ## Next
 
-1. Let the cards overlap: while card 1 finishes a round, card 0 already starts the next one on the drafted continuation, and drops it if the
-   draft was wrong. Estimated from the times above, not measured: a guess holds in about half of the rounds and a round then takes 10
-   instead of 19 ms, about 100 t/s with MTP. It needs two passes in flight, a copy of the recurrent state to go back to, and two
-   sets of requests for missing experts. It does not depend on the language, and Qwen3.8 and Qwen4 on two cards could use it too.
+1. ~~Let the cards overlap: while card 1 finishes a round, card 0 already starts the next one on the drafted continuation, about 100 t/s with
+   MTP.~~ The estimate was wrong: it took the draft steps as free. The simulation in [R188](R188_mtp_draft_race.md) gives +0.1%.
 2. One kernel for the small operations around the linear attention. The merge of R172 (K7) does not match NemoChonk, which updates
    the state three times per token, so 9-14 small kernels per layer run on their own. Estimated 0.6 ms per token without MTP and 1 ms
    per round with it, about 4% each.
-3. The repeatability of Qwen3.8 with MTP (section 4).
+3. ~~The repeatability of Qwen3.8 with MTP (section 4).~~ Fixed in R188.

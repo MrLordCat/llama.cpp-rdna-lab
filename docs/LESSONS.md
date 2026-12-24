@@ -82,6 +82,11 @@ Add an entry only if it is final and would be hit again. A result of one study b
   `ggml_cuda_stream_apart`, which tests it (R185).
 - **Commands of a stream are ordered only if they touch the same allocation.** A copy into another buffer can overtake; wait for the
   event of the first one. Copies below 4 KiB take 0.12 ms longer (R185).
+- **A write from another context is not ordered with the graph that still reads the buffer.** The scheduler no longer waits before a
+  new layout on ROCm (R177), so whatever writes straight into a compute buffer on the card must wait for the stream that uses it. The
+  hidden rows for the MTP draft did not: texts changed from run to run (R188).
+- **Runs that agree can agree on the wrong value.** Turning graph capture off made that race repeatable, not right. To find the side of a race, put
+  a `hipStreamSynchronize` before and then after the suspect graph (not inside a capture) and see which one changes the numbers (R188).
 - **Every pointer argument is looked up, used or not.** A pointer one past the end of a buffer belongs to the next
   allocation; if that has no memory on the kernel's card, the queue thread dies in `amdhip64_7.dll` (R178). `gdb` hides this
   crash; a vectored exception handler that prints registers found it.
@@ -105,6 +110,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   computes them). Judge MTP in an agent session, where every turn starts with cold caches (R184, R185).
 - Do not shorten the vocabulary of the drafts. The first 64K tokens hold 98% of code but 72% of Russian text with Qwen4, so one language pays
   for another. Ruled out in R184, tried again in R187: read the "will not help" lists of the notes before you start.
+- Overlapping the two cards does not pay with MTP: draft steps run on the slower card and a guess must hold for the whole draft (+0.1% on
+  NemoChonk in a simulation). The lever is the time of a draft step (R188).
 - Send the input of a missing expert to the CPU, not the expert to the card: 3 KB instead of 3.2 MB, about 0.1 ms with 6 threads. Both sides
   need the same arithmetic to the bit, or the text depends on the cache (R185).
 - The answer uses other experts than the prompt: 3.2-3.7 of 8 shared with the last prompt tokens, 4.8-5.1 with the end of

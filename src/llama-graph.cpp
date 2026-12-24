@@ -204,6 +204,11 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     } else if (ubatch->embd) {
         GGML_ASSERT(n_embd_h == h->ne[0]);
 
+        // R188: h is on the device, where the previous graph of this context can still read the same memory
+        ggml_backend_t backend_h = sched ? ggml_backend_sched_get_tensor_backend(sched, h) : nullptr;
+        if (backend_h) {
+            ggml_backend_synchronize(backend_h);
+        }
         ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd_h*ggml_element_size(h));
     }
 }
