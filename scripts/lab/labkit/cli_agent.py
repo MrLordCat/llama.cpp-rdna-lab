@@ -415,7 +415,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
         "lane": resolved.lane, "size": size, "status": "error", "reason": None, "error": None, "started": _now_iso(),
         "finished": None, "wall_s": None, "exit_code": None, "binary": resolved.binary, "model": model_path,
         "server_argv": srv_argv, "env_extra": resolved.env_extra, "env_diff": runenv.env_diff(os.environ, env),
-        "ctx": facts, "config": cfg, "run_dir": str(run_dir), "record_uid": None, "load_s": None, "session": None,
+        "ctx": facts, "config": cfg, "run_dir": str(run_dir), "record_uid": None, "load_s": None, "weights_check": None, "session": None,
         "fill": None, "requests": [], "tools": [], "metrics": None, "memory": None, "grown_buffers": None, "checks": [],
         "server_stop": None, "fatal_lines": [], "events_before": [], "events_during": [],
     }
@@ -521,6 +521,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
             srv.load_timeout = 1.0
             raise _Stop("failed", f"server did not become ready (exit code {srv.proc.poll() if srv.proc else None})")
         result["load_s"] = round(time.monotonic() - load_t0, 1)
+        result["weights_check"] = agent.weights_check(_read_log(log_path))
         t_loaded = mw.wait_after(time.time()) if mw_on else time.time()
         problems = _check_expectations(resolved, _read_log(log_path))
         if problems:
@@ -685,6 +686,7 @@ def summary_md(result: dict[str, Any]) -> str:
         f"# agent {result.get('lane')} {result.get('size')}: {result.get('status')}",
         "",
         f"- started {result.get('started')}, wall {result.get('wall_s')} s, load {result.get('load_s')} s",
+        f"- weights check: {result.get('weights_check') or 'none'}",
         f"- context: slot {ctx.get('slot_ctx')}, plan -c {ctx.get('plan_ctx')}, model max {ctx.get('model_max')}",
         f"- KV cache: k {(ctx.get('kv') or {}).get('k')}, v {(ctx.get('kv') or {}).get('v')}; "
         f"speculative: {ctx.get('spec_type')}",

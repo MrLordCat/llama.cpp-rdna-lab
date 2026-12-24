@@ -784,6 +784,12 @@ def grown_buffers(log_text: str) -> list[str]:
             if float(got) > float(want)]
 
 
+def weights_check(log_text: str) -> str | None:
+    """What the server found when it compared the loaded weights with their checksums (R186), None = not checked."""
+    found = re.findall(r"weights check: ([\d.]+ GiB in .*)", log_text)
+    return found[-1].strip() if found else None
+
+
 def fill_limit_s(fill_tokens: int, cfg: Mapping[str, Any]) -> float:
     """When the watchdog stops the fill: the time the threshold allows, times the abort factor."""
     wd = cfg["watchdog"]

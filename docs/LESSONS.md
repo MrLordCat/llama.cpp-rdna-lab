@@ -28,7 +28,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - **Pinned memory.** Vulkan gets about half of the RAM; HIP about 24 GiB per process.
 - **RAM flips bits.** Four mixed DIMMs at 3933 MT/s: 2 flips in 4.09 TB of plain CPU copies, 3 in 0.64 TB of KV states read
   from the cards (R183). About one start of NemoChonk in ten computes slightly other numbers until it is restarted, probably a weight damaged
-  while loading (R185): repeat a mismatch in a new process before you look for a bug. A damaged page of a GGUF in the
+  while loading (R185): repeat a mismatch in a new process before you look for a bug. Since R186 ROCm builds check the weights after
+  loading; "wrong bit" in a server log names what was repaired. A damaged page of a GGUF in the
   file cache once failed the gate on both backends. Before blaming code for one different golden or logprob:
   `python -I build_logs/nemochonk/cachecheck.py <gguf>` (cached against unbuffered SHA-256),
   `uv run --no-project --with numpy python -I build_logs/nemochonk/ramcopy.py 480 8`, then repeat the gate once. The final

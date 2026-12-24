@@ -2254,6 +2254,10 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
+        if (n_size == src_n_size && weight->idx < file_paths.size()) {
+            loaded.push_back({ cur, file_paths[weight->idx], weight->offs, n_size });
+        }
+
 #ifdef GGML_USE_VULKAN
         if (cur->buffer != nullptr && ggml_backend_vk_buffer_is_disk(cur->buffer)) {
             // D159: disk tier, the Vulkan backend reads the tensor from the file on demand

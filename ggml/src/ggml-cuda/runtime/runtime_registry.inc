@@ -112,6 +112,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+    // R186: checksums of loaded weights
+    if (strcmp(name, "ggml_backend_weights_host_ptr") == 0) {
+        return (void *)ggml_backend_cuda_weights_host_ptr;
+    }
+    if (strcmp(name, "ggml_backend_weights_sums") == 0) {
+        return (void *)ggml_backend_cuda_weights_sums;
+    }
     // R177: the expert arena
     if (strcmp(name, "ggml_backend_expert_arena_buffer_type") == 0) {
         return (void *)ggml_backend_cuda_expert_arena_buffer_type_for_device;

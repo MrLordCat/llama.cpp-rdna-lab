@@ -263,6 +263,11 @@ class WatchdogTests(unittest.TestCase):
         line = "~llama_context:      ROCm0 compute buffer size of %8.4f MiB, does not match expectation of %8.4f MiB\n"
         self.assertEqual(agent.grown_buffers(line % (448.0, 416.0) + line % (100.0, 200.0)), ["ROCm0 416 -> 448 MiB"])
 
+    def test_weights_check(self):
+        log = "weights check: reading 15.1 GiB of the model\nx weights check: 15.1 GiB in 0.2 s, no damage\n"
+        self.assertEqual(agent.weights_check(log), "15.1 GiB in 0.2 s, no damage")
+        self.assertIsNone(agent.weights_check("load_tensors: done"))
+
     def test_fill_watchdog(self):
         cfg = agent.merge_config()
         limit = agent.fill_limit_s(450000, cfg)

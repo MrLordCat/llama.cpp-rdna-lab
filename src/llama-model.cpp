@@ -1564,6 +1564,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // R186: after the mappings have found their final form, because a damaged page of them is replaced in place
+    llama_weights_check(ml.loaded);
+
     return true;
 }
 

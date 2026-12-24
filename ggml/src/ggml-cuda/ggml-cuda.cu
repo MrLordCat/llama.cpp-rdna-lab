@@ -1,6 +1,7 @@
 #include "runtime/runtime_prelude.inc"
 #include "runtime/runtime_device.inc"
 #include "runtime/runtime_buffers.inc"
+#include "runtime/runtime_weights_check.inc"
 #include "runtime/runtime_compute.inc"
 #include "runtime/runtime_expert_feed.inc"
 #include "runtime/runtime_expert_cpu.inc"

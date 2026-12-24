@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-weights-check.h"
 
 #include "ggml-cpp.h"
 
@@ -102,6 +103,8 @@ struct llama_model_loader {
 
     std::string arch_name;
     LLM_KV      llm_kv    = LLM_KV(LLM_ARCH_UNKNOWN);
+
+    std::vector<llama_weights_check_item> loaded; // R186: filled by load_all_data
 
     size_t size_done = 0;
     size_t size_data = 0;

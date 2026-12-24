@@ -75,8 +75,8 @@ measurement (0.00014).
 "review" twice, a KLD run with 0.0037 instead of 0.00148, and once every logprob from the first token on. The
 last of these processes was asked three times and gave the same wrong numbers each time; the next start with the same settings gives the reference again.
 That speaks against a race while tokens are computed. It looks like a weight damaged while the model is loaded: each start copies about 27 GB through RAM, 4 errors in
-1.1 TB, and R183 counted 3 flipped bits in 0.64 TB of copies from the cards ([lessons](../../LESSONS.md)). A checksum of the weights after
-loading would prove it and could repair them.
+1.1 TB, and R183 counted 3 flipped bits in 0.64 TB of copies from the cards ([lessons](../../LESSONS.md)). Since [R186](R186_weights_check.md)
+the weights are compared with checksums after loading and repaired; whether these starts end with that has to be seen.
 
 ## 6. Speed
 

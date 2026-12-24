@@ -154,6 +154,10 @@ chooses the plan, prints it with the exact command, and starts the server. Open
 <http://127.0.0.1:8080> for the chat, or point any OpenAI-compatible client or coding
 agent at `http://127.0.0.1:8080/v1`. Ctrl+C stops it.
 
+The ROCm build compares the loaded weights with checksums before it answers and reads damaged parts again, because RAM that flips
+a bit now and then gives slightly wrong answers without any error. The checksums are made at the first start (5-20 s) and
+kept next to the model as `<model>.sums` ([R186](docs/research/experiments/R186_weights_check.md)).
+
 Tips:
 
 - The plan uses the memory that is free at start. Close games and other GPU-heavy apps
