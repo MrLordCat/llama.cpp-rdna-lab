@@ -116,9 +116,12 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (this->rs_replay) {
             const int64_t n_pend = n_rs_seq + 1;
             const bool    kda    = hparams.n_embd_head_kda != 0;
-            const int64_t n_k    = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
-            const int64_t n_v    = kda ? n_k : (int64_t) hparams.ssm_d_inner;
-            const int64_t n_gb   = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
+            // R184: with several updates per token (nemochonk) a pending token holds the inputs of all of them, and the
+            // values are padded to the key size
+            const int64_t n_steps = hparams.n_gdn_steps();
+            const int64_t n_k    = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : n_steps*hparams.ssm_d_state*hparams.ssm_n_group;
+            const int64_t n_v    = kda || n_steps > 1 ? n_k : (int64_t) hparams.ssm_d_inner;
+            const int64_t n_gb   = kda ? n_k : n_steps*hparams.ssm_dt_rank;
             ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend,    mem_size);
             ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend,    mem_size);
             ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*n_pend, mem_size);
@@ -891,7 +894,7 @@ void llama_memory_recurrent::replay_live(const ggml_tensor * t, int kind, uint32
     };
     if (kind == 0) {
         GGML_ASSERT(t->ne[0] == (int64_t) hparams.n_embd_r_replay((uint32_t) n_pend));
-        const int64_t n_ch = (int64_t) hparams.ssm_d_inner + 2*(int64_t) hparams.ssm_n_group*hparams.ssm_d_state;
+        const int64_t n_ch = hparams.n_gdn_conv_channels();
         const int64_t w_r  = hparams.ssm_d_conv > 0 ? (int64_t) hparams.ssm_d_conv - 1 : 0;
         add(0, n_ch*(w_r + n_kept));
         if (hparams.ple_conv_state() > 0) {

@@ -1025,6 +1025,7 @@ bool llm_arch_supports_recurrent_partial_rollback(const llm_arch & arch) {
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP: // D148: per-token delta-net, conv and PLE snapshots, see qwen4exp.cpp
+        case LLM_ARCH_NEMOCHONK: // R184: by replay only
             return true;
         default:
             return false;

@@ -1827,7 +1827,9 @@ struct llama_model_nemochonk : public llama_model_base {
             ggml_tensor * mask    = nullptr;  // [n_kv, n_tps, 1, n_strm], or I32 [2, n_tokens]: a run of cells per token
             ggml_tensor * keep    = nullptr;  // [n_kv] zeros, with an I32 mask
         };
-        dsa_prep      build_dsa_prep(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        dsa_prep      build_dsa_prep(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only = false);
+        void          build_mqa_kv_store(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        void          build_mtp();  // R184: LLM_GRAPH_TYPE_DECODER_MTP
         ggml_tensor * build_dsa_sel(const dsa_prep & p, ggml_tensor * q, ggml_tensor * weights, ggml_tensor * mask, int il);
         ggml_tensor * build_inp_dsa_range(const llama_kv_cache_context * mctx_attn);
         ggml_tensor * build_mqa_chunked(llm_graph_input_attn_kv * inp, const dsa_prep & p,

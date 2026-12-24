@@ -185,7 +185,7 @@ Other models on the final binaries:
 
 ## Next
 
-1. MTP: the head is a separate file (`mtp-...-Q8_0.gguf`, 3.4 GiB); the fork refuses a GGUF with it.
+1. MTP: done in [R184](R184_nemochonk_mtp.md).
 2. Decode: with every expert cached a token would still take about 19-20 ms of kernels; fusion of the hyper-connection
    and delta-net nodes is untouched.
 3. Agent turns (section 4f): find why short answers decode at 33-36 t/s (count the misses per token first), and make a

@@ -14,7 +14,7 @@ the headline numbers; this file keeps the settings behind them.
 
 The quick speed check, kept next to the [agent sessions](#agent-sessions) of the README: one prompt and one answer per run, so
 it covers every plan, one-card plans included, and compares builds and versions directly. Run it with
-`python -I scripts/lab/lab.py lane <readme-lane> --levels 3`. The Qwen4 and NemoChonk rows on ROCm were measured again after R182.
+`python -I scripts/lab/lab.py lane <readme-lane> --levels 3`. The Qwen4 rows on ROCm were measured again after R182, the NemoChonk row after R184.
 
 Tokens per second, reading / writing: one long prompt, then 256 tokens of answer (`lab lane readme-*`), the `serve` plans, 8-bit KV, stock cards.
 
@@ -25,7 +25,7 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 | 2 cards | Qwen4-35B-A3B Q6 | 4550 / 97 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
 | 2 cards | Qwen3.8-27B Q4_K_M | 1512 / 34 | 1431 / 29 | VRAM |
 | 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1473 / 61 | 1503 / 58 | VRAM |
-| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2483 / 36 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
+| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2477 / 44 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
 | 1 card | Qwen4-35B-A3B Q4 | **1758 / 63** | 1667 / 52 | KV and 29 of 40 expert layers in RAM |
 | 1 card | Qwen4-35B-A3B Q6 | **1213 / 46** | 1155 / 40 | KV and 34 of 40 expert layers in RAM |
 | 1 card | Qwen3.8-27B IQ4_XS, MTP, 31K prompt | does not fit | 866 / 57 | VRAM, 48K context |
@@ -36,8 +36,8 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
   it. On the x8 card, Vulkan read and wrote 2582 / 71 (Q4) and 1980 / 61 (Q6) on 2026-12-15, with the cards tuned a few
   percent above stock.
 - Qwen3.8's 34 t/s on ROCm include accepted drafts; without drafts ROCm writes at 30 and Vulkan at 29.
-- **NemoChonk** writes faster in longer answers: 44 t/s over 1,400 tokens after a 60K prompt, 49 after a short one.
-  The first long prompt after a start reads at 2270. Upstream on this machine read a 46K prompt at 537 t/s and wrote 16.5-19.5.
+- **NemoChonk** writes faster in longer answers and after short prompts.
+  The first long prompt after a start reads at 1865, because it still finds experts on the drive. Upstream on this machine read a 46K prompt at 537 t/s and wrote 16.5-19.5.
 - **Copied text is much faster.** `ngram-v2` drafts, on by default, propose text the conversation already holds. Eight
   file edits with Qwen4 Q4: 117 t/s without drafts, **391** with them, **448** together with MTP. Prose stays the same
   ([table](#with-and-without-ngram-drafts)).
@@ -60,6 +60,9 @@ at 235K. Its 42 and 39.5 t/s are the mean of 1,500 tokens. Details: [agent sessi
 [V174](research/experiments/V174_one_card_oom_external_report.md).
 
 ### NemoChonk Nano 95B-A7B (ROCm, 2026-12-23)
+
+Writing is 20-25% faster since 2026-12-24 ([R184](research/experiments/R184_nemochonk_mtp.md)): the README lane now gives 559 / 42.6 and
+2477 / 44.4, and 1863-1868 / 44.7 as the first long prompt after a start. The tables below are older.
 
 UD-Q4_K_XL, 49.7 GiB of weights on two 16 GB cards with 64 GB of RAM: 5 expert layers in VRAM, 9 in pinned RAM, 14 read
 from the NVMe drive (from the file cache after the first prompt). `serve.ps1 nemochonk`, KV `f8_e4m3`, ubatch 8192,
@@ -94,7 +97,7 @@ Longer answers, one run each. "After the prompt" is the mean of the 1,360-1,500 
 - The first prompt after a start also reads the disk layers from the drive, about 20 s once.
 - Upstream on the same machine with automatic placement, a 46.5K prompt: 537 reading, 16.5-19.5 writing.
 - KLD against upstream (wikitext-2, 2 x 8K tokens): 0.0013 with f16 KV, 0.0016 with f8, upstream against itself 0.0014.
-- Reasoning cannot be switched off (`reasoning_effort` low, high or max). MTP is not supported yet.
+- Reasoning cannot be switched off (`reasoning_effort` low, high or max).
 
 ### Vulkan, 8K and 64K prompts (2026-12-15)
 
@@ -225,21 +228,22 @@ one run per row:
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 101,776 in 80.7 s | 1261 t/s | 0.81 / 21.14 s | 5.03 s | 29 / 27 t/s | 162 t/s | 85 | 192 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 83.4 s | 1221 t/s | 1.13 / 20.98 s | 4.36 s | 58 / 48 t/s | 193 t/s | 1,672 | 135 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 232,603 in 283.0 s | 822 t/s | 1.13 / 42.53 s | 7.69 s | 23 / 23 t/s | 116 t/s | 3,425 | 274 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.4 s | 2502 t/s | 2.39 / 9.02 s | 7.54 s | 40 / 43 t/s | 40 t/s | 3,227 | 330 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 87.8 s | 2413 t/s | 2.80 / 11.94 s | 8.11 s | 37 / 40 t/s | 38 t/s | 3,843 | 366 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.5 s | 2489 t/s | 2.35 / 9.03 s | 6.91 s | 49 / 52 t/s | 49 t/s | 3,702 | 290 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 80,680 in 32.9 s | 2467 t/s | 2.63 / 9.44 s | 7.18 s | 48 / 53 t/s | 56 t/s | 3,539 | 291 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 88.0 s | 2409 t/s | 2.77 / 11.16 s | 7.63 s | 45 / 48 t/s | 46 t/s | 3,926 | 311 s |
 
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
 - MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs
-  one context tier lower: 256K for Qwen4 (at 475K the plan turns MTP off), 128K for Qwen3.8.
+  one context tier lower: 256K for Qwen4 (at 475K the plan turns MTP off), 128K for Qwen3.8 and NemoChonk.
 - Qwen3.8 with MTP on ROCm crashed in part of the earlier sessions. The cause, a pointer past the end of the staging buffer,
   is fixed ([R178](research/experiments/R178_agent_sessions.md), "With MTP"); the row is from a session after the fix.
 - NemoChonk reasons before every answer (`reasoning_effort` low); its answers are 2-4 times longer.
 - The two Qwen4 rows on ROCm without MTP were measured again after [R183](research/experiments/R183_side_requests.md), the other rows
   are older. In those two sessions the title request now starts after 0.18 s (before: 0.79 s at 128K, 2.29 s at 475K) and
   the turn after the side requests after 0.23 and 0.45 s (0.76 and 1.88 s).
-- The NemoChonk rows were measured again after [R182](research/experiments/R182_arena_rows_after_a_turn.md): the
-  same within the spread of one run. Before the expert selection of [R179](research/experiments/R179_expert_selection.md)
+- The NemoChonk rows are from 2026-12-24, after the expert feeder of [R184](research/experiments/R184_nemochonk_mtp.md). Before it,
+  the plain rows wrote 40 / 43 and 37 / 40 t/s. Before the expert selection of [R179](research/experiments/R179_expert_selection.md)
   NemoChonk's median wait for the first word was 4.2-4.4 s.
 - ROCm, Qwen4 at 475K: shared memory grows by 440 MiB during the session, against a limit of 512.
 

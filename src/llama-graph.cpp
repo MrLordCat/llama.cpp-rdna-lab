@@ -479,7 +479,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         GGML_ASSERT(n_rep <= n_pend);
 
         if (reps) {
-            reps[s] = n_rep;
+            reps[s] = n_rep*n_steps;
         }
 
         // the conv history is [window | pending]: the window after the kept tokens
@@ -2912,6 +2912,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_steps = hparams.n_gdn_steps();
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);

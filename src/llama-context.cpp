@@ -225,6 +225,13 @@ static const llama_mtp_capture_env & llama_mtp_env() {
     return env;
 }
 
+// D148, R184: the prompt tail of these models starts at a ubatch boundary and is captured in full. A draft row costs
+// less than one more target ubatch (for nemochonk that is a second pass over the experts: +2 s in every turn).
+// Must match common_speculative_prefill_tail_rows (common/speculative.cpp).
+static bool llama_mtp_aligned_tail(const llama_model & model) {
+    return model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK;
+}
+
 // D149: sparse prefix capture defaults. HIP: stride 32768 / chunk 4096 (D138, qwen35), but stride 0 for qwen4exp,
 // whose draft rows are cheap: the sparse pass cost ~19% of L1 MTP prefill with no acceptance gain.
 // Must match common_speculative_prefill_tail_rows (common/speculative.cpp).
@@ -234,7 +241,7 @@ static uint32_t llama_mtp_sparse_stride(const llama_model & model) {
         return env;
     }
 #if defined(GGML_USE_HIP)
-    return model.arch == LLM_ARCH_QWEN4EXP ? 0 : 32768;
+    return llama_mtp_aligned_tail(model) ? 0 : 32768;
 #else
     GGML_UNUSED(model);
     return 0;
@@ -258,11 +265,11 @@ static bool llama_mtp_sparse_capture_pos(const llama_model & model, llama_pos po
 
 // D148: the largest logical batch whose NextN rows are all captured; must match
 // common_speculative_prefill_tail_rows (common/speculative.cpp): the window, or with the prompt tail aligned to
-// a ubatch boundary (LLAMA_SPEC_PREFILL_TAIL_ALIGN, default on for qwen4exp) window + n_ubatch - 1
+// a ubatch boundary (LLAMA_SPEC_PREFILL_TAIL_ALIGN, default: llama_mtp_aligned_tail) window + n_ubatch - 1
 static uint32_t llama_mtp_capture_all(const llama_model & model, const llama_cparams & cparams) {
     const uint32_t window = llama_mtp_env().window;
     const int      env    = llama_mtp_env().align;
-    const bool align = env >= 0 ? env != 0 : model.arch == LLM_ARCH_QWEN4EXP;
+    const bool align = env >= 0 ? env != 0 : llama_mtp_aligned_tail(model);
     return window + (align && window > 0 ? cparams.n_ubatch - 1 : 0);
 }
 
@@ -292,7 +299,10 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
-    balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
+    // R184: the MTP context of nemochonk starts at the tail of a long prompt; the block has no position encoding, so
+    // the hole in front of the tail changes nothing (the Qwen models pass by the M-RoPE rule)
+    balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
+                params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_NEMOCHONK)) {
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
@@ -322,7 +332,11 @@ llama_context::llama_context(
     {
         const char * env = getenv("LLAMA_RS_REPLAY");
         const bool   off = env != nullptr && atoi(env) == 0;
-        const bool   can_replay = !off && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35);
+        const bool   can_replay = !off && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35 ||
+                                           model.arch == LLM_ARCH_NEMOCHONK);
+        if (model.arch == LLM_ARCH_NEMOCHONK && !can_replay) {
+            cparams.n_rs_seq = n_rs_seq_base = 0;  // its graph has no snapshot planes
+        }
         // D169 v2.2: a deeper rollback asked only from replay archs (ngram v2 drafts up to 63 tokens). Replay keeps
         // one state plus the inputs of the pending tokens; snapshot planes would need a full state per token
         // LLAMA_RS_SEQ_REPLAY=N asks for it from any caller (llama-perplexity: the numerics of the replay path)
@@ -535,9 +549,13 @@ llama_context::llama_context(
     tg_wide_verify = rs_seq_replay_raised && sched_tg_max_seq_tokens > tg_seq_tokens_default_base;
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS",
-                model.arch == LLM_ARCH_QWEN4EXP ? 3u : 0u, 0u, 8u);
+                model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK ? 3u : 0u, 0u, 8u);
     } else {
-        tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS_TARGET", tg_wide_verify ? 3u : 0u, 0u, 8u);
+        // R184: the drafts of nemochonk have any length up to n_rs_seq; a new width rebuilt the graph (5 ms of a 20 ms
+        // pass). One graph per width, and the one-token graph with and without tokens to replay
+        const uint32_t n_widths = model.arch == LLM_ARCH_NEMOCHONK && cparams.n_rs_seq > 0 && cparams.n_rs_seq < 8 ? cparams.n_rs_seq + 1 : 0u;
+        tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS_TARGET",
+                std::max(tg_wide_verify ? 3u : 0u, n_widths), 0u, 8u);
     }
 
     cparams.op_offload = params.op_offload;

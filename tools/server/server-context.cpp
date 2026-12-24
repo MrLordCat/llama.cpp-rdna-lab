@@ -3272,7 +3272,7 @@ private:
                         if (spec && common_speculative_need_embd_nextn(spec.get())) {
                             const int32_t pos = slot.prompt.n_tokens();
                             const bool slot_has_tokens_in_batch = batch.n_tokens > n_tokens_prev;
-                            const int32_t tail_start = server_spec_prefill_tail(ctx).tail_start(slot.task->n_tokens());
+                            const int32_t tail_start = server_spec_prefill_tail(ctx).tail_start(slot.task->n_tokens(), slot.n_prompt_tokens_cache);
 
                             // Sparse history is filtered inside the already-formed logical
                             // batch. Only split at the recent-tail boundary; extra server
@@ -3331,10 +3331,14 @@ private:
                             // tokens (measured acceptance 56.7% vs 95.4% on L2 30.6k),
                             // while the checkpoint at the window edge still covers the
                             // tail for rollback purposes.
+                            // R184: an aligned tail is captured in full on both sides of the boundary, and with one
+                            // ubatch per batch its edge lies up to 8K tokens back: a chat that drops the reasoning
+                            // of the last answer would read them again in every turn. The checkpoint stays there.
                             if (should_break && spec && common_speculative_need_embd_nextn(spec.get())) {
                                 const int32_t spec_window = server_spec_prefill_window();
-                                if (spec_window > 0 &&
-                                    slot.prompt.n_tokens() >= server_spec_prefill_tail(ctx).tail_start(slot.task->n_tokens())) {
+                                const common_speculative_prefill_tail & tail = server_spec_prefill_tail(ctx);
+                                if (spec_window > 0 && !(tail.n_ubatch > 0 && n_batch_max <= n_ubatch) &&
+                                    slot.prompt.n_tokens() >= tail.tail_start(slot.task->n_tokens(), slot.n_prompt_tokens_cache)) {
                                     should_break = false;
                                 }
                             }

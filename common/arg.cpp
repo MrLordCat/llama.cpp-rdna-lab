@@ -2609,7 +2609,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"
-        "paths may live anywhere, including on different drives; --ple is an alias for --shard",
+        "paths may live anywhere, including on different drives; --ple is an alias for --shard\n"
+        "an MTP head in a file of its own (NemoChonk) is attached this way too, for --spec-type draft-mtp",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
                 params.model.shards.push_back(item);

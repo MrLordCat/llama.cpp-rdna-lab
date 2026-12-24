@@ -1,0 +1,36 @@
+{
+  "lane": "agent-nemochonk-mtp-rocm",
+  "description": "Agent session (lab agent) at 128K, also its max (at 256K MTP takes ~1.4 GB of the expert cache and writes no faster): NemoChonk-Nano-95B-A7B UD-Q4_K_XL, two cards, ROCm build-rocm102, serve plan nemochonk -Mtp (R184). The model always reasons first, so every answer gets room for it. A turn of more than 256 new tokens streams every expert layer over PCIe once, 4.2 s whatever its size, so the first word limit starts at 5 s (R178).",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "nemochonk",
+      "mtp": true,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "env": {
+    "LLAMA_ARG_THREADS": "8",
+    "LLAMA_CHAT_TEMPLATE_KWARGS": "{\"reasoning_effort\": \"low\"}"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "sizes": {
+      "max": {
+        "ctx": 131072
+      }
+    },
+    "reasoning_tokens": 800,
+    "thresholds": {
+      "decode_tps": 30,
+      "first_word_base_s": 5,
+      "spill_mib": 800
+    }
+  }
+}

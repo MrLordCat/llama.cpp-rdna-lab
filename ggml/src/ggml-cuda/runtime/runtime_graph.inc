@@ -3262,7 +3262,8 @@ static __global__ void ggml_cuda_expert_gather_kernel(
 // copy of that list was a command of its own per layer and token, and one above ~1 KB cost 0.1 ms.
 static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__ meta, const char * __restrict__ ids,
         const size_t ids_nb0, const size_t ids_nb1, const int n_used, const int n_in, const int n_exp, const int cap, const int S,
-        int32_t * __restrict__ host) {
+        int32_t * __restrict__ host, uint32_t * box = nullptr, uint32_t * counter = nullptr, const uint64_t job = 0) {
+    // box: R184, the mailbox of the expert feeder; host is its list then
     // the policy is a serial walk of dependent loads; done on global memory it cost ~1 us per access, so the
     // block stages map/owner/ref/use (n_exp + 3*cap ints) and the ids in LDS, thread 0 walks there, and the block
     // writes the state back
@@ -3333,6 +3334,11 @@ static __global__ void ggml_cuda_expert_cache_step_kernel(int32_t * __restrict__
     if (host != nullptr) {
         host[2] = n_miss;
     }
+#if defined(GGML_USE_HIP)
+    if (box != nullptr && n_miss > 0) {
+        ggml_cuda_expert_feed_post(hdr, box, counter, job);
+    }
+#endif
     }
     __syncthreads();
     for (int k = threadIdx.x; k < n_state; k += blockDim.x) {
@@ -3706,11 +3712,27 @@ static ggml_cuda_expert_cache * ggml_cuda_expert_cache_get(ggml_backend_cuda_con
 
 // GGML_CUDA_EXPERT_CACHE_STATS=N (diagnostics, synchronizes; run with GGML_HIP_DISABLE_GRAPHS=1): every N steps per
 // device, log ids, misses and missed bytes of the steps since the last line (a step covers one tensor or one group)
-static void ggml_cuda_expert_cache_stats(ggml_backend_cuda_context & ctx, const ggml_cuda_expert_cache * c, int64_t n_in, size_t miss_bytes) {
-    static const int stats_every = [] {
+static int ggml_cuda_expert_cache_stats_every() {
+    static const int every = [] {
         const char * v = getenv("GGML_CUDA_EXPERT_CACHE_STATS");
         return v ? atoi(v) : 0;
     }();
+    return every;
+}
+
+// start of a step: its time (policy, reads, copies) is measured to the idle stream
+static int64_t ggml_cuda_expert_cache_stats_begin(ggml_backend_cuda_context & ctx) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (ggml_cuda_expert_cache_stats_every() <= 0 || (cudaStreamIsCapturing(ctx.stream(), &cap), cap != cudaStreamCaptureStatusNone)) {
+        return 0;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    return ggml_time_us();
+}
+
+static void ggml_cuda_expert_cache_stats(ggml_backend_cuda_context & ctx, const ggml_cuda_expert_cache * c, int64_t n_in, size_t miss_bytes,
+        int64_t t0) {
+    const int stats_every = ggml_cuda_expert_cache_stats_every();
     if (stats_every <= 0) {
         return;
     }
@@ -3721,17 +3743,49 @@ static void ggml_cuda_expert_cache_stats(ggml_backend_cuda_context & ctx, const 
     }
     static int64_t calls[GGML_CUDA_MAX_DEVICES], ins[GGML_CUDA_MAX_DEVICES], miss[GGML_CUDA_MAX_DEVICES];
     static double  bytes[GGML_CUDA_MAX_DEVICES];
+    // [0] steps without a miss, [1] the others
+    static double  ms[GGML_CUDA_MAX_DEVICES][2];
+    static int64_t steps[GGML_CUDA_MAX_DEVICES][2];
     int32_t nm = 0;
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    const double dt = (ggml_time_us() - t0) / 1000.0;
     CUDA_CHECK(cudaMemcpyAsync(&nm, c->hdr() + 2, sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     const int d = ctx.device;
     calls[d]++; ins[d] += n_in; miss[d] += nm; bytes[d] += (double) nm * miss_bytes;
+    ms[d][nm > 0] += dt;
+    steps[d][nm > 0]++;
     if (calls[d] % stats_every == 0) {
-        GGML_LOG_INFO("%s: device %d: %lld calls, %.2f ids/call, %.3f misses/call, %.1f%% miss, %.1f MiB missed\n",
+        const double idle = ms[d][0] / std::max<int64_t>(1, steps[d][0]);  // launches and synchronization
+        const double copy = ms[d][1] - idle * steps[d][1];
+        GGML_LOG_INFO("%s: device %d: %lld calls, %.2f ids/call, %.3f misses/call, %.1f%% miss, %.1f MiB missed, %.3f ms per step "
+                "without a miss, %.3f ms more per miss (%.1f GB/s)\n",
                 __func__, d, (long long) calls[d], (double) ins[d] / calls[d], (double) miss[d] / calls[d],
-                100.0 * miss[d] / std::max<int64_t>(1, ins[d]), bytes[d] / (1024.0 * 1024.0));
+                100.0 * miss[d] / std::max<int64_t>(1, ins[d]), bytes[d] / (1024.0 * 1024.0), idle,
+                copy / std::max<int64_t>(1, miss[d]), copy > 0 ? bytes[d] / copy / 1e6 : 0.0);
         calls[d] = ins[d] = miss[d] = 0; bytes[d] = 0;
+        ms[d][0] = ms[d][1] = 0; steps[d][0] = steps[d][1] = 0;
     }
+}
+
+// GGML_CUDA_EXPERT_TRACE=FILE (diagnostics, synchronizes; run with GGML_HIP_DISABLE_GRAPHS=1): the routed experts of every
+// cache step, one line "device tensor n_used: ids", to try cache policies and sizes offline
+static void ggml_cuda_expert_trace(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * ids) {
+    static FILE * f = getenv("GGML_CUDA_EXPERT_TRACE") ? fopen(getenv("GGML_CUDA_EXPERT_TRACE"), "w") : nullptr;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (f == nullptr || (cudaStreamIsCapturing(ctx.stream(), &cap), cap != cudaStreamCaptureStatusNone)) {
+        return;
+    }
+    std::vector<char> buf(ids->nb[1] * ids->ne[1]);
+    CUDA_CHECK(cudaMemcpyAsync(buf.data(), ids->data, (ids->ne[1] - 1) * ids->nb[1] + ids->ne[0] * ids->nb[0], cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    fprintf(f, "%d %s %d:", ctx.device, src0->name, (int) ids->ne[0]);
+    for (int64_t t = 0; t < ids->ne[1]; t++) {
+        for (int64_t k = 0; k < ids->ne[0]; k++) {
+            fprintf(f, " %d", *(const int32_t *) (buf.data() + t * ids->nb[1] + k * ids->nb[0]));
+        }
+    }
+    fputc('\n', f);
 }
 
 static bool ggml_cuda_host_stage_cache_experts(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st) {
@@ -3753,6 +3807,7 @@ static bool ggml_cuda_host_stage_cache_experts(ggml_backend_cuda_context & ctx, 
     if (step_lds > 48 * 1024) {
         return false;
     }
+    const int64_t t0 = ggml_cuda_expert_cache_stats_begin(ctx);
     ggml_cuda_expert_cache_step_kernel<<<1, 256, step_lds, ctx.stream()>>>(
         c->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, c->n_exp, c->slots, n_slots, c->host_miss);
     CUDA_CHECK(cudaGetLastError());
@@ -3768,7 +3823,7 @@ static bool ggml_cuda_host_stage_cache_experts(ggml_backend_cuda_context & ctx, 
         c->meta, fill_src, c->w, c->ebytes, c->stride, c->pad, c->n_exp, c->slots, by_miss);
     CUDA_CHECK(cudaGetLastError());
     ggml_cuda_disk_verify(ctx, c, src0->name, 0);
-    ggml_cuda_expert_cache_stats(ctx, c, n_in, c->ebytes);
+    ggml_cuda_expert_cache_stats(ctx, c, n_in, c->ebytes, t0);
 
     st.copy[0]       = *src0;
     st.copy[0].data  = c->w;
@@ -3938,6 +3993,37 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
     if (step_lds > 48 * 1024) {
         return false;
     }
+    ggml_cuda_expert_trace(ctx, node->src[0], ids);
+    const int64_t t0 = ggml_cuda_expert_cache_stats_begin(ctx);
+    bool feed = false;
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_expert_feed_enabled() && std::any_of(caches.begin(), caches.end(), [](const auto * c) { return c->file != nullptr; })) {
+        if (!lead->feed_job) {
+            auto job = std::make_shared<ggml_cuda_feed_job>();
+            for (const auto * c : caches) {
+                if (c->file != nullptr) {
+                    const int t = job->n_ten++;
+                    job->file[t]   = c->file;
+                    job->off[t]    = c->file_off;
+                    job->ebytes[t] = c->ebytes;
+                    job->at[t]     = job->bytes;
+                    job->bytes    += GGML_PAD(c->ebytes, 4096);
+                    job->stage     = c->stage;
+                }
+            }
+            lead->feed_job = std::move(job);
+        }
+        // every routed expert may be missed, and a cold drive has to deliver them within the limit of the fill kernel
+        feed = (size_t) n_in * lead->feed_job->bytes <= std::min(ggml_cuda_disk_stages[ctx.device].size, (size_t) 512 << 20) &&
+               std::all_of(caches.begin(), caches.end(), [&](const auto * c) { return c->stride == lead->stride && c->pad == lead->pad; });
+    }
+    if (feed) {
+        ggml_cuda_expert_feed * f = ggml_cuda_expert_feed_get(ctx);
+        ggml_cuda_expert_cache_step_kernel<<<1, 256, step_lds, ctx.stream()>>>(
+            lead->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, lead->n_exp, lead->slots, n_slots,
+            f->list, f->box, f->counter, (uint64_t) lead->feed_job.get());
+    } else
+#endif
     ggml_cuda_expert_cache_step_kernel<<<1, 256, step_lds, ctx.stream()>>>(
         lead->meta, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_in, lead->n_exp, lead->slots, n_slots, lead->host_miss);
     CUDA_CHECK(cudaGetLastError());
@@ -3966,6 +4052,23 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
             src[2], dst[2], eb[2], src[3], dst[3], eb[3]);
         CUDA_CHECK(cudaGetLastError());
     }
+#if defined(GGML_USE_HIP)
+    if (feed) {
+        const ggml_cuda_expert_feed * f = ctx.expert_feed;
+        const ggml_cuda_feed_job &    j = *lead->feed_job;
+        char * w[GGML_CUDA_FEED_TENSORS] = {};
+        int    t = 0;
+        for (const auto * c : caches) {
+            if (c->file != nullptr) {
+                w[t++] = c->w;
+            }
+        }
+        ggml_cuda_expert_cache_fill_feed_kernel<<<dim3((unsigned) (n_in * j.n_ten), GGML_CUDA_FEED_PIECES), 256, 0, ctx.stream()>>>(
+            lead->meta, lead->n_exp, lead->slots, lead->stride, lead->pad, f->ready, f->box, f->timeout, j.stage, j.bytes, j.n_ten,
+            w[0], j.ebytes[0], j.at[0], w[1], j.ebytes[1], j.at[1], w[2], j.ebytes[2], j.at[2], w[3], j.ebytes[3], j.at[3]);
+        CUDA_CHECK(cudaGetLastError());
+    } else
+#endif
     if (any_disk) {
         for (size_t k = 0; k < nodes.size(); k++) {
             ggml_cuda_expert_cache * c = caches[k];
@@ -3979,7 +4082,7 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
             ggml_cuda_disk_verify(ctx, c, nodes[k]->src[0]->name, 0);
         }
     }
-    ggml_cuda_expert_cache_stats(ctx, lead, n_in, miss_bytes);
+    ggml_cuda_expert_cache_stats(ctx, lead, n_in, miss_bytes, t0);
 
     // one ids tensor for the whole group: the gate+up+GLU fusion asks for the same src[2]
     patch.copies.push_back(*ids);
@@ -6829,6 +6932,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_kv_pool_cache_graph_begin(*cuda_ctx, cgraph);
     ggml_cuda_expert_arena_begin(*cuda_ctx, cgraph);
     ggml_cuda_expert_cache_check(*cuda_ctx);
+    ggml_cuda_expert_feed_busy(cuda_ctx, true);
     cuda_ctx->d149_slow_graph = ggml_cuda_graph_streams_experts(cuda_ctx, cgraph);
 
 #ifdef USE_CUDA_GRAPH

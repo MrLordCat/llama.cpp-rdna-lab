@@ -66,6 +66,10 @@ $presets = @{
     nemochonk = @{ name = 'NemoChonk-Nano-95B-A7B UD-Q4_K_XL'; moe = $true; ts = @(17, 24)
             ram = '17|18|19|20|22|23|24|25|27'; disk = '7|8|9|10|12|13|14|15|28|29|30|32|33|34'
             fix = @(6968, 6735); perK = @(2.11, 3.37)
+            # R184: -Mtp. The MTP block is layer 40, its experts stay in its own file (the head of the model card)
+            mtpTs = @(17, 25); mtpDisk = '40'; mtpFix = @(0, 165); mtpPerK = @(0.9, 3.8)
+            head = 'models/NemoChonk-Nano-95B-A7B/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf'
+            hfHead = 'hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "mtp-*Q8_0.gguf" --local-dir models/NemoChonk-Nano-95B-A7B'
             file = 'models/NemoChonk-Nano-95B-A7B/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf'
             hf = 'hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "UD-Q4_K_XL/*" --local-dir models/NemoChonk-Nano-95B-A7B' }
 }
@@ -265,11 +269,17 @@ if ($Model -eq 'nemochonk') {
     # 195K tokens, decode 48-50 t/s, 42 after a 195K prompt.
     if ($n -ne 2 -or $gpus[0].dev -notlike 'ROCm*') { throw 'the nemochonk plan is for two 16 GB cards on the ROCm build' }
     if ($ramMiB -lt 60000) { throw "the nemochonk plan pins 15 GB of RAM and needs as much again as file cache: 64 GB, this machine has $([int]($ramMiB / 1024)) GB" }
-    if ($Ctx -le 0) { $Ctx = 262144 }
+    if ($Mtp -and -not (Test-Path $p.head)) {
+        $Mtp = $false
+        $notes += "MTP is off: $($p.head) is missing; $($p.hfHead)"
+    }
+    if ($Ctx -le 0) { $Ctx = if ($Mtp) { 131072 } else { 262144 } }
     $ctxK = $Ctx / 1024.0
-    if ($Mtp) { $Mtp = $false; $notes += 'MTP is off: the MTP block of this model is not supported yet' }
+    if ($Mtp -and $Ctx -gt 131072) {
+        $notes += 'MTP: past 128K of context this model writes no faster with it, except when it repeats text (R184)'
+    }
     if (-not $Devices) { $gpus = @($gpus | Sort-Object dev) }   # the RAM layers belong on the card with the wider link
-    $ts = $p.ts
+    $ts = if ($Mtp) { $p.mtpTs } else { $p.ts }
     $batch = 8192; $ubatch = 8192
     $arena = @()
     foreach ($i in 0, 1) {
@@ -277,14 +287,16 @@ if ($Model -eq 'nemochonk') {
         # the WDDM budget of a 16 GB card is 15421 MiB; past it the driver moves buffers to RAM and prompts run 2-10x
         # slower. The plan aims 41 MiB under it
         $room = [math]::Min(15380, $g.total - 700) - $(if ($g.others -ge 64) { [int](1.25 * $g.others) } else { 0 })
-        $a = [int][math]::Floor(($room - $p.fix[$i] - $p.perK[$i] * $ctxK) / 50) * 50
+        $held = $p.fix[$i] + $p.perK[$i] * $ctxK
+        if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $ctxK }
+        $a = [int][math]::Floor(($room - $held) / 50) * 50
         # below that the prompt buffers (2.9 GiB and headroom), the ring (1.6) and a useful cache do not fit
         if ($a -lt 6000) { throw "$($g.dev): $a MiB left for the expert arena, the plan needs 6000; lower -Ctx or close programs that use this card" }
         $arena += "$($g.dev)=$a"
         $cardLines += "{0}: {1} layers, expert arena {2:N0} MiB" -f $g.dev, $ts[$i], $a
     }
     $env_.LLAMA_VK_EXPERTS_HOST = "blk[.]($($p.ram))[.]ffn_(up|down)_exps"
-    $env_.LLAMA_VK_EXPERTS_DISK = "blk[.]($($p.disk))[.]ffn_(up|down)_exps"
+    $env_.LLAMA_VK_EXPERTS_DISK = "blk[.]($($p.disk)$(if ($Mtp) { "|$($p.mtpDisk)" }))[.]ffn_(up|down)_exps"
     $env_.GGML_CUDA_EXPERT_ARENA = $arena -join ','
     $env_.GGML_CUDA_EXPERT_PREFETCH_DEPTH = '2'
     $tier = 'experts: 5 layers in VRAM, 9 in RAM, 14 on disk'
@@ -515,6 +527,11 @@ if ($Mtp) { $specTypes += 'draft-mtp' }
 if ($specTypes.Count -gt 0) { $args_ += @('--spec-type', ($specTypes -join ',')) }
 if ($Mtp) {
     $draftN = 2; if (-not $p.moe) { $draftN = 3 }
+    if ($Model -eq 'nemochonk') {
+        # R184: the server ends a draft where the next token stops paying, so this is only the upper limit
+        $draftN = 6
+        $args_ += @('--shard', $p.head)
+    }
     $args_ += @('--spec-draft-n-max', "$draftN")
     if ($ngram -and $expertsOut) {
         $args_ += @('--spec-ngram-v2-n-max', "$draftN")

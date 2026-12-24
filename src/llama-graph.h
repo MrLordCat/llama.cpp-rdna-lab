@@ -283,7 +283,8 @@ public:
     bool          rep_active = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
-    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
+    int64_t       n_steps  = 1;       // delta-net updates per token
+    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], delta-net updates of the kept pending tokens
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
     // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers

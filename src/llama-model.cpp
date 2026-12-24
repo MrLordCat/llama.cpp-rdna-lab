@@ -1574,7 +1574,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     // HC head) on the block's device: on the main device every draft step crossed the GPUs twice
     // (-0.8 ms draft, -0.9 ms catch-up per step, Vulkan dual); LLAMA_VK_MTP_NEXTN_MAIN_DEVICE=1 forces it
     const bool mtp_nextn_main_enabled = mtp_nextn_main_env == nullptr
-            ? arch != LLM_ARCH_QWEN4EXP
+            ? arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK
             : std::strcmp(mtp_nextn_main_env, "0") != 0;
     if (mtp_nextn_main_enabled &&
             tn.bid != -1 &&
@@ -2027,9 +2027,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             };
                         }
 
-                        // D148 (as upstream): the qwen4exp MTP draft context holds the MTP block
-                        // alone: its attention and indexer cache, no recurrent layer
-                        if (arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                        // D148 (as upstream): the qwen4exp (R184: and nemochonk) MTP draft context holds the MTP
+                        // block alone: its attention and indexer cache, no recurrent layer
+                        if (needs_mem_idx && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                             filter_attn = [&, n_main](int32_t il) { return (uint32_t) il >= n_main; };
                             filter_recr = [](int32_t) { return false; };
                             if (filter_idx) {

@@ -253,6 +253,10 @@ struct llama_hparams {
     // then (qwen4exp) the PLE history [hc*n_embd, (ple_conv_kernel - 1)*ple_ngram_size + n_pend], channels first
     uint32_t n_embd_r_replay(uint32_t n_pend) const;
 
+    // channels of the delta-net convolution, and delta-net updates per token
+    uint32_t n_gdn_conv_channels() const;
+    uint32_t n_gdn_steps() const;
+
     // qwen3vl deepstack
     uint32_t n_deepstack_layers = 0;
 

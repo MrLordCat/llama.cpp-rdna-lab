@@ -97,10 +97,10 @@ static constexpr bool    COMMON_MTP_DEFER_SPARSE_DEFAULT  = false;
 #endif
 
 // D148: see common_speculative_prefill_tail (speculative.h)
-int32_t common_speculative_prefill_tail::tail_start(int32_t n_prompt) const {
+int32_t common_speculative_prefill_tail::tail_start(int32_t n_prompt, int32_t n_first) const {
     int32_t start = std::max(0, n_prompt - window);
-    if (n_ubatch > 0) {
-        start -= start % n_ubatch;
+    if (n_ubatch > 0 && start > n_first) {
+        start -= (start - n_first) % n_ubatch;
     }
     return start;
 }
@@ -117,22 +117,23 @@ common_speculative_prefill_tail common_speculative_prefill_tail_rows(const llama
     const char * env_w = std::getenv("LLAMA_SPEC_PREFILL_WINDOW");
     res.window = env_w ? std::max(0, std::atoi(env_w)) : 256;
 
-    bool is_qwen4exp = false;
+    bool aligned_tail = false;  // must match llama_mtp_aligned_tail (src/llama-context.cpp)
     if (ctx_tgt != nullptr) {
         char arch[64] = {0};
         llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch, sizeof(arch));
-        is_qwen4exp = std::strcmp(arch, "qwen4exp") == 0;
+        aligned_tail = std::strcmp(arch, "qwen4exp") == 0 || std::strcmp(arch, "nemochonk") == 0;
     }
 
     // qwen4exp: a draft row costs ~0.014 ms (Vulkan), so a longer captured tail is cheaper than the
-    // extra target ubatch; qwen35 measured the opposite (D138, ~0.45 ms per row)
+    // extra target ubatch; qwen35 measured the opposite (D138, ~0.45 ms per row). R184: nemochonk streams its
+    // experts once per ubatch, so there the extra ubatch costs seconds
     const char * env_a = std::getenv("LLAMA_SPEC_PREFILL_TAIL_ALIGN");
-    const bool align = env_a != nullptr ? std::atoi(env_a) != 0 : is_qwen4exp;
+    const bool align = env_a != nullptr ? std::atoi(env_a) != 0 : aligned_tail;
 
     // D149: must match llama_mtp_sparse_defaults (src/llama-context.cpp)
     const char * env_s = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_STRIDE");
     const char * env_c = std::getenv("LLAMA_SPEC_PREFILL_SPARSE_CHUNK");
-    res.sparse_stride = env_s ? std::max(0, std::atoi(env_s)) : (is_qwen4exp ? 0 : COMMON_MTP_SPARSE_STRIDE_DEFAULT);
+    res.sparse_stride = env_s ? std::max(0, std::atoi(env_s)) : (aligned_tail ? 0 : COMMON_MTP_SPARSE_STRIDE_DEFAULT);
     res.sparse_chunk  = env_c ? std::max(0, std::atoi(env_c)) : COMMON_MTP_SPARSE_CHUNK_DEFAULT;
 
     if (align && res.window > 0 && ctx_tgt != nullptr) {
@@ -1009,8 +1010,50 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+// R184: how far to draft when a verified token is not free. With experts outside VRAM each token of a target pass costs
+// about a third of a one-token pass, and each step of the head a fifth, so a fixed --spec-draft-p-min loses either on
+// text the head cannot predict or on code it can. Here a drafted token is kept while the chance that it and all tokens
+// before it are accepted is worth its share of the pass, and the head runs again only while the chance is worth both
+// costs. Nothing is measured or learned at run time: the same request always gets the same drafts.
+// LLAMA_MTP_DRAFT_COST=STEP,TOKEN: costs relative to a one-token pass; 0 = off, --spec-draft-p-min decides.
+struct common_mtp_draft_cost {
+    float step  = 0.0f;
+    float token = 0.0f;
+
+    bool enabled() const { return token > 0.0f; }
+
+    static common_mtp_draft_cost get(const llama_model * model, const common_params_speculative_draft & params) {
+        common_mtp_draft_cost res;
+        if (const char * env = std::getenv("LLAMA_MTP_DRAFT_COST")) {
+            if (std::sscanf(env, "%f,%f", &res.step, &res.token) != 2) {
+                res = {};
+            }
+        } else if (params.p_min <= 0.0f && common_speculative_model_arch_is(model, "nemochonk")) {
+            res = { 0.20f, 0.32f };
+        }
+        return res;
+    }
+
+    // the share of tokens accepted at this confidence of the head, given that the tokens before were: 2540 tokens of the
+    // NemoChonk head on code, prose, Russian, a code review and an edit. Its own numbers are too high (0.85 -> 0.55)
+    static float accepted(float p) {
+        static constexpr float edge[]  = {        0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 0.95f, 0.99f };
+        static constexpr float share[] = { 0.10f, 0.13f, 0.23f, 0.29f, 0.41f, 0.43f, 0.51f, 0.55f, 0.66f, 0.80f, 0.97f };
+        int i = 0;
+        while (i < (int) std::size(edge) && p >= edge[i]) {
+            i++;
+        }
+        return share[i];
+    }
+
+    // chance: of the whole draft so far. The next token is accepted with 0.6 on average
+    bool keep(float chance) const { return chance >= token; }
+    bool more(float chance) const { return 0.6f*chance >= step + token; }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+    common_mtp_draft_cost cost;
 
     llama_batch batch;
 
@@ -1053,6 +1096,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool deferred_sparse_prefill = false;
     uint32_t deferred_device_first_row = 0;
 
+    // LLAMA_MTP_DRAFT_TRACE=FILE (one slot): per draft the confidences of its tokens and how many were accepted
+    FILE * trace = std::getenv("LLAMA_MTP_DRAFT_TRACE") ? std::fopen(std::getenv("LLAMA_MTP_DRAFT_TRACE"), "w") : nullptr;
+    std::vector<float> trace_p;
+
     bool flush_deferred_sparse() {
         if (!deferred_sparse_prefill) {
             return true;
@@ -1080,6 +1127,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
+
+        cost = common_mtp_draft_cost::get(llama_get_model(ctx_dft), this->params);
+        if (cost.enabled()) {
+            SPC_INF("MTP draft length by value: a draft step costs %.2f and a verified token %.2f of a one-token pass\n",
+                    cost.step, cost.token);
+        }
 
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
@@ -1538,6 +1591,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<float> chance(n_seq, 1.0f);
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
@@ -1627,11 +1681,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id = cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                chance[seq_id] *= common_mtp_draft_cost::accepted(cur_p->data[0].p);
+                if (cost.enabled() ? !cost.keep(chance[seq_id]) : cur_p->data[0].p < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
                     continue;
+                }
+                if (trace) {
+                    trace_p.push_back(cur_p->data[0].p);
                 }
 
                 common_sampler_accept(smpl, id, true);
@@ -1641,7 +1699,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                if (params.n_max <= (int) result.size() || (cost.enabled() && !cost.more(chance[seq_id]))) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -1699,6 +1757,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (trace && !trace_p.empty()) {
+            for (const float p : trace_p) {
+                fprintf(trace, "%.3f ", p);
+            }
+            fprintf(trace, "| %d\n", (int) n_accepted);
+            fflush(trace);
+            trace_p.clear();
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
@@ -2705,6 +2772,48 @@ common_params common_base_params_to_speculative(const common_params & params) {
     return result;
 }
 
+#if defined(GGML_USE_HIP)
+// R184: the empty run at start only covers the target graph. The experts of the MTP block stayed unread in the model
+// file and the expert arena was laid out again in the first request: 155 ms for one draft, -18% over its 500 tokens.
+static void common_mtp_warmup(llama_context * ctx) {
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    llama_token token = llama_vocab_bos(vocab);
+    if (token == LLAMA_TOKEN_NULL) {
+        token = std::max<llama_token>(0, llama_vocab_eos(vocab));
+    }
+
+    const int64_t t0 = ggml_time_us();
+
+    // llama_batch_init allocates only one of token/embd; MTP needs both
+    llama_batch batch = llama_batch_init(1, llama_model_n_embd_out(model), 1);
+    std::fill_n(batch.embd, llama_model_n_embd_out(model), 0.0f);
+    batch.token        = &token;
+    batch.n_tokens     = 1;
+    batch.pos[0]       = 0;
+    batch.n_seq_id[0]  = 1;
+    batch.seq_id[0][0] = 0;
+    batch.logits[0]    = 1;
+
+    llama_set_warmup(ctx, true);
+    const int rc = llama_decode(ctx, batch);
+    llama_synchronize(ctx);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    llama_perf_context_reset(ctx);
+    llama_set_warmup(ctx, false);
+
+    batch.token = nullptr;
+    llama_batch_free(batch);
+
+    if (rc != 0) {
+        LOG_WRN("%s: the empty run of the MTP context failed, rc=%d\n", __func__, rc);
+        return;
+    }
+    LOG_INF("%s: MTP context warmed up in %.0f ms\n", __func__, (ggml_time_us() - t0) / 1000.0);
+}
+#endif
+
 struct common_speculative_init_result::impl {
     impl() = default;
     ~impl() = default;
@@ -2786,6 +2895,12 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->context.reset(ctx_dft);
     }
+
+#if defined(GGML_USE_HIP)
+    if (spec_mtp && params.warmup) {
+        common_mtp_warmup(pimpl->context.get());
+    }
+#endif
 }
 
 common_speculative_init_result::~common_speculative_init_result() = default;

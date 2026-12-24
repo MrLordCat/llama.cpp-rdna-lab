@@ -1737,6 +1737,7 @@ struct ggml_cuda_expert_cache {
     uint64_t                     file_off  = 0;        // offset of expert 0 in the file
     int32_t *                    host_miss = nullptr;  // pinned: hdr[4] miss_e[IN]
     char *                       stage     = nullptr;  // pinned, mapped: the device's disk staging buffer
+    std::shared_ptr<struct ggml_cuda_feed_job> feed_job;  // R184, lead only: the group's disk tensors for the feeder
 
     size_t meta_ints() const { return (size_t) n_exp + 3 * (size_t) slots + 4 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN; }
     int32_t * state() const { return lead ? lead->meta : meta; }

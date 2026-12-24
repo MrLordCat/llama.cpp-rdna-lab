@@ -677,9 +677,12 @@ ggml_tensor * llm_build_delta_net_base::build_gdn_replay(
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_pend       = cparams.n_rs_seq + 1;
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    // the op counts updates: one per token, several for nemochonk
+    const int64_t n_upd        = k->ne[2];
+    const int64_t n_pend       = (cparams.n_rs_seq + 1)*(n_upd/n_seq_tokens);
+    GGML_ASSERT(n_upd == n_seq_tokens*(int64_t) hparams.n_gdn_steps());
 
     const int64_t S_k = k->ne[0];
     const int64_t H_k = k->ne[1];
@@ -725,16 +728,16 @@ ggml_tensor * llm_build_delta_net_base::build_gdn_replay(
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
     cb(result, n_seq_tokens == 1 ? LLAMA_TENSOR_NAME_FGDN_AR : LLAMA_TENSOR_NAME_FGDN_CH, il);
 
-    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_upd, n_seqs,
             ggml_row_size(result->type, S_v),
             ggml_row_size(result->type, S_v*H_v),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens), 0);
+            ggml_row_size(result->type, S_v*H_v*n_upd), 0);
     cb(output, "attn_output", il);
 
     // keep: the state after the replay, else the final state
     ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
             ggml_row_size(result->type, hparams.n_embd_s()),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+            ggml_row_size(result->type, S_v*H_v*n_upd*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state,
             ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size)));
 
@@ -742,7 +745,7 @@ ggml_tensor * llm_build_delta_net_base::build_gdn_replay(
     // so they are expanded after it; the Vulkan reorder keeps aliased writes after their readers
     if (keep) {
         const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
-            ggml_tensor * dst = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_seq_tokens, n_seqs, c->nb[1], c->nb[2], c->nb[3],
+            ggml_tensor * dst = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_upd, n_seqs, c->nb[1], c->nb[2], c->nb[3],
                     kv_head*c->nb[3] + t0*c->nb[2]);
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, x, dst));
         };

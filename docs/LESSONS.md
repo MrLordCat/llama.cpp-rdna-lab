@@ -92,6 +92,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
 
 - A miss of the expert cache costs link speed, about 61 us per expert at 31 GB/s and 130 us at 14.6; an expert from a cold
   drive about 1 ms. Decode loss is misses times that price, so slots and the x8 card decide.
+- Do not put a host function between two kernels of a decode graph: the stream stops for it. A kernel that waits for a flag
+  while CPU threads copy costs only the copy (the expert feeder, -20% per token, R184).
+- With experts outside VRAM a draft token is not free: it brings its own misses (+5 to 9 ms per token on NemoChonk). Judge MTP in an
+  agent session, where every turn starts with cold caches; short tasks showed +8%, the session nothing (R184).
 - The answer uses other experts than the prompt: 3.2-3.7 of 8 shared with the last prompt tokens, 4.8-5.1 with the end of
   the last answer. Warm-up at the tail of the queue saves 24% of the misses and is close to the best possible policy; LFU
   is worse, predicting layer l+1 from layer l finds under 1% (D159).

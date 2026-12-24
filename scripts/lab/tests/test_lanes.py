@@ -78,6 +78,7 @@ EXPECTED_LANES = {
     "agent-q4-mtp-vulkan",
     "agent-qwen38-mtp-rocm",
     "agent-nemochonk-rocm",
+    "agent-nemochonk-mtp-rocm",
 }
 
 FAKE_LANE_SERVER = '''"""Fake llama-server for lane tests: /health + /v1/chat/completions, no GPU."""

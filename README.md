@@ -49,14 +49,16 @@ RX 9070 XT 16 GB at stock settings.
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1261 | 81 s | 0.8 s / 21 s | 27 | 3 min 12 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1221 | 83 s | 1.1 s / 21 s | 48 | 2 min 15 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 822 | 4 min 43 s | 1.1 s / 43 s | 23 | 4 min 34 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2502 | 32 s | 2.4 s / 9 s | 43 | 5 min 30 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2413 | 88 s | 2.8 s / 12 s | 40 | 6 min 06 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2489 | 33 s | 2.4 s / 9 s | 52 | 4 min 50 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 81K | 2467 | 33 s | 2.6 s / 9 s | 53 | 4 min 51 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2409 | 88 s | 2.8 s / 11 s | 48 | 5 min 11 s |
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
 - **MTP** (`-Mtp`) writes about 1.3x faster with Qwen4 and 1.8x with Qwen3.8 at 128K. It takes VRAM, so
   use it up to 256K with Qwen4 and up to 128K with Qwen3.8 on these two cards. At 475K the script turns it off.
-  NemoChonk has no MTP support yet.
+  NemoChonk gains little in such sessions: 15% when it writes a file back, 8% in short chats
+  ([R184](docs/research/experiments/R184_nemochonk_mtp.md)). Its MTP head is a file of its own, see the table of models.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the
   client cleared three old tool results, when 16-20K tokens have to be read again.
 - **Side requests** (a chat title, a subagent) do not push the main chat out: at 475K a title starts after 0.2 s and the next turn of
@@ -65,8 +67,8 @@ RX 9070 XT 16 GB at stock settings.
   300-360 t/s ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. A request with 300-2000 new tokens starts after 2.3-4.3 s,
   because the experts it needs come over PCIe. It also always reasons before it answers, so its work takes longer.
-- All sessions in the table recalled every hidden record and made every tool call as asked. Measured on 2026-12-23, one
-  run each.
+- All sessions in the table recalled every hidden record and made every tool call as asked. Measured on 2026-12-23
+  and, for NemoChonk, 2026-12-24, one run each.
 
 One card, Qwen4 Q6, the L3 bench (a 64K prompt on every plan) and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
 How the bench works and what it fixed: [R178](docs/research/experiments/R178_agent_sessions.md).
@@ -120,6 +122,7 @@ The result is `build-vulkan/bin/llama-server`. If PowerShell refuses to run scri
 | `qwen38` | Qwen3.8-27B, two cards | `hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_M*" --local-dir models` | 15 GB |
 | `nemochonk` | NemoChonk Nano 95B-A7B UD-Q4_K_XL: `serve.ps1` only, ROCm build, two 16 GB cards, 64 GB RAM | `hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "UD-Q4_K_XL/*" --local-dir models/NemoChonk-Nano-95B-A7B` | 50 GB |
 
+For `nemochonk -Mtp` also: `hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "mtp-*Q8_0.gguf" --local-dir models/NemoChonk-Nano-95B-A7B` (3.4 GB).
 Keep Qwen4 and NemoChonk on an NVMe drive: parts of them are read from disk while they run.
 
 ### 4. Run

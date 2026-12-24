@@ -898,6 +898,33 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_key_or_arr<std::array<float, 512>>(enum llm_kv kid, std::array<float, 512> & result, uint32_t n, bool required);
 
 
+// copies one key of src, replacing the key of dst
+static void gguf_copy_kv(struct gguf_context * dst, const struct gguf_context * src, int64_t id) {
+    const char * key = gguf_get_key(src, id);
+    switch (gguf_get_kv_type(src, id)) {
+        case GGUF_TYPE_UINT8:   gguf_set_val_u8  (dst, key, gguf_get_val_u8  (src, id)); break;
+        case GGUF_TYPE_INT8:    gguf_set_val_i8  (dst, key, gguf_get_val_i8  (src, id)); break;
+        case GGUF_TYPE_UINT16:  gguf_set_val_u16 (dst, key, gguf_get_val_u16 (src, id)); break;
+        case GGUF_TYPE_INT16:   gguf_set_val_i16 (dst, key, gguf_get_val_i16 (src, id)); break;
+        case GGUF_TYPE_UINT32:  gguf_set_val_u32 (dst, key, gguf_get_val_u32 (src, id)); break;
+        case GGUF_TYPE_INT32:   gguf_set_val_i32 (dst, key, gguf_get_val_i32 (src, id)); break;
+        case GGUF_TYPE_UINT64:  gguf_set_val_u64 (dst, key, gguf_get_val_u64 (src, id)); break;
+        case GGUF_TYPE_INT64:   gguf_set_val_i64 (dst, key, gguf_get_val_i64 (src, id)); break;
+        case GGUF_TYPE_FLOAT32: gguf_set_val_f32 (dst, key, gguf_get_val_f32 (src, id)); break;
+        case GGUF_TYPE_FLOAT64: gguf_set_val_f64 (dst, key, gguf_get_val_f64 (src, id)); break;
+        case GGUF_TYPE_BOOL:    gguf_set_val_bool(dst, key, gguf_get_val_bool(src, id)); break;
+        case GGUF_TYPE_STRING:  gguf_set_val_str (dst, key, gguf_get_val_str (src, id)); break;
+        case GGUF_TYPE_ARRAY:
+            if (gguf_get_arr_type(src, id) == GGUF_TYPE_STRING) {
+                throw std::runtime_error(format("unexpected string array in the MTP head: %s", key));
+            }
+            gguf_set_arr_data(dst, key, gguf_get_arr_type(src, id), gguf_get_arr_data(src, id), gguf_get_arr_n(src, id));
+            break;
+        default:
+            throw std::runtime_error(format("unexpected type of key %s in the MTP head", key));
+    }
+}
+
 llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
@@ -1067,6 +1094,7 @@ llama_model_loader::llama_model_loader(
             }
 
             bool allow_override_tensor = false;
+            bool mtp_head              = false;
             if (idx < n_backbone) {
                 const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
                 if (kid < 0) {
@@ -1093,6 +1121,30 @@ llama_model_loader::llama_model_loader(
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) >= 0;
                 LLAMA_LOG_INFO("%s: appended extra GGUF shard %s%s\n", __func__, fname_split,
                     numbered ? " (declared split numbering ignored)" : "");
+
+                // R184: the MTP block of the model in a file of its own (nemochonk). Its hparams count one layer more
+                // than those of the trunk file, so they replace them; the tokenizer and the general keys stay
+                const auto get_u32 = [](const gguf_context * g, const std::string & key) -> uint32_t {
+                    const int64_t kid = gguf_find_key(g, key.c_str());
+                    return kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_UINT32 ? gguf_get_val_u32(g, kid) : 0;
+                };
+                const std::string key_nextn = llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS);
+                const std::string key_block = llm_kv(LLM_KV_BLOCK_COUNT);
+                const uint32_t    n_nextn   = get_u32(ctx_gguf.get(), key_nextn);
+                mtp_head = n_nextn > 0 && get_u32(metadata, key_nextn) == 0;
+                if (mtp_head) {
+                    if (get_u32(ctx_gguf.get(), key_block) != get_u32(metadata, key_block) + n_nextn) {
+                        throw std::runtime_error(format("the MTP head %s does not belong to this model: %u layers, the model has %u",
+                                fname_split, get_u32(ctx_gguf.get(), key_block), get_u32(metadata, key_block)));
+                    }
+                    const std::string prefix = arch_name + ".";
+                    for (int64_t i = 0; i < gguf_get_n_kv(ctx_gguf.get()); i++) {
+                        if (std::strncmp(gguf_get_key(ctx_gguf.get(), i), prefix.c_str(), prefix.size()) == 0) {
+                            gguf_copy_kv(metadata, ctx_gguf.get(), i);
+                        }
+                    }
+                    LLAMA_LOG_INFO("%s: %s holds the MTP block of the model\n", __func__, fname_split);
+                }
             }
 
             files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
@@ -1107,6 +1159,13 @@ llama_model_loader::llama_model_loader(
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
                 auto it = weights_map.find(tensor_name);
+                if (it != weights_map.end() && mtp_head) {
+                    // a head that also runs on its own repeats the embeddings and the LM head
+                    if (!ggml_are_same_shape(it->second.tensor, cur)) {
+                        throw std::runtime_error(format("the MTP head does not belong to this model: shape of '%s'", ggml_get_name(cur)));
+                    }
+                    continue;
+                }
                 if (it != weights_map.end()) {
                     // only override tensors of the model, not of another extra shard
                     if (!allow_override_tensor || it->second.idx >= n_backbone_files) {

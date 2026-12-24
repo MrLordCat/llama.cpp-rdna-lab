@@ -23,7 +23,7 @@ NVIDIA hardware. See [Supported Backends](SUPPORTED_BACKENDS.md).
 | --- | --- | --- |
 | Qwen4-35B-A3B (`qwen4exp`) | Main model: `q6` = UD-Q6_K_XL, `q4` = UD-Q4_K_M | NextN MTP works on Vulkan and ROCm with an MTP-enabled GGUF |
 | Qwen3.8-27B | Control model: `qwen38` selects UD-Q4_K_M on two cards and UD-IQ4_XS on one card | NextN MTP works on Vulkan and ROCm with an MTP-enabled GGUF |
-| NemoChonk Nano 95B-A7B (`nemochonk`) | `nemochonk` = UD-Q4_K_XL: ROCm, two 16 GB cards and 64 GB RAM ([R177](research/experiments/R177_nemochonk_rocm.md)) | No MTP yet. Vulkan has no plan and was not measured |
+| NemoChonk Nano 95B-A7B (`nemochonk`) | `nemochonk` = UD-Q4_K_XL: ROCm, two 16 GB cards and 64 GB RAM ([R177](research/experiments/R177_nemochonk_rocm.md)) | MTP with the separate head file (`-Mtp`, [R184](research/experiments/R184_nemochonk_mtp.md)). Vulkan has no plan and was not measured |
 | Ternary Bonsai 27B (`Ternary-Bonsai-27B-PQ2_0.gguf`) | BitNet loader | CPU and HIP kernels; Vulkan does not implement the fork's `PQ2_0` kernels |
 
 The scripts enable ngram-mod drafts by default, except for plans with experts

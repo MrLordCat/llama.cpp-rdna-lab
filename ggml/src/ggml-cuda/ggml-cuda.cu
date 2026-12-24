@@ -2,6 +2,7 @@
 #include "runtime/runtime_device.inc"
 #include "runtime/runtime_buffers.inc"
 #include "runtime/runtime_compute.inc"
+#include "runtime/runtime_expert_feed.inc"
 #include "runtime/runtime_backend.inc"
 #include "runtime/runtime_graph.inc"
 #include "runtime/runtime_device_api.inc"

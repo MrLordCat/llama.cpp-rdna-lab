@@ -67,9 +67,10 @@ void common_speculative_set_process_enabled(common_speculative * spec, bool enab
 
 // D148: rows of the final MTP prompt batch, counted from the prompt end, that the target decodes as a separate
 // batch and the draft captures in full. window (LLAMA_SPEC_PREFILL_WINDOW, default 256) by default; with the tail
-// aligned to a target ubatch boundary (LLAMA_SPEC_PREFILL_TAIL_ALIGN=1, default on for qwen4exp) up to
+// aligned to a target ubatch boundary (LLAMA_SPEC_PREFILL_TAIL_ALIGN=1, default on for qwen4exp and nemochonk) up to
 // window + n_ubatch - 1, so the remainder of the prompt and the tail share one ubatch instead of two.
-// tail_start(n_prompt) is the first position of that batch, capture_all is the largest batch captured in full.
+// tail_start(n_prompt, n_first) is the first position of that batch, capture_all is the largest batch captured in
+// full. n_first: where this request starts to read (the cached prefix), the ubatches are counted from there (R184).
 struct common_speculative_prefill_tail {
     int32_t window      = 256;
     int32_t n_ubatch    = 0;   // > 0 when aligned
@@ -79,7 +80,7 @@ struct common_speculative_prefill_tail {
     int32_t sparse_stride = 0;
     int32_t sparse_chunk  = 0;
 
-    int32_t tail_start(int32_t n_prompt) const;
+    int32_t tail_start(int32_t n_prompt, int32_t n_first) const;
     // R173 3v: rows by which the target stages a sparse batch of n_tokens rows above the tail rows (0 if the batch is
     // not sparse); must match llama_mtp_sparse_row_shift (src/llama-context.cpp)
     int32_t sparse_row_shift(int32_t n_tokens) const;

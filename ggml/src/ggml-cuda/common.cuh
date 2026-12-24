@@ -1503,6 +1503,8 @@ struct ggml_backend_cuda_context {
     // R172 K11: set by the graph loop for a GATED_DELTA_NET whose state CPY is fused: the kernel writes the
     // final state here (the CPY destination) instead of into its result; consumed (reset) by the op
     float * gdn_state_out = nullptr;
+    // R184: mailbox of the expert feeder (runtime_expert_feed.inc), made by the first decode step on the disk tier
+    struct ggml_cuda_expert_feed * expert_feed = nullptr;
 
     char * h2d_ring     = nullptr;
     size_t h2d_ring_cap = 0;
