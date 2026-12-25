@@ -34,7 +34,7 @@ file name. The JSON is UTF-8, LF.
 "plan": {"serve": {"preset": "q4", "mtp": false, "no_ngram": false, "ctx": null, "devices": null}}
 ```
 
-`preset` is `q4`, `q6` or `q38`. Resolution runs
+`preset` is `q4`, `q6`, `qwen38`, `nemochonk` or `muse`. Resolution runs
 `pwsh -NoProfile -File serve.ps1 <preset> -Json -Bin <binary>` (with `-Mtp`,
 `-NoNgram`, `-Ctx`, `-Devices` when set, and the binary's runtime environment)
 and reads the plan JSON from its output. `serve.ps1` queries the devices with
@@ -81,8 +81,10 @@ have `"requires": ["devices"]` because the Vulkan device numbering of the two
 cards can swap after a device restart; pass the x8 card (`--devices Vulkan1` or
 `Vulkan0`, as the plan's cards show). `readme-q4-rocm` is the ROCm example
 (`build-rocm102`); `serve.ps1` reads the device names from the binary that
-will run. `readme-q4-mtp-rocm`, `readme-q6-rocm`, `readme-q4-1card-rocm` and
-`readme-q6-1card-rocm` (`--devices ROCm0`) are the ROCm twins of the other plans.
+will run. `readme-q4-mtp-rocm`, `readme-q6-rocm`, `readme-qwen38-rocm`,
+`readme-qwen38-mtp-rocm`, `readme-q4-1card-rocm`, `readme-q6-1card-rocm`, `readme-qwen38-1card-rocm` and
+`readme-qwen38-mtp-1card-rocm` (one card: `--devices ROCm0` or `ROCm1`, say which slot it is in) are the ROCm twins of the
+other plans. `readme-nemochonk`, `readme-nemochonk-mtp` (128K) and `readme-muse` exist on ROCm only.
 
 The `readme-*` lanes stay in use: their L3 (64K prompt) is the quick speed check of every plan. Its table is in
 `docs/RESULTS.md`; the main README shows the agent sessions.

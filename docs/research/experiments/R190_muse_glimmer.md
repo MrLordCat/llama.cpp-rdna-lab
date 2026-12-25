@@ -118,6 +118,16 @@ Stock cards, `serve` plans, one run each, 2026-12-25. Every check of the agent s
 | L1 | 6,648 | 2148 / 22.8 |
 | L3 | 52,626 | 1973 / 22.2 |
 
+The L3 lanes of Qwen3.8 (`readme-qwen38-rocm`, `readme-qwen38-mtp-rocm`, 98K context, 64,287 tokens) against 2026-12-20:
+
+| Qwen3.8 | before | now |
+| --- | ---: | ---: |
+| without MTP | 1512 / 34 | 1779 / 34.5 |
+| with MTP | 1473 / 61 | 1629 / 69.6 |
+
+On one ROCm card Qwen3.8 IQ4_XS gets ranges too (1103 / 40 after a 31K prompt). Its MTP plan has q4_0 KV, so it keeps the dense mask, and it still
+does not fit ([RESULTS](../../RESULTS.md)).
+
 - 475K with a prompt of 280,050 tokens (`smoke.py`): 1333 t/s, 3 of 3 hidden facts found, 21.2 t/s without drafts, peak
   15,054 / 14,345 MiB.
 - Writing is limited by memory bandwidth: 23.6 GB of weights per token. Most of the work time is the model's reasoning.

@@ -1,0 +1,38 @@
+{
+  "lane": "readme-nemochonk-mtp",
+  "description": "README speed table: NemoChonk Nano 95B-A7B UD-Q4_K_XL, two cards, ROCm build-rocm102, serve plan nemochonk -Mtp at 128K (at 256K the head takes ~1.4 GB of the expert cache). Low reasoning effort: the model always reasons first and the record checks allow 100 tokens.",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "nemochonk",
+      "mtp": true,
+      "no_ngram": false,
+      "ctx": 131072,
+      "devices": null
+    }
+  },
+  "defaults": {
+    "--no-warmup": null,
+    "--seed": "42",
+    "--cache-ram": "0",
+    "--ctx-checkpoints": "0"
+  },
+  "env": {
+    "LLAMA_ARG_THREADS": "8",
+    "LLAMA_CHAT_TEMPLATE_KWARGS": "{\"reasoning_effort\": \"low\"}"
+  },
+  "bench": {
+    "levels": "1,3",
+    "runs": 1,
+    "seed": 42,
+    "temperature": 0.2,
+    "top_p": 0.9,
+    "warmup_shot": true,
+    "context_source": "synthetic"
+  },
+  "answers": true,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  }
+}

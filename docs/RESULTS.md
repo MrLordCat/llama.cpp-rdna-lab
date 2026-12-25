@@ -10,35 +10,45 @@ the headline numbers; this file keeps the settings behind them.
 
 ## Current tables
 
-### L3: 64K prompt, every plan (2026-12-20)
+### L3: 64K prompt, every plan (ROCm 2026-12-25)
 
 The quick speed check, kept next to the [agent sessions](#agent-sessions) of the README: one prompt and one answer per run, so
 it covers every plan, one-card plans included, and compares builds and versions directly. Run it with
-`python -I scripts/lab/lab.py lane <readme-lane> --levels 3`. The Qwen4 rows on ROCm were measured again after R182, the NemoChonk row after R185.
+`python -I scripts/lab/lab.py lane <readme-lane> --levels 3`.
 
 Tokens per second, reading / writing: one long prompt, then 256 tokens of answer (`lab lane readme-*`), the `serve` plans, 8-bit KV, stock cards.
 
 | Machine | Model | ROCm | Vulkan | Where the model is |
 | --- | --- | ---: | ---: | --- |
-| 2 cards | Qwen4-35B-A3B Q4 | 5093 / 100 | 4905 / 100 | VRAM |
-| 2 cards | Qwen4-35B-A3B Q4, MTP | 4959 / 126 | 4862 / 134 | VRAM |
-| 2 cards | Qwen4-35B-A3B Q6 | 4550 / 97 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
-| 2 cards | Qwen3.8-27B Q4_K_M | 1512 / 34 | 1431 / 29 | VRAM |
-| 2 cards | Qwen3.8-27B Q4_K_M, MTP | 1473 / 61 | 1503 / 58 | VRAM |
-| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2486 / 56 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
+| 2 cards | Qwen4-35B-A3B Q4 | 5158 / 100 | 4905 / 100 | VRAM |
+| 2 cards | Qwen4-35B-A3B Q4, MTP | 4997 / 136 | 4862 / 134 | VRAM |
+| 2 cards | Qwen4-35B-A3B Q6 | 4663 / 98 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
+| 2 cards | Qwen3.8-27B Q4_K_M | **1779 / 35** | 1431 / 29 | VRAM |
+| 2 cards | Qwen3.8-27B Q4_K_M, MTP | **1629 / 70** | 1503 / 58 | VRAM |
+| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2476 / 60 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
+| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL, MTP, 128K context | 2480 / 64 | no plan | the same, fewer experts cached |
 | 2 cards | Muse Glimmer 1.5 30B Q6_K_XL | 1973 / 22 | no plan | VRAM |
-| 1 card | Qwen4-35B-A3B Q4 | **1758 / 63** | 1667 / 52 | KV and 29 of 40 expert layers in RAM |
-| 1 card | Qwen4-35B-A3B Q6 | **1213 / 46** | 1155 / 40 | KV and 34 of 40 expert layers in RAM |
+| 1 card, x8 slot | Qwen4-35B-A3B Q4 | **2683 / 80** | see below | KV and 29 of 40 expert layers in RAM |
+| 1 card, x8 slot | Qwen4-35B-A3B Q6 | **2196 / 64** | see below | KV and 34 of 40 expert layers in RAM |
+| 1 card, x4 slot | Qwen4-35B-A3B Q4 | 1758 / 63 | 1667 / 52 | the same |
+| 1 card, x4 slot | Qwen4-35B-A3B Q6 | 1213 / 46 | 1155 / 40 | the same |
+| 1 card | Qwen3.8-27B IQ4_XS, 31K prompt | 1103 / 40 | not measured | VRAM, 48K context |
 | 1 card | Qwen3.8-27B IQ4_XS, MTP, 31K prompt | does not fit | 866 / 57 | VRAM, 48K context |
 
-- Vulkan and Qwen3.8 measured on 2026-12-20, the other ROCm rows on 2026-12-23, one run each. The two-card Qwen4 rows moved by
-  -1 to +2% in reading; MTP wrote 131 before. The one-card rows wrote 48 and 36 t/s before the expert arena ([R180](research/experiments/R180_one_card_expert_arena.md)). The prompt is the same text for all: 64K tokens, 53K for NemoChonk and Muse Glimmer. Muse Glimmer was measured on 2026-12-25; the Qwen3.8 rows are older than [R190](research/experiments/R190_muse_glimmer.md).
-- **One slow slot.** One card of this machine runs at PCIe 4.0 x4 because of a hardware fault, and the one-card rows use
-  it. On the x8 card, Vulkan read and wrote 2582 / 71 (Q4) and 1980 / 61 (Q6) on 2026-12-15, with the cards tuned a few
+- ROCm measured on 2026-12-25, one run each, every answer correct; the x4 rows on 2026-12-23, Vulkan on 2026-12-20. The prompt is the same text
+  for all: 64K tokens, 53K for NemoChonk and Muse Glimmer.
+- **What moved since the last table:** Qwen3.8 read 1512 (1473 with MTP) and wrote 61 with MTP before [R190](research/experiments/R190_muse_glimmer.md).
+  Qwen4 Q4 with MTP wrote 126; more drafts were accepted this time (154 of 261), which depends on the text. NemoChonk wrote 56 before
+  [R189](research/experiments/R189_nemochonk_small_ops.md).
+- **One slow slot.** One card of this machine runs at PCIe 4.0 x4 because of a hardware fault. Plans that keep experts in RAM read about 1.5-1.8x
+  faster in the x8 slot. There Vulkan read and wrote 2582 / 71 (Q4) and 1980 / 61 (Q6) on 2026-12-15, with the cards tuned a few
   percent above stock.
-- Qwen3.8's 34 t/s on ROCm include accepted drafts; without drafts ROCm writes at 30 and Vulkan at 29.
-- **NemoChonk** writes faster in longer answers and after short prompts.
-  The first long prompt after a start reads at 1865, because it still finds experts on the drive. Upstream on this machine read a 46K prompt at 537 t/s and wrote 16.5-19.5.
+- Accepted ngram drafts are part of Qwen3.8's writing: 49 of 274 on two cards, 55 of 251 on one. After the 8K prompt, without drafts, ROCm
+  wrote 33 and 36.
+- **Qwen3.8 with MTP on one ROCm card still does not fit.** At 48K of context the 8K prompt is read at 115 t/s. At 32K it is fine (1159 / 54), but
+  after a 31K prompt it writes at 9 t/s. Use it without `-Mtp` there.
+- **NemoChonk** writes faster in longer answers and after short prompts. The first long prompt after a start read at 1870 until
+  [R186](research/experiments/R186_weights_check.md); the check of the weights now reads the whole file first, so the experts come from the file cache (2479). Upstream on this machine read a 46K prompt at 537 t/s and wrote 16.5-19.5.
 - **Copied text is much faster.** `ngram-v2` drafts, on by default, propose text the conversation already holds. Eight
   file edits with Qwen4 Q4: 117 t/s without drafts, **391** with them, **448** together with MTP. Prose stays the same
   ([table](#with-and-without-ngram-drafts)).
@@ -63,7 +73,7 @@ at 235K. Its 42 and 39.5 t/s are the mean of 1,500 tokens. Details: [agent sessi
 ### NemoChonk Nano 95B-A7B (ROCm, 2026-12-23)
 
 Writing is 45-60% faster since 2026-12-24 ([R184](research/experiments/R184_nemochonk_mtp.md),
-[R185](research/experiments/R185_experts_on_the_cpu.md)): the README lane now gives 556 / 52.8 and 2486 / 56.1. The tables below are older.
+[R185](research/experiments/R185_experts_on_the_cpu.md)): on 2026-12-25 the README lane gave 1453 / 54.6 and 2476 / 59.8, with MTP at 128K 1415 / 58.6 and 2480 / 63.7. The tables below are older.
 
 UD-Q4_K_XL, 49.7 GiB of weights on two 16 GB cards with 64 GB of RAM: 5 expert layers in VRAM, 9 in pinned RAM, 14 read
 from the NVMe drive (from the file cache after the first prompt). `serve.ps1 nemochonk`, KV `f8_e4m3`, ubatch 8192,
@@ -299,7 +309,10 @@ Qwen4 Q4 and Qwen3.8 rows again after §3x):
 - Qwen3.8 at 64K writes 34 against 29 because the ngram drafts found text to copy only in ROCm's answer:
   the two builds round differently and write different near-tie texts. Without drafts, earlier the same
   day: 30.1 against 28.6.
-- Since 2026-12-23 ROCm writes 58-63 (Q4) and 45-46 t/s (Q6) on one card ([R180](research/experiments/R180_one_card_expert_arena.md)).
+- **ROCm measured again on 2026-12-25**, 8K and 64K: Qwen4 Q4 5605 / 99 and 5158 / 100, with MTP 5402 / 114 and 4997 / 136; Qwen4 Q6 4873 / 102 and
+  4663 / 98; Qwen3.8 2037 / 33 and 1779 / 35, with MTP 1902 / 66 and 1629 / 70. Vulkan was not repeated, so compare with care.
+- Since 2026-12-23 ROCm writes 58-63 (Q4) and 45-46 t/s (Q6) on one card in the x4 slot ([R180](research/experiments/R180_one_card_expert_arena.md)). In
+  the x8 slot, on 2026-12-25, 8K and 64K: Q4 2799 / 76 and 2683 / 80, Q6 2137 / 63 and 2196 / 64.
 - The one-card rows use the x4 card and were measured earlier the same day. ROCm's plan kept 60 instead of
   64 expert slots and the texts differ, so their writing speeds do not compare. On a fixed text with equal
   slots ROCm is within +4% / -6% of Vulkan (R173 §3o).
