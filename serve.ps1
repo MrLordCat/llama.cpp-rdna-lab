@@ -502,6 +502,12 @@ if ($Model -eq 'nemochonk') {
     # R176 section 11: as for Qwen4 (above), keep the prompt scheduler on ROCm. Dropped, every prompt rebuilt it from
     # nothing (1780 MiB on the first card at 262K, its f32 mask alone 1 GiB) and ROCm keeps the freed VRAM anyway
     if ($gpus[0].dev -like 'ROCm*') { $env_.LLAMA_TG_DROP_PP_SCHED = '0' }
+    if ($Mtp -and $n -eq 1 -and $gpus[0].dev -like 'ROCm*' -and $gpus[0].free -lt 20000) {
+        # 2026-12-25, IQ4_XS on one 16 GB card: at 48K a prompt was read at 115 t/s (1224 without MTP); at 32K the server
+        # wrote 9 t/s after a 31K prompt (40 without). On Vulkan the same plan fits
+        $Mtp = $false
+        $notes += 'MTP is off: on one 16 GB ROCm card it does not fit next to this model, and prompts were read 10x slower with it'
+    }
     # R190: two copies of the split inputs overlap the cards on a prompt (98K cells: 1018 -> 1071 t/s)
     if ($gpus[0].dev -like 'ROCm*' -and $n -ge 2 -and -not $Mtp) { $env_.GGML_SCHED_PIPELINE_COPIES = '2' }
     $budget = (($gpus | ForEach-Object { $_.free - 400 - $rsCard - 130 }) | Measure-Object -Sum).Sum - $W

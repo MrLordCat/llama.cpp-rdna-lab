@@ -126,7 +126,7 @@ The L3 lanes of Qwen3.8 (`readme-qwen38-rocm`, `readme-qwen38-mtp-rocm`, 98K con
 | with MTP | 1473 / 61 | 1629 / 69.6 |
 
 On one ROCm card Qwen3.8 IQ4_XS gets ranges too (1103 / 40 after a 31K prompt). Its MTP plan has q4_0 KV, so it keeps the dense mask, and it still
-does not fit ([RESULTS](../../RESULTS.md)).
+does not fit; `serve.ps1` now turns MTP off there ([RESULTS](../../RESULTS.md)).
 
 - 475K with a prompt of 280,050 tokens (`smoke.py`): 1333 t/s, 3 of 3 hidden facts found, 21.2 t/s without drafts, peak
   15,054 / 14,345 MiB.

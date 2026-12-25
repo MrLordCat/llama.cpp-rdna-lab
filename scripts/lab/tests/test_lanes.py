@@ -74,7 +74,6 @@ EXPECTED_LANES = {
     "readme-qwen38-1card-rocm",
     "readme-qwen38-mtp",
     "readme-qwen38-mtp-1card",
-    "readme-qwen38-mtp-1card-rocm",
     "readme-qwen38-mtp-rocm",
     "readme-qwen38-rocm",
     "agent-q4-vulkan",

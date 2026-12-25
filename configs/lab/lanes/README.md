@@ -82,9 +82,9 @@ cards can swap after a device restart; pass the x8 card (`--devices Vulkan1` or
 `Vulkan0`, as the plan's cards show). `readme-q4-rocm` is the ROCm example
 (`build-rocm102`); `serve.ps1` reads the device names from the binary that
 will run. `readme-q4-mtp-rocm`, `readme-q6-rocm`, `readme-qwen38-rocm`,
-`readme-qwen38-mtp-rocm`, `readme-q4-1card-rocm`, `readme-q6-1card-rocm`, `readme-qwen38-1card-rocm` and
-`readme-qwen38-mtp-1card-rocm` (one card: `--devices ROCm0` or `ROCm1`, say which slot it is in) are the ROCm twins of the
-other plans. `readme-nemochonk`, `readme-nemochonk-mtp` (128K) and `readme-muse` exist on ROCm only.
+`readme-qwen38-mtp-rocm`, `readme-q4-1card-rocm`, `readme-q6-1card-rocm` and `readme-qwen38-1card-rocm`
+(one card: `--devices ROCm0` or `ROCm1`, say which slot it is in) are the ROCm twins of the other plans. There is none for
+MTP on one card: `serve.ps1` turns it off on ROCm. `readme-nemochonk`, `readme-nemochonk-mtp` (128K) and `readme-muse` exist on ROCm only.
 
 The `readme-*` lanes stay in use: their L3 (64K prompt) is the quick speed check of every plan. Its table is in
 `docs/RESULTS.md`; the main README shows the agent sessions.

@@ -46,7 +46,7 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 - Accepted ngram drafts are part of Qwen3.8's writing: 49 of 274 on two cards, 55 of 251 on one. After the 8K prompt, without drafts, ROCm
   wrote 33 and 36.
 - **Qwen3.8 with MTP on one ROCm card still does not fit.** At 48K of context the 8K prompt is read at 115 t/s. At 32K it is fine (1159 / 54), but
-  after a 31K prompt it writes at 9 t/s. Use it without `-Mtp` there.
+  after a 31K prompt it writes at 9 t/s. `serve.ps1` therefore turns MTP off there.
 - **NemoChonk** writes faster in longer answers and after short prompts. The first long prompt after a start read at 1870 until
   [R186](research/experiments/R186_weights_check.md); the check of the weights now reads the whole file first, so the experts come from the file cache (2479). Upstream on this machine read a 46K prompt at 537 t/s and wrote 16.5-19.5.
 - **Copied text is much faster.** `ngram-v2` drafts, on by default, propose text the conversation already holds. Eight
