@@ -251,6 +251,14 @@ static __global__ void xchg_norm_kernel(
     }
 }
 
+// the inputs of xchg_norm_kernel, when a row of an output lies on another row of an input
+static __global__ void xchg_norm_copy_kernel(const float * a, const float * res, float * out, const int n) {
+    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < n; i += gridDim.x*blockDim.x) {
+        out[i]     = a[i];
+        out[n + i] = res[i];
+    }
+}
+
 // BEGIN and END. One kernel carries all sums of a graph, or XCHG_APART_BATCH of them, in two large blocks: one writes the
 // own part, one reads the other one and adds, chunk by chunk, with a flag that counts the chunks. Every block takes a place
 // that the matrix kernels of the main stream want: with 16 + 16 blocks of 64 threads they took a third longer.
@@ -503,6 +511,7 @@ struct xchg_norm_lane {
 
     xchg_packet * host    = nullptr;  // coherent: the rows per side and slot
     uint32_t *    seqs[2] = {};       // memory of each side: the last sequence number of every row of the slots, then "lost"
+    float *       tmp[2]  = {};       // memory of each side: a copy of both inputs
 
     xchg_packet * rows(int side, int slot) const { return host + (2*side + slot)*XCHG_NORM_ROWS*XCHG_NORM_BLOCK; }
 };
@@ -856,6 +865,8 @@ int ggml_cuda_xchg_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
                 const size_t size = (xchg_norm_lane::N_SEQS + 1)*sizeof(uint32_t);
                 CUDA_CHECK(cudaMalloc((void **) &ch.norm.seqs[op.side], size));
                 CUDA_CHECK(cudaMemsetAsync(ch.norm.seqs[op.side], 0, size, ctx.stream()));
+                // now: while a kernel waits for the other side nothing can be allocated
+                CUDA_CHECK(cudaMalloc((void **) &ch.norm.tmp[op.side], 2*XCHG_NORM_ROWS*XCHG_NORM_MAX*sizeof(float)));
             }
         }
 
@@ -1015,9 +1026,6 @@ void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph *
     const xchg_op         op(t.sum);
     const int             rows = (int) a->ne[1];
 
-    // the packets are what the other side waits for, whatever the memory planner did here
-    GGML_ASSERT(rows == 1 || (xchg_rows_apart(a, t.add) && xchg_rows_apart(a, t.mul2) && xchg_rows_apart(res, t.add) &&
-                xchg_rows_apart(res, t.mul2)));
 
     xchg_channel * ch;
     {
@@ -1028,13 +1036,25 @@ void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph *
     const int              slot  = op.index & 1;
     const int              other = 1 - op.side;
 
+    // the other side waits for the packets, so this fusion cannot be refused for the memory layout of one side. The planner
+    // does not know that the inputs are still read here: with a few rows it does put an output over them
+    const float * a_data   = (const float *) a->data;
+    const float * res_data = (const float *) res->data;
+    if (rows > 1 && !(xchg_rows_apart(a, t.add) && xchg_rows_apart(a, t.mul2) && xchg_rows_apart(res, t.add) &&
+                      xchg_rows_apart(res, t.mul2))) {
+        const int n = rows*(int) a->ne[0];
+        xchg_norm_copy_kernel<<<rows, 512, 0, ctx.stream()>>>(a_data, res_data, lane.tmp[op.side], n);
+        a_data   = lane.tmp[op.side];
+        res_data = lane.tmp[op.side] + n;
+    }
+
     const ggml_cuda_q8_out q8     = ggml_cuda_q8_produce(ctx, t.mul2);
     const auto             kernel = t.norm1 != nullptr ?
         (q8.y != nullptr ? xchg_norm_kernel<true,  true> : xchg_norm_kernel<true,  false>) :
         (q8.y != nullptr ? xchg_norm_kernel<false, true> : xchg_norm_kernel<false, false>);
 
     kernel<<<rows, XCHG_NORM_BLOCK, WARP_SIZE*sizeof(float), ctx.stream()>>>(
-            (const float *) a->data, (const float *) res->data,
+            a_data, res_data,
             t.norm1 != nullptr ? (const float *) t.w1()->data : nullptr, (const float *) t.w2()->data,
             (float *) t.add->data, (float *) t.mul2->data, (int) a->ne[0],
             t.norm1 != nullptr ? ggml_get_op_params_f32(t.norm1, 0) : 0.0f, ggml_get_op_params_f32(t.norm2, 0),
@@ -1062,6 +1082,8 @@ void ggml_cuda_xchg_free(const ggml_backend_cuda_context * ctx) {
             if (ch.norm.seqs[s] != nullptr) {
                 CUDA_CHECK(cudaFree(ch.norm.seqs[s]));
                 ch.norm.seqs[s] = nullptr;
+                CUDA_CHECK(cudaFree(ch.norm.tmp[s]));
+                ch.norm.tmp[s] = nullptr;
             }
             for (auto & l : ch.apart) {
                 if (l.second.marks[s] != nullptr) {
