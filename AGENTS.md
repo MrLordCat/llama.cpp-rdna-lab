@@ -30,7 +30,7 @@ worktree: those are earlier machines and checkouts, historical only.
 - **ROCm only.** Do not change, tune, port to or benchmark Vulkan until the user says so. An idea for Vulkan goes to
   `DEFERRED.md`. A change of shared code (`src/`, `common/`, the ggml core, the server) must still build there, no more.
 - Main model: Qwen4-35B-A3B (`qwen4exp`, Q4 and Q6). Control: Qwen3.8-27B Q4_K_M. NemoChonk Nano 95B-A7B has its own goal: a
-  large context, prompts at 2000 t/s, writing at 40 t/s, without paying in quality.
+  large context, prompts at 2000 t/s, writing at 40 t/s, without paying in quality. Muse Glimmer 1.5 30B Q6 is there for quality.
 - Where the work stands: the newest `R###` note, its "Next" list, and `DEFERRED.md`.
 
 ## Working rules of the user
@@ -84,7 +84,8 @@ intentionally removed. Read `docs/SUPPORTED_BACKENDS.md`.
 - Runtime model implementations are deliberately limited to the entire Qwen
   family (`qwen`, Qwen2/3/3.5/4-exp, MoE, Next and VL variants) and BitNet,
   which is the loader used by `Ternary-Bonsai-27B-PQ2_0.gguf`.
-- NemoChonk (`nemochonk`, ROCm research lane R177) is the one other runtime model, added by user decision on 2026-12-22.
+- Two other runtime models, both ROCm only and added by user decision: NemoChonk (`nemochonk`, R177, 2026-12-22) and Muse Glimmer 1.5
+  30B (`muse-glimmer`, R190, 2026-12-25: UD-Q6_K_XL, no drafter).
 - `src/CMakeLists.txt` is the authoritative model whitelist. The architecture
   metadata can still recognize older GGUF names so an unsupported file fails
   with a clear error; recognizing a name does not make its runtime available.

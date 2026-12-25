@@ -262,6 +262,10 @@ class WatchdogTests(unittest.TestCase):
     def test_grown_buffers(self):
         line = "~llama_context:      ROCm0 compute buffer size of %8.4f MiB, does not match expectation of %8.4f MiB\n"
         self.assertEqual(agent.grown_buffers(line % (448.0, 416.0) + line % (100.0, 200.0)), ["ROCm0 416 -> 448 MiB"])
+        self.assertEqual(agent.grown_buffers(line % (43.0, 40.0)), ["ROCm0 40 -> 43 MiB"])
+        host = line.replace("ROCm0", "ROCm_Host")
+        self.assertEqual(agent.grown_buffers(host % (42.5915, 40.0860)), [])
+        self.assertEqual(agent.grown_buffers(host % (763.0, 552.0)), ["ROCm_Host 552 -> 763 MiB"])
 
     def test_weights_check(self):
         log = "weights check: reading 15.1 GiB of the model\nx weights check: 15.1 GiB in 0.2 s, no damage\n"

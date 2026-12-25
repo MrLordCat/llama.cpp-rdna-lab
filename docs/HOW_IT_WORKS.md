@@ -128,6 +128,8 @@ Fused Vulkan ops (`RMS_NORM+MUL`, `SSM_CONV+SILU`, `UNARY+MUL`), the
 `MUL_MAT_ID` prepass, radix `TOP_K`, in-place recurrent states, a device
 keepalive for two-card decode (on its own queue since
 [D168](research/experiments/D168_two_card_planner.md)), and on ROCm a warp-per-row MMVQ kernel and a
-sparse FlashAttention WMMA kernel. Older fork-only fixes and profiles:
+sparse FlashAttention WMMA kernel. Dense models with one chat on ROCm send the kernel two numbers per token
+instead of an attention mask, which took up to 1.5 GB per card at 475K
+([R190](research/experiments/R190_muse_glimmer.md)). Older fork-only fixes and profiles:
 [FORK_DETAILS.md](../FORK_DETAILS.md). All switches:
 [research/ENV_VARS.md](research/ENV_VARS.md).

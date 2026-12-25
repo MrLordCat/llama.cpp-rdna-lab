@@ -103,6 +103,12 @@ Add an entry only if it is final and would be hit again. A result of one study b
   their cost. A launch removed from a captured graph saved about 2 us on NemoChonk (R189).
 - A merge needs neighbours, and the allocator puts its output on inputs that other tokens still read. Reorder the graph in the model code (small batches
   only, prompts pay with memory) and let one workgroup read everything before it writes (R189).
+- **The dense attention mask is not free.** Cells x ubatch x 4 bytes on the host, half of that on each card, filled and sent with every
+  ubatch: 1 GiB and 512 MiB at 262K. One sequence needs two numbers per row (R190). Look at what an estimate of memory consists of before
+  you call a plan too large.
+- Wider tiles are not faster: 32 query columns per block took 35 ms where 16 took 22 (R190).
+- With several query heads per K/V head, put those heads into one tile, so K and V are loaded once. In decode this is worth more than any
+  change of the arithmetic (R190, D138).
 - `small` is a macro in the Windows headers.
 
 ## Experts and KV outside VRAM
@@ -172,6 +178,8 @@ These notes replace the missing D147-D149 reports.
 
 - Qwen4 is chaotic (top-k of the indexer and of the router): upstream against itself at another ubatch gives KLD 0.016. Judge
   a change against that floor, not against zero. Qwen3.8's floor is 0.0012 (D163, D171).
+- Two correct attention kernels differ in the last digits, and the fp8 softmax makes more of it. Judge them by their distance to upstream and by
+  `test-backend-ops` against the CPU, not by equal bits (R190).
 - With `--kl-divergence` the tool reports the base PPL about 0.2% too low; compare with the reference's own final estimate.
 - MTP verification is judged with `llama-perplexity -ub 3` against a Q6 reference.
 - An early greedy divergence is a signal, not "expected quantization": a bug that cost 37% of quality was visible at token 5.

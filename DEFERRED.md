@@ -39,6 +39,7 @@ All Vulkan work is paused since 2026-12-23 by user decision (AGENTS.md, "Current
 | What | Why it waits | Read | Closes with |
 | --- | --- | --- | --- |
 | **Expert selection for short prompts** - load only the experts a batch needs, as ROCm does | Vulkan is paused | [R179](docs/research/experiments/R179_expert_selection.md) | a port, bit-identical in `seltest.py`, with the first-word times of one-card Qwen4 Q6 |
+| **Cell ranges instead of the attention mask** - two numbers per row, for Qwen3.8 and other dense models | Vulkan is paused | [R190](docs/research/experiments/R190_muse_glimmer.md) §4 | the I32 mask in the flash attention shaders and in `supports_op`, the `range=` cases of `test-backend-ops`, a Qwen3.8 prompt at 128K |
 
 Closed on 2026-12-20: G2 ported, bit-exact here and no speed change (D165 §8.17);
 replay rollback for `qwen35moe` dropped, the fork has no such model (D169 §14); `-np 2` on the dense model

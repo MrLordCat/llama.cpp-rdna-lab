@@ -768,6 +768,9 @@ def request_row(resp: Mapping[str, Any], previous_total: int | None) -> dict[str
 PROGRESS_RE = re.compile(r"prompt processing progress, n_tokens = (\d+).*?progress = ([0-9.]+)")
 # a compute buffer that had to grow after the reserve; the server says so when it exits
 GROWN_RE = re.compile(r"(\S+) compute buffer size of\s+([\d.]+) MiB, does not match expectation of\s+([\d.]+) MiB")
+# ordinary RAM: a prompt right after a rejected draft has two small inputs the reserve does not count (R190), and the allocator
+# adds 1/16 to a buffer that grows. Growth on a card counts from the first byte
+HOST_GROWTH_MIB = 4.0
 
 
 def last_progress(log_text: str) -> tuple[int, float] | None:
@@ -781,7 +784,7 @@ def last_progress(log_text: str) -> tuple[int, float] | None:
 
 def grown_buffers(log_text: str) -> list[str]:
     return [f"{name} {float(want):.0f} -> {float(got):.0f} MiB" for name, got, want in GROWN_RE.findall(log_text)
-            if float(got) > float(want)]
+            if float(got) - float(want) > (HOST_GROWTH_MIB if name.endswith("_Host") else 0.0)]
 
 
 def weights_check(log_text: str) -> str | None:
@@ -910,7 +913,7 @@ def verdict(result: Mapping[str, Any], cfg: Mapping[str, Any]) -> list[dict[str,
             add(name, m[key] is not None and m[key] >= float(th["decode_tps"]), m[key], f">= {th['decode_tps']}")
     grown = result.get("grown_buffers")
     add("compute buffers stay in their reserve", None if grown is None else not grown,
-        "not known" if grown is None else ("; ".join(grown) or "yes"), "no growth")
+        "not known" if grown is None else ("; ".join(grown) or "yes"), f"no growth, host <= {HOST_GROWTH_MIB:.0f} MiB")
     spill = (result.get("memory") or {}).get("spill_mib")
     add("memory spill (MiB)", spill is None or spill <= int(th["spill_mib"]),
         spill if spill is not None else "not measured", f"<= {th['spill_mib']}")
