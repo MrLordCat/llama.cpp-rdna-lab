@@ -161,7 +161,29 @@ struct drive_file {
 #endif
     }
 
+    // n bytes of a tensor
+    const uint8_t * read(const llama_weights_check_item & it, size_t off, size_t n) {
+        if (it.stride == 0) {
+            return read(it.offs + off, n);
+        }
+        GGML_ASSERT(n <= MAX && it.stride <= MAX);
+        parts.resize(n);
+        for (size_t done = 0; done < n;) {
+            const size_t    r0   = (off + done) / it.row;
+            const size_t    rows = std::min((off + n - 1) / it.row - r0 + 1, MAX / it.stride);
+            const uint8_t * p    = read(it.offs + r0 * it.stride, (rows - 1) * it.stride + it.row);
+            for (size_t r = 0; r < rows; r++) {
+                const size_t skip = (off + done) % it.row;
+                const size_t m    = std::min(it.row - skip, n - done);
+                memcpy(parts.data() + done, p + r * it.stride + skip, m);
+                done += m;
+            }
+        }
+        return parts.data();
+    }
+
 private:
+    std::vector<uint8_t> parts;
     static constexpr size_t CAP = MAX + 2 * PAGE;
     uint8_t *   buf = nullptr;
 #if defined(_WIN32)
@@ -352,12 +374,12 @@ static bool repair(loaded & l, size_t b) {
             }
             return t > 0;
         }
-        const uint8_t * p = drive.read(l.item->offs + off, n);
+        const uint8_t * p = drive.read(*l.item, off, n);
         good.assign(p, p + n);
         const uint64_t s = sum_block(good.data(), n);
         if (s != (*l.ref)[b]) {
             // this read or the reference: another read decides
-            if (s == now && sum_block(drive.read(l.item->offs + off, n), n) == s) {
+            if (s == now && sum_block(drive.read(*l.item, off, n), n) == s) {
                 LLAMA_LOG_WARN("weights check: tensor '%s', MiB %zu: the stored checksum was wrong, corrected\n", name, b);
                 (*l.ref)[b]   = s;
                 l.file->dirty = true;
@@ -491,7 +513,7 @@ void llama_weights_check(const std::vector<llama_weights_check_item> & items) {
             f = std::make_unique<sums_file>(l.item->path);
         }
         l.file = f.get();
-        auto & ref = f->sums[{ l.item->offs, l.item->size }];
+        auto & ref = f->sums[{ l.item->offs | (uint64_t) l.item->stride << 40, l.item->size }];
         l.ref = &ref;
         n_bytes += l.item->size;
         if (ref.empty()) {
@@ -512,7 +534,7 @@ void llama_weights_check(const std::vector<llama_weights_check_item> & items) {
             }
             const size_t    off = p.b * BLOCK;
             const size_t    n   = std::min(p.n * BLOCK, p.l->item->size - off);
-            const uint8_t * d   = drive->read(p.l->item->offs + off, n);
+            const uint8_t * d   = drive->read(*p.l->item, off, n);
             for (size_t k = 0; k < p.n; k++) {
                 (*p.l->ref)[p.b + k] = sum_block(d + k * BLOCK, p.l->block_size(p.b + k));
             }

@@ -84,6 +84,24 @@ bool ggml_cuda_mmvq_dispatch_rest(ggml_type type_x, GGML_CUDA_MMVQ_TYPED_DISPATC
 // launch that carries the epilogues of ggml_cuda_mm_fusion_args_host (moe_w, epi_gate/epi_add)
 bool ggml_cuda_mmvq_warp_row_epilogue_ok(int device, ggml_type type, int64_t ncols_x, bool has_ids);
 
+// R191: up to four matrices with one activation of one token in one launch, a block per row. Q, K and V of a layer (and a
+// gate next to them) are short: alone, each of them pays for a launch and for a tail in which most of the GPU is idle
+static constexpr int GGML_CUDA_MMVQ_SET_MAX = 4;
+
+struct ggml_cuda_mmvq_set {
+    const void * x   [GGML_CUDA_MMVQ_SET_MAX];
+    float *      dst [GGML_CUDA_MMVQ_SET_MAX];
+    int          rows[GGML_CUDA_MMVQ_SET_MAX];
+    ggml_type    type[GGML_CUDA_MMVQ_SET_MAX];
+};
+
+bool ggml_cuda_mmvq_set_supported(int device, ggml_type type);
+
+void ggml_cuda_mmvq_set_launch(const ggml_cuda_mmvq_set & set, int n, const void * vy, int ncols_x, cudaStream_t stream);
+
+// n nodes MUL_MAT with the same src1
+void ggml_cuda_mul_mat_vec_q_set(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n);
+
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 

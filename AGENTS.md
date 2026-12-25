@@ -108,7 +108,8 @@ intentionally removed. Read `docs/SUPPORTED_BACKENDS.md`.
 - Vulkan normally uses `Vulkan1,Vulkan0`, with GPU1 first because GPU0 handles
   display/system load.
 - ROCm production and long-context benchmarks use both GPUs as
-  `-dev ROCm1,ROCm0 -sm layer`.
+  `-dev ROCm1,ROCm0 -sm layer`. Muse Glimmer adds `LLAMA_TP=1`: both cards
+  compute one half of every layer (R191).
 - User directive (2026-10-05): all GPU benchmarks, including isolated kernel
   timing, must use both GPUs. Do not substitute single-GPU timing or two
   separate single-device runs for a dual-GPU benchmark. For standalone

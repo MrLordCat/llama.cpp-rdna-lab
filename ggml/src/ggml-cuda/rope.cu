@@ -2,6 +2,9 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "rope.cuh"
+#if defined(GGML_USE_HIP)
+#include "fp8.cuh"
+#endif
 
 struct rope_corr_dims {
     float v[2];
@@ -674,4 +677,163 @@ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
 void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rope, ggml_tensor * set_rows) {
     ggml_cuda_op_rope_impl<true>(ctx, rope, set_rows);
+}
+
+struct qkv_store_rope {
+    bool           on;
+    bool           neox;
+    int            n_dims;
+    float          freq_scale;
+    float          ext_factor;
+    float          attn_factor;
+    float          theta_scale;
+    rope_corr_dims corr_dims;
+    const int32_t * pos;
+    const float *   freq_factors;
+};
+
+struct qkv_store_head {
+    const float *  x;
+    const float *  w;
+    float          eps;
+    int            n;  // heads
+    qkv_store_rope rope;
+};
+
+struct qkv_store_rows {
+    char *          dst;
+    const int64_t * row;
+    size_t          stride;  // bytes
+    ggml_type       type;
+};
+
+struct qkv_store_args {
+    qkv_store_head q;
+    qkv_store_head k;
+    float *        q_out;
+    const float *  v;
+    int            n_v;  // rows of n_embd_head values
+    qkv_store_rows k_rows;
+    qkv_store_rows v_rows;
+};
+
+static __device__ __forceinline__ void qkv_store_row(const qkv_store_rows & r, const int i, const float v) {
+    char * dst = r.dst + *r.row*r.stride;
+    switch (r.type) {
+        case GGML_TYPE_F16:
+            ((half *) dst)[i] = ggml_cuda_cast<half>(v);
+            break;
+#if defined(GGML_USE_HIP)
+        case GGML_TYPE_F8_E4M3:
+            ((uint8_t *) dst)[i] = ggml_cuda_fp32_to_f8_e4m3(v);
+            break;
+#endif
+        default:
+            ((float *) dst)[i] = v;
+            break;
+    }
+}
+
+// a block per head, a thread per value
+template <int n_head_dim>
+static __global__ void qkv_store_kernel(const qkv_store_args a) {
+    const int tid   = threadIdx.x;
+    const int block = blockIdx.x;
+
+    if (block >= a.q.n + a.k.n) {
+        const int i = (block - a.q.n - a.k.n)*n_head_dim + tid;
+        qkv_store_row(a.v_rows, i, a.v[i]);
+        return;
+    }
+
+    const bool             is_k = block >= a.q.n;
+    const qkv_store_head & h    = is_k ? a.k : a.q;
+    const int              i    = (is_k ? block - a.q.n : block)*n_head_dim + tid;
+
+    __shared__ float tmp[n_head_dim];
+
+    float x = h.x[i];
+
+    const float sum = block_reduce<block_reduce_method::SUM, n_head_dim>(x*x, tmp);
+
+    x = rsqrtf(sum/n_head_dim + h.eps)*x*h.w[tid];
+
+    if (h.rope.on) {
+        __syncthreads();
+        tmp[tid] = x;
+        __syncthreads();
+        if (tid < h.rope.n_dims) {
+            // the pair p: values p and p + n_dims/2 (neox) or 2p and 2p + 1
+            const int   half_dims = h.rope.n_dims/2;
+            const int   p         = h.rope.neox ? tid % half_dims : tid/2;
+            const bool  second    = h.rope.neox ? tid >= half_dims : (tid & 1) != 0;
+            const float x0        = tmp[h.rope.neox ? p : 2*p];
+            const float x1        = tmp[h.rope.neox ? p + half_dims : 2*p + 1];
+
+            float theta = h.rope.pos[0]*powf(h.rope.theta_scale, (float) p);
+            if (h.rope.freq_factors != nullptr) {
+                theta /= h.rope.freq_factors[p];
+            }
+            float cos_theta;
+            float sin_theta;
+            rope_yarn<true>(theta, h.rope.freq_scale, h.rope.corr_dims, 2*p, h.rope.ext_factor, h.rope.attn_factor, cos_theta, sin_theta);
+
+            x = second ? x0*sin_theta + x1*cos_theta : x0*cos_theta - x1*sin_theta;
+        }
+    }
+
+    if (is_k) {
+        qkv_store_row(a.k_rows, i, x);
+    } else {
+        a.q_out[i] = x;
+    }
+}
+
+bool ggml_cuda_qkv_store_head_ok(const int64_t n_embd_head) {
+    return n_embd_head == 64 || n_embd_head == 128 || n_embd_head == 256;
+}
+
+void ggml_cuda_op_qkv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_qkv_store & op) {
+    const int64_t n_embd_head = op.q.norm->ne[0];
+
+    const auto head = [&](const ggml_cuda_qkv_store::head_norm & h) {
+        qkv_store_head r{};
+        r.x   = (const float *) h.norm->src[0]->data;
+        r.w   = (const float *) h.mul->src[1]->data;
+        r.n   = (int) ggml_nrows(h.norm);
+        r.eps = ggml_get_op_params_f32(h.norm, 0);
+        if (h.rope != nullptr) {
+            const int32_t * params     = h.rope->op_params;
+            const float     freq_base  = ggml_get_op_params_f32(h.rope, 5);
+            r.rope.on           = true;
+            r.rope.n_dims       = params[1];
+            r.rope.neox         = (params[2] & GGML_ROPE_TYPE_NEOX) != 0;
+            r.rope.freq_scale   = ggml_get_op_params_f32(h.rope, 6);
+            r.rope.ext_factor   = ggml_get_op_params_f32(h.rope, 7);
+            r.rope.attn_factor  = ggml_get_op_params_f32(h.rope, 8);
+            r.rope.theta_scale  = powf(freq_base, -2.0f/params[1]);
+            r.rope.pos          = (const int32_t *) h.rope->src[1]->data;
+            r.rope.freq_factors = h.rope->src[2] != nullptr ? (const float *) h.rope->src[2]->data : nullptr;
+            ggml_rope_yarn_corr_dims(params[1], params[4], freq_base, ggml_get_op_params_f32(h.rope, 9),
+                ggml_get_op_params_f32(h.rope, 10), r.rope.corr_dims.v);
+        }
+        return r;
+    };
+    const auto rows = [](const ggml_tensor * t) {
+        return qkv_store_rows{ (char *) t->data, (const int64_t *) t->src[1]->data, t->nb[1], t->type };
+    };
+
+    qkv_store_args a{};
+    a.q      = head(op.q);
+    a.k      = head(op.k);
+    a.q_out  = (float *) op.q.out()->data;
+    a.v      = (const float *) op.v_rows->src[0]->data;
+    a.n_v    = (int) (ggml_nelements(op.v_rows->src[0])/n_embd_head);
+    a.k_rows = rows(op.k_rows);
+    a.v_rows = rows(op.v_rows);
+
+    const auto kernel = n_embd_head == 64  ? qkv_store_kernel<64>  :
+                        n_embd_head == 128 ? qkv_store_kernel<128> : qkv_store_kernel<256>;
+
+    kernel<<<a.q.n + a.k.n + a.n_v, (int) n_embd_head, 0, ctx.stream()>>>(a);
 }

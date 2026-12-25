@@ -48,6 +48,7 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool pipeline_parallel;
+    int32_t tp_channel; // R191: channel of the exchanges between the two devices, see ggml_xchg
 
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0

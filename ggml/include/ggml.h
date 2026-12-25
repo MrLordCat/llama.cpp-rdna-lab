@@ -589,6 +589,8 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
 
+        GGML_OP_XCHG,
+
         GGML_OP_COUNT,
     };
 
@@ -2657,6 +2659,42 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // R191: exchange between two devices that compute two halves of one graph at the same time (tensor parallelism)
+    //
+    // Both halves hold the same sequence of exchanges, each with its own side (0 or 1). Neither has a source on the
+    // other device, so the scheduler sees two independent splits; the kernels meet in host memory. Both splits must be
+    // submitted before anything waits for the first one.
+    //
+    // SUM:  res = a + (a of the other side), the same on both sides
+    // SEND: hands a to the other side, res is a view of a
+    // JOIN: res = [a of the other side | a] along dimension 0; the other side has a SEND
+    //
+    // BEGIN, END: a SUM in two steps, for large a. BEGIN starts it, the graph goes on with other work, and END, whose a is
+    // the result of BEGIN, waits for it; res of END is a view of a. Both parts travel as f16, saturated, and both sides add
+    // the same rounded values. The BEGINs of both sides come in the same order
+    //
+    // channel:  a pair of devices and streams of its own, e.g. one per llama_context
+    // index:    number of the exchange in the graph, for END the one of its BEGIN; consecutive SUMs need alternating parity,
+    //           also from graph to graph
+    // max_rows: largest ne[1] of the SUMs of this channel
+    //
+    enum ggml_xchg_mode {
+        GGML_XCHG_SUM,
+        GGML_XCHG_SEND,
+        GGML_XCHG_JOIN,
+        GGML_XCHG_BEGIN,
+        GGML_XCHG_END,
+    };
+
+    GGML_API struct ggml_tensor * ggml_xchg(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            enum ggml_xchg_mode   mode,
+            int                   side,
+            int                   channel,
+            int                   index,
+            int64_t               max_rows);
 
     // custom operators
 

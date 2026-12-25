@@ -7,6 +7,7 @@
 | State | done: the model runs on ROCm with `serve.ps1 muse`, up to 475K context |
 | File | `unsloth/Muse-Glimmer-1.5-30B-GGUF` UD-Q6_K_XL, 26.25 GB, no drafter (user decision, 2026-12-25) |
 | Speed | agent sessions: 80K tokens read at 1738 t/s and 22-23 t/s written at 128K, 435K tokens at 1076 t/s and 20 t/s at 475K ([section 5](#5-measurements)) |
+| Later | [R191](R191_two_cards_one_layer.md): both cards on every layer, 42 t/s at 128K and 37 t/s at 475K. The numbers here are with the cards in turn (`LLAMA_TP=0`) |
 | Side effect | Qwen3.8 reads a 102K prompt at 1547 t/s instead of 1261, with MTP at 1325 instead of 1221 |
 | Not measured | images |
 

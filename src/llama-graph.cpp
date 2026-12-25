@@ -741,6 +741,31 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+std::unique_ptr<llm_graph_input_attn_kv_iswa> llm_graph_input_attn_kv_iswa::part(ggml_context * ctx, int64_t i0, int64_t n) const {
+    GGML_ASSERT(cparams.flash_attn && self_kq_mask->ne[3] == 1);
+
+    auto res = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx);
+
+    const auto idxs = [&](ggml_tensor * t) { return ggml_view_1d(ctx, t, n, i0*t->nb[0]); };
+    const auto mask = [&](ggml_tensor * t) { return ggml_view_2d(ctx, t, t->ne[0], n, t->nb[1], i0*t->nb[1]); };
+
+    res->self_k_idxs     = idxs(self_k_idxs);
+    res->self_v_idxs     = idxs(self_v_idxs);
+    res->self_k_idxs_swa = idxs(self_k_idxs_swa);
+    res->self_v_idxs_swa = idxs(self_v_idxs_swa);
+
+    res->self_kq_mask         = mask(self_kq_mask);
+    res->self_kq_mask_cnv     = res->self_kq_mask;
+    res->self_kq_mask_swa     = mask(self_kq_mask_swa);
+    res->self_kq_mask_swa_cnv = res->self_kq_mask_swa;
+
+    res->self_k_rot     = self_k_rot;
+    res->self_v_rot     = self_v_rot;
+    res->self_k_rot_swa = self_k_rot_swa;
+    res->self_v_rot_swa = self_v_rot_swa;
+    return res;
+}
+
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
 
@@ -1357,6 +1382,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
                       int   il) const {
     const int64_t n_embd_q  = n_embd_head * n_head;
     const int64_t n_embd_kv = n_embd_head * n_head_kv;
+    const int64_t n_rows    = ggml_nrows(cur);  // tokens, maybe of a part of the batch
 
     ggml_tensor * Qcur, * Kcur, * Vcur;
 
@@ -1372,12 +1398,12 @@ llm_graph_qkv llm_graph_context::build_qkv(
             qkv = ggml_clamp(ctx0, qkv, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
             cb(qkv, "wqkv_clamped", il);
         }
-        Qcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head,    n_tokens,
+        Qcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head,    n_rows,
             ggml_row_size(qkv->type, n_embd_head), qkv->nb[1], 0);
-        Kcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head_kv, n_tokens,
+        Kcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head_kv, n_rows,
             ggml_row_size(qkv->type, n_embd_head), qkv->nb[1],
             ggml_row_size(qkv->type, n_embd_q));
-        Vcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head_kv, n_tokens,
+        Vcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head_kv, n_rows,
             ggml_row_size(qkv->type, n_embd_head), qkv->nb[1],
             ggml_row_size(qkv->type, n_embd_q + n_embd_kv));
     } else {
@@ -1412,9 +1438,9 @@ llm_graph_qkv llm_graph_context::build_qkv(
             Vcur = ggml_clamp(ctx0, Vcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
             cb(Vcur, "Vcur_clamped", il);
         }
-        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
-        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_rows);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_rows);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_rows);
     }
 
     cb(Qcur, "Qcur", il);

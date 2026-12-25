@@ -1,6 +1,6 @@
 {
   "lane": "agent-muse-rocm",
-  "description": "Agent session (lab agent) at 128K and 475K: Muse Glimmer 1.5 30B UD-Q6_K_XL, two cards, ROCm build-rocm102, serve plan muse (R190). Keys are f16 up to 256K and f8 at 475K, values f8. The model reasons first, so every answer gets room for it.",
+  "description": "Agent session (lab agent) at 128K and 475K: Muse Glimmer 1.5 30B UD-Q6_K_XL, two cards, ROCm build-rocm102, serve plan muse (R190), both cards on every layer (R191). Keys are f16 up to 256K and f8 at 475K, values f8. The model reasons first, so every answer gets room for it.",
   "binary": "build-rocm102/bin/llama-server.exe",
   "plan": {
     "serve": {
@@ -25,7 +25,7 @@
     "reasoning_tokens": 800,
     "thresholds": {
       "fill_tps": 1000,
-      "decode_tps": 18
+      "decode_tps": 32
     }
   }
 }

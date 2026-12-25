@@ -4,8 +4,13 @@
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #if defined(GGML_USE_HIP)
 #define GGML_COMMON_DECL_HIP
@@ -1436,6 +1441,59 @@ struct ggml_cuda_async_host_stage_slot {
 struct ggml_cuda_d143_fp8_state;
 #endif
 
+// R191: a thread that launches a captured graph, so that two devices which compute one graph together start at once
+struct ggml_cuda_launcher {
+    std::atomic<bool>       busy{false};
+    std::mutex              mutex;
+    std::condition_variable cv;
+    std::function<void()>   job;
+    bool                    stop = false;
+    std::thread             thread;
+
+    void run(std::function<void()> f) {
+        wait();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            job = std::move(f);
+            busy.store(true, std::memory_order_release);
+        }
+        if (!thread.joinable()) {
+            thread = std::thread([this] {
+                std::unique_lock<std::mutex> lock(mutex);
+                while (true) {
+                    cv.wait(lock, [this] { return stop || job != nullptr; });
+                    if (job == nullptr) {
+                        return;
+                    }
+                    const auto f = std::move(job);
+                    job = nullptr;
+                    lock.unlock();
+                    f();
+                    busy.store(false, std::memory_order_release);
+                    lock.lock();
+                }
+            });
+        }
+        cv.notify_one();
+    }
+    void wait() const {
+        while (busy.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+    ~ggml_cuda_launcher() {
+        wait();
+        if (thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stop = true;
+            }
+            cv.notify_one();
+            thread.join();
+        }
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1598,7 +1656,11 @@ struct ggml_backend_cuda_context {
 
     ~ggml_backend_cuda_context();
 
+    // R191: whoever takes a stream of the context waits for the end of a launch first
+    ggml_cuda_launcher launcher;
+
     cudaStream_t stream(int device, int stream) {
+        launcher.wait();
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));

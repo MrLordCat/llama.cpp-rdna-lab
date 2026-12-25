@@ -14,6 +14,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_prefetch_drain(cuda_ctx->device);
+    cuda_ctx->launcher.wait();
     if (cuda_ctx->expert_feed != nullptr) {
         ggml_cuda_set_device(cuda_ctx->device);
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
@@ -27,6 +28,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     if (ggml_cuda_expert_arenas[cuda_ctx->device].ctx == cuda_ctx) {
         ggml_cuda_expert_arenas[cuda_ctx->device].ctx = nullptr;
     }
+    ggml_cuda_xchg_free(cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }

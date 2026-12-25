@@ -67,6 +67,7 @@
 #include "ggml-cuda/q8-reuse.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/xchg.cuh"
 #include "ggml-cuda/latent-moe.cuh"
 #include "ggml-cuda/hc-streams.cuh"
 #include "ggml-cuda/gdp.cuh"

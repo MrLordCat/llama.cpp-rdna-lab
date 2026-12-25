@@ -2026,6 +2026,52 @@ struct ggml_tensor * llama_model_loader::create_tensor_as_view(struct ggml_conte
     return tensor;
 }
 
+void llama_model_loader::split_weight(const std::string & name, const std::vector<weight_part> & parts) {
+    const llama_tensor_weight whole = require_weight(name.c_str());
+    const ggml_tensor *       t     = whole.tensor;
+
+    GGML_ASSERT(whole.stride == 0 && ggml_n_dims(t) <= 2 && ggml_is_contiguous(t));
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead()*parts.size(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    contexts.emplace_back(ggml_init(params));
+    ggml_context * ctx = contexts.back().get();
+
+    weights_map.erase(name);
+    n_elements -= ggml_nelements(t);
+    n_bytes    -= ggml_nbytes(t);
+
+    for (const auto & p : parts) {
+        int64_t ne[2] = { t->ne[0], t->ne[1] };
+        llama_tensor_weight w = whole;
+        if (p.dim >= 0) {
+            GGML_ASSERT(p.dim < 2 && p.first >= 0 && p.count > 0 && p.first + p.count <= ne[p.dim]);
+            if (p.dim == 0) {
+                const int64_t blck = ggml_blck_size(t->type);
+                if (p.first % blck != 0 || p.count % blck != 0) {
+                    throw std::runtime_error(format("tensor '%s' cannot be cut inside a block of %s", name.c_str(), ggml_type_name(t->type)));
+                }
+                w.offs  += ggml_row_size(t->type, p.first);
+                w.stride = t->nb[1];
+            } else {
+                w.offs += p.first*t->nb[1];
+            }
+            ne[p.dim] = p.count;
+        }
+        w.tensor = ggml_new_tensor(ctx, t->type, std::max(1, ggml_n_dims(t)), ne);
+        ggml_set_name(w.tensor, p.name.c_str());
+        n_elements += ggml_nelements(w.tensor);
+        n_bytes    += ggml_nbytes(w.tensor);
+        if (!weights_map.emplace(p.name, w).second) {
+            throw std::runtime_error(format("tensor '%s' exists twice", p.name.c_str()));
+        }
+    }
+    n_tensors = weights_map.size();
+}
+
 void llama_model_loader::done_getting_tensors(bool partial) const {
     if (n_created > n_tensors) {
         throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
@@ -2255,7 +2301,39 @@ bool llama_model_loader::load_all_data(
         size_t n_size = ggml_nbytes(cur);
 
         if (n_size == src_n_size && weight->idx < file_paths.size()) {
-            loaded.push_back({ cur, file_paths[weight->idx], weight->offs, n_size });
+            loaded.push_back({ cur, file_paths[weight->idx], weight->offs, n_size, ggml_row_size(cur->type, cur->ne[0]), weight->stride });
+        }
+
+        if (weight->stride != 0) {
+            // R191: a part of every row
+            GGML_ASSERT(cur->data != nullptr);
+            const size_t row    = ggml_row_size(cur->type, cur->ne[0]);
+            const size_t n_rows = n_size / row;
+            read_buf.resize(n_size);
+            if (use_mmap) {
+                const uint8_t * src = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+                for (size_t r = 0; r < n_rows; r++) {
+                    memcpy(read_buf.data() + r*row, src + r*weight->stride, row);
+                }
+            } else {
+                const auto & file = files.at(weight->idx);
+                const size_t step = std::max<size_t>(1, 16*1024*1024 / weight->stride);
+                std::vector<no_init<uint8_t>> rows(step*weight->stride);
+                for (size_t r0 = 0; r0 < n_rows; r0 += step) {
+                    const size_t n = std::min(step, n_rows - r0);
+                    file->seek(weight->offs + r0*weight->stride, SEEK_SET);
+                    file->read_raw(rows.data(), (n - 1)*weight->stride + row);
+                    for (size_t r = 0; r < n; r++) {
+                        memcpy(read_buf.data() + (r0 + r)*row, rows.data() + r*weight->stride, row);
+                    }
+                }
+            }
+            if (check_tensors && !ggml_validate_row_data(cur->type, read_buf.data(), n_size)) {
+                throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+            }
+            ggml_backend_tensor_set(cur, read_buf.data(), 0, n_size);
+            size_done += src_n_size;
+            continue;
         }
 
 #ifdef GGML_USE_VULKAN

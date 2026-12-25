@@ -93,7 +93,14 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - **Freed VRAM stays committed** below about 2 GiB, and the runtime holds ~230 MB more than Vulkan. Keep one block and lend
   it out (the expert arena, R177) instead of freeing and allocating. Growing pinned buffers must grow geometrically.
 - A layer split serializes a token: the second card adds memory, not decode speed. `-sm row` gave 1.4 t/s, peer copies do
-  not exist on RDNA4 under Windows (D104, D138).
+  not exist on RDNA4 under Windows (D104, D138). Kernels that exchange halves through coherent host memory, without the runtime, do:
+  a dense model went from 23 to 42 t/s (R191).
+- **A query does not reliably submit a stream.** HIP on Windows submits launches in groups of 129. The rest that a `hipStreamQuery` submits
+  did not start about once in 100 times while a kernel of another queue ran. If that kernel waits for it, both cards stop. Fill the
+  group up with empty kernels (R191).
+- While a kernel waits for the other card, free nothing: a free waits for all kernels of all cards (R191). `hipMemset` on VRAM does not wait at all;
+  put it into the stream.
+- Over PCIe a separate "ready" flag costs two more ways. Put a sequence number into every 16 bytes instead: 21 -> 12 us (R191).
 - fp8 matrix units are 1.9x faster than f16 alone, but attention waits for its operands, so f8 KV saves memory, not time, in
   decode. A wrong attention kernel can ruin the prompt without any effect on speed: always compare tokens.
 - q8_0 KV drops NemoChonk to dense attention (561 t/s); use `f8_e4m3`. NVFP4 files ran at 79 t/s on ROCm 7.2.

@@ -1789,6 +1789,79 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     GGML_UNUSED(has_fusion);
 }
+
+static constexpr int MMVQ_SET_NWARPS = 8;
+
+// what one thread adds to a row, like mul_mat_vec_q
+template <ggml_type type>
+static __device__ __forceinline__ float mmvq_set_dot(const void * vx, const block_q8_1 * y, const uint32_t ncols_x, const uint32_t row) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int blocks_per_iter = vdr*MMVQ_SET_NWARPS*warp_size / qi;
+
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const int tid              = warp_size*threadIdx.y + threadIdx.x;
+    const int blocks_per_row_x = ncols_x / qk;
+    const int kqs              = vdr*(tid % (qi/vdr));
+
+    float sum = 0.0f;
+#pragma unroll 2
+    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        sum += vec_dot_q_cuda(vx, &y[kbx*(qk/QK8_1)], row*blocks_per_row_x + kbx, kqs);
+    }
+    return sum;
+}
+
+__launch_bounds__(MMVQ_SET_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_set(const ggml_cuda_mmvq_set set, const block_q8_1 * y, const uint32_t ncols_x) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    int row = blockIdx.x;
+    int m   = 0;
+    while (row >= set.rows[m]) {
+        row -= set.rows[m++];
+    }
+
+    float sum = set.type[m] == GGML_TYPE_Q8_0 ? mmvq_set_dot<GGML_TYPE_Q8_0>(set.x[m], y, ncols_x, row) :
+                                                mmvq_set_dot<GGML_TYPE_Q6_K>(set.x[m], y, ncols_x, row);
+
+    __shared__ float part[MMVQ_SET_NWARPS - 1][warp_size];
+    if (threadIdx.y > 0) {
+        part[threadIdx.y - 1][threadIdx.x] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+#pragma unroll
+    for (int l = 0; l < MMVQ_SET_NWARPS - 1; ++l) {
+        sum += part[l][threadIdx.x];
+    }
+    sum = warp_reduce_sum<warp_size>(sum);
+    if (threadIdx.x == 0) {
+        set.dst[m][row] = sum;
+    }
+}
+
+bool ggml_cuda_mmvq_set_supported(const int device, const ggml_type type) {
+    const auto & info = ggml_cuda_info().devices[device];
+    return get_device_table_id(info.cc) == MMVQ_PARAMETERS_RDNA4 && info.warp_size == 32 &&
+        (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K);
+}
+
+void ggml_cuda_mmvq_set_launch(const ggml_cuda_mmvq_set & set, const int n, const void * vy, const int ncols_x, cudaStream_t stream) {
+    int blocks = 0;
+    for (int m = 0; m < n; ++m) {
+        blocks += set.rows[m];
+    }
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    mul_mat_vec_q_set<<<dim3(blocks, 1, 1), dim3(warp_size, MMVQ_SET_NWARPS, 1), 0, stream>>>(
+        set, (const block_q8_1 *) vy, ncols_x);
+}
+
 #define GGML_CUDA_MMVQ_DEFINE_TYPED_DISPATCH(type_name)                                               \
     void ggml_cuda_mmvq_dispatch_type_##type_name(GGML_CUDA_MMVQ_TYPED_DISPATCH_ARGS) {              \
         mul_mat_vec_q_switch_ncols_dst<type_name>(                                                    \

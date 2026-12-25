@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-tp.h"
 
 #include <cstdint>
 #include <vector>
@@ -427,6 +428,9 @@ public:
     ggml_tensor * get_kq_mask()     const { return self_kq_mask_cnv; }
     ggml_tensor * get_kq_mask_swa() const { return self_kq_mask_swa_cnv; }
 
+    // R191: views of the inputs for n tokens from i0, for build_attn of a part of the batch. One stream, flash attention
+    std::unique_ptr<llm_graph_input_attn_kv_iswa> part(ggml_context * ctx, int64_t i0, int64_t n) const;
+
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
@@ -657,6 +661,10 @@ struct llm_graph_params {
         }
 
         if (logits_topk != other.logits_topk) {
+            return false;
+        }
+
+        if (hparams.n_tp > 1 && llama_tp_parts(hparams, cparams, ubatch) != llama_tp_parts(hparams, cparams, other.ubatch)) {
             return false;
         }
 

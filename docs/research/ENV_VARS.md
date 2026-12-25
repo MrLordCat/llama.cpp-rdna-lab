@@ -283,6 +283,9 @@ These are diagnostic-only and have no effect on results.
 | `LLAMA_KV_DECODE_PAD=N` | R187: batches of up to 32 tokens see the filled part of the KV cache in steps of N cells (rounded up to a power of two), so decode graphs are rebuilt less often. Default 1024 for nemochonk with MTP, else 0 (steps of 256). Models with an indexer cache only. Another step moves the last bit of the logits |
 | `LLAMA_FA_RANGE=0` | R190: always the dense attention mask. Default on where every flash attention of the model runs on a ROCm card with f8 values, heads of 128 or 256 and one sequence: the kernel gets the first visible cell and the number of cells of each token, and the mask `[n_kv, n_ubatch]` is not built, uploaded or kept in VRAM. The server log says `Flash Attention mask: cell ranges` or `dense` |
 | `LLAMA_KV_SWA_F16=0` | R190: the cache of sliding-window layers takes the type of `-ctk` / `-ctv`. Default: it stays f16 when that type is smaller, which costs 58 MiB for Muse Glimmer and removes most of the f8 loss |
+| `LLAMA_TP=1` | R191: two ROCm cards compute one half of every layer each, at the same time, and exchange the halves. Muse Glimmer only: 23 -> 42 t/s at 128K, prompts 7% slower. Default off; the plan of `serve.ps1 muse` sets it unless it is `0` in the shell. Needs two devices, all layers on them and `--split-mode layer`, else the log says why it is ignored. No control vectors, no eval callback |
+| `LLAMA_TP_PARTS=N` | R191: into how many parts a prompt batch is cut, so that one part travels while the other is computed. Default 2; `1`: not cut |
+| `GGML_CUDA_XCHG_F32=1` | R191, diagnostic: the exchanged sums travel as f32 instead of 16 bits, slower |
 | `LLAMA_SPEC_RS_SEQ_MAX` | reject-sample sequence cap |
 | `LLAMA_DELTA_NET_*` | Delta-Net chunk policy |
 | `LLAMA_CHECKPOINT_TIMING` | checkpoint timing trace |

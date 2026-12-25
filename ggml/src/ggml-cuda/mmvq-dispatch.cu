@@ -536,6 +536,41 @@ void ggml_cuda_mul_mat_vec_q(
         ne03,              ne3,           s03, s13,              s3,               ids_stride, q3k_padded_storage, stream);
 }
 
+void ggml_cuda_mul_mat_vec_q_set(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
+    GGML_ASSERT(n > 0 && n <= GGML_CUDA_MMVQ_SET_MAX);
+
+    const ggml_tensor * src1   = nodes[0]->src[1];
+    cudaStream_t        stream = ctx.stream();
+
+    const int64_t ne10        = src1->ne[0];
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t  q8_bytes    = ne10_padded*sizeof(block_q8_1)/QK8_1;
+
+    bool   hit      = false;
+    bool   produced = false;
+    char * y        = ggml_cuda_q8_reuse_lookup(ctx, src1, q8_bytes, hit, produced);
+    ggml_cuda_pool_alloc<char> y_pool;
+    if (y == nullptr) {
+        y_pool.pool = &ctx.pool();
+        y = y_pool.alloc(q8_bytes);
+    }
+    if (!hit) {
+        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, y, nodes[0]->src[0]->type, ne10, ne10, ne10, ne10, ne10_padded,
+            1, 1, 1, stream);
+    }
+
+    ggml_cuda_mmvq_set set{};
+    for (int m = 0; m < n; ++m) {
+        const ggml_tensor * dst = nodes[m];
+        GGML_ASSERT(dst->src[1] == src1 && dst->type == GGML_TYPE_F32);
+        set.x   [m] = dst->src[0]->data;
+        set.dst [m] = (float *) dst->data;
+        set.rows[m] = (int) dst->src[0]->ne[1];
+        set.type[m] = dst->src[0]->type;
+    }
+    ggml_cuda_mmvq_set_launch(set, n, y, (int) ne10, stream);
+}
+
 void ggml_cuda_op_mul_mat_vec_q(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,

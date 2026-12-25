@@ -35,6 +35,7 @@ struct llama_model_loader {
     struct llama_tensor_weight {
         uint16_t  idx; // source file index
         size_t   offs; // tensor data offset in the original file
+        size_t   stride = 0; // R191: a part of every row: bytes from row to row in the file; 0 = one piece
 
         ggml_tensor * tensor;
 
@@ -196,6 +197,17 @@ struct llama_model_loader {
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
     struct ggml_tensor * create_tensor_as_view(struct ggml_context * ctx, struct ggml_tensor * base, const std::string & name, const std::initializer_list<int64_t> & ne, size_t offset, bool required = true);
+
+    // R191: a part of a weight, under a name of its own
+    struct weight_part {
+        std::string name;
+        int         dim;   // -1: all of it
+        int64_t     first; // elements of dim
+        int64_t     count;
+    };
+
+    // replaces a weight of the file by parts of it (or copies), before the tensors are created
+    void split_weight(const std::string & name, const std::vector<weight_part> & parts);
 
     void done_getting_tensors(bool partial = false) const;
 

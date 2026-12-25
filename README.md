@@ -52,8 +52,8 @@ RX 9070 XT 16 GB at stock settings.
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2492 | 33 s | 2.3 s / 9 s | 62 | 3 min 57 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 81K | 2504 | 32 s | 2.6 s / 9 s | 78 | 3 min 38 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2418 | 88 s | 2.7 s / 12 s | 58 | 4 min 20 s |
-| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80K | 1738 | 47 s | 1.2 s / 16 s | 23 | 7 min 18 s |
-| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435K | 1076 | 6 min 45 s | 2.3 s / 32 s | 20 | 8 min 39 s |
+| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80K | 1618 | 50 s | 0.8 s / 15 s | 42 | 4 min 12 s |
+| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435K | 1052 | 6 min 54 s | 1.4 s / 31 s | 37 | 5 min 26 s |
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
@@ -69,8 +69,9 @@ RX 9070 XT 16 GB at stock settings.
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. A request with 300-2000 new tokens starts after 2.3-4.3 s,
   because the experts it needs come over PCIe. While it writes, the processor computes the experts that are not in VRAM
   ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). It always reasons before it answers, so its work takes longer.
-- **Muse Glimmer** is the quality choice: a dense model in 6 bits. It reads 24 GB of weights for every token, so it writes slowly, and
-  it reasons before every answer. It keeps 475K of context on the two cards
+- **Muse Glimmer** is the quality choice: a dense model in 6 bits that reasons before every answer. It reads 24 GB of weights for every token,
+  so both cards work on every layer at the same time: 42 t/s instead of 23
+  ([R191](docs/research/experiments/R191_two_cards_one_layer.md)). It keeps 475K of context on the two cards
   ([R190](docs/research/experiments/R190_muse_glimmer.md)).
 - All sessions in the table made every tool call as asked and recalled every hidden record. Measured on 2026-12-23, NemoChonk
   on 2026-12-24, Muse Glimmer and Qwen3.8 on 2026-12-25, one run each. The NemoChonk rows without MTP are older than the last speedup

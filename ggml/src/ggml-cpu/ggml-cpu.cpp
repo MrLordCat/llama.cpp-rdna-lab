@@ -465,6 +465,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_FLASH_ATTN_EXT:
             // K type must have vec_dot for CPU flash attention
             return ggml_get_type_traits_cpu(src1->type)->vec_dot != NULL;
+        case GGML_OP_XCHG:
+            return false;
         default:
             return true;
     }

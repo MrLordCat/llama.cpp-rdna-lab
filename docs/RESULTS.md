@@ -27,7 +27,7 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 | 2 cards | Qwen3.8-27B Q4_K_M, MTP | **1629 / 70** | 1503 / 58 | VRAM |
 | 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2476 / 60 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
 | 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL, MTP, 128K context | 2480 / 64 | no plan | the same, fewer experts cached |
-| 2 cards | Muse Glimmer 1.5 30B Q6_K_XL | 1973 / 22 | no plan | VRAM |
+| 2 cards | Muse Glimmer 1.5 30B Q6_K_XL | 1766 / **42** | no plan | VRAM |
 | 1 card, x8 slot | Qwen4-35B-A3B Q4 | **2683 / 80** | see below | KV and 29 of 40 expert layers in RAM |
 | 1 card, x8 slot | Qwen4-35B-A3B Q6 | **2196 / 64** | see below | KV and 34 of 40 expert layers in RAM |
 | 1 card, x4 slot | Qwen4-35B-A3B Q4 | 1758 / 63 | 1667 / 52 | the same |
@@ -37,7 +37,7 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 
 - ROCm measured on 2026-12-25, one run each, every answer correct; the x4 rows on 2026-12-23, Vulkan on 2026-12-20. The prompt is the same text
   for all: 64K tokens, 53K for NemoChonk and Muse Glimmer.
-- **What moved since the last table:** Qwen3.8 read 1512 (1473 with MTP) and wrote 61 with MTP before [R190](research/experiments/R190_muse_glimmer.md).
+- **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 read 1512 (1473 with MTP) and wrote 61 with MTP before [R190](research/experiments/R190_muse_glimmer.md).
   Qwen4 Q4 with MTP wrote 126; more drafts were accepted this time (154 of 261), which depends on the text. NemoChonk wrote 56 before
   [R189](research/experiments/R189_nemochonk_small_ops.md).
 - **One slow slot.** One card of this machine runs at PCIe 4.0 x4 because of a hardware fault. Plans that keep experts in RAM read about 1.5-1.8x
@@ -242,8 +242,8 @@ one run per row:
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.5 s | 2492 t/s | 2.34 / 8.91 s | 6.26 s | 60 / 62 t/s | 61 t/s | 4,217 | 237 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 80,680 in 32.4 s | 2504 t/s | 2.58 / 9.08 s | 6.45 s | 73 / 78 t/s | 89 t/s | 3,922 | 218 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 87.6 s | 2418 t/s | 2.65 / 11.93 s | 6.79 s | 57 / 58 t/s | 57 t/s | 3,988 | 260 s |
-| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80,490 in 46.5 s | 1738 t/s | 1.19 / 15.53 s | 5.08 s | 22 / 23 t/s | 80 t/s | 5,374 | 438 s |
-| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435,337 in 404.8 s | 1076 t/s | 2.29 / 32.47 s | 7.50 s | 20 / 20 t/s | 70 t/s | 6,443 | 519 s |
+| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80,490 in 49.9 s | 1618 t/s | 0.78 / 15.27 s | 3.49 s | 41 / 42 t/s | 143 t/s | 5,300 | 252 s |
+| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435,337 in 414.3 s | 1052 t/s | 1.42 / 30.83 s | 5.15 s | 37 / 37 t/s | 131 t/s | 6,550 | 326 s |
 
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
@@ -254,8 +254,9 @@ one run per row:
 - NemoChonk and Muse Glimmer reason before every answer (`reasoning_effort` low); their answers are 2-4 times longer.
 - The Muse Glimmer and Qwen3.8 rows are from 2026-12-25, after [R190](research/experiments/R190_muse_glimmer.md) replaced the attention mask
   by cell ranges. Before it Qwen3.8 read at 1261 t/s (1221 with MTP, 822 at 262K) and wrote 29 / 27 (58 / 48, 23 / 23). Muse at 475K
-  missed one limit of the bench: two of its answers started after 3.6 and 4.4 s, because 1,000-1,800 tokens were read again after a long answer
-  ([R190](research/experiments/R190_muse_glimmer.md)).
+  missed one limit of the bench: one answer started after 3.2 s instead of 3.0, because 1,750 tokens were read again after a long answer.
+  The Muse rows are with both cards on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)); in turn the cards read 1738 and 1076 t/s
+  and wrote 23 and 20.
 - The two Qwen4 rows on ROCm without MTP were measured again after [R183](research/experiments/R183_side_requests.md), the other rows
   are older. In those two sessions the title request now starts after 0.18 s (before: 0.79 s at 128K, 2.29 s at 475K) and
   the turn after the side requests after 0.23 and 0.45 s (0.76 and 1.88 s).

@@ -46,6 +46,7 @@ struct llama_hparams {
     uint32_t n_embd;
     uint32_t n_layer;
     uint32_t n_layer_all = 0; // all layers incl. nextn/MTP (qwen4exp uses it for per-layer tables)
+    uint32_t n_tp = 1; // R191: 2 = two devices compute halves of every layer: layers [0, n_layer/2) are the halves of the first one
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_expert = 0;
     uint32_t n_expert_used = 0;

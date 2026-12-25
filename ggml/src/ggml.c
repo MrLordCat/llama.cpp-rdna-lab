@@ -1227,9 +1227,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+
+    "XCHG",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1342,9 +1344,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+
+    "xchg(x)",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6629,6 +6633,43 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_xchg
+
+struct ggml_tensor * ggml_xchg(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        enum ggml_xchg_mode   mode,
+        int                   side,
+        int                   channel,
+        int                   index,
+        int64_t               max_rows) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a));
+    GGML_ASSERT(a->ne[0] % 4 == 0);
+    GGML_ASSERT(a->ne[2] == 1 && a->ne[3] == 1);
+    GGML_ASSERT(side == 0 || side == 1);
+    GGML_ASSERT(a->ne[1] <= max_rows || mode != GGML_XCHG_SUM);
+    GGML_ASSERT(mode != GGML_XCHG_END || (a->op == GGML_OP_XCHG && ggml_get_op_params_i32(a, 0) == GGML_XCHG_BEGIN));
+
+    struct ggml_tensor * result =
+        mode == GGML_XCHG_SEND || mode == GGML_XCHG_END ? ggml_view_tensor(ctx, a) :
+        mode == GGML_XCHG_JOIN ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*a->ne[0], a->ne[1]) : ggml_dup_tensor(ctx, a);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) mode);
+    ggml_set_op_params_i32(result, 1, side);
+    ggml_set_op_params_i32(result, 2, channel);
+    ggml_set_op_params_i32(result, 3, index);
+    ggml_set_op_params_i32(result, 4, (int32_t) max_rows);
+
+    result->op     = GGML_OP_XCHG;
+    result->src[0] = a;
+    if (mode == GGML_XCHG_END) {
+        result->src[1] = a->src[0];  // read until the end: its memory stays
+    }
 
     return result;
 }

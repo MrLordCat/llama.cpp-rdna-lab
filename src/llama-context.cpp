@@ -16,6 +16,7 @@
 #include "llama.h"
 #include "models/models.h"
 
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
@@ -385,6 +386,14 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    if (hparams.n_tp > 1) {
+        static std::atomic<int32_t> next{0};
+        cparams.tp_channel = next++;
+        if (cparams.cb_eval != nullptr) {
+            // it computes a graph in pieces and waits after each: the devices could not meet
+            throw std::runtime_error("an eval callback does not work with tensor parallelism (LLAMA_TP=0 turns it off)");
+        }
+    }
     cparams.ctx_other         = params.ctx_other;
 
     // a vocab-only model has no tensors at all (llama-tokenize)
@@ -757,6 +766,7 @@ llama_context::llama_context(
             model.n_gpu_layers() > model.hparams.n_layer &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
+            model.hparams.n_tp == 1 && // both devices already work on the same ubatch
             !model.has_tensor_overrides();
 
         if (pipeline_parallel && model.hparams.nextn_predict_layers > 0) {
@@ -2399,6 +2409,11 @@ bool llama_context::set_adapter_cvec(
                 int32_t   il_end) {
     LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
 
+    if (model.hparams.n_tp > 1 && data != nullptr) {
+        LLAMA_LOG_ERROR("%s: control vectors do not work with tensor parallelism (LLAMA_TP=0 turns it off)\n", __func__);
+        return false;
+    }
+
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
     sched_need_reserve = true;
@@ -3763,6 +3778,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    if (model.hparams.n_tp > 1) {
+        res *= 2;  // R191: the parts of a prompt batch have nodes of their own
+    }
     if (cparams.rs_replay) {
         // D148: the replay adds the pending gathers, the conv window gathers and the pending stores per layer
         res += 64u*model.hparams.n_layer;
