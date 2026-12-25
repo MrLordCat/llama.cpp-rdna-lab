@@ -6,9 +6,9 @@
 | --- | --- |
 | State | done: the model runs on ROCm with `serve.ps1 muse`, up to 475K context |
 | File | `unsloth/Muse-Glimmer-1.5-30B-GGUF` UD-Q6_K_XL, 26.25 GB, no drafter (user decision, 2026-12-25) |
-| Speed | agent session at 128K: 80K tokens read at 1738 t/s, 22-23 t/s written ([section 5](#5-measurements)) |
+| Speed | agent sessions: 80K tokens read at 1738 t/s and 22-23 t/s written at 128K, 435K tokens at 1076 t/s and 20 t/s at 475K ([section 5](#5-measurements)) |
 | Side effect | Qwen3.8 reads a 102K prompt at 1547 t/s instead of 1261, with MTP at 1325 instead of 1221 |
-| Not measured | a full agent session at 475K (about 15 minutes); images |
+| Not measured | images |
 
 Harness: `build_logs/muse/` (git-ignored): `smoke.py` (server checks), `kld.py`, `fit.py`, `favar.ps1`, `rpccheck.ps1`.
 
@@ -102,16 +102,19 @@ repeat themselves exactly, and both are equally far from upstream (KLD 0.00107 w
 
 ## 5. Measurements
 
-Stock cards, `serve` plans, one run each, 2026-12-25. Every check of the agent sessions passed, but for the host buffer below.
+Stock cards, `serve` plans, one run each, 2026-12-25. Every check of the agent sessions passed but two, both explained below: the host buffer and the first word at 475K.
 
 | `lab agent`, first read | Context | Reading | First word: median / worst | Writing: short / long | A file back | Work |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Muse, 80,490 tokens (medium) | 128K | 1738 t/s, 46.5 s | 1.19 / 15.5 s | 21.9 / 22.9 t/s | 80 t/s | 438 s |
+| Muse, 435,337 tokens (max) | 475K | 1076 t/s, 404.8 s | 2.29 / 32.5 s | 20.0 / 20.1 t/s | 70 t/s | 519 s |
 | Muse, 15,857 tokens (quick) | 475K | 1964 t/s, 8.3 s | 0.70 / 3.6 s | 22.6 t/s / - | 109 t/s | 195 s |
 | Qwen3.8, 101,776 tokens (medium) | 128K | 1547 t/s, 65.8 s | 0.48 / 15.9 s | 32.1 / 29.0 t/s | 195 t/s | 161 s |
 | the same on 2026-12-23 | 128K | 1261 t/s, 80.7 s | 0.81 / 21.1 s | 29 / 27 t/s | 162 t/s | 192 s |
 | Qwen3.8 with MTP, 101,776 tokens (medium) | 128K | 1325 t/s, 76.8 s | 1.08 / 18.8 s | 61.9 / 52.4 t/s | 241 t/s | 127 s |
 | the same on 2026-12-23 | 128K | 1221 t/s, 83.4 s | 1.13 / 21.0 s | 58 / 48 t/s | 193 t/s | 135 s |
+| Qwen3.8, 232,603 tokens (max) | 262K | 1106 t/s, 210.3 s | 0.64 / 30.1 s | 23.5 / 23.4 t/s | 141 t/s | 238 s |
+| the same on 2026-12-23 | 262K | 822 t/s, 283.0 s | 1.13 / 42.5 s | 23 / 23 t/s | 116 t/s | 274 s |
 
 | `readme-muse`, 98K context | Prompt | Reading / writing |
 | --- | ---: | ---: |
@@ -128,13 +131,17 @@ The L3 lanes of Qwen3.8 (`readme-qwen38-rocm`, `readme-qwen38-mtp-rocm`, 98K con
 On one ROCm card Qwen3.8 IQ4_XS gets ranges too (1103 / 40 after a 31K prompt). Its MTP plan has q4_0 KV, so it keeps the dense mask, and it still
 does not fit; `serve.ps1` now turns MTP off there ([RESULTS](../../RESULTS.md)).
 
+- **Muse at 475K, full session:** 8 of 8 records, 3 of 3 recalls, 13 of 13 tool calls, no spill, peak 15,054 / 14,345 MiB. One check failed: the first
+  word of two answers came after 3.6 and 4.4 s, the limit is 3 s plus the new text. Before both the bench counted 1,061 and 1,757 tokens as read
+  again, after a long answer. At 128K the same happens and stays inside the limit. A single ubatch at 450K takes about 3 s, because the two
+  cards have nothing to overlap.
 - 475K with a prompt of 280,050 tokens (`smoke.py`): 1333 t/s, 3 of 3 hidden facts found, 21.2 t/s without drafts, peak
   15,054 / 14,345 MiB.
 - Writing is limited by memory bandwidth: 23.6 GB of weights per token. Most of the work time is the model's reasoning.
 - Of the wait for a first word 0.2 s are outside the server's timings.
 - **Qwen3.8's host compute buffer grows once**, from 40 to 43 MiB. A prompt right after a rejected draft has two inputs of a few bytes that the
   reserve does not count, and the allocator adds 1/16 to a buffer that grows. The 552 MiB the mask needed used to hide it. It is
-  ordinary RAM and costs nothing, so the bench now allows 4 MiB there (its check failed in both Qwen3.8 sessions of the table).
+  ordinary RAM and costs nothing, so the bench now allows 4 MiB there (its check failed in both Qwen3.8 sessions at 128K).
   On a card any growth is still an error.
 
 ## 6. Checks
@@ -147,7 +154,7 @@ does not fit; `serve.ps1` now turns MTP off there ([RESULTS](../../RESULTS.md)).
 
 ## 7. Next
 
-- A full agent session at 475K.
+- Why the end of a long answer is read again in the next request, and whether the cache can keep it.
 - K and V loads and the product with V take most of a global layer now. A kernel that loads whole rows and transposes in registers instead
   of the matrix loads of rocWMMA may be faster.
 - The visible range is found by a scan over all cells for each token; it could be kept up to date instead.

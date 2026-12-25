@@ -48,11 +48,12 @@ RX 9070 XT 16 GB at stock settings.
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456K | 3804 | 2 min 00 s | 0.6 s / 6 s | 65 | 89 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1547 | 66 s | 0.5 s / 16 s | 29 | 2 min 41 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1325 | 77 s | 1.1 s / 19 s | 52 | 2 min 7 s |
-| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 822 | 4 min 43 s | 1.1 s / 43 s | 23 | 4 min 34 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 1106 | 3 min 30 s | 0.6 s / 30 s | 23 | 3 min 58 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2492 | 33 s | 2.3 s / 9 s | 62 | 3 min 57 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 81K | 2504 | 32 s | 2.6 s / 9 s | 78 | 3 min 38 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2418 | 88 s | 2.7 s / 12 s | 58 | 4 min 20 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80K | 1738 | 47 s | 1.2 s / 16 s | 23 | 7 min 18 s |
+| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435K | 1076 | 6 min 45 s | 2.3 s / 32 s | 20 | 8 min 39 s |
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
@@ -69,11 +70,11 @@ RX 9070 XT 16 GB at stock settings.
   because the experts it needs come over PCIe. While it writes, the processor computes the experts that are not in VRAM
   ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). It always reasons before it answers, so its work takes longer.
 - **Muse Glimmer** is the quality choice: a dense model in 6 bits. It reads 24 GB of weights for every token, so it writes slowly, and
-  it reasons before every answer. It runs up to 475K of context on the two cards: a 280K prompt was read at 1333 t/s
+  it reasons before every answer. It keeps 475K of context on the two cards
   ([R190](docs/research/experiments/R190_muse_glimmer.md)).
 - All sessions in the table made every tool call as asked and recalled every hidden record. Measured on 2026-12-23, NemoChonk
-  on 2026-12-24, Muse Glimmer and Qwen3.8 at 128K on 2026-12-25, one run each. Two kinds of rows are older than the last speedup: NemoChonk without
-  MTP ([R189](docs/research/experiments/R189_nemochonk_small_ops.md), 7-10% in short tests) and Qwen3.8 at 262K (R190).
+  on 2026-12-24, Muse Glimmer and Qwen3.8 on 2026-12-25, one run each. The NemoChonk rows without MTP are older than the last speedup
+  ([R189](docs/research/experiments/R189_nemochonk_small_ops.md), 7-10% in short tests).
 
 One card, Qwen4 Q6, the L3 bench (a 64K prompt on every plan) and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
 How the bench works and what it fixed: [R178](docs/research/experiments/R178_agent_sessions.md).

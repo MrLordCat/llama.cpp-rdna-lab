@@ -238,11 +238,12 @@ one run per row:
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456,460 in 120.1 s | 3804 t/s | 0.55 / 6.47 s | 2.41 s | 66 / 65 t/s | 298 t/s | 1,486 | 89 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 101,776 in 65.8 s | 1547 t/s | 0.48 / 15.95 s | 3.94 s | 32 / 29 t/s | 195 t/s | 85 | 161 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 76.8 s | 1325 t/s | 1.08 / 18.81 s | 4.04 s | 62 / 52 t/s | 241 t/s | 1,672 | 127 s |
-| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 232,603 in 283.0 s | 822 t/s | 1.13 / 42.53 s | 7.69 s | 23 / 23 t/s | 116 t/s | 3,425 | 274 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 232,603 in 210.3 s | 1106 t/s | 0.64 / 30.11 s | 5.73 s | 23 / 23 t/s | 141 t/s | 3,425 | 238 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.5 s | 2492 t/s | 2.34 / 8.91 s | 6.26 s | 60 / 62 t/s | 61 t/s | 4,217 | 237 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 80,680 in 32.4 s | 2504 t/s | 2.58 / 9.08 s | 6.45 s | 73 / 78 t/s | 89 t/s | 3,922 | 218 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 87.6 s | 2418 t/s | 2.65 / 11.93 s | 6.79 s | 57 / 58 t/s | 57 t/s | 3,988 | 260 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80,490 in 46.5 s | 1738 t/s | 1.19 / 15.53 s | 5.08 s | 22 / 23 t/s | 80 t/s | 5,374 | 438 s |
+| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435,337 in 404.8 s | 1076 t/s | 2.29 / 32.47 s | 7.50 s | 20 / 20 t/s | 70 t/s | 6,443 | 519 s |
 
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
@@ -251,9 +252,10 @@ one run per row:
 - Qwen3.8 with MTP on ROCm crashed in part of the earlier sessions. The cause, a pointer past the end of the staging buffer,
   is fixed ([R178](research/experiments/R178_agent_sessions.md), "With MTP"); the row is from a session after the fix.
 - NemoChonk and Muse Glimmer reason before every answer (`reasoning_effort` low); their answers are 2-4 times longer.
-- The Muse Glimmer row and the Qwen3.8 rows at 128K are from 2026-12-25, after [R190](research/experiments/R190_muse_glimmer.md) replaced the attention mask
-  by cell ranges. Before it Qwen3.8 read at 1261 t/s (1221 with MTP) and wrote 29 / 27 (58 / 48). The row at 262K is older. A short Muse
-  session at 475K (15,857 tokens first) read at 1964 t/s and wrote 22.6 t/s.
+- The Muse Glimmer and Qwen3.8 rows are from 2026-12-25, after [R190](research/experiments/R190_muse_glimmer.md) replaced the attention mask
+  by cell ranges. Before it Qwen3.8 read at 1261 t/s (1221 with MTP, 822 at 262K) and wrote 29 / 27 (58 / 48, 23 / 23). Muse at 475K
+  missed one limit of the bench: two of its answers started after 3.6 and 4.4 s, because 1,000-1,800 tokens were read again after a long answer
+  ([R190](research/experiments/R190_muse_glimmer.md)).
 - The two Qwen4 rows on ROCm without MTP were measured again after [R183](research/experiments/R183_side_requests.md), the other rows
   are older. In those two sessions the title request now starts after 0.18 s (before: 0.79 s at 128K, 2.29 s at 475K) and
   the turn after the side requests after 0.23 and 0.45 s (0.76 and 1.88 s).
