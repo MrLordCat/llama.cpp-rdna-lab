@@ -89,7 +89,8 @@ static __global__ void xchg_kernel(
     }
 }
 
-// a row of up to XCHG_NORM_MAX floats in one block
+// up to XCHG_NORM_ROWS rows of up to XCHG_NORM_MAX floats, a block per row
+static constexpr int XCHG_NORM_ROWS  = 8;
 static constexpr int XCHG_NORM_BLOCK = 1024;
 static constexpr int XCHG_NORM_STEPS = 7;
 static constexpr int XCHG_NORM_MAX   = XCHG_NORM_BLOCK*XCHG_NORM_STEPS;
@@ -134,15 +135,25 @@ static __device__ __forceinline__ bool xchg_packet_is(const xchg_packet p, const
     return ((uint32_t) p.x & 15u) == (seq & 15u) && ((uint32_t) p.y & 15u) == (seq & 15u);
 }
 
-// x = a + (a of the other side), y = norm(x)*w1 + res, z = norm(y)*w2, with the reductions of rms_norm_f32. Everything is
-// read before the first write, so the outputs may overlap the inputs
-template <bool do_q8>
+// x = a + (a of the other side), y = norm(x)*w1 + res, z = norm(y)*w2, with the reductions of rms_norm_f32. Without
+// do_norm1 y = x + res. Every row is read before it is written, so an output may be one of the inputs
+template <bool do_norm1, bool do_q8>
 static __global__ void xchg_norm_kernel(
         const float * a, const float * res, const float * w1, const float * w2, float * y, float * z,
         const int n, const float eps1, const float eps2,
         volatile xchg_packet * out, const volatile xchg_packet * in,
-        uint32_t * __restrict__ last_seq, uint32_t * __restrict__ lost, uint32_t * __restrict__ err, const uint64_t timeout_ticks,
-        block_q8_1 * q8y) {
+        uint32_t * last_seq, uint32_t * __restrict__ lost, uint32_t * __restrict__ err, const uint64_t timeout_ticks,
+        block_q8_1 * q8y, const int q8_row) {
+    const int row = blockIdx.x;
+    a        += row*n;
+    res      += row*n;
+    y        += row*n;
+    z        += row*n;
+    out      += row*XCHG_NORM_BLOCK;
+    in       += row*XCHG_NORM_BLOCK;
+    last_seq += row;
+    q8y      += row*q8_row;
+
     const int      tid = threadIdx.x;
     const uint32_t seq = *last_seq + 1;
 
@@ -165,7 +176,7 @@ static __global__ void xchg_norm_kernel(
     for (int k = 0; k < XCHG_NORM_STEPS; k++) {
         const int col = tid + k*XCHG_NORM_BLOCK;
         r[k] = col < n ? res[col] : 0.0f;
-        m[k] = col < n ? w1[col]  : 0.0f;
+        m[k] = do_norm1 && col < n ? w1[col] : 0.0f;
         w[k] = col < n ? w2[col]  : 0.0f;
         x[k] = 0.0f;
     }
@@ -191,25 +202,30 @@ static __global__ void xchg_norm_kernel(
     xchg_packet_add(x, own);
     xchg_packet_add(x, theirs);
 
-    float sum = 0.0f;
-#pragma unroll
-    for (int k = 0; k < XCHG_NORM_STEPS; k++) {
-        const int col = tid + k*XCHG_NORM_BLOCK;
-        if (col < n) {
-            sum += x[k]*x[k];
-        }
-    }
     extern __shared__ float s_sum[];
-    sum = block_reduce<block_reduce_method::SUM, XCHG_NORM_BLOCK>(sum, s_sum);
+    float sum = 0.0f;
+    if constexpr (do_norm1) {
+#pragma unroll
+        for (int k = 0; k < XCHG_NORM_STEPS; k++) {
+            const int col = tid + k*XCHG_NORM_BLOCK;
+            if (col < n) {
+                sum += x[k]*x[k];
+            }
+        }
+        sum = block_reduce<block_reduce_method::SUM, XCHG_NORM_BLOCK>(sum, s_sum);
 
-    const float scale1 = rsqrtf(sum/n + eps1);
-
-    sum = 0.0f;
+        const float scale1 = rsqrtf(sum/n + eps1);
+#pragma unroll
+        for (int k = 0; k < XCHG_NORM_STEPS; k++) {
+            x[k] *= scale1*m[k];
+        }
+        sum = 0.0f;
+    }
 #pragma unroll
     for (int k = 0; k < XCHG_NORM_STEPS; k++) {
         if (tid + k*XCHG_NORM_BLOCK < n) {
-            x[k] = scale1*x[k]*m[k] + r[k];
-            sum += x[k]*x[k];
+            x[k] += r[k];
+            sum  += x[k]*x[k];
         }
     }
     __syncthreads();
@@ -483,10 +499,12 @@ struct xchg_lane {
 
 // buffers for ggml_cuda_op_xchg_norm
 struct xchg_norm_lane {
-    xchg_packet * host    = nullptr;  // coherent: a row per side and slot
-    uint32_t *    seqs[2] = {};       // memory of each side: the last sequence number of every slot, then "lost"
+    static constexpr int N_SEQS = 2*XCHG_NORM_ROWS;
 
-    xchg_packet * row(int side, int slot) const { return host + (2*side + slot)*XCHG_NORM_BLOCK; }
+    xchg_packet * host    = nullptr;  // coherent: the rows per side and slot
+    uint32_t *    seqs[2] = {};       // memory of each side: the last sequence number of every row of the slots, then "lost"
+
+    xchg_packet * rows(int side, int slot) const { return host + (2*side + slot)*XCHG_NORM_ROWS*XCHG_NORM_BLOCK; }
 };
 
 struct xchg_channel {
@@ -592,6 +610,20 @@ static __global__ void xchg_pad_kernel() {
 static void xchg_submit(cudaStream_t stream) {
     for (int i = 0; i < 130; ++i) {
         xchg_pad_kernel<<<1, 1, 0, stream>>>();
+    }
+}
+
+// R192: HIP gives a hardware queue scratch memory when the first kernel comes that needs it, and more for one that needs more.
+// For that it waits until the device is idle, inside the launch: a kernel of side 0 that waits for side 1 would wait forever,
+// since the graph of side 1 is submitted later. So the memory is there before the first exchange: the prompt kernels need up to
+// 784 bytes per thread (attention over f16 keys), only those of Q2_K weights with 48 rows per tile need more
+static __global__ void xchg_scratch_kernel(uint32_t * out, const int n) {
+    volatile uint32_t mem[1024/sizeof(uint32_t)];
+    for (int i = 0; i < n; ++i) {
+        mem[(i*7) % (1024/sizeof(uint32_t))] = i;
+    }
+    if (n > 0) {
+        out[0] = mem[n % (1024/sizeof(uint32_t))];
     }
 }
 
@@ -792,6 +824,10 @@ int ggml_cuda_xchg_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
         }
         if (found == 0) {
             GGML_ASSERT((ch.ctx[op.side] == nullptr || ch.ctx[op.side] == &ctx) && "a side of an exchange moved to another device");
+            if (ch.ctx[op.side] == nullptr) {
+                xchg_scratch_kernel<<<1, WARP_SIZE, 0, ctx.stream()>>>(ch.err, 0);
+                CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            }
             ch.ctx[op.side] = &ctx;
             for (int s = 0; s < 2; ++s) {
                 if (((volatile uint32_t *) ch.err)[s*16] != 0) {
@@ -812,12 +848,12 @@ int ggml_cuda_xchg_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
             continue;
         }
 
-        if (op.mode == GGML_XCHG_SUM && t->ne[1] == 1) {
+        if (op.mode == GGML_XCHG_SUM && t->ne[1] <= XCHG_NORM_ROWS) {
             if (ch.norm.host == nullptr) {
-                ch.norm.host = (xchg_packet *) xchg_host_alloc(4*XCHG_NORM_BLOCK*sizeof(xchg_packet));
+                ch.norm.host = (xchg_packet *) xchg_host_alloc(4*XCHG_NORM_ROWS*XCHG_NORM_BLOCK*sizeof(xchg_packet));
             }
             if (ch.norm.seqs[op.side] == nullptr) {
-                const size_t size = 3*sizeof(uint32_t);
+                const size_t size = (xchg_norm_lane::N_SEQS + 1)*sizeof(uint32_t);
                 CUDA_CHECK(cudaMalloc((void **) &ch.norm.seqs[op.side], size));
                 CUDA_CHECK(cudaMemsetAsync(ch.norm.seqs[op.side], 0, size, ctx.stream()));
             }
@@ -907,33 +943,81 @@ void ggml_cuda_op_xchg(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             ch->err + op.side*16, xchg_timeout_ticks(ctx.device));
 }
 
-// the operand of a MUL or ADD that is not x: null if the node is another op or has another shape
+// the operand of a MUL or ADD that is not x: null if the node is another op or has another shape. A MUL has one row for all
 static const ggml_tensor * xchg_other_operand(const ggml_tensor * t, ggml_op op, const ggml_tensor * x) {
     if (t->op != op || t->type != GGML_TYPE_F32 || (t->src[0] == x) == (t->src[1] == x)) {
         return nullptr;
     }
     const ggml_tensor * o = t->src[0] == x ? t->src[1] : t->src[0];
-    return o->type == GGML_TYPE_F32 && ggml_are_same_shape(o, x) && ggml_are_same_shape(t, x) && ggml_is_contiguous(o) &&
+    const bool shape = op == GGML_OP_MUL ? o->ne[0] == x->ne[0] && ggml_nrows(o) == 1 : ggml_are_same_shape(o, x);
+    return o->type == GGML_TYPE_F32 && shape && ggml_are_same_shape(t, x) && ggml_is_contiguous(o) &&
         ggml_is_contiguous(t) ? o : nullptr;
 }
 
-bool ggml_cuda_xchg_norm_match(const ggml_cgraph * cgraph, int i) {
-    const ggml_op ops[6]     = { GGML_OP_XCHG, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
-    const int     outputs[2] = { i + 3, i + 5 };
-    if (!ggml_can_fuse_subgraph(cgraph, i, 6, ops, outputs, 2)) {
-        return false;
-    }
-    ggml_tensor * const * t = cgraph->nodes + i;
-    return !xchg_apart_f32() && xchg_op(t[0]).mode == GGML_XCHG_SUM && t[0]->ne[1] == 1 && t[0]->ne[0] <= XCHG_NORM_MAX && t[0]->ne[0] % QK8_1 == 0 &&
-        t[1]->src[0] == t[0] && xchg_other_operand(t[2], GGML_OP_MUL, t[1]) != nullptr &&
-        xchg_other_operand(t[3], GGML_OP_ADD, t[2]) != nullptr &&
-        t[4]->src[0] == t[3] && xchg_other_operand(t[5], GGML_OP_MUL, t[4]) != nullptr;
+// an output of the rows at t may not overlap other rows of an input: the blocks do not wait for each other
+static bool xchg_rows_apart(const ggml_tensor * in, const ggml_tensor * out) {
+    const char * a = (const char *) in->data;
+    const char * b = (const char *) out->data;
+    return a == b || a + ggml_nbytes(in) <= b || b + ggml_nbytes(out) <= a;
 }
 
-void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-    ggml_tensor * const * t = cgraph->nodes + i;
-    const ggml_tensor *   a = t[0]->src[0];
-    const xchg_op         op(t[0]);
+// the nodes of the pattern
+struct xchg_norm_nodes {
+    const ggml_tensor * sum;
+    const ggml_tensor * norm1 = nullptr;  // null: the sum has no norm of its own
+    const ggml_tensor * mul1  = nullptr;
+    const ggml_tensor * add;
+    const ggml_tensor * norm2;
+    const ggml_tensor * mul2;
+
+    xchg_norm_nodes(const ggml_cgraph * cgraph, int i, int n) {
+        ggml_tensor * const * t = cgraph->nodes + i;
+        sum = t[0];
+        if (n == 6) {
+            norm1 = t[1];
+            mul1  = t[2];
+        }
+        add   = t[n - 3];
+        norm2 = t[n - 2];
+        mul2  = t[n - 1];
+    }
+    const ggml_tensor * res() const { return xchg_other_operand(add,  GGML_OP_ADD, mul1 != nullptr ? mul1 : sum); }
+    const ggml_tensor * w1()  const { return xchg_other_operand(mul1, GGML_OP_MUL, norm1); }
+    const ggml_tensor * w2()  const { return xchg_other_operand(mul2, GGML_OP_MUL, norm2); }
+};
+
+int ggml_cuda_xchg_norm_match(const ggml_cgraph * cgraph, int i) {
+    const ggml_op ops6[6]     = { GGML_OP_XCHG, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const ggml_op ops4[4]     = { GGML_OP_XCHG, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int     outputs6[2] = { i + 3, i + 5 };
+    const int     outputs4[2] = { i + 1, i + 3 };
+
+    const int n = ggml_can_fuse_subgraph(cgraph, i, 6, ops6, outputs6, 2) ? 6 :
+                  ggml_can_fuse_subgraph(cgraph, i, 4, ops4, outputs4, 2) ? 4 : 0;
+    if (n == 0 || xchg_apart_f32()) {
+        return 0;
+    }
+    const xchg_norm_nodes t(cgraph, i, n);
+    if (xchg_op(t.sum).mode != GGML_XCHG_SUM || ggml_nrows(t.sum) > XCHG_NORM_ROWS || ggml_nrows(t.sum) != t.sum->ne[1] ||
+            t.sum->ne[0] > XCHG_NORM_MAX || t.sum->ne[0] % QK8_1 != 0) {
+        return 0;
+    }
+    if (t.norm1 != nullptr && (t.norm1->src[0] != t.sum || t.w1() == nullptr)) {
+        return 0;
+    }
+    return t.res() != nullptr && t.norm2->src[0] == t.add && t.w2() != nullptr ? n : 0;
+}
+
+void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int n_nodes) {
+    const xchg_norm_nodes t(cgraph, i, n_nodes);
+    const ggml_tensor *   a   = t.sum->src[0];
+    const ggml_tensor *   res = t.res();
+    const xchg_op         op(t.sum);
+    const int             rows = (int) a->ne[1];
+
+    // the packets are what the other side waits for, whatever the memory planner did here
+    GGML_ASSERT(rows == 1 || (xchg_rows_apart(a, t.add) && xchg_rows_apart(a, t.mul2) && xchg_rows_apart(res, t.add) &&
+                xchg_rows_apart(res, t.mul2)));
 
     xchg_channel * ch;
     {
@@ -944,17 +1028,19 @@ void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph *
     const int              slot  = op.index & 1;
     const int              other = 1 - op.side;
 
-    const ggml_cuda_q8_out q8     = ggml_cuda_q8_produce(ctx, t[5]);
-    const auto             kernel = q8.y != nullptr ? xchg_norm_kernel<true> : xchg_norm_kernel<false>;
+    const ggml_cuda_q8_out q8     = ggml_cuda_q8_produce(ctx, t.mul2);
+    const auto             kernel = t.norm1 != nullptr ?
+        (q8.y != nullptr ? xchg_norm_kernel<true,  true> : xchg_norm_kernel<true,  false>) :
+        (q8.y != nullptr ? xchg_norm_kernel<false, true> : xchg_norm_kernel<false, false>);
 
-    kernel<<<1, XCHG_NORM_BLOCK, WARP_SIZE*sizeof(float), ctx.stream()>>>(
-            (const float *) a->data, (const float *) xchg_other_operand(t[3], GGML_OP_ADD, t[2])->data,
-            (const float *) xchg_other_operand(t[2], GGML_OP_MUL, t[1])->data,
-            (const float *) xchg_other_operand(t[5], GGML_OP_MUL, t[4])->data,
-            (float *) t[3]->data, (float *) t[5]->data, (int) a->ne[0],
-            ggml_get_op_params_f32(t[1], 0), ggml_get_op_params_f32(t[4], 0),
-            lane.row(op.side, slot), lane.row(other, slot), lane.seqs[op.side] + slot, lane.seqs[op.side] + 2,
-            ch->err + op.side*16, xchg_timeout_ticks(ctx.device), q8.y);
+    kernel<<<rows, XCHG_NORM_BLOCK, WARP_SIZE*sizeof(float), ctx.stream()>>>(
+            (const float *) a->data, (const float *) res->data,
+            t.norm1 != nullptr ? (const float *) t.w1()->data : nullptr, (const float *) t.w2()->data,
+            (float *) t.add->data, (float *) t.mul2->data, (int) a->ne[0],
+            t.norm1 != nullptr ? ggml_get_op_params_f32(t.norm1, 0) : 0.0f, ggml_get_op_params_f32(t.norm2, 0),
+            lane.rows(op.side, slot), lane.rows(other, slot),
+            lane.seqs[op.side] + slot*XCHG_NORM_ROWS, lane.seqs[op.side] + xchg_norm_lane::N_SEQS,
+            ch->err + op.side*16, xchg_timeout_ticks(ctx.device), q8.y, (int) (q8.ne10_padded/QK8_1));
 }
 
 void ggml_cuda_xchg_free(const ggml_backend_cuda_context * ctx) {
@@ -1036,16 +1122,17 @@ void ggml_cuda_op_xchg(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ABORT("not implemented");
 }
 
-bool ggml_cuda_xchg_norm_match(const ggml_cgraph * cgraph, int i) {
+int ggml_cuda_xchg_norm_match(const ggml_cgraph * cgraph, int i) {
     GGML_UNUSED(cgraph);
     GGML_UNUSED(i);
-    return false;
+    return 0;
 }
 
-void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int n_nodes) {
     GGML_UNUSED(ctx);
     GGML_UNUSED(cgraph);
     GGML_UNUSED(i);
+    GGML_UNUSED(n_nodes);
     GGML_ABORT("not implemented");
 }
 

@@ -35,7 +35,8 @@ struct llama_model_loader {
     struct llama_tensor_weight {
         uint16_t  idx; // source file index
         size_t   offs; // tensor data offset in the original file
-        size_t   stride = 0; // R191: a part of every row: bytes from row to row in the file; 0 = one piece
+        size_t   stride = 0; // R191: the tensor lies in the file in pieces: bytes from piece to piece; 0 = one piece
+        size_t   piece  = 0; // bytes of a piece
 
         ggml_tensor * tensor;
 
@@ -204,6 +205,8 @@ struct llama_model_loader {
         int         dim;   // -1: all of it
         int64_t     first; // elements of dim
         int64_t     count;
+        int64_t     chunk = 0; // R192: count elements in chunks of this size, one every `step` elements; 0 = in a row
+        int64_t     step  = 0;
     };
 
     // replaces a weight of the file by parts of it (or copies), before the tensors are created

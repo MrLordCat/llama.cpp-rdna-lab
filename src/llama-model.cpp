@@ -1099,6 +1099,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const char * no_input_offload_env = getenv("LLAMA_NO_INPUT_OFFLOAD");
     const bool force_input_offload = no_input_offload_env != nullptr && strcmp(no_input_offload_env, "0") == 0;
     bool no_input_offload = no_input_offload_env != nullptr && !force_input_offload;
+    if (hparams.n_tp > 1) {
+        no_input_offload = true;  // R192: both devices need the embeddings, none may wait for the other one
+    }
     if (!no_input_offload && !force_input_offload && !devices.empty()) {
         ggml_backend_dev_t dev     = devices.front().dev;
         ggml_backend_dev_t out_dev = get_layer_buft_list(n_layer).dev;

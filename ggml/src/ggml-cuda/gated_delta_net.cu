@@ -87,6 +87,7 @@ struct gdn_prologue_args {
     float          eps_q   = 0.0f, scale_q = 1.0f, bias_q = 0.0f;
     float          eps_k   = 0.0f, scale_k = 1.0f, bias_k = 0.0f;
     int            ncols   = 0;        // RMS_NORM row length, a runtime value as in rms_norm_f32
+    bool           l2      = false;    // L2_NORM instead of SCALE(RMS_NORM)
     const float *  q_ref   = nullptr;  // verify: outputs of the replaced nodes
     const float *  k_ref   = nullptr;
     const float *  g_ref   = nullptr;
@@ -139,6 +140,22 @@ static __device__ __forceinline__ void gdn_prologue_l2(float (&x)[rows_per_lane]
     for (int r = 0; r < rows_per_lane; r++) {
         const float y = gdn_opaque(scale * x[r]);
         x[r] = gdn_opaque(sc * y + bias);
+    }
+}
+
+// L2_NORM(x) of one 128-float head, as l2_norm_f32<32> computes it: lane c sums the squares of its columns c, c + 32, ...
+template <int rows_per_lane>
+static __device__ __forceinline__ void gdn_prologue_l2_norm(float (&x)[rows_per_lane], const float eps) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        sum = gdn_opaque(fmaf(x[r], x[r], sum));
+    }
+    sum = warp_reduce_sum(sum);
+    const float scale = rsqrtf(fmaxf(sum, eps * eps));
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        x[r] = gdn_opaque(scale * x[r]);
     }
 }
 
@@ -297,8 +314,13 @@ gated_delta_net_cuda(const float * __restrict__ q,
         }
 
         if constexpr (prologue_t) {
-            gdn_prologue_l2<rows_per_lane, warp_size>(q_reg, lane, pro.eps_q, pro.scale_q, pro.bias_q, pro.ncols);
-            gdn_prologue_l2<rows_per_lane, warp_size>(k_reg, lane, pro.eps_k, pro.scale_k, pro.bias_k, pro.ncols);
+            if (pro.l2) {
+                gdn_prologue_l2_norm<rows_per_lane>(q_reg, pro.eps_q);
+                gdn_prologue_l2_norm<rows_per_lane>(k_reg, pro.eps_k);
+            } else {
+                gdn_prologue_l2<rows_per_lane, warp_size>(q_reg, lane, pro.eps_q, pro.scale_q, pro.bias_q, pro.ncols);
+                gdn_prologue_l2<rows_per_lane, warp_size>(k_reg, lane, pro.eps_k, pro.scale_k, pro.bias_k, pro.ncols);
+            }
             if (pro.bad != nullptr && blockIdx.z == 0 && threadIdx.y == 0) {
                 // verify: one warp per head compares q, k, g and beta bit for bit with the outputs of the replaced nodes
                 int bq = 0;
@@ -1170,6 +1192,7 @@ void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml
     pro.scale_k = p.scale_k;
     pro.bias_k  = p.bias_k;
     pro.ncols   = (int) src_q->ne[0];
+    pro.l2      = p.l2;
     if (p.bad != nullptr) {
         GGML_ASSERT(ggml_are_same_stride(p.q_ref, p.k_ref));
         pro.q_ref = (const float *) p.q_ref->data;

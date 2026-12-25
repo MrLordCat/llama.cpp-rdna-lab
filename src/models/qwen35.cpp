@@ -1,7 +1,9 @@
 #include "models.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
+#include "llama-tp.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -37,6 +39,11 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         case 64: type = LLM_TYPE_27B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    // R192: both cards compute one half of every layer
+    if (ml.get_weight("output.weight") != nullptr && llama_tp_usable(devices, params, hparams.n_layer)) {
+        llama_tp_split(ml, hparams);
+    }
 }
 
 void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
@@ -46,7 +53,17 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
 
     // output
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    if (hparams.n_tp > 1) {
+        const bool whole = ml.load_mtp && hparams.nextn_predict_layers > 0;
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, whole ? n_vocab : n_vocab/2 }, 0);
+
+        // the first half of the output
+        const int il = (int) (hparams.n_layer - hparams.nextn_predict_layers)/2 - 1;
+        layers[il].nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd }, 0);
+        layers[il].nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab/2 }, 0);
+    } else {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    }
 
     // if output is NULL, init from the input tok embed
     if (output == NULL) {
@@ -66,6 +83,12 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
         const int tensor_flags = !ml.load_mtp && static_cast<uint32_t>(i) >= n_main_layers ? TENSOR_SKIP : 0;
+
+        // with tensor parallelism the MTP layers are whole and the others are halves
+        const int64_t n_head       = hparams.n_head(i);
+        const int64_t n_embd_k_gqa = hparams.n_embd_k_gqa(i);
+        const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa(i);
+        const int64_t n_ff         = hparams.n_ff(i);
 
         layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), { n_embd }, tensor_flags);
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, tensor_flags);
@@ -125,11 +148,10 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
     std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
     ggml_tensor * cur;
-    ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    ggml_tensor * inp_embd = build_inp_embd(model.tok_embd);
 
-    cb(inpL, "model.input_embed", -1);
+    cb(inp_embd, "model.input_embed", -1);
 
     auto * inp = build_inp_mem_hybrid();
 
@@ -138,89 +160,234 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     const int n_transformer_layers = n_layer - (int)hparams.nextn_predict_layers;
-    for (int il = 0; il < n_transformer_layers; ++il) {
-        res->t_layer_inp[il] = inpL;
 
-        ggml_tensor * inpSA = inpL;
+    // Upstream-port (nextn unmasked): when the drafter needs NextN embeddings
+    // for ALL rows (prompt prefill feeding), skip the in-loop out_ids
+    // reduction so every row reaches the final norm; t_embd/logits are
+    // reduced after t_h_nextn is captured instead.
+    const bool nextn_all_rows = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 
-        cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+    // R192: with tensor parallelism two chains, each over the halves of all layers on its device, and a large batch in parts
+    // that take turns within each layer. A part continues the recurrent states where the one before it stored them
+    const int  n_side       = (int) hparams.n_tp;
+    const int  n_layer_side = n_transformer_layers/n_side;
+    const bool layer_inp    = std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool x) { return x; });
+    const int  n_part       = ubatch.n_seqs > 1 || inp->get_recr()->rep_active || layer_inp ? 1 : llama_tp_parts(hparams, cparams, ubatch);
+    const int  n_layer_turn = n_side > 1 ? llama_tp_turn(n_part, n_tokens, n_layer_side) : n_layer_side;
 
-        ggml_build_forward_expand(gf, cur);
+    ggml_build_forward_expand(gf, inp_embd);
 
-        // Determine layer type and build appropriate attention mechanism
-        if (hparams.is_recurrent(il)) {
-            // Linear attention layer (gated delta net)
-            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+    struct part {
+        llm_graph_input_attn_kv * attn;
+
+        ggml_tensor * pos  = nullptr;
+        ggml_tensor * inpL = nullptr;
+        ggml_tensor * res  = nullptr;  // what goes around attention or FFN
+        ggml_tensor * cur  = nullptr;
+    };
+    std::vector<std::unique_ptr<llm_graph_input_attn_kv>> part_attn;
+    std::vector<part> parts0;
+    for (int p = 0; p < n_part; ++p) {
+        const int64_t i0 = n_tokens* p     /n_part;
+        const int64_t n  = n_tokens*(p + 1)/n_part - i0;
+        if (n_part > 1) {
+            part_attn.push_back(inp->get_attn()->part(ctx0, i0, n));
+        }
+        parts0.push_back({ n_part > 1 ? part_attn.back().get() : inp->get_attn() });
+    }
+
+    struct chain {
+        llama_tp_graph    tp;
+        std::vector<part> parts;
+    };
+    std::vector<chain> chains;
+    for (int side = 0; side < n_side; ++side) {
+        chains.push_back({ { ctx0, side, cparams.tp_channel }, parts0 });
+    }
+
+    for (int i0_turn = 0; i0_turn < n_layer_side; i0_turn += n_layer_turn)
+    for (int side = 0; side < n_side; ++side) {
+        const int i_node  = ggml_graph_n_nodes(gf);
+        const int il_end  = (side + 1)*n_layer_side;
+        const int il_turn = std::min(side*n_layer_side + i0_turn + n_layer_turn, il_end);
+
+        auto & tp    = chains[side].tp;
+        auto & parts = chains[side].parts;
+
+        if (i0_turn == 0) {
+            for (int p = 0; p < n_part; ++p) {
+                if (n_part == 1) {
+                    parts[p].pos  = inp_pos;
+                    parts[p].inpL = inp_embd;
+                    break;
+                }
+                const int64_t i0 = n_tokens* p     /n_part;
+                const int64_t n  = n_tokens*(p + 1)/n_part - i0;
+
+                // [n_tokens, n_pos]
+                const int64_t n_pos = hparams.n_pos_per_embd();
+                ggml_tensor * pos = ggml_view_2d(ctx0, inp_pos, n, n_pos, n_tokens*inp_pos->nb[0], i0*inp_pos->nb[0]);
+                parts[p].pos  = ggml_reshape_1d(ctx0, ggml_cont(ctx0, pos), n*n_pos);
+                parts[p].inpL = ggml_view_2d(ctx0, inp_embd, n_embd, n, inp_embd->nb[1], i0*inp_embd->nb[1]);
+            }
+        }
+
+        // the order of begin() is the one of the work; the rest is computed where it is first used
+        for (int il = side*n_layer_side + i0_turn; il < il_turn; ++il) {
+            const auto & layer = model.layers[il];
+
+            const bool rows = il == il_end - 1 && inp_out_ids && !nextn_all_rows;
+
+            for (int p = 0; p < n_part; ++p) {
+                part & pt = parts[p];
+
+                if (n_part == 1) {
+                    res->t_layer_inp[il] = pt.inpL;
+                }
+                pt.res = pt.inpL;
+
+                cur = build_norm(pt.inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+                cb(cur, "attn_norm", il);
+
+                ggml_build_forward_expand(gf, cur);
+
+                // Determine layer type and build appropriate attention mechanism
+                if (hparams.is_recurrent(il)) {
+                    // Linear attention layer (gated delta net)
+                    pt.cur = build_layer_attn_linear(inp->get_recr(), cur, p == 0, il);
+                } else {
+                    // Full attention layer
+                    pt.cur = build_layer_attn(pt.attn, cur, pt.pos, sections, il);
+                }
+                if (n_side > 1 && !rows) {
+                    pt.cur = tp.begin(gf, pt.cur);
+                    cb(pt.cur, "attn_sum", il);
+                }
+            }
+
+            // only the wanted rows go through the rest of the last layer
+            int n_cur = n_part;
+            if (rows) {
+                part & all = parts[0];
+                for (int p = 1; p < n_part; ++p) {
+                    all.cur = ggml_concat(ctx0, all.cur, parts[p].cur, 1);
+                    all.res = ggml_concat(ctx0, all.res, parts[p].res, 1);
+                }
+                all.cur = ggml_get_rows(ctx0, all.cur, inp_out_ids);
+                all.res = ggml_get_rows(ctx0, all.res, inp_out_ids);
+                if (n_side > 1) {
+                    ggml_build_forward_expand(gf, all.cur);
+                    ggml_build_forward_expand(gf, all.res);
+                    all.cur = tp.begin(gf, all.cur);
+                    cb(all.cur, "attn_sum", il);
+                }
+                n_cur = 1;
+            }
+
+            for (int p = 0; p < n_cur; ++p) {
+                part & pt = parts[p];
+
+                // Residual connection
+                cur = ggml_add(ctx0, tp.end(pt.cur), pt.res);
+                cb(cur, "attn_residual", il);
+
+                // Save the tensor before post-attention norm for residual connection
+                pt.res = cur;
+
+                // Post-attention norm
+                cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
+                cb(cur, "attn_post_norm", il);
+
+                // Dense FFN layer - without residual connection
+                pt.cur = build_layer_ffn(cur, il);
+                cb(pt.cur, "ffn_out", il);
+
+                if (n_side > 1) {
+                    pt.cur = tp.begin(gf, pt.cur);
+                    cb(pt.cur, "ffn_sum", il);
+                }
+            }
+
+            for (int p = 0; p < n_cur; ++p) {
+                part & pt = parts[p];
+
+                // Residual connection for FFN - add to the tensor from before post_attention_layernorm
+                cur = ggml_add(ctx0, tp.end(pt.cur), pt.res);
+                cb(cur, "post_ffn", il);
+
+                cur = build_cvec(cur, il);
+                cb(cur, "l_out", il);
+
+                // Input for next layer
+                pt.inpL = cur;
+            }
+
+            if (il == il_end - 1) {
+                for (int p = 1; p < n_cur; ++p) {
+                    parts[0].inpL = ggml_concat(ctx0, parts[0].inpL, parts[p].inpL, 1);
+                }
+            }
+        }
+
+        if (il_turn < il_end) {
+            for (auto & pt : parts) {
+                ggml_build_forward_expand(gf, pt.inpL);
+            }
+            llama_tp_pin(model, sched, gf, i_node, ggml_graph_n_nodes(gf), il_end - 1);
+            continue;
+        }
+
+        const bool last = side == n_side - 1;
+
+        const auto & half = model.layers[il_end - 1].nextn;
+
+        // Final norm
+        cur = build_norm(parts[0].inpL, last ? model.output_norm : half.shared_head_norm, nullptr, LLM_NORM_RMS, -1);
+
+        cb(cur, "h_nextn", -1);
+        if (last) {
+            res->t_h_nextn = cur;
+        }
+
+        if (nextn_all_rows && inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+
+        cb(cur, "result_norm", -1);
+        if (last) {
+            res->t_embd = cur;
+        }
+
+        // LM head
+        if (n_side > 1) {
+            // the nodes up to here have to be the same on both sides, without the view of a part of the matrix in between
+            ggml_build_forward_expand(gf, cur);
+
+            cur = build_lora_mm(tp.output_half(last ? model.output : half.shared_head_head, model.vocab.n_tokens()), cur);
+            cb(cur, "result_half", -1);
+            cur = tp.join(gf, cur);
         } else {
-            // Full attention layer
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            cur = build_lora_mm(model.output, cur);
         }
 
-        // Upstream-port (nextn unmasked): when the drafter needs NextN embeddings
-        // for ALL rows (prompt prefill feeding), skip the in-loop out_ids
-        // reduction so every row reaches the final norm; t_embd/logits are
-        // reduced after t_h_nextn is captured instead.
-        const bool nextn_all_rows = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
-        if (il == n_transformer_layers - 1 && inp_out_ids && !nextn_all_rows) {
-            cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+        if (last) {
+            cb(cur, "result_output", -1);
+            res->t_logits = cur;
+
+            ggml_build_forward_expand(gf, cur);
         }
 
-        // Residual connection
-        cur = ggml_add(ctx0, cur, inpSA);
-        cb(cur, "attn_residual", il);
-
-        // Save the tensor before post-attention norm for residual connection
-        ggml_tensor * ffn_residual = cur;
-
-        // Post-attention norm
-        ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
-        cb(attn_post_norm, "attn_post_norm", il);
-
-        // Dense FFN layer - without residual connection
-        cur = build_layer_ffn(attn_post_norm, il);
-        cb(cur, "ffn_out", il);
-
-        // Residual connection for FFN - add to the tensor from before post_attention_layernorm
-        cur = ggml_add(ctx0, cur, ffn_residual);
-        cb(cur, "post_ffn", il);
-
-        cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
-
-        // Input for next layer
-        inpL = cur;
+        if (n_side > 1) {
+            llama_tp_pin(model, sched, gf, i_node, ggml_graph_n_nodes(gf), il_end - 1);
+        }
     }
-    cur = inpL;
-
-    // Final norm
-    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
-
-    cb(cur, "h_nextn", -1);
-    res->t_h_nextn = cur;
-
-    if (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked && inp_out_ids) {
-        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-    }
-
-    cb(cur, "result_norm", -1);
-    res->t_embd = cur;
-
-    // LM head
-    cur = build_lora_mm(model.output, cur);
-
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
-
-    ggml_build_forward_expand(gf, cur);
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
                 ggml_tensor * input,
                         int   il) {
     const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seq_tokens = input->ne[1]/n_seqs;
 
     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
@@ -251,6 +418,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         int                       il) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+
+    const int64_t n_tokens = cur->ne[1]; // of the part
 
     // Order: joint QG projection, QG split, Q norm, KV projection, K norm, RoPE, attention
 
@@ -327,6 +496,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
 ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
+        bool                 first,
         int                  il) {
     const auto * mctx_cur = inp->mctx;
 
@@ -336,13 +506,18 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     const int64_t num_k_heads  = hparams.ssm_n_group;
     const int64_t num_v_heads  = hparams.ssm_dt_rank;
     const int64_t head_v_dim   = d_inner / num_v_heads;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seq_tokens = cur->ne[1]/n_seqs; // of the part
 
     const auto kv_head = mctx_cur->get_head();
 
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
-    GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+    GGML_ASSERT(cur->ne[1] == n_seq_tokens * n_seqs);
+
+    // the states of the sequences: from their cells, or where the part before this one stored them
+    const auto get_states = [&](ggml_tensor * all, int64_t size) {
+        return first ? build_rs(inp, all, size, n_seqs) : ggml_view_2d(ctx0, all, size, n_seqs, all->nb[1], kv_head*all->nb[1]);
+    };
 
     const uint32_t mem_size  = mctx_cur->get_size();
     const bool keep_intermediates   = (cparams.n_rs_seq > 0)
@@ -355,13 +530,20 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     ggml_tensor * z         = qkvz.second;
 
     ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    if (n_seq_tokens == 1) {
+        // R192: side by side, so that neither result takes the memory of the other one: then the CUDA backend can compute
+        // the gate and beta inside the delta net
+        ggml_build_forward_expand(gf, beta);
+        ggml_build_forward_expand(gf, alpha);
+    }
+
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
 
@@ -387,12 +569,15 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // last ubatch, and the helper builds the same [tokens, channels, n_seqs] conv input and stores the tail
     ggml_tensor * conv_input = nullptr;
     if (cparams.rs_replay) {
+        if (!first) {
+            rs_rows[il] = get_states(conv_states_all, conv_states_all->ne[0]);
+        }
         conv_input = build_conv_state_replay_at(inp, conv_states_all, qkv_mixed,
                 conv_kernel_size - 1, conv_channels, /*row_offset =*/ 0, inp->rep_cols_r, il);
         cb(conv_input, "conv_input", il);
     } else {
         // Build the convolution states tensor
-        ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+        ggml_tensor * conv_states = get_states(conv_states_all, hparams.n_embd_r());
         cb(conv_states, "conv_states", il);
 
         conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
@@ -437,7 +622,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         }
     }
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state = get_states(ssm_states_all, hparams.n_embd_s());
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
@@ -596,6 +781,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     const int il = (int) hparams.n_layer - (int) hparams.nextn_predict_layers + cparams.nextn_layer_offset;
+
+    // the heads of this layer: with tensor parallelism it is whole and the main layers are halves
+    const int64_t n_head    = hparams.n_head(il);
+    const int64_t n_head_kv = hparams.n_head_kv(il);
     const auto & layer = model.layers[il];
 
     GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");

@@ -12,8 +12,8 @@ struct llama_weights_check_item {
     std::string   path;
     size_t        offs;
     size_t        size;
-    size_t        row;     // bytes of a row
-    size_t        stride;  // R191: bytes from row to row in the file, 0 = the tensor is one piece of it
+    size_t        piece;   // R191: bytes of a piece, if the tensor lies in the file in pieces
+    size_t        stride;  // bytes from piece to piece, 0 = the tensor is one piece of the file
 };
 
 // Compares the loaded weights with checksums of the model file and reads damaged blocks again. Throws if a block stays

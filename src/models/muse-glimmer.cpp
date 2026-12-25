@@ -98,9 +98,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
     const int n_layer_side = n_layer/n_side;
     const int n_part       = llama_tp_parts(hparams, cparams, ubatch);
 
-    // The graph of parts does not fit in the launch queue of a device, and the first device gets nowhere without the second
-    // one: the chains come in turns of a few layers. Without parts each chain is one split, which can be captured
-    const int n_layer_turn = n_part > 1 ? std::max(4, 16/n_part) : n_layer_side;
+    const int n_layer_turn = n_side > 1 ? llama_tp_turn(n_part, n_tokens, n_layer_side) : n_layer_side;
 
     ggml_build_forward_expand(gf, inp_embd);
 

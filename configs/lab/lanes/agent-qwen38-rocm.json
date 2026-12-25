@@ -27,7 +27,7 @@
     },
     "thresholds": {
       "fill_tps": 700,
-      "decode_tps": 20,
+      "decode_tps": 35,
       "first_word_min_tps": 250
     }
   }

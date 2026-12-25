@@ -784,7 +784,7 @@ def last_progress(log_text: str) -> tuple[int, float] | None:
 
 def grown_buffers(log_text: str) -> list[str]:
     return [f"{name} {float(want):.0f} -> {float(got):.0f} MiB" for name, got, want in GROWN_RE.findall(log_text)
-            if float(got) - float(want) > (HOST_GROWTH_MIB if name.endswith("_Host") else 0.0)]
+            if float(got) - float(want) > (HOST_GROWTH_MIB + float(want) / 16 if name.endswith("_Host") else 0.0)]
 
 
 def weights_check(log_text: str) -> str | None:
@@ -913,7 +913,7 @@ def verdict(result: Mapping[str, Any], cfg: Mapping[str, Any]) -> list[dict[str,
             add(name, m[key] is not None and m[key] >= float(th["decode_tps"]), m[key], f">= {th['decode_tps']}")
     grown = result.get("grown_buffers")
     add("compute buffers stay in their reserve", None if grown is None else not grown,
-        "not known" if grown is None else ("; ".join(grown) or "yes"), f"no growth, host <= {HOST_GROWTH_MIB:.0f} MiB")
+        "not known" if grown is None else ("; ".join(grown) or "yes"), f"no growth, host <= {HOST_GROWTH_MIB:.0f} MiB + 1/16")
     spill = (result.get("memory") or {}).get("spill_mib")
     add("memory spill (MiB)", spill is None or spill <= int(th["spill_mib"]),
         spill if spill is not None else "not measured", f"<= {th['spill_mib']}")

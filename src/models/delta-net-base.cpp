@@ -609,12 +609,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay_at(
     const auto kv_head = mctx_cur->get_head();
 
     const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seq_tokens = x->ne[1]; // R192: of the part of the batch
     const int64_t n_hist       = state_cols + cparams.n_rs_seq + 1;
     const int64_t row_total    = conv_states_all->ne[0];
 
     GGML_ASSERT(win_cols != nullptr && win_cols->ne[0] == state_cols);
-    GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
+    GGML_ASSERT(x->ne[0] == channels && x->ne[2] == n_seqs);
     GGML_ASSERT(row_offset + channels*n_hist <= row_total);
 
     // one gather per layer, shared by both histories of the row
@@ -678,9 +678,9 @@ ggml_tensor * llm_build_delta_net_base::build_gdn_replay(
     const auto kv_head = mctx_cur->get_head();
 
     const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
     // the op counts updates: one per token, several for nemochonk
     const int64_t n_upd        = k->ne[2];
+    const int64_t n_seq_tokens = n_upd/(int64_t) hparams.n_gdn_steps(); // R192: of the part of the batch
     const int64_t n_pend       = (cparams.n_rs_seq + 1)*(n_upd/n_seq_tokens);
     GGML_ASSERT(n_upd == n_seq_tokens*(int64_t) hparams.n_gdn_steps());
 

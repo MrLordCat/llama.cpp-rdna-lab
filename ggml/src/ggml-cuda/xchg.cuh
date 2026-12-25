@@ -27,12 +27,13 @@ bool ggml_cuda_xchg_is_apart(const ggml_tensor * t);
 
 void ggml_cuda_op_xchg(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// SUM of one row, RMS_NORM, MUL, ADD (the residual), RMS_NORM, MUL from node i on: what stands between two matrices of a
-// transformer. The answer depends on the graph alone, not on addresses: both sides have to give the same one
-bool ggml_cuda_xchg_norm_match(const ggml_cgraph * cgraph, int i);
+// SUM of a few rows, RMS_NORM, MUL, ADD (the residual), RMS_NORM, MUL from node i on: what stands between two matrices of a
+// transformer. Or without the first norm (R192). Returns the number of nodes, 0 = no match. The answer depends on the graph
+// alone, not on addresses: both sides have to give the same one
+int ggml_cuda_xchg_norm_match(const ggml_cgraph * cgraph, int i);
 
-// all six in one launch, instead of three
-void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+// all of them in one launch, instead of two or three
+void ggml_cuda_op_xchg_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int n_nodes);
 
 // the context is freed
 void ggml_cuda_xchg_free(const ggml_backend_cuda_context * ctx);

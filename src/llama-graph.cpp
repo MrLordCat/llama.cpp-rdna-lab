@@ -741,6 +741,20 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+std::unique_ptr<llm_graph_input_attn_kv> llm_graph_input_attn_kv::part(ggml_context * ctx, int64_t i0, int64_t n) const {
+    GGML_ASSERT(cparams.flash_attn && self_kq_mask->ne[3] == 1);
+
+    auto res = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx);
+
+    res->self_k_idxs      = ggml_view_1d(ctx, self_k_idxs, n, i0*self_k_idxs->nb[0]);
+    res->self_v_idxs      = ggml_view_1d(ctx, self_v_idxs, n, i0*self_v_idxs->nb[0]);
+    res->self_kq_mask     = ggml_view_2d(ctx, self_kq_mask, self_kq_mask->ne[0], n, self_kq_mask->nb[1], i0*self_kq_mask->nb[1]);
+    res->self_kq_mask_cnv = res->self_kq_mask;
+    res->self_k_rot       = self_k_rot;
+    res->self_v_rot       = self_v_rot;
+    return res;
+}
+
 std::unique_ptr<llm_graph_input_attn_kv_iswa> llm_graph_input_attn_kv_iswa::part(ggml_context * ctx, int64_t i0, int64_t n) const {
     GGML_ASSERT(cparams.flash_attn && self_kq_mask->ne[3] == 1);
 

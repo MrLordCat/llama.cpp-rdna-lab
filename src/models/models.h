@@ -1789,6 +1789,7 @@ struct llama_model_qwen35 : public llama_model_base {
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
+                           bool   first, // R192: not a later part of the batch, which goes on from the states of the one before
                             int   il);
 
         ggml_tensor * build_layer_ffn(

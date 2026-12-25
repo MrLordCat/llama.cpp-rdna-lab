@@ -169,12 +169,12 @@ struct drive_file {
         GGML_ASSERT(n <= MAX && it.stride <= MAX);
         parts.resize(n);
         for (size_t done = 0; done < n;) {
-            const size_t    r0   = (off + done) / it.row;
-            const size_t    rows = std::min((off + n - 1) / it.row - r0 + 1, MAX / it.stride);
-            const uint8_t * p    = read(it.offs + r0 * it.stride, (rows - 1) * it.stride + it.row);
+            const size_t    r0   = (off + done) / it.piece;
+            const size_t    rows = std::min((off + n - 1) / it.piece - r0 + 1, MAX / it.stride);
+            const uint8_t * p    = read(it.offs + r0 * it.stride, (rows - 1) * it.stride + it.piece);
             for (size_t r = 0; r < rows; r++) {
-                const size_t skip = (off + done) % it.row;
-                const size_t m    = std::min(it.row - skip, n - done);
+                const size_t skip = (off + done) % it.piece;
+                const size_t m    = std::min(it.piece - skip, n - done);
                 memcpy(parts.data() + done, p + r * it.stride + skip, m);
                 done += m;
             }

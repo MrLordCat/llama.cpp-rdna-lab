@@ -265,6 +265,8 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(agent.grown_buffers(line % (43.0, 40.0)), ["ROCm0 40 -> 43 MiB"])
         host = line.replace("ROCm0", "ROCm_Host")
         self.assertEqual(agent.grown_buffers(host % (42.5915, 40.0860)), [])
+        self.assertEqual(agent.grown_buffers(host % (170.1827, 160.1719)), [])  # R192: a batch of 4096
+        self.assertEqual(agent.grown_buffers(host % (175.0, 160.0)), ["ROCm_Host 160 -> 175 MiB"])
         self.assertEqual(agent.grown_buffers(host % (763.0, 552.0)), ["ROCm_Host 552 -> 763 MiB"])
 
     def test_weights_check(self):

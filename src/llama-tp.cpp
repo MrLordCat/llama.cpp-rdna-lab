@@ -48,10 +48,37 @@ bool llama_tp_usable(const std::vector<llama_device> & devices, const llama_mode
 }
 
 void llama_tp_split(llama_model_loader & ml, llama_hparams & hparams) {
-    const uint32_t n = hparams.n_layer;
+    const uint32_t n_nextn = hparams.nextn_predict_layers;
+    const uint32_t n       = hparams.n_layer - n_nextn;
 
-    if (2*n > LLAMA_MAX_LAYERS) {
+    if (2*n + n_nextn > LLAMA_MAX_LAYERS) {
         throw std::runtime_error("too many layers for tensor parallelism");
+    }
+
+    // heads of a gated delta net that stay together, see llama-tp.h
+    const int64_t gdn_heads = hparams.ssm_n_group/2;
+    const int64_t gdn_dim   = hparams.ssm_d_state;
+    if (hparams.ssm_n_group > 0 &&
+            (hparams.ssm_n_group % 2 != 0 || hparams.ssm_dt_rank % hparams.ssm_n_group != 0 || hparams.ssm_d_inner != hparams.ssm_dt_rank*gdn_dim)) {
+        throw std::runtime_error("the heads of the gated delta net have no two equal halves");
+    }
+
+    // the whole layers first: they make room for the second halves
+    for (uint32_t i = n_nextn; i-- > 0;) {
+        const std::string prefix = format("blk.%u.", n + i);
+        std::vector<std::string> names;
+        for (const auto & w : ml.weights_map) {
+            if (w.first.compare(0, prefix.size(), prefix) == 0) {
+                names.push_back(w.first);
+            }
+        }
+        for (const auto & name : names) {
+            ml.split_weight(name, {{ format("blk.%u.%s", 2*n + i, name.c_str() + prefix.size()), -1, 0, 0 }});
+        }
+        for (auto * arr : { &hparams.n_head_arr, &hparams.n_head_kv_arr, &hparams.n_ff_arr, &hparams.swa_layers }) {
+            (*arr)[2*n + i] = (*arr)[n + i];
+        }
+        hparams.recurrent_layer_arr[2*n + i] = hparams.recurrent_layer_arr[n + i];
     }
 
     std::vector<std::string> names;
@@ -69,11 +96,39 @@ void llama_tp_split(llama_model_loader & ml, llama_hparams & hparams) {
             const int64_t half = dim < 0 ? 0 : t->ne[dim]/2;
             ml.split_weight(name, {{ a, dim, 0, half }, { b, dim, half, half }});
         };
+        const auto cut_heads = [&](const std::string & b, int dim, int64_t head) {
+            const int64_t chunk = gdn_heads*head;
+            const int64_t half  = t->ne[dim]/2;
+            ml.split_weight(name, {{ name, dim, 0, half, chunk, 2*chunk }, { b, dim, chunk, half, chunk, 2*chunk }});
+        };
 
         unsigned il  = 0;
         int      len = 0;
         if (sscanf(name.c_str(), "blk.%u.%n", &il, &len) == 1 && len > 0) {
-            const std::string kind = name.substr(len);
+            if (il >= n) {
+                continue;
+            }
+            const std::string kind  = name.substr(len);
+            const std::string other = format("blk.%u.%s", il + n, kind.c_str());
+
+            if (gdn_heads > 0 && hparams.recurrent_layer_arr[il]) {
+                if (kind == "attn_qkv.weight" || kind == "attn_gate.weight" || kind == "ssm_conv1d.weight") {
+                    cut_heads(other, 1, gdn_dim);
+                    continue;
+                }
+                if (kind == "ssm_alpha.weight" || kind == "ssm_beta.weight") {
+                    cut_heads(other, 1, 1);
+                    continue;
+                }
+                if (kind == "ssm_dt.bias" || kind == "ssm_a") {
+                    cut_heads(other, 0, 1);
+                    continue;
+                }
+                if (kind == "ssm_out.weight") {
+                    cut_heads(other, 0, gdn_dim);
+                    continue;
+                }
+            }
 
             int dim;
             if (kind.size() > 12 && kind.compare(kind.size() - 12, 12, "_norm.weight") == 0) {
@@ -86,9 +141,14 @@ void llama_tp_split(llama_model_loader & ml, llama_hparams & hparams) {
             } else {
                 throw std::runtime_error(format("no rule to cut tensor '%s' for tensor parallelism (LLAMA_TP=0 turns it off)", name.c_str()));
             }
-            cut(name, format("blk.%u.%s", il + n, kind.c_str()), dim);
+            cut(name, other, dim);
         } else if (name == "output.weight") {
-            cut(format("blk.%u.nextn.shared_head_head.weight", n - 1), name, 1);
+            const std::string half = format("blk.%u.nextn.shared_head_head.weight", n - 1);
+            if (n_nextn > 0 && ml.load_mtp) {
+                ml.split_weight(name, {{ half, 1, 0, t->ne[1]/2 }, { name, -1, 0, 0 }});
+            } else {
+                cut(half, name, 1);
+            }
         } else if (name == "output_norm.weight") {
             cut(format("blk.%u.nextn.shared_head_norm.weight", n - 1), name, -1);
         }
@@ -102,9 +162,14 @@ void llama_tp_split(llama_model_loader & ml, llama_hparams & hparams) {
             (*arr)[il]     = (*arr)[il]/2;
             (*arr)[il + n] = (*arr)[il];
         }
-        hparams.swa_layers[il + n] = hparams.swa_layers[il];
+        hparams.swa_layers         [il + n] = hparams.swa_layers         [il];
+        hparams.recurrent_layer_arr[il + n] = hparams.recurrent_layer_arr[il];
     }
-    hparams.n_layer = 2*n;
+    hparams.ssm_n_group /= 2;
+    hparams.ssm_dt_rank /= 2;
+    hparams.ssm_d_inner /= 2;
+
+    hparams.n_layer = 2*n + n_nextn;
     hparams.n_tp    = 2;
 
     LLAMA_LOG_INFO("%s: tensor parallelism: both devices compute one half of each of the %u layers\n", __func__, n);
@@ -118,7 +183,7 @@ int llama_tp_parts(const llama_hparams & hparams, const llama_cparams & cparams,
     constexpr uint32_t ROWS_MIN = 128;  // of a part
 
     const int n = std::min<int>(n_max, ubatch.n_tokens/ROWS_MIN);
-    if (hparams.n_tp < 2 || n < 2 || !cparams.causal_attn || !cparams.flash_attn || ubatch.n_pos != 1 ||
+    if (hparams.n_tp < 2 || n < 2 || cparams.tp_whole || !cparams.causal_attn || !cparams.flash_attn ||
         (!cparams.kv_unified && ubatch.n_seqs_unq > 1)) {
         return 1;
     }
@@ -139,9 +204,14 @@ int llama_tp_parts(const llama_hparams & hparams, const llama_cparams & cparams,
     return n;
 }
 
+// a few rows meet faster on the way than beside other work
+static constexpr int64_t ROWS_SMALL = 8;
+
+int llama_tp_turn(int n_part, int64_t n_tokens, int n_layer_side) {
+    return n_tokens <= ROWS_SMALL ? n_layer_side : std::max(4, 16/n_part);
+}
+
 ggml_tensor * llama_tp_graph::begin(ggml_cgraph * gf, ggml_tensor * cur) {
-    // a few rows meet faster on the way than beside other work
-    constexpr int64_t ROWS_SMALL = 8;
     cur = ggml_xchg(ctx, cur, cur->ne[1] <= ROWS_SMALL ? GGML_XCHG_SUM : GGML_XCHG_BEGIN, side, channel, index++, ROWS_SMALL);
     ggml_build_forward_expand(gf, cur);
     return cur;
@@ -152,6 +222,11 @@ ggml_tensor * llama_tp_graph::end(ggml_tensor * cur) const {
         return cur;
     }
     return ggml_xchg(ctx, cur, GGML_XCHG_END, side, channel, cur->op_params[3], 0);
+}
+
+ggml_tensor * llama_tp_graph::output_half(ggml_tensor * whole, int64_t n_vocab) const {
+    const int64_t n = n_vocab/2;
+    return whole->ne[1] == n ? whole : ggml_view_2d(ctx, whole, whole->ne[0], n, whole->nb[1], side*n*whole->nb[1]);
 }
 
 ggml_tensor * llama_tp_graph::join(ggml_cgraph * gf, ggml_tensor * cur) {

@@ -5,6 +5,7 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 
 // R172 K7: the decode GDN computes its own inputs, so the nodes that made them are not launched:
 //   q, k  = SCALE(RMS_NORM(q_raw / k_raw))       (the FLA l2 norm of qwen4exp)
+//        or L2_NORM(q_raw / k_raw)               (R192, qwen35: l2 = true, only eps is used)
 //   g     = MUL(SOFTPLUS(ADD(alpha, dt)), a)
 //   beta  = SIGMOID(beta_raw)
 // Bit-exact with those nodes (same formulas and reduction order). The *_ref tensors, when set
@@ -13,6 +14,7 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 struct ggml_cuda_gdn_prologue_host {
     const ggml_tensor * q_raw = nullptr;
     const ggml_tensor * k_raw = nullptr;
+    bool  l2    = false;
     float eps_q = 0.0f, scale_q = 1.0f, bias_q = 0.0f;
     float eps_k = 0.0f, scale_k = 1.0f, bias_k = 0.0f;
     const ggml_tensor * alpha = nullptr;

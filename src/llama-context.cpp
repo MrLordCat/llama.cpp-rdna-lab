@@ -1253,6 +1253,16 @@ void llama_context::sched_reserve() {
         n_nodes_tg  = ggml_graph_n_nodes(gf);
     }
 
+    // R192: some prompt batches come in one part, such as the one after a draft that is replayed: they need more
+    if (model.hparams.n_tp > 1) {
+        cparams.tp_whole = true;
+        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp_reserve, mctx.get(), model.hparams.no_alloc);
+        cparams.tp_whole = false;
+        if (!gf) {
+            throw llama_sched_alloc_error("failed to allocate compute pp buffers");
+        }
+    }
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: not sure if the following graph would be worst case for multi-stream KV caches:

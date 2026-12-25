@@ -46,9 +46,10 @@ RX 9070 XT 16 GB at stock settings.
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 233K | 4215 | 55 s | 0.5 s / 6 s | 110 | 63 s |
 | Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456K | 3839 | 1 min 59 s | 0.4 s / 6 s | 76 | 75 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456K | 3804 | 2 min 00 s | 0.6 s / 6 s | 65 | 89 s |
-| Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1547 | 66 s | 0.5 s / 16 s | 29 | 2 min 41 s |
-| Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1325 | 77 s | 1.1 s / 19 s | 52 | 2 min 7 s |
-| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 1106 | 3 min 30 s | 0.6 s / 30 s | 23 | 3 min 58 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1683 | 60 s | 0.5 s / 14 s | 48 | 2 min 0 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1657 | 61 s | 0.7 s / 15 s | 70 | 93 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 1188 | 3 min 16 s | 0.6 s / 23 s | 41 | 2 min 27 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes | 262K | 233K | 998 | 3 min 53 s | 1.0 s / 31 s | 67 | 2 min 11 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2492 | 33 s | 2.3 s / 9 s | 62 | 3 min 57 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 81K | 2504 | 32 s | 2.6 s / 9 s | 78 | 3 min 38 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2418 | 88 s | 2.7 s / 12 s | 58 | 4 min 20 s |
@@ -57,8 +58,8 @@ RX 9070 XT 16 GB at stock settings.
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
-- **MTP** (`-Mtp`) writes about 1.3x faster with Qwen4 and 1.8x with Qwen3.8 at 128K. It takes VRAM, so
-  use it up to 256K with Qwen4 and up to 128K with Qwen3.8 on these two cards. At 475K the script turns it off.
+- **MTP** (`-Mtp`) writes about 1.3x faster with Qwen4 and 1.5x with Qwen3.8 at 128K. It takes VRAM, so
+  use it up to 256K with Qwen4 on these two cards; at 475K the script turns it off. With Qwen3.8 it fits up to the model's 262K.
   NemoChonk gains about 20%, and 43% when it writes a file back. Its MTP head is a file of its own, see the table of models.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the
   client cleared three old tool results, when 16-20K tokens have to be read again.
@@ -69,9 +70,10 @@ RX 9070 XT 16 GB at stock settings.
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. A request with 300-2000 new tokens starts after 2.3-4.3 s,
   because the experts it needs come over PCIe. While it writes, the processor computes the experts that are not in VRAM
   ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). It always reasons before it answers, so its work takes longer.
-- **Muse Glimmer** is the quality choice: a dense model in 6 bits that reasons before every answer. It reads 24 GB of weights for every token,
-  so both cards work on every layer at the same time: 42 t/s instead of 23
-  ([R191](docs/research/experiments/R191_two_cards_one_layer.md)). It keeps 475K of context on the two cards
+- **Dense models use both cards on every layer.** They read all their weights for every token, so on ROCm each card computes one half of
+  every layer at the same time: Muse Glimmer writes 42 t/s instead of 23 ([R191](docs/research/experiments/R191_two_cards_one_layer.md)),
+  Qwen3.8 48 instead of 29, 70 instead of 52 with MTP ([R192](docs/research/experiments/R192_qwen38_both_cards.md)).
+- **Muse Glimmer** is the quality choice: a dense model in 6 bits that reasons before every answer. It keeps 475K of context on the two cards
   ([R190](docs/research/experiments/R190_muse_glimmer.md)).
 - All sessions in the table made every tool call as asked and recalled every hidden record. Measured on 2026-12-23, NemoChonk
   on 2026-12-24, Muse Glimmer and Qwen3.8 on 2026-12-25, one run each. The NemoChonk rows without MTP are older than the last speedup

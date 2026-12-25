@@ -255,7 +255,7 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 //   MMF_BIAS               try_fuse: the same pattern in one MMVF launch (2 nodes)
 //   QKV_STORE              ggml_cuda_try_qkv_store_fuse: QK-norm, RoPE and the cache rows of K and V for one token (R191)
 //   MMVQ_SET               ggml_cuda_try_mmvq_set_fuse: up to 4 x MUL_MAT(q8_0 / q6_K) with one src1 of one row (R191)
-//   XCHG_NORM              ggml_cuda_xchg_norm_match / try_fuse: XCHG(SUM) -> RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL (R191)
+//   XCHG_NORM              ggml_cuda_xchg_norm_match / try_fuse: XCHG(SUM) [-> RMS_NORM -> MUL] -> ADD -> RMS_NORM -> MUL (R191, R192)
 //   RMS_NORM_MUL_ADD       ggml_cuda_can_fuse / try_fuse: RMS_NORM -> MUL -> ADD (ggml_cuda_op_rms_norm_fused_add)
 //   RMS_NORM_MUL           ggml_cuda_can_fuse / try_fuse: RMS_NORM -> MUL (ggml_cuda_op_rms_norm_fused)
 //   SSM_CONV_BIAS_SILU     ggml_cuda_can_fuse / try_fuse: SSM_CONV -> ADD -> SILU (ggml_cuda_op_ssm_conv)
@@ -992,8 +992,23 @@ static bool ggml_cuda_gdn_prologue_match(const ggml_cgraph * cg, int gi, ggml_cu
     const int64_t H = G->src[2]->ne[1];
     n_abs = 0;
 
-    // q, k: SCALE(RMS_NORM(raw))
+    // q, k: SCALE(RMS_NORM(raw)), or R192: L2_NORM(raw)
+    p.l2 = G->src[0] != nullptr && G->src[0]->op == GGML_OP_L2_NORM;
     auto l2 = [&](const ggml_tensor * s, const ggml_tensor *& raw, float & eps, float & sc, float & b) {
+        if (p.l2) {
+            if (s == nullptr || s->op != GGML_OP_L2_NORM || !ggml_cuda_gdn_single_use(cg, s) || !ggml_is_contiguous(s)) {
+                return false;
+            }
+            raw = s->src[0];
+            if (raw == nullptr || raw->type != GGML_TYPE_F32 || raw->nb[0] != sizeof(float) || raw->ne[0] != 128 ||
+                    !ggml_are_same_shape(raw, s) || raw->data == nullptr) {
+                return false;
+            }
+            memcpy(&eps, (const float *) s->op_params + 0, sizeof(float));
+            abs[n_abs++] = s;  // twice: the places in abs have a meaning
+            abs[n_abs++] = s;
+            return true;
+        }
         if (s == nullptr || s->op != GGML_OP_SCALE || !ggml_cuda_gdn_single_use(cg, s) || !ggml_is_contiguous(s)) {
             return false;
         }
@@ -1143,6 +1158,9 @@ static void ggml_cuda_gdn_prologue_build(const ggml_cgraph * cg, ggml_cuda_gdn_p
                 const char * n0 = (const char *) n->data;
                 const char * n1 = n0 + ggml_nbytes(n);
                 clobbered = n0 < r1 && r0 < n1;
+                if (clobbered && trace) {
+                    GGML_LOG_INFO("%s: %s writes %s, %d nodes before the GDN\n", __func__, n->name, raws[q]->name, gi - j);
+                }
             }
         }
         if (clobbered) {
@@ -3503,10 +3521,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
-    if (node->op == GGML_OP_XCHG && !ggml_cuda_fusion_skipped("XCHG_NORM") && ggml_cuda_xchg_norm_match(cgraph, i)) {
-        ggml_cuda_fusion_trace("XCHG_NORM");
-        ggml_cuda_op_xchg_norm(*cuda_ctx, cgraph, i);
-        return 5;
+    if (node->op == GGML_OP_XCHG && !ggml_cuda_fusion_skipped("XCHG_NORM")) {
+        const int n_nodes = ggml_cuda_xchg_norm_match(cgraph, i);
+        if (n_nodes > 0) {
+            ggml_cuda_fusion_trace("XCHG_NORM");
+            ggml_cuda_op_xchg_norm(*cuda_ctx, cgraph, i, n_nodes);
+            return n_nodes - 1;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {

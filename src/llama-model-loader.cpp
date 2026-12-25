@@ -2048,16 +2048,27 @@ void llama_model_loader::split_weight(const std::string & name, const std::vecto
         int64_t ne[2] = { t->ne[0], t->ne[1] };
         llama_tensor_weight w = whole;
         if (p.dim >= 0) {
-            GGML_ASSERT(p.dim < 2 && p.first >= 0 && p.count > 0 && p.first + p.count <= ne[p.dim]);
+            const int64_t chunk = p.chunk > 0 ? p.chunk : p.count;
+            // the chunks of a row have to go on at the same distance in the next one
+            const int64_t step  = p.chunk > 0 ? p.step  : ne[p.dim];
+            GGML_ASSERT(p.dim < 2 && p.first >= 0 && p.count > 0 && p.first + chunk <= step);
+            if (p.chunk > 0 ? ne[p.dim] % step != 0 || ne[p.dim]/step*chunk != p.count : p.first + p.count > ne[p.dim]) {
+                throw std::runtime_error(format("tensor '%s' cannot be cut into chunks of %lld", name.c_str(), (long long) chunk));
+            }
             if (p.dim == 0) {
                 const int64_t blck = ggml_blck_size(t->type);
-                if (p.first % blck != 0 || p.count % blck != 0) {
+                if (p.first % blck != 0 || chunk % blck != 0 || step % blck != 0) {
                     throw std::runtime_error(format("tensor '%s' cannot be cut inside a block of %s", name.c_str(), ggml_type_name(t->type)));
                 }
                 w.offs  += ggml_row_size(t->type, p.first);
-                w.stride = t->nb[1];
+                w.stride = ggml_row_size(t->type, step);
+                w.piece  = ggml_row_size(t->type, chunk);
             } else {
                 w.offs += p.first*t->nb[1];
+                if (p.chunk > 0) {
+                    w.stride = step*t->nb[1];
+                    w.piece  = chunk*t->nb[1];
+                }
             }
             ne[p.dim] = p.count;
         }
@@ -2301,13 +2312,13 @@ bool llama_model_loader::load_all_data(
         size_t n_size = ggml_nbytes(cur);
 
         if (n_size == src_n_size && weight->idx < file_paths.size()) {
-            loaded.push_back({ cur, file_paths[weight->idx], weight->offs, n_size, ggml_row_size(cur->type, cur->ne[0]), weight->stride });
+            loaded.push_back({ cur, file_paths[weight->idx], weight->offs, n_size, weight->piece, weight->stride });
         }
 
         if (weight->stride != 0) {
-            // R191: a part of every row
+            // R191: in pieces, such as a part of every row
             GGML_ASSERT(cur->data != nullptr);
-            const size_t row    = ggml_row_size(cur->type, cur->ne[0]);
+            const size_t row    = weight->piece;
             const size_t n_rows = n_size / row;
             read_buf.resize(n_size);
             if (use_mmap) {

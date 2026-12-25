@@ -23,8 +23,8 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 | 2 cards | Qwen4-35B-A3B Q4 | 5158 / 100 | 4905 / 100 | VRAM |
 | 2 cards | Qwen4-35B-A3B Q4, MTP | 4997 / 136 | 4862 / 134 | VRAM |
 | 2 cards | Qwen4-35B-A3B Q6 | 4663 / 98 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
-| 2 cards | Qwen3.8-27B Q4_K_M | **1779 / 35** | 1431 / 29 | VRAM |
-| 2 cards | Qwen3.8-27B Q4_K_M, MTP | **1629 / 70** | 1503 / 58 | VRAM |
+| 2 cards | Qwen3.8-27B Q4_K_M | **1939 / 57** | 1431 / 29 | VRAM |
+| 2 cards | Qwen3.8-27B Q4_K_M, MTP | **1909 / 92** | 1503 / 58 | VRAM |
 | 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2476 / 60 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
 | 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL, MTP, 128K context | 2480 / 64 | no plan | the same, fewer experts cached |
 | 2 cards | Muse Glimmer 1.5 30B Q6_K_XL | 1766 / **42** | no plan | VRAM |
@@ -37,14 +37,14 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 
 - ROCm measured on 2026-12-25, one run each, every answer correct; the x4 rows on 2026-12-23, Vulkan on 2026-12-20. The prompt is the same text
   for all: 64K tokens, 53K for NemoChonk and Muse Glimmer.
-- **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 read 1512 (1473 with MTP) and wrote 61 with MTP before [R190](research/experiments/R190_muse_glimmer.md).
+- **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 on two cards got the same in [R192](research/experiments/R192_qwen38_both_cards.md); before it 1779 / 35, with MTP 1629 / 70.
   Qwen4 Q4 with MTP wrote 126; more drafts were accepted this time (154 of 261), which depends on the text. NemoChonk wrote 56 before
   [R189](research/experiments/R189_nemochonk_small_ops.md).
 - **One slow slot.** One card of this machine runs at PCIe 4.0 x4 because of a hardware fault. Plans that keep experts in RAM read about 1.5-1.8x
   faster in the x8 slot. There Vulkan read and wrote 2582 / 71 (Q4) and 1980 / 61 (Q6) on 2026-12-15, with the cards tuned a few
   percent above stock.
-- Accepted ngram drafts are part of Qwen3.8's writing: 49 of 274 on two cards, 55 of 251 on one. After the 8K prompt, without drafts, ROCm
-  wrote 33 and 36.
+- Accepted ngram drafts are part of Qwen3.8's writing: 47 of 256 tokens on two cards, 55 of 251 on one. After the 8K prompt, without drafts, ROCm
+  wrote 57 and 36.
 - **Qwen3.8 with MTP on one ROCm card still does not fit.** At 48K of context the 8K prompt is read at 115 t/s. At 32K it is fine (1159 / 54), but
   after a 31K prompt it writes at 9 t/s. `serve.ps1` therefore turns MTP off there.
 - **NemoChonk** writes faster in longer answers and after short prompts. The first long prompt after a start read at 1870 until
@@ -236,9 +236,10 @@ one run per row:
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 232,608 in 55.2 s | 4215 t/s | 0.53 / 6.05 s | 1.80 s | 108 / 110 t/s | 362 t/s | 5,063 | 63 s |
 | Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456,460 in 119.0 s | 3839 t/s | 0.43 / 6.35 s | 1.78 s | 75 / 76 t/s | 357 t/s | 1,227 | 75 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456,460 in 120.1 s | 3804 t/s | 0.55 / 6.47 s | 2.41 s | 66 / 65 t/s | 298 t/s | 1,486 | 89 s |
-| Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 101,776 in 65.8 s | 1547 t/s | 0.48 / 15.95 s | 3.94 s | 32 / 29 t/s | 195 t/s | 85 | 161 s |
-| Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 76.8 s | 1325 t/s | 1.08 / 18.81 s | 4.04 s | 62 / 52 t/s | 241 t/s | 1,672 | 127 s |
-| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 232,603 in 210.3 s | 1106 t/s | 0.64 / 30.11 s | 5.73 s | 23 / 23 t/s | 141 t/s | 3,425 | 238 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 101,776 in 60.5 s | 1683 t/s | 0.46 / 14.39 s | 2.98 s | 50 / 48 t/s | 263 t/s | 26 | 120 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 61.4 s | 1657 t/s | 0.73 / 15.32 s | 2.67 s | 78 / 70 t/s | 300 t/s | 1,559 | 93 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 232,603 in 195.8 s | 1188 t/s | 0.56 / 23.30 s | 4.07 s | 42 / 41 t/s | 211 t/s | 202 | 147 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes | 262K | 232,603 in 233.2 s | 998 t/s | 1.03 / 31.02 s | 3.74 s | 72 / 67 t/s | 240 t/s | 4,960 | 131 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 80,680 in 32.5 s | 2492 t/s | 2.34 / 8.91 s | 6.26 s | 60 / 62 t/s | 61 t/s | 4,217 | 237 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 80,680 in 32.4 s | 2504 t/s | 2.58 / 9.08 s | 6.45 s | 73 / 78 t/s | 89 t/s | 3,922 | 218 s |
 | NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211,353 in 87.6 s | 2418 t/s | 2.65 / 11.93 s | 6.79 s | 57 / 58 t/s | 57 t/s | 3,988 | 260 s |
@@ -248,12 +249,13 @@ one run per row:
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
 - MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs
-  one context tier lower: 256K for Qwen4 (at 475K the plan turns MTP off), 128K for Qwen3.8 and NemoChonk.
+  one context tier lower: 256K for Qwen4 (at 475K the plan turns MTP off), 128K for NemoChonk.
 - Qwen3.8 with MTP on ROCm crashed in part of the earlier sessions. The cause, a pointer past the end of the staging buffer,
   is fixed ([R178](research/experiments/R178_agent_sessions.md), "With MTP"); the row is from a session after the fix.
 - NemoChonk and Muse Glimmer reason before every answer (`reasoning_effort` low); their answers are 2-4 times longer.
 - The Muse Glimmer and Qwen3.8 rows are from 2026-12-25, after [R190](research/experiments/R190_muse_glimmer.md) replaced the attention mask
-  by cell ranges. Before it Qwen3.8 read at 1261 t/s (1221 with MTP, 822 at 262K) and wrote 29 / 27 (58 / 48, 23 / 23). Muse at 475K
+  by cell ranges. The Qwen3.8 rows are with both cards on every layer ([R192](research/experiments/R192_qwen38_both_cards.md)); in turn the cards
+  read at 1547 t/s (1325 with MTP, 1106 at 262K) and wrote 32 / 29 (62 / 52, 23 / 23), and MTP did not fit at 262K. Muse at 475K
   missed one limit of the bench: one answer started after 3.2 s instead of 3.0, because 1,750 tokens were read again after a long answer.
   The Muse rows are with both cards on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)); in turn the cards read 1738 and 1076 t/s
   and wrote 23 and 20.

@@ -59,6 +59,12 @@ $presets = @{
             file = 'models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'
             hf = 'hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B' }
     qwen38 = @{ name = 'Qwen3.8-27B (dense)'; moe = $false; kv = 32; kvq4 = 18; rs = 150; attn = 16
+            # R192, both cards on every layer: peak MiB of the fuller card besides half of the weights at a prompt batch of 1024,
+            # MiB per 1K of context, and the same with MTP. Measured at 128K and 262K
+            tpFix = 1590; tpK = 16; tpFixMtp = 2960; tpKMtp = 18.3
+            # what larger prompt batches add. Each card computes a batch in two parts, and small parts read slowly: a prompt of
+            # 100K tokens at 1360 / 1680 t/s with 1024 / 4096
+            tpUb = [ordered]@{ 4096 = 810; 2048 = 270; 1024 = 0 }
             file = 'models/Qwen3.8-27B-UD-IQ4_XS.gguf'; file2 = 'models/Qwen3.8-27B-UD-Q4_K_M.gguf'
             hf = 'hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-IQ4_XS*" --local-dir models'
             hf2 = 'hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_M*" --local-dir models' }
@@ -491,7 +497,8 @@ if ($Model -eq 'nemochonk') {
             foreach ($a in 16..36) {
                 $glob = [math]::Floor($a / 4)
                 $need = @(($p.lw * $a + $p.fix[0] + $glob * $g), ($p.lw * ($p.L - $a) + $p.out + $p.fix[1] + (13 - $glob) * $g))
-                $room = [math]::Min($gpus[0].limitLast - $need[0], $gpus[1].limitLast - $need[1])
+                # 150: at 262K with MTP and a batch of 2048 the second card spilled at 15,263 MiB, below its limit
+        $room = [math]::Min($gpus[0].limitLast - $need[0], $gpus[1].limitLast - $need[1]) - 150
                 if (-not $best -or $best.type -ne $type -or $room -gt $best.room) { $best = @{ type = $type; a = $a; room = $room; need = $need } }
             }
             if ($best.room -ge 0) { break }
@@ -529,12 +536,30 @@ if ($Model -eq 'nemochonk') {
         $Mtp = $false
         $notes += 'MTP is off: on one 16 GB ROCm card it does not fit next to this model, and prompts were read 10x slower with it'
     }
-    # R190: two copies of the split inputs overlap the cards on a prompt (98K cells: 1018 -> 1071 t/s)
-    if ($gpus[0].dev -like 'ROCm*' -and $n -ge 2 -and -not $Mtp) { $env_.GGML_SCHED_PIPELINE_COPIES = '2' }
     $budget = (($gpus | ForEach-Object { $_.free - 400 - $rsCard - 130 }) | Measure-Object -Sum).Sum - $W
+    # R192: both cards compute one half of every layer at the same time: 56 t/s instead of 34, with MTP 72-98 instead of
+    # 56-84. $env:LLAMA_TP = '0' gives each card its own layers again. Only with the f8 KV in VRAM
+    $tp = $n -eq 2 -and $gpus[0].dev -like 'ROCm*' -and $env:LLAMA_TP -ne '0'
+    if ($tp) {
+        # the second card holds the MTP block: the one with more room
+        if (-not $Devices -and $gpus[0].limitLast -gt $gpus[1].limitLast) { $gpus = @($gpus[1], $gpus[0]) }
+        $need = @(($W / 2 + $p.tpFix + $p.tpK * $ctxK), 0)
+        $need[1] = if ($Mtp) { $W / 2 + $p.tpFixMtp + $p.tpKMtp * $ctxK } else { $need[0] }
+        # 150: at 262K with MTP and a batch of 2048 the second card spilled at 15,263 MiB, below its limit
+        $room = [math]::Min($gpus[0].limitLast - $need[0], $gpus[1].limitLast - $need[1]) - 150
+        $tp = $room -ge 0
+        if ($tp) {
+            $ubatch = @($p.tpUb.Keys | Where-Object { $p.tpUb[[object] $_] -le $room })[0]
+            $cardLines += 0, 1 | ForEach-Object { "$($gpus[$_].dev): one half of every layer$(if ($Mtp -and $_ -eq 1) { ' + MTP' }), up to $([int]($need[$_] + $p.tpUb[[object] $ubatch])) MiB" }
+        } else { $notes += 'the cards take turns: halves of every layer on both cards do not fit at this context; lower -Ctx'
+        }
+    }
+    if ($n -ge 2 -and $gpus[0].dev -like 'ROCm*') { $env_.LLAMA_TP = "$([int]$tp)" }
+    # R190: two copies of the split inputs overlap the cards on a prompt (98K cells: 1018 -> 1071 t/s)
+    if ($gpus[0].dev -like 'ROCm*' -and $n -ge 2 -and -not $Mtp -and -not $tp) { $env_.GGML_SCHED_PIPELINE_COPIES = '2' }
     $needF8 = $ctxK * $p.kv
     $needQ4 = $ctxK * $p.kvq4
-    if ($Mtp -and $budget -lt $needQ4 + 300) {
+    if ($Mtp -and -not $tp -and $budget -lt $needQ4 + 300) {
         # D164: with the KV in RAM, MTP wrote 19.5 t/s at a 64K prompt on one card, plain decode 31.7
         $Mtp = $false
         $notes += 'MTP is off: with it the KV would not fit on the GPU, and MTP with the KV in RAM was slower than without; lower -Ctx to use MTP'
@@ -548,7 +573,7 @@ if ($Model -eq 'nemochonk') {
         $needF8 += $ctxK * 2 * $tail + 300
         $needQ4 += 300
     }
-    if ($budget -ge $needF8) {
+    if ($tp -or $budget -ge $needF8) {
         $tier = 'full'
     } elseif ($budget -ge $needQ4) {
         $tier = 'full, q4_0 KV'; $kvType = 'q4_0'

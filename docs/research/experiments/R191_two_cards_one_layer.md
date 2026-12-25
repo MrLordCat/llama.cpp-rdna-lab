@@ -8,7 +8,7 @@
 | Best result | agent sessions write 41-42 t/s at 128K (22-23 before) and 37 t/s after 435K tokens at 475K (20); every tool call right |
 | Price | prompts are read 2-13% slower: 1618 t/s instead of 1738 at 128K, 1052 instead of 1076 at 475K, 1766 instead of 1973 in L3 |
 | Open question | how it behaves when another program keeps one card busy: an exchange that waits longer than 1 s stops the server |
-| Next step | the dense Qwen3.8 has the same shape (section 7) |
+| Later | [R192](R192_qwen38_both_cards.md): the same for Qwen3.8-27B |
 
 Harness: `build_logs/r191-tp/` (git-ignored): `bench.ps1`, `ppl.ps1`, `kl.ps1`, `layout.ps1`, `hashdiff.ps1`. Related:
 [R190](R190_muse_glimmer.md) (the model), [D104](../major-topology/D104_ROCM_DUAL_GPU_EXCHANGE_DECOMPOSITION.md) (an earlier look at the exchange).
@@ -122,6 +122,5 @@ KL divergence against the cards in turn at `-ub 512`, wikitext-2, 2 x 512 tokens
 
 ## 7. Next
 
-- Qwen3.8-27B has the same bottleneck (35 t/s without MTP, 70 with). Its recurrent layers need a rule for the split, and MTP drafts on one card.
 - Short prompts are still 10-13% slower than with the cards in turn. Their sums wait for PCIe, and one card sits in an x4 slot.
 - A long answer is read again in the next request ([R190](R190_muse_glimmer.md), section 7).
