@@ -104,6 +104,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   other card, nothing moves. Launch one kernel with a large private array before the first exchange (R192).
 - Two graphs that talk to each other need the same nodes around every exchange. One `VIEW` more on one side stopped a fusion there, and
   both cards waited forever (R192).
+- The memory plan may let an output overlap an input, and differently on each card. A fused kernel over several rows needs a path for that, not an assert.
+  Our own tests always had 1 or many rows; a foreign benchmark hit 3 (R193).
 - Over PCIe a separate "ready" flag costs two more ways. Put a sequence number into every 16 bytes instead: 21 -> 12 us (R191).
 - fp8 matrix units are 1.9x faster than f16 alone, but attention waits for its operands, so f8 KV saves memory, not time, in
   decode. A wrong attention kernel can ruin the prompt without any effect on speed: always compare tokens.

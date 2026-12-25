@@ -116,11 +116,14 @@ KL divergence against the cards in turn, wikitext-2, 2 x 512 tokens:
   side fused them. Both sides must have the same nodes around an exchange.
 - **The same error in longer prompts.** HIP grows the private memory of kernels inside a launch, and first waits until the card is idle. The card was waiting for
   the other one. A small kernel with 1 KiB of private memory now runs before the first exchange.
+- **A stop of the server, found after the push** by SpeedBench ([R193](R193_external_tests.md)): `GGML_ASSERT(rows == 1 || xchg_rows_apart...)`. The last batch of a prompt had 3 rows, and the
+  memory plan of one side let the output overlap the input. The rows are now copied aside first (`2e21a9d88`). KL divergence with 2, 3, 5 and 8 rows per batch: 0.00035-0.00038,
+  without the fusion 0.00038-0.00041.
 - **Four parts, or one part, per batch** read slower than two (1738 and 1476 t/s).
 - **The bench flagged 10 MiB of extra host memory** with a batch of 4096: 160 -> 170 MiB. The allocator adds 1/16 to a buffer that grows; the old plan had 40 -> 43.
   The check now allows this 1/16 in ordinary RAM. Growth on a card still counts from the first byte.
 
 ## 7. Next
 
-- Muse Glimmer with a larger batch: 1904 t/s with 2048 and 1929 with 4096 against 1807 with 1024 at 64K, for about 160 MiB more per card. Not in the plan yet.
+- Muse Glimmer with a larger batch: 1904 t/s with 2048 and 1929 with 4096 against 1807 with 1024 at 64K, for about 160 MiB more per card. Decided against: the memory is worth more than 5-7%.
 - Short prompts and one card in an x4 slot: see R191.

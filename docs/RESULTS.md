@@ -53,6 +53,20 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
   file edits with Qwen4 Q4: 117 t/s without drafts, **391** with them, **448** together with MTP. Prose stays the same
   ([table](#with-and-without-ngram-drafts)).
 
+### Benchmarks of other projects (ROCm, 2026-12-25)
+
+Other people's prompts and formulas on our server; no other engine was run. Reading / writing in tokens per second. All tables, settings and
+published numbers of others: [R193](research/experiments/R193_external_tests.md).
+
+| Cards | Model | Strata's requests, 16K | llama-benchy, 32K deep, no drafts | llama-bench, 8K, no drafts |
+| --- | --- | ---: | ---: | ---: |
+| 2 | Qwen4-35B-A3B Q4 | 5640 / 133, MTP | 5057 / 106 | 5617 / 109 |
+| 1, x8 slot | Qwen4-35B-A3B Q4 | 2840 / 82 | 2674 / 86 | - |
+| 2 | Qwen3.8-27B Q4_K_M | 2232 / 74, MTP | 2095 / 56 | 2423 / 58 |
+| 1, x8 slot | Qwen3.8-27B IQ4_XS | 1168 / 35 | 1078 / 34 | - |
+| 2 | NemoChonk Nano 95B-A7B, 12K tokens | 1674 / 67, MTP | - | - |
+| 2 | Muse Glimmer 1.5 30B Q6_K_XL, 11K tokens | 1947 / 45 | - | 1999 / 44 |
+
 ### Long context, older measurements (2026-12-22)
 
 | Model | Machine | Context | Prompt | Reading | Writing |
