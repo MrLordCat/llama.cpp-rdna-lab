@@ -514,9 +514,17 @@ const func_builtins & global_builtins() {
             return mk_val<value_bool>(res);
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
-            // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            // identity: the singletons of Python by value, everything else by object
+            args.ensure_count(2);
+            const value & a = args.get_pos(0);
+            const value & b = args.get_pos(1);
+            if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+                return mk_val<value_bool>(a->as_bool() == b->as_bool());
+            }
+            if (is_val<value_none>(a) && is_val<value_none>(b)) {
+                return mk_val<value_bool>(true);
+            }
+            return mk_val<value_bool>(a.get() == b.get());
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;
@@ -886,9 +894,6 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
-}
 
 const func_builtins & value_array_t::get_builtins() const {
     static const func_builtins builtins = {
@@ -1089,7 +1094,31 @@ const func_builtins & value_array_t::get_builtins() const {
             std::reverse(arr.begin(), arr.end());
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", [](const func_args & args) -> value {
+            args.ensure_count(1, 3);
+            args.ensure_vals<value_array>();
+            // like sort above, always case sensitive
+            value attribute = args.get_kwarg_or_pos("attribute", 2);
+            std::vector<value> result;
+            std::vector<value> seen;
+            for (const auto & item : args.get_pos(0)->as_array()) {
+                value key = item;
+                if (!attribute->is_undefined()) {
+                    if (!is_val<value_object>(item)) {
+                        throw raised_exception("unique: attribute needs an array of objects, got " + item->type());
+                    }
+                    key = item->at(attribute);
+                }
+                const bool dup = std::any_of(seen.begin(), seen.end(), [&](const value & s) {
+                    return value_compare(s, key, value_compare_op::eq);
+                });
+                if (!dup) {
+                    seen.push_back(key);
+                    result.push_back(item);
+                }
+            }
+            return mk_val<value_array>(std::move(result));
+        }},
     };
     return builtins;
 }

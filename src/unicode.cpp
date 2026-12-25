@@ -105,6 +105,44 @@ uint32_t unicode_cpt_from_utf8(const std::string & utf8, size_t & offset) {
 //    return result;
 //}
 
+// Letters of category Ll, and of Lu or Lt, that have no simple case mapping, so the maps of unicode-data.cpp miss them:
+// dotted and dotless i of Turkish, final sigma, ligatures, mathematical alphabets (Unicode 15.1)
+static const std::vector<std::pair<uint32_t, uint32_t>> unicode_ranges_unmapped_lowercase = {
+    {0xB5, 0xB5}, {0x131, 0x131}, {0x138, 0x138}, {0x149, 0x149}, {0x17F, 0x17F}, {0x18D, 0x18D}, {0x19B, 0x19B},
+    {0x1AA, 0x1AB}, {0x1BA, 0x1BA}, {0x1BE, 0x1BE}, {0x1F0, 0x1F0}, {0x221, 0x221}, {0x234, 0x239}, {0x255, 0x255},
+    {0x258, 0x258}, {0x25A, 0x25A}, {0x25D, 0x25F}, {0x262, 0x262}, {0x264, 0x264}, {0x267, 0x267}, {0x26D, 0x26E},
+    {0x270, 0x270}, {0x273, 0x274}, {0x276, 0x27C}, {0x27E, 0x27F}, {0x281, 0x281}, {0x284, 0x286}, {0x28D, 0x291},
+    {0x293, 0x293}, {0x295, 0x29C}, {0x29F, 0x2AF}, {0x390, 0x390}, {0x3B0, 0x3B0}, {0x3C2, 0x3C2}, {0x3D0, 0x3D1},
+    {0x3D5, 0x3D6}, {0x3F0, 0x3F1}, {0x3F5, 0x3F5}, {0x3FC, 0x3FC}, {0x560, 0x560}, {0x587, 0x588}, {0x1C80, 0x1C88},
+    {0x1D00, 0x1D2B}, {0x1D6B, 0x1D77}, {0x1D7A, 0x1D7C}, {0x1D7E, 0x1D8D}, {0x1D8F, 0x1D9A}, {0x1E96, 0x1E9D},
+    {0x1E9F, 0x1E9F}, {0x1F50, 0x1F50}, {0x1F52, 0x1F52}, {0x1F54, 0x1F54}, {0x1F56, 0x1F56}, {0x1FB2, 0x1FB2},
+    {0x1FB4, 0x1FB4}, {0x1FB6, 0x1FB7}, {0x1FBE, 0x1FBE}, {0x1FC2, 0x1FC2}, {0x1FC4, 0x1FC4}, {0x1FC6, 0x1FC7},
+    {0x1FD2, 0x1FD3}, {0x1FD6, 0x1FD7}, {0x1FE2, 0x1FE4}, {0x1FE6, 0x1FE7}, {0x1FF2, 0x1FF2}, {0x1FF4, 0x1FF4},
+    {0x1FF6, 0x1FF7}, {0x210A, 0x210A}, {0x210E, 0x210F}, {0x2113, 0x2113}, {0x212F, 0x212F}, {0x2134, 0x2134},
+    {0x2139, 0x2139}, {0x213C, 0x213D}, {0x2146, 0x2149}, {0x2C71, 0x2C71}, {0x2C74, 0x2C74}, {0x2C77, 0x2C7B},
+    {0x2CE4, 0x2CE4}, {0xA730, 0xA731}, {0xA771, 0xA778}, {0xA78E, 0xA78E}, {0xA795, 0xA795}, {0xA7AF, 0xA7AF},
+    {0xA7D3, 0xA7D3}, {0xA7D5, 0xA7D5}, {0xA7FA, 0xA7FA}, {0xAB30, 0xAB52}, {0xAB54, 0xAB5A}, {0xAB60, 0xAB68},
+    {0xFB00, 0xFB06}, {0xFB13, 0xFB17}, {0x1D41A, 0x1D433}, {0x1D44E, 0x1D454}, {0x1D456, 0x1D467},
+    {0x1D482, 0x1D49B}, {0x1D4B6, 0x1D4B9}, {0x1D4BB, 0x1D4BB}, {0x1D4BD, 0x1D4C3}, {0x1D4C5, 0x1D4CF},
+    {0x1D4EA, 0x1D503}, {0x1D51E, 0x1D537}, {0x1D552, 0x1D56B}, {0x1D586, 0x1D59F}, {0x1D5BA, 0x1D5D3},
+    {0x1D5EE, 0x1D607}, {0x1D622, 0x1D63B}, {0x1D656, 0x1D66F}, {0x1D68A, 0x1D6A5}, {0x1D6C2, 0x1D6DA},
+    {0x1D6DC, 0x1D6E1}, {0x1D6FC, 0x1D714}, {0x1D716, 0x1D71B}, {0x1D736, 0x1D74E}, {0x1D750, 0x1D755},
+    {0x1D770, 0x1D788}, {0x1D78A, 0x1D78F}, {0x1D7AA, 0x1D7C2}, {0x1D7C4, 0x1D7C9}, {0x1D7CB, 0x1D7CB},
+    {0x1DF00, 0x1DF09}, {0x1DF0B, 0x1DF1E}, {0x1DF25, 0x1DF2A},
+};
+static const std::vector<std::pair<uint32_t, uint32_t>> unicode_ranges_unmapped_uppercase = {
+    {0x130, 0x130}, {0x1C5, 0x1C5}, {0x1C8, 0x1C8}, {0x1CB, 0x1CB}, {0x1F2, 0x1F2}, {0x3D2, 0x3D4}, {0x3F4, 0x3F4},
+    {0x1E9E, 0x1E9E}, {0x2102, 0x2102}, {0x2107, 0x2107}, {0x210B, 0x210D}, {0x2110, 0x2112}, {0x2115, 0x2115},
+    {0x2119, 0x211D}, {0x2124, 0x2124}, {0x2126, 0x2126}, {0x2128, 0x2128}, {0x212A, 0x212D}, {0x2130, 0x2131},
+    {0x2133, 0x2133}, {0x213E, 0x213F}, {0x2145, 0x2145}, {0x1D400, 0x1D419}, {0x1D434, 0x1D44D}, {0x1D468, 0x1D481},
+    {0x1D49C, 0x1D49C}, {0x1D49E, 0x1D49F}, {0x1D4A2, 0x1D4A2}, {0x1D4A5, 0x1D4A6}, {0x1D4A9, 0x1D4AC},
+    {0x1D4AE, 0x1D4B5}, {0x1D4D0, 0x1D4E9}, {0x1D504, 0x1D505}, {0x1D507, 0x1D50A}, {0x1D50D, 0x1D514},
+    {0x1D516, 0x1D51C}, {0x1D538, 0x1D539}, {0x1D53B, 0x1D53E}, {0x1D540, 0x1D544}, {0x1D546, 0x1D546},
+    {0x1D54A, 0x1D550}, {0x1D56C, 0x1D585}, {0x1D5A0, 0x1D5B9}, {0x1D5D4, 0x1D5ED}, {0x1D608, 0x1D621},
+    {0x1D63C, 0x1D655}, {0x1D670, 0x1D689}, {0x1D6A8, 0x1D6C0}, {0x1D6E2, 0x1D6FA}, {0x1D71C, 0x1D734},
+    {0x1D756, 0x1D76E}, {0x1D790, 0x1D7A8}, {0x1D7CA, 0x1D7CA},
+};
+
 static std::vector<unicode_cpt_flags> unicode_cpt_flags_array() {
     std::vector<unicode_cpt_flags> cpt_flags(MAX_CODEPOINTS, unicode_cpt_flags::UNDEFINED);
 
@@ -125,9 +163,19 @@ static std::vector<unicode_cpt_flags> unicode_cpt_flags_array() {
     for (auto p : unicode_map_lowercase) {
         cpt_flags[p.second].is_lowercase = true;
     }
+    for (const auto & range : unicode_ranges_unmapped_lowercase) {
+        for (uint32_t cpt = range.first; cpt <= range.second; ++cpt) {
+            cpt_flags[cpt].is_lowercase = true;
+        }
+    }
 
     for (auto p : unicode_map_uppercase) {
         cpt_flags[p.second].is_uppercase = true;
+    }
+    for (const auto & range : unicode_ranges_unmapped_uppercase) {
+        for (uint32_t cpt = range.first; cpt <= range.second; ++cpt) {
+            cpt_flags[cpt].is_uppercase = true;
+        }
     }
 
     for (auto &range : unicode_ranges_nfd) {  // start, last, nfd
@@ -912,7 +960,9 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
 // TEKKEN_NUM3 regex (NemoChonk), see LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 in llama-vocab.cpp:
 // [^\r\n\p{L}\p{N}]?UPPER*LOWER+|[^\r\n\p{L}\p{N}]?UPPER+LOWER*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // UPPER = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}], LOWER = [\p{Ll}\p{Lm}\p{Lo}\p{M}]
-static std::vector<size_t> unicode_regex_split_custom_tekken_num3(const std::string & text, const std::vector<size_t> & offsets) {
+// With o200k set: the regex of LLAMA_VOCAB_PRE_TYPE_O200K (Muse Glimmer). A word also takes an English contraction
+// that follows it, and digits are grouped from the left (\p{N}{1,3}).
+static std::vector<size_t> unicode_regex_split_custom_tekken_num3(const std::string & text, const std::vector<size_t> & offsets, bool o200k) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
 
@@ -976,6 +1026,26 @@ static std::vector<size_t> unicode_regex_split_custom_tekken_num3(const std::str
             return end;
         };
 
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+        auto _contraction = [&] (const size_t ini) {
+            auto _low = [&] (const size_t pos) -> uint32_t {
+                const uint32_t c = _in(pos) ? cpts[pos] : 0;
+                return 'A' <= c && c <= 'Z' ? c + ('a' - 'A') : c;
+            };
+            if (_low(ini) != '\'') {
+                return ini;
+            }
+            const uint32_t c1 = _low(ini + 1);
+            const uint32_t c2 = _low(ini + 2);
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                return ini + 2;
+            }
+            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                return ini + 3;
+            }
+            return ini;
+        };
+
         auto _add_token = [&] (const size_t ini, const size_t end) {
             assert(ini < end && end <= offset_end);
             bpe_offsets.push_back(end - ini);
@@ -1002,6 +1072,18 @@ static std::vector<size_t> unicode_regex_split_custom_tekken_num3(const std::str
                 end = _upper1_lower(pos);
             }
             if (end > pos) {
+                if (o200k) {
+                    end = _contraction(end);
+                }
+                _add_token(pos, end);
+                pos = end;
+                continue;
+            }
+
+            if (o200k && flags.is_number) {
+                while (end - pos < 3 && _get_flags(end).is_number) {
+                    end++;
+                }
                 _add_token(pos, end);
                 pos = end;
                 continue;
@@ -1076,7 +1158,9 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
     } else if (regex_expr.find("|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|") != std::string::npos) {
         // tekken-num3, the only expression with this digit grouping
-        bpe_offsets = unicode_regex_split_custom_tekken_num3(text, offsets);
+        bpe_offsets = unicode_regex_split_custom_tekken_num3(text, offsets, /* o200k = */ false);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_custom_tekken_num3(text, offsets, /* o200k = */ true);
     } else if (regex_expr == "[^\\n]+|[\\n]+") {
         bpe_offsets = unicode_regex_split_custom_newlines(text, offsets);
     } else if (regex_expr == "\\d{1,3}(?=(?:\\d{3})*\\b)") {

@@ -87,7 +87,7 @@ will run. `readme-q4-mtp-rocm`, `readme-q6-rocm`, `readme-q4-1card-rocm` and
 The `readme-*` lanes stay in use: their L3 (64K prompt) is the quick speed check of every plan. Its table is in
 `docs/RESULTS.md`; the main README shows the agent sessions.
 
-`agent-q4-rocm`, `agent-q4-vulkan`, `agent-qwen38-rocm` and `agent-nemochonk-rocm` are for `lab agent`, the agent
+`agent-q4-rocm`, `agent-q4-vulkan`, `agent-qwen38-rocm`, `agent-nemochonk-rocm` and `agent-muse-rocm` are for `lab agent`, the agent
 session bench. They run the serve plan as users get it: no `defaults`, so warmup, the prompt cache, context
 checkpoints and ngram-v2 stay as the plan has them. The context comes from the size of the run: 131,072 for
 `medium`; 486,400 (Qwen4) or the model's own 262,144 (Qwen3.8, NemoChonk) for `max` and `quick`. NemoChonk always

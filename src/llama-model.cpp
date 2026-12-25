@@ -66,6 +66,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_qwen4exp(params);
         case LLM_ARCH_NEMOCHONK:
             return new llama_model_nemochonk(params);
+        case LLM_ARCH_MUSE_GLIMMER:
+            return new llama_model_muse_glimmer(params);
         default:
             throw std::runtime_error(std::string("model architecture is not enabled in this build: '") +
                     llm_arch_name(arch) + "'");
@@ -2427,6 +2429,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LLAMA_EMBED:
         case LLM_ARCH_MAINCODER:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_MUSE_GLIMMER:
             return LLAMA_ROPE_TYPE_NORM;
 
         // the pairs of head values are offset by n_rot/2

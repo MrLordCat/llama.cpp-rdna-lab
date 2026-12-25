@@ -19,10 +19,11 @@
   .\serve.ps1 qwen38 -DryRun
   .\serve.ps1 q6 -Devices Vulkan2 -Ctx 65536
   .\serve.ps1 nemochonk     # NemoChonk Nano 95B-A7B, 256K context: two 16 GB cards, 64 GB RAM, the ROCm build
+  .\serve.ps1 muse          # Muse Glimmer 1.5 30B Q6, 256K context (up to 475K): two 16 GB cards, the ROCm build
   .\serve.ps1 q4 -Json      # the plan as one JSON object (for scripts), nothing started
 #>
 param(
-    [Parameter(Position = 0)][ValidateSet('q6', 'q4', 'qwen38', 'nemochonk')][string]$Model = 'q6',
+    [Parameter(Position = 0)][ValidateSet('q6', 'q4', 'qwen38', 'nemochonk', 'muse')][string]$Model = 'q6',
     [int]$Ctx = 0,
     [switch]$Mtp,
     [switch]$NoNgram,
@@ -61,6 +62,13 @@ $presets = @{
             file = 'models/Qwen3.8-27B-UD-IQ4_XS.gguf'; file2 = 'models/Qwen3.8-27B-UD-Q4_K_M.gguf'
             hf = 'hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-IQ4_XS*" --local-dir models'
             hf2 = 'hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_M*" --local-dir models' }
+    # R190: dense, no MTP block. lw / out: MiB of a layer / of the output layer (token_embd stays in RAM); fix: what a
+    # card holds besides the weights and the KV that grows (window cache, buffers, runtime); kvK: MiB per 1K of context of
+    # one global layer (every 4th, from 3) with f16 keys and f8 values, and with both in f8. Measured at 128K, 256K, 475K
+    muse = @{ name = 'Muse-Glimmer-1.5-30B UD-Q6_K_XL'; moe = $false; L = 52; lw = 434.85; out = 1042; fix = @(1460, 1390)
+            kvK = [ordered]@{ f16 = 0.75; f8_e4m3 = 0.5 }; ctx = 262144
+            file = 'models/Muse-Glimmer-1.5-30B/UD-Q6_K_XL/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf'
+            hf = 'hf download unsloth/Muse-Glimmer-1.5-30B-GGUF --include "*UD-Q6_K_XL*" --local-dir models/Muse-Glimmer-1.5-30B/UD-Q6_K_XL' }
     # R177: a measured layout, not a search. fix: MiB per card besides the arena and the context (weights, recurrent
     # state, decode buffers, what the runtime holds), perK: MiB per 1K of context (f8 KV, indexer keys, decode buffer)
     nemochonk = @{ name = 'NemoChonk-Nano-95B-A7B UD-Q4_K_XL'; moe = $true; ts = @(17, 24)
@@ -76,11 +84,11 @@ $presets = @{
 $p = $presets[$Model]
 
 # --------------------------------------------------------------------------- binary
-if (-not $Bin -and $Model -eq 'nemochonk') {
-    # the plan needs the expert arena of the ROCm build
+if (-not $Bin -and $Model -in 'nemochonk', 'muse') {
+    # nemochonk needs the expert arena of the ROCm build; muse was measured on ROCm only
     $found = Get-ChildItem -Directory -Filter 'build-rocm*' | Sort-Object Name -Descending |
         ForEach-Object { Join-Path $_.FullName 'bin/llama-server.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $found) { throw 'the nemochonk plan needs a ROCm build (build-rocm*/bin/llama-server.exe), or pass -Bin <path>' }
+    if (-not $found) { throw "the $Model plan needs a ROCm build (build-rocm*/bin/llama-server.exe), or pass -Bin <path>" }
     $Bin = $found
 }
 if (-not $Bin) {
@@ -177,6 +185,7 @@ $n = $gpus.Count
 $env_ = [ordered]@{ GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM = '1' }
 $args_ = @()
 $kvType = 'f8_e4m3'
+$kvTypeK = ''   # the keys, where they differ from $kvType
 $batch = 8192; $ubatch = 1024
 $tier = 'full'
 $ts = @()
@@ -455,6 +464,33 @@ if ($Model -eq 'nemochonk') {
         $tier = "experts: $kv layers in VRAM, $kr in RAM, $kd on disk"
         $ts = @(1)
     }
+} elseif ($Model -eq 'muse') {
+    if ($n -ne 2 -or $gpus[0].dev -notlike 'ROCm*') { throw 'the muse plan needs two 16 GB cards and the ROCm build' }
+    if ($Ctx -le 0) { $Ctx = $p.ctx }
+    $ctxK = $Ctx / 1024.0
+    if ($Mtp) { $Mtp = $false; $notes += 'MTP is off: this model has no MTP block' }
+    # f16 keys where they fit (KLD against an f16 cache at 32K: 0.0005, with f8 keys 0.0014), and the split that leaves
+    # the fuller card the most room
+    $best = $null
+    foreach ($type in $p.kvK.Keys) {
+        $g = $p.kvK[$type] * $ctxK
+        foreach ($a in 16..36) {
+            $glob = [math]::Floor($a / 4)
+            $need = @(($p.lw * $a + $p.fix[0] + $glob * $g), ($p.lw * ($p.L - $a) + $p.out + $p.fix[1] + (13 - $glob) * $g))
+            $room = [math]::Min($gpus[0].limitLast - $need[0], $gpus[1].limitLast - $need[1])
+            if (-not $best -or $best.type -ne $type -or $room -gt $best.room) { $best = @{ type = $type; a = $a; room = $room; need = $need } }
+        }
+        if ($best.room -ge 0) { break }
+    }
+    if ($best.room -lt 0) { throw "a context of $Ctx tokens is $([int]-$best.room) MiB too large for these cards; lower -Ctx" }
+    $kvTypeK = $best.type
+    $ts = @($best.a, ($p.L + 1 - $best.a))
+    $cardLines += "$($gpus[0].dev): layers 0-$($best.a - 1), $([int]$best.need[0]) MiB"
+    $cardLines += "$($gpus[1].dev): layers $($best.a)-$($p.L - 1) and the output, $([int]$best.need[1]) MiB"
+    if ($kvTypeK -ne 'f16') { $notes += 'f8 keys: f16 keys do not fit at this context (the default 256K keeps them)' }
+    $env_.LLAMA_TG_DROP_PP_SCHED = '0'
+    # a second copy of the split inputs lets the cards work on two prompt parts at once: +6-8% (16K and 98K cells)
+    $env_.GGML_SCHED_PIPELINE_COPIES = '2'
 } else {
     # dense Qwen3.8: f8 KV on the GPUs, else q4_0 KV, else KV layers in RAM
     $W = [int]((Get-Item $file).Length / 1MB * 0.937)
@@ -466,6 +502,8 @@ if ($Model -eq 'nemochonk') {
     # R176 section 11: as for Qwen4 (above), keep the prompt scheduler on ROCm. Dropped, every prompt rebuilt it from
     # nothing (1780 MiB on the first card at 262K, its f32 mask alone 1 GiB) and ROCm keeps the freed VRAM anyway
     if ($gpus[0].dev -like 'ROCm*') { $env_.LLAMA_TG_DROP_PP_SCHED = '0' }
+    # R190: two copies of the split inputs overlap the cards on a prompt (98K cells: 1018 -> 1071 t/s)
+    if ($gpus[0].dev -like 'ROCm*' -and $n -ge 2 -and -not $Mtp) { $env_.GGML_SCHED_PIPELINE_COPIES = '2' }
     $budget = (($gpus | ForEach-Object { $_.free - 400 - $rsCard - 130 }) | Measure-Object -Sum).Sum - $W
     $needF8 = $ctxK * $p.kv
     $needQ4 = $ctxK * $p.kvq4
@@ -497,7 +535,9 @@ if ($Model -eq 'nemochonk') {
     if ($n -ge 2) { $ts = @($gpus | ForEach-Object { [math]::Max(1, $_.free - 1000) }) } else { $ts = @(1) }
 }
 
-$args_ += @('-m', $file, '-c', "$Ctx", '-fa', 'on', '-ctk', $kvType, '-ctv', $kvType, '-ngl', '999',
+if (-not $kvTypeK) { $kvTypeK = $kvType }
+$kvLabel = if ($kvTypeK -eq $kvType) { $kvType } else { "$kvTypeK/$kvType" }
+$args_ += @('-m', $file, '-c', "$Ctx", '-fa', 'on', '-ctk', $kvTypeK, '-ctv', $kvType, '-ngl', '999',
             '-dev', (($gpus | ForEach-Object { $_.dev }) -join ','), '-sm', 'layer', '-ts', ($ts -join ','),
             '-b', "$batch", '-ub', "$ubatch", '-t', "$Threads", '-np', '1', '-fit', 'off', '--jinja',
             '--host', $Listen, '--port', "$Port")
@@ -545,7 +585,7 @@ if ($Json) {
     $gpuList = @($gpus | ForEach-Object {
         [ordered]@{ dev = $_.dev; name = $_.name; total_mib = $_.total; free_mib = $_.free; others_mib = $_.others } })
     $plan = [ordered]@{
-        preset = $Model; name = $p.name; model = $file; bin = $Bin; tier = $tier; ctx = $Ctx; kv = $kvType
+        preset = $Model; name = $p.name; model = $file; bin = $Bin; tier = $tier; ctx = $Ctx; kv = $kvLabel
         mtp = [bool]$Mtp; ngram = [bool]$ngram; threads = $Threads; ram_mib = $ramMiB
         gpus = $gpuList; split = @($cardLines); notes = @($notes); env = $env_; args = @($args_)
     }
@@ -559,7 +599,7 @@ foreach ($g in $gpus) {
 }
 foreach ($c in $cardLines) { Write-Host "split : $c" }
 Write-Host ("RAM   : {0} MiB, threads {1}" -f $ramMiB, $Threads)
-Write-Host "plan  : $tier, context $Ctx, KV $kvType$(if ($Mtp) { ', MTP' })$ngramLabel"
+Write-Host "plan  : $tier, context $Ctx, KV $kvLabel$(if ($Mtp) { ', MTP' })$ngramLabel"
 foreach ($nt in $notes) { Write-Host "note  : $nt" -ForegroundColor Yellow }
 Write-Host ''
 foreach ($k in $env_.Keys) { Write-Host "`$env:$k = '$($env_[$k])'" }

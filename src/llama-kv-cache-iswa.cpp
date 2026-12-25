@@ -65,10 +65,24 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             v_trans, offload, unified, size_base, n_seq_max, n_pad,
             0, LLAMA_SWA_TYPE_NONE, filter_base, reuse, is_mtp_context);
 
-    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+    // R190: the window holds a few thousand cells however long the context is, so it stays in f16 when the KV type is a
+    // smaller one: most layers of Muse Glimmer keep full precision for ~60 MiB. LLAMA_KV_SWA_F16=0 turns it off.
+    ggml_type type_k_swa = type_k;
+    ggml_type type_v_swa = type_v;
+    if (!swa_full && size_swa < size_base) {
+        const char * env = getenv("LLAMA_KV_SWA_F16");
+        if (env == nullptr || atoi(env) != 0) {
+            const auto smaller_than_f16 = [](ggml_type type) { return ggml_type_size(type) < 2*(size_t) ggml_blck_size(type); };
+            type_k_swa = smaller_than_f16(type_k) ? GGML_TYPE_F16 : type_k;
+            type_v_swa = smaller_than_f16(type_v) ? GGML_TYPE_F16 : type_v;
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells, K %s, V %s\n", __func__, size_swa,
+            ggml_type_name(type_k_swa), ggml_type_name(type_v_swa));
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, type_k, type_v,
+            model, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max, n_pad,
             hparams.n_swa, hparams.swa_type, filter_swa, reuse, is_mtp_context);
 }

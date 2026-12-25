@@ -54,6 +54,7 @@ def _fake_git_state(root=None):
     }
 
 EXPECTED_LANES = {
+    "readme-muse",
     "readme-nemochonk",
     "readme-q4",
     "readme-q4-1card",
@@ -79,6 +80,7 @@ EXPECTED_LANES = {
     "agent-qwen38-mtp-rocm",
     "agent-nemochonk-rocm",
     "agent-nemochonk-mtp-rocm",
+    "agent-muse-rocm",
 }
 
 FAKE_LANE_SERVER = '''"""Fake llama-server for lane tests: /health + /v1/chat/completions, no GPU."""

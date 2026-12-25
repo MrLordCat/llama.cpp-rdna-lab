@@ -12,6 +12,7 @@ llama_add_compile_flags()
 set(LLAMA_MODELS_SOURCES
     models/bitnet.cpp
     models/delta-net-base.cpp
+    models/muse-glimmer.cpp
     models/nemochonk.cpp
     models/qwen.cpp
     models/qwen2.cpp

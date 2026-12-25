@@ -463,7 +463,7 @@ class AgentLaneTest(unittest.TestCase):
                                  ("agent-qwen38-rocm", "build-rocm"), ("agent-nemochonk-rocm", "build-rocm"),
                                  ("agent-q4-mtp-rocm", "build-rocm"), ("agent-q4-mtp-vulkan", "build-vulkan"),
                                  ("agent-qwen38-mtp-rocm", "build-rocm"),
-                                 ("agent-nemochonk-mtp-rocm", "build-rocm")):
+                                 ("agent-nemochonk-mtp-rocm", "build-rocm"), ("agent-muse-rocm", "build-rocm")):
             cfg = lanes.load_lane(lane_id)
             self.assertEqual(cfg["plan"]["serve"]["mtp"], "-mtp-" in lane_id)
             self.assertTrue(cfg.get("description"))

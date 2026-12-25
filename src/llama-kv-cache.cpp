@@ -1880,8 +1880,13 @@ struct args_set_input_kq_mask {
     int64_t n_tps;
 };
 
-template<bool causal, bool swa, bool is_2d, bool alibi>
-static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * data) {
+// R190: the mask is written in the type its consumer reads. FlashAttention takes f16, and the f32 mask it used to be cast
+// from cost 4 bytes per cell and token on the host, over PCIe and in the compute buffer (1 GiB at 262K cells, ub 1024)
+static inline void kq_mask_put(float       & dst, float val) { dst = val; }
+static inline void kq_mask_put(ggml_fp16_t & dst, float val) { dst = ggml_fp32_to_fp16(val); }
+
+template<bool causal, bool swa, bool is_2d, bool alibi, typename T>
+static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data) {
   //const auto & hparams = args.hparams;
     const auto & ubatch  = args.ubatch;
 
@@ -1894,6 +1899,11 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
     const int64_t n_kv     = args.n_kv;
     const int64_t n_stream = args.n_stream;
     const int64_t n_tps    = args.n_tps;
+
+    T val_zero;
+    T val_ninf;
+    kq_mask_put(val_zero, 0.0f);
+    kq_mask_put(val_ninf, -INFINITY);
 
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
@@ -2013,21 +2023,21 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
                 }
 
                 if (alibi) {
-                    data[idst + j] = -std::abs(p0 - p1);
+                    kq_mask_put(data[idst + j], -std::abs(p0 - p1));
                 } else {
-                    data[idst + j] = 0.0f;
+                    data[idst + j] = val_zero;
                 }
 
                 continue;
 skip:
-                data[idst + j] = -INFINITY;
+                data[idst + j] = val_ninf;
             }
         }
     }
 }
 
-template<bool causal, bool swa, bool is_2d>
-static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * data) {
+template<bool causal, bool swa, bool is_2d, typename T>
+static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data) {
     const bool alibi = args.hparams.use_alibi;
     if (alibi) {
         set_input_kq_mask_impl<causal, swa, is_2d, true> (args, data);
@@ -2036,8 +2046,8 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
     }
 }
 
-template<bool causal, bool swa>
-static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * data) {
+template<bool causal, bool swa, typename T>
+static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data) {
     const bool is_2d = args.ubatch->is_pos_2d();
     if (is_2d) {
         set_input_kq_mask_impl<causal, swa, true> (args, data);
@@ -2046,8 +2056,8 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
     }
 }
 
-template<bool causal>
-static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * data) {
+template<bool causal, typename T>
+static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data) {
     const bool swa = args.swa_type != LLAMA_SWA_TYPE_NONE;
     if (swa) {
         set_input_kq_mask_impl<causal, true> (args, data);
@@ -2060,7 +2070,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     const uint32_t n_tokens = ubatch->n_tokens;
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-    float * data = (float *) dst->data;
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16);
 
     const int64_t n_kv     = dst->ne[0];
     const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
@@ -2084,10 +2094,18 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_tps            =*/ n_tps,
     };
 
-    if (causal_attn) {
-        set_input_kq_mask_impl<true> (args, data);
+    const auto fill = [&](auto * data) {
+        if (causal_attn) {
+            set_input_kq_mask_impl<true> (args, data);
+        } else {
+            set_input_kq_mask_impl<false>(args, data);
+        }
+    };
+
+    if (dst->type == GGML_TYPE_F16) {
+        fill((ggml_fp16_t *) dst->data);
     } else {
-        set_input_kq_mask_impl<false>(args, data);
+        fill((float *) dst->data);
     }
 
     //const int64_t t_end = ggml_time_us();
@@ -2096,9 +2114,11 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 }
 
 bool llama_kv_cache::get_visible_ranges(int32_t * dst, uint32_t n_kv, const llama_ubatch * ubatch) const {
-    if (swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch->is_pos_2d()) {
+    if (swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi) {
         return false;
     }
+    // M-RoPE: cells of one position (an image) hide from each other by their x and y, which a range cannot say
+    const bool is_2d = ubatch->is_pos_2d();
     if (ubatch->seq_id == nullptr || ubatch->n_tokens == 0 || ubatch->seq_id[ubatch->n_tokens - 1] == nullptr) {
         return dst == nullptr;  // the ubatch of a graph reserve names a sequence for its first tokens only
     }
@@ -2134,7 +2154,7 @@ bool llama_kv_cache::get_visible_ranges(int32_t * dst, uint32_t n_kv, const llam
                 const llama_pos pos = cells.pos_get(j);
                 if (r.end == 0) {
                     r.begin = j;
-                } else if (j != r.end || pos < prev) {
+                } else if (j != r.end || pos < prev || (is_2d && pos == prev)) {
                     return false;
                 }
                 r.end = j + 1;
@@ -3123,6 +3143,11 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 }
 
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (dst->type == GGML_TYPE_I32) {
+        GGML_ASSERT(causal_attn && ggml_backend_buffer_is_host(dst->buffer));
+        GGML_ASSERT(kv->get_visible_ranges((int32_t *) dst->data, n_kv, ubatch));
+        return;
+    }
     kv->set_input_kq_mask(dst, ubatch, causal_attn);
 }
 

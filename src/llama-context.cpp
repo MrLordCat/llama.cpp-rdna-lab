@@ -57,8 +57,9 @@ static llm_graph_type llama_ctx_type_to_graph_type(llama_context_type ctx_type) 
 // RPC: pin the F16 cast of the single-sequence causal attention mask to the
 // first non-RPC backend. The RPC server regenerates causal masks internally
 // (FA src[3] = NULL), so the cast must not live on the RPC backend: the set is
-// skipped by name in the RPC buffer, and the get is avoided by locality. The
-// F32 mask itself must stay on host (llama_kv_cache::set_input_kq_mask asserts
+// skipped by name in the RPC buffer, and the get is avoided by locality. Masks
+// of a KV cache are written in f16 at once (R190) and have no cast to pin. The
+// mask itself must stay on host (llama_kv_cache::set_input_kq_mask asserts
 // a host buffer) and is filled locally.
 //
 // Additionally, pin every FA node ("__fattn__-<il>") to the backend that owns
@@ -1048,6 +1049,31 @@ void llama_context::sched_reserve() {
         }
 
         cparams.auto_fa = false;
+    }
+
+    // R190: cell ranges instead of the dense mask, where every flash attention of the graph runs on a ROCm card that takes them.
+    // Models that select cells (indexer_top_k) read the dense mask elsewhere; with several sequences the cells interleave.
+    cparams.fa_range = false;
+    const char * env_fa_range = std::getenv("LLAMA_FA_RANGE");
+    if (cparams.flash_attn && memory && cparams.n_seq_max == 1 && model.hparams.indexer_top_k == 0 &&
+            (env_fa_range == nullptr || std::atoi(env_fa_range) != 0)) {
+        cparams.fa_range = true;
+        auto * gf = graph_reserve(1, n_seqs, n_outputs, mctx.get(), true);
+        if (!gf) {
+            throw std::runtime_error("failed to reserve graph for the Flash Attention range check");
+        }
+        int n_range = 0;
+        bool ok = true;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+            ggml_tensor * n = ggml_graph_node(gf, i);
+            if (n->op == GGML_OP_FLASH_ATTN_EXT && n->src[3] && n->src[3]->type == GGML_TYPE_I32) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_sched_get_tensor_backend(sched.get(), n));
+                ok = ok && strncmp(ggml_backend_dev_name(dev), "ROCm", 4) == 0 && ggml_backend_dev_supports_op(dev, n);
+                n_range++;
+            }
+        }
+        cparams.fa_range = ok && n_range > 0;
+        LLAMA_LOG_INFO("%s: Flash Attention mask: %s\n", __func__, cparams.fa_range ? "cell ranges" : "dense");
     }
 
     if (cparams.auto_fgdn) {

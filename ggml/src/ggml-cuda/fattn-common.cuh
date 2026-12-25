@@ -216,6 +216,48 @@ static inline bool ggml_cuda_flash_attn_ext_use_rdna4_f8_native_v(
 #endif
 }
 
+// R190: the kernels that take an I32 mask, the visible cell range of each token: f8 values, heads of 128 or 256
+static inline bool ggml_cuda_flash_attn_ext_range_mask_ok(const int device, const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * mask = dst->src[3];
+    float max_bias = 0.0f, logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    return mask != nullptr && mask->type == GGML_TYPE_I32 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+        Q->ne[3] == 1 && (Q->ne[0] == 128 || Q->ne[0] == 256) && dst->src[4] == nullptr &&
+        max_bias == 0.0f && logit_softcap == 0.0f &&
+        ggml_cuda_flash_attn_ext_use_rdna4_f8_native_v(device, dst);
+}
+
+// R190: rows from which the eight-wave D=128 kernels replace the four-wave ones and the MMA kernel
+static inline bool ggml_cuda_flash_attn_ext_rdna4_wmma128_rows(const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_ROCM_FATTN_WMMA128");
+        return env == nullptr || strcmp(env, "0") != 0;
+    }();
+    return enabled && dst->src[0]->ne[0] == 128 && dst->src[0]->ne[1] >= 128;
+}
+
+// R190: f16 keys and values with heads of 128. With 3072 cells, 1024 rows and 16 Q heads per K/V head the WMMA body
+// takes 1.56 ms where the MMA kernel takes 3.0, and it sums the scores in fp32 instead of fp16.
+static inline bool ggml_cuda_flash_attn_ext_use_rdna4_f16_wmma128(
+        const int device, const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ROCWMMA_FATTN)
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    return ggml_cuda_flash_attn_ext_rdna4_wmma128_rows(dst) &&
+        GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) &&
+        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && V->ne[0] == 128 &&
+        K->ne[1] % FATTN_KQ_STRIDE == 0 && logit_softcap == 0.0f;
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static inline ggml_cuda_flash_attn_ext_chunked_extra_data
 ggml_cuda_flash_attn_ext_get_chunked_extra_data(const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
@@ -1182,7 +1224,7 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1279,7 +1321,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (mask && mask->type == GGML_TYPE_F16 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask->nb[1] / sizeof(half2);
         const int s33 = mask->nb[3] / sizeof(half2);
 

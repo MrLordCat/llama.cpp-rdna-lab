@@ -53,7 +53,7 @@ __device__ unsigned long long g_d138_fa_phase[6];
 // D == head size, VKQ_stride == num VKQ rows calculated in parallel:
 template<int D, int ncols, int nwarps, int VKQ_stride, typename KQ_acc_t,
     bool use_logit_softcap, bool q8_v_direct = false, bool write_meta_single = false,
-    bool native_f8_kq = false, bool native_f8_v = false, bool gqa_cols = false, int gqa_tok = 1>
+    bool native_f8_kq = false, bool native_f8_v = false, bool gqa_cols = false, int gqa_tok = 1, bool mask_range = false>
 __launch_bounds__(nwarps*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void flash_attn_ext_f16(
         const char * __restrict__ Q,
@@ -169,6 +169,21 @@ static __global__ void flash_attn_ext_f16(
     const half  * maskh  = (const half  *) (mask + nb33*(sequence % ne33)                           + nb31*ic0);
     const half2 * mask2  = (const half2 *)  maskh;
     const float * sinksf = (const float *) sinks;
+
+    // R190: the I32 mask [2, tokens] holds the first visible cell and the number of visible cells of each token
+    static_assert(!mask_range || std::is_same<KQ_acc_t, float>::value, "the range mask needs fp32 scores");
+    const int32_t * ranges = (const int32_t *) (mask + nb31*ic0);
+    int range_lo[ncols/nwarps];
+    int range_hi[ncols/nwarps];
+    if constexpr (mask_range) {
+#pragma unroll
+        for (int j0 = 0; j0 < ncols; j0 += nwarps) {
+            const int j = j0 + threadIdx.y;
+            const bool live = col_live(j);
+            range_lo[j0/nwarps] = live ? ranges[2*col_tok(j)] : 0;
+            range_hi[j0/nwarps] = live ? ranges[2*col_tok(j)] + ranges[2*col_tok(j) + 1] : INT_MAX;
+        }
+    }
 
     const int stride_Q  = nb01 / sizeof(float);
     const int stride_Qh = nb02 / sizeof(float);
@@ -287,7 +302,18 @@ static __global__ void flash_attn_ext_f16(
     __syncthreads();
 
     // Iterate over ne11 == previous tokens:
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    int k_VKQ_min = 0;
+    int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    if constexpr (mask_range) {
+        // the cells that some token of this tile sees
+        k_VKQ_min = ne11;
+        k_VKQ_max = 0;
+        for (int t = 0; t < (gqa_cols ? gqa_tok : ncols) && ic0 + t < int(ne01.z); ++t) {
+            k_VKQ_min = min(k_VKQ_min, ranges[2*t]);
+            k_VKQ_max = max(k_VKQ_max, ranges[2*t] + ranges[2*t + 1]);
+        }
+        k_VKQ_max = min(k_VKQ_max, ne11);
+    }
     // D138 probe state (compile-time, GGML_D138_PHASE): one representative
     // thread per block records the phase boundaries and the counters are
     // flushed once after the KV loop.
@@ -305,6 +331,9 @@ static __global__ void flash_attn_ext_f16(
 #define D138_MARK(slot) ((void) 0)
 #endif
     for (int k_VKQ_0 = blockIdx.y*FATTN_KQ_STRIDE; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*FATTN_KQ_STRIDE) {
+        if (mask_range && k_VKQ_0 + FATTN_KQ_STRIDE <= k_VKQ_min) {
+            continue;
+        }
         // Calculate tile of KQ:
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < FATTN_KQ_STRIDE; i_KQ_0 += KQ_stride_tc) {
@@ -367,8 +396,15 @@ static __global__ void flash_attn_ext_f16(
                 for (int k0 = 0; k0 < FATTN_KQ_STRIDE; k0 += warp_size) {
                     const int k = k0 + threadIdx.x;
 
-                    KQ_f_tmp[k0/warp_size] += (mask != nullptr && col_live(j)) ?
-                        __half2float(slopeh_j*maskh[col_tok(j)*(nb31/sizeof(half)) + k_VKQ_0 + k]) : 0.0f;
+                    if constexpr (mask_range) {
+                        // below KQ_max_f of a column that has seen no cell yet, so its softmax gives 0
+                        if (k_VKQ_0 + k < range_lo[j0/nwarps] || k_VKQ_0 + k >= range_hi[j0/nwarps]) {
+                            KQ_f_tmp[k0/warp_size] = -FLT_MAX;
+                        }
+                    } else {
+                        KQ_f_tmp[k0/warp_size] += (mask != nullptr && col_live(j)) ?
+                            __half2float(slopeh_j*maskh[col_tok(j)*(nb31/sizeof(half)) + k_VKQ_0 + k]) : 0.0f;
+                    }
                     KQ_max_new = max(KQ_max_new, KQ_f_tmp[k0/warp_size] + FATTN_KQ_MAX_OFFSET);
                 }
                 KQ_max_new = warp_reduce_max<warp_size>(KQ_max_new);
@@ -959,6 +995,17 @@ static void launch_fattn_chunked_q8_wmma(
     }
 }
 
+// the fp32-score body for f8 values, with a dense f16 mask or with the visible cell range of each token
+template <int D, int cols_per_block, int nwarps, int frag_m, bool native_f8_kq, bool gqa_cols = false, int gqa_tok = 1>
+static fattn_kernel_t ggml_cuda_fattn_wmma_f8_kernel(const ggml_tensor * mask) {
+    constexpr int stride = get_VKQ_stride(D, nwarps, frag_m);
+    fattn_kernel_t dense = flash_attn_ext_f16<D, cols_per_block, nwarps, stride, float, false, false, false,
+        native_f8_kq, true, gqa_cols, gqa_tok, false>;
+    fattn_kernel_t range = flash_attn_ext_f16<D, cols_per_block, nwarps, stride, float, false, false, false,
+        native_f8_kq, true, gqa_cols, gqa_tok, true>;
+    return mask != nullptr && mask->type == GGML_TYPE_I32 ? range : dense;
+}
+
 template <int D, int cols_per_block, typename KQ_acc_t, int nwarps = 4, bool f8_native_only = false>
 void ggml_cuda_flash_attn_ext_wmma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV = dst;
@@ -990,16 +1037,14 @@ void ggml_cuda_flash_attn_ext_wmma_f16_case(ggml_backend_cuda_context & ctx, ggm
         }();
         const ggml_tensor * Q = dst->src[0];
         const ggml_tensor * K = dst->src[1];
-        const bool gqa_shape = Q->ne[1] == 1 && K->ne[2] > 0 && Q->ne[2] % K->ne[2] == 0 &&
+        const ggml_tensor * mask = dst->src[3];
+        const bool gqa_shape = f8_native_kq && Q->ne[1] == 1 && K->ne[2] > 0 && Q->ne[2] % K->ne[2] == 0 &&
             Q->ne[2] / K->ne[2] > 1 && Q->ne[2] / K->ne[2] <= cols_per_block &&
             KQV->type == GGML_TYPE_F32;
         if (gqa_cols_enabled && gqa_shape) {
             const bool gqa_cols = true;
-            GGML_ASSERT(f8_native_kq);
             if (logit_softcap == 0.0f) {
-                f8_kernel = flash_attn_ext_f16<
-                    D, cols_per_block, nwarps, get_VKQ_stride(D, nwarps, frag_m),
-                    float, false, false, false, true, true, gqa_cols>;
+                f8_kernel = ggml_cuda_fattn_wmma_f8_kernel<D, cols_per_block, nwarps, frag_m, true, gqa_cols>(mask);
             } else {
                 f8_kernel = flash_attn_ext_f16<
                     D, cols_per_block, nwarps, get_VKQ_stride(D, nwarps, frag_m),
@@ -1031,9 +1076,7 @@ void ggml_cuda_flash_attn_ext_wmma_f16_case(ggml_backend_cuda_context & ctx, ggm
             dst->src[4] == nullptr && KQV->type == GGML_TYPE_F32;
         if (gqa_cols_enabled && gqa_tok_enabled && gqa_tok_shape && f8_native_kq) {
             if (logit_softcap == 0.0f) {
-                f8_kernel = flash_attn_ext_f16<
-                    D, cols_per_block, nwarps, get_VKQ_stride(D, nwarps, frag_m),
-                    float, false, false, false, true, true, true, gqa_tok>;
+                f8_kernel = ggml_cuda_fattn_wmma_f8_kernel<D, cols_per_block, nwarps, frag_m, true, true, gqa_tok>(mask);
             } else {
                 f8_kernel = flash_attn_ext_f16<
                     D, cols_per_block, nwarps, get_VKQ_stride(D, nwarps, frag_m),
@@ -1052,15 +1095,9 @@ void ggml_cuda_flash_attn_ext_wmma_f16_case(ggml_backend_cuda_context & ctx, ggm
             return;
         }
         if (logit_softcap == 0.0f) {
-            if (f8_native_kq) {
-                f8_kernel = flash_attn_ext_f16<
-                    D, cols_per_block, nwarps, get_VKQ_stride(D, nwarps, frag_m),
-                    float, false, false, false, true, true>;
-            } else {
-                f8_kernel = flash_attn_ext_f16<
-                    D, cols_per_block, nwarps, get_VKQ_stride(D, nwarps, frag_m),
-                    float, false, false, false, false, true>;
-            }
+            f8_kernel = f8_native_kq ?
+                ggml_cuda_fattn_wmma_f8_kernel<D, cols_per_block, nwarps, frag_m, true>(mask) :
+                ggml_cuda_fattn_wmma_f8_kernel<D, cols_per_block, nwarps, frag_m, false>(mask);
         } else {
             if (f8_native_kq) {
                 f8_kernel = flash_attn_ext_f16<
@@ -1086,6 +1123,42 @@ void ggml_cuda_flash_attn_ext_wmma_f16_case(ggml_backend_cuda_context & ctx, ggm
         // wave specialization above; D112 deliberately permits KQ only.
         if constexpr ((D == 64 || D == 80 || D == 96 || D == 112 || D == 128 || D == 256) &&
                 cols_per_block == 16) {
+            if constexpr (D == 128) {
+                // R190: the D138 packing (columns = the Q heads of one K/V head) for heads of 128. Muse Glimmer has
+                // 32 Q heads on 2 K/V heads: one tile per head read every K/V row 16 times. A tile here serves one
+                // token, so it pays while the tokens need fewer tiles than the heads do.
+                static const bool gqa_cols_enabled = [] {
+                    const char * env = std::getenv("GGML_ROCM_FATTN_F8_GQA_COLS");
+                    return env == nullptr || env[0] == '\0' || env[0] != '0';
+                }();
+                const ggml_tensor * Q = dst->src[0];
+                const ggml_tensor * K = dst->src[1];
+                const ggml_tensor * mask = dst->src[3];
+                const int64_t gqa_ratio = K->ne[2] > 0 && Q->ne[2] % K->ne[2] == 0 ? Q->ne[2] / K->ne[2] : 1;
+                if (gqa_cols_enabled && f8_native_v && logit_softcap == 0.0f && dst->src[4] == nullptr &&
+                        gqa_ratio > 1 && gqa_ratio <= cols_per_block && Q->ne[1] < gqa_ratio) {
+                    fattn_kernel = f8_native_kq ?
+                        ggml_cuda_fattn_wmma_f8_kernel<D, cols_per_block, nwarps, frag_m, true,  true>(mask) :
+                        ggml_cuda_fattn_wmma_f8_kernel<D, cols_per_block, nwarps, frag_m, false, true>(mask);
+                    launch_fattn<D, 1, cols_per_block>(
+                        ctx, dst, fattn_kernel, nwarps, 0, FATTN_KQ_STRIDE,
+                        !f8_native_kq, false, false, warp_size);
+                    return;
+                }
+                // Prompt rows: eight waves share a tile's KQ and P*V work and need half the registers each. At 50K cells,
+                // 1024 rows: 27.2 -> 21.9 ms with f8 keys, 29.3 -> 27.3 with f16 keys (32 columns were slower)
+                const bool range = mask != nullptr && mask->type == GGML_TYPE_I32;
+                if (f8_native_v && logit_softcap == 0.0f && (range || ggml_cuda_flash_attn_ext_rdna4_wmma128_rows(dst))) {
+                    constexpr int nw = 8;
+                    fattn_kernel = f8_native_kq ?
+                        ggml_cuda_fattn_wmma_f8_kernel<D, cols_per_block, nw, frag_m, true>(mask) :
+                        ggml_cuda_fattn_wmma_f8_kernel<D, cols_per_block, nw, frag_m, false>(mask);
+                    launch_fattn<D, cols_per_block, 1>(
+                        ctx, dst, fattn_kernel, nw, 0, FATTN_KQ_STRIDE,
+                        !f8_native_kq, false, false, warp_size);
+                    return;
+                }
+            }
             if (logit_softcap == 0.0f) {
                 if constexpr (D == 64 || D == 128 || D == 256) {
                     if (f8_native_kq && f8_native_v) {
@@ -1135,6 +1208,17 @@ void ggml_cuda_flash_attn_ext_wmma_f16_case(ggml_backend_cuda_context & ctx, ggm
             return;
         } else {
             GGML_ABORT("native FP8 route outside the D099 resource matrix");
+        }
+    }
+
+    if constexpr (D == 128 && cols_per_block == 16) {
+        if (ggml_cuda_flash_attn_ext_use_rdna4_f16_wmma128(ctx.device, dst)) {
+            // R190: f16 keys and values, heads of 128, prompt rows (the window cache of Muse Glimmer)
+            constexpr int nw = 8;
+            launch_fattn<D, cols_per_block, 1>(
+                ctx, dst, flash_attn_ext_f16<D, cols_per_block, nw, get_VKQ_stride(D, nw, frag_m), float, false>,
+                nw, 0, FATTN_KQ_STRIDE, true, true, false, warp_size);
+            return;
         }
     }
 
@@ -1298,6 +1382,13 @@ void ggml_cuda_flash_attn_ext_wmma_f16(ggml_backend_cuda_context & ctx, ggml_ten
             default:
                 GGML_ABORT("native FP8 dispatch outside the D099 head-dimension matrix");
         }
+        return;
+    }
+
+    if (ggml_cuda_flash_attn_ext_use_rdna4_f16_wmma128(ctx.device, dst)) {
+        constexpr int cols_per_block = 16;
+        trace_dispatch(cols_per_block);
+        ggml_cuda_flash_attn_ext_wmma_f16_case<128, cols_per_block, float>(ctx, dst);
         return;
     }
 

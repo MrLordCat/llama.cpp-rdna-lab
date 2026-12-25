@@ -4131,6 +4131,93 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         tst.test("Hello, world!\nWhat's up?").tools({ python_tool }).expect(message_assist).expect_reconstruction().run();
     }
 
+    // Muse Glimmer 1.5 format tests
+    {
+        auto tst = peg_tester("models/templates/meta-models-Muse-Glimmer-1.5.jinja", detailed_debug);
+
+        const std::string call =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
+
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test(" to=self<|message|>I'm\nthinking")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .is_partial(true)
+            .expect_reasoning("I'm\nthinking")
+            .run();
+
+        // the call as the first message of the turn
+        tst.test(" to=special_function<|message|>" + call)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call)
+            .run();
+
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=special_function<|message|>" + call)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        // text for the user between the reasoning and the call
+        tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|><|start|>assistant to=special_function<|message|>" + call)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_with_content_and_tool_call("Hello, world!\nWhat's up?", "special_function", "{\"arg1\":1}"))
+            .run();
+
+        // several calls are several messages
+        tst.test(" to=special_function<|message|>" + call + "<|eom|><|start|>assistant to=special_function_with_opt<|message|>"
+                 "<atem:function_calls>\n"
+                 "<atem:invoke name=\"special_function_with_opt\">\n"
+                 "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+                 "<atem:parameter name=\"arg2\">2</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .parallel_tool_calls(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        // strings are raw: quotes and line breaks stay as they are
+        tst.test(" to=python<|message|><atem:function_calls>\n<atem:invoke name=\"python\">\n"
+                 "<atem:parameter name=\"code\">print(\"a < b\")\n# end\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
+            .tools({ python_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "python", R"({"code": "print(\"a < b\")\n# end\n"})", {} } })
+            .run();
+
+        // markup inside the answer or the reasoning is text
+        tst.test(" to=self<|message|>I could use " + call + " here<|eom|><|start|>assistant to=user<|message|>Like this:\n" + call)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I could use " + call + " here")
+            .expect_content("Like this:\n" + call)
+            .run();
+
+        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
+                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
     // GPT-OSS format tests
     {
         auto tst = peg_tester("models/templates/openai-gpt-oss-120b.jinja", detailed_debug);

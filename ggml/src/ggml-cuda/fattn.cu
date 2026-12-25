@@ -368,6 +368,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
 
+    // an I32 mask holds the visible cell range of each token
+    if (mask && mask->type != GGML_TYPE_F16 && !ggml_cuda_flash_attn_ext_range_mask_ok(device, dst)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
@@ -556,6 +561,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) && gqa_opt_applies && Q->ne[0] <= 128 && Q->ne[0] != 40 && Q->ne[0] != 72) {
+        if (ggml_cuda_flash_attn_ext_use_rdna4_f16_wmma128(device, dst)) {
+            return BEST_FATTN_KERNEL_WMMA_F16;
+        }
+
         int gqa_ratio_eff = 1;
         const int ncols2_max = Q->ne[0] == 576 ? 16 : 8;
         while (gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {

@@ -7557,6 +7557,9 @@ struct test_flash_attn_ext : public test_case {
     const bool kv_alias;
     const int64_t n_kv_max; // D147: sparse FA hint (op_params[4]), 0 = dense
 
+    // R190: the mask is I32 [2, nb], the visible cell range of each row
+    bool mask_range = false;
+
     std::string vars() override {
         return VARS_TO_STR16(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_alias, n_kv_max);
     }
@@ -7647,7 +7650,7 @@ struct test_flash_attn_ext : public test_case {
 
         ggml_tensor * m = nullptr;
         if (mask) {
-            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
+            m = mask_range ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, nb) : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
             ggml_set_name(m, "m");
         }
 
@@ -7677,7 +7680,17 @@ struct test_flash_attn_ext : public test_case {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else if (strcmp(t->name, "m") == 0) {
-                if (n_kv_max > 0) {
+                if (mask_range) {
+                    // [first visible cell, number of cells]: causal rows that end anywhere in the cache
+                    std::vector<int32_t> ranges(2*nb);
+                    const int64_t begin = kv/7;
+                    for (int64_t i = 0; i < nb; ++i) {
+                        const int64_t end = begin + 1 + (kv - begin - 1)*(i + 1)/nb;
+                        ranges[2*i + 0] = (int32_t) begin;
+                        ranges[2*i + 1] = (int32_t) (end - begin);
+                    }
+                    ggml_backend_tensor_set(t, ranges.data(), 0, ranges.size()*sizeof(int32_t));
+                } else if (n_kv_max > 0) {
                     init_tensor_kq_mask_sparse(t, n_kv_max);
                 } else {
                     init_tensor_kq_mask(t);
@@ -8308,6 +8321,23 @@ struct test_flash_attn_ext_f8_rocm : public test_flash_attn_ext {
     double max_nmse_err(ggml_backend_t backend) override {
         GGML_UNUSED(backend);
         return max_nmse_err();
+    }
+};
+
+// R190: the native f8 V route with f8 or f16 keys, with a dense mask or with the visible cell range of each token
+struct test_flash_attn_ext_f8_range : public test_flash_attn_ext_f8_rocm {
+    test_flash_attn_ext_f8_range(int64_t hsk, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, ggml_type type_K, bool range)
+          : test_flash_attn_ext_f8_rocm(hsk, hsk, nh, {gqa, 1}, kv, nb, true, false, 0, 0,
+              GGML_PREC_F32, type_K, GGML_TYPE_F8_E4M3) {
+        mask_range = range;
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",range=" + (mask_range ? "1" : "0");
+    }
+
+    double max_nmse_err() override {
+        return 1e-3;
     }
 };
 
@@ -10335,6 +10365,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     // Qwen3.6 decode shape used by the RDNA4 grouped-head vector FA path.
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    // R190: Muse Glimmer (128, 2 K/V heads x 16) and Qwen3.8 (256, 4 x 6): answer, draft verify, short and full ubatch
+    for (bool range : { false, true }) {
+        for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
+            for (int64_t nb : { 1, 4, 20, 200, 1024 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_f8_range(128, 2, 16, 2304, nb, type_K, range));
+                test_cases.emplace_back(new test_flash_attn_ext_f8_range(256, 4,  6, 2304, nb, type_K, range));
+            }
+        }
+    }
+    // R190: f16 keys and values, heads of 128, prompt rows
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2304,  200, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2304, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // D098 G2: ROCm FP8 reference route, prefill and decode. Each test picks
     // its own dispatch env before supports_op (see select_dispatch_env).
     test_cases.emplace_back(new test_flash_attn_ext_f8_reference(256, 256, 4, {6, 1}, 512, 16, true));

@@ -8282,7 +8282,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             memset(VKQ32, 0, DV*sizeof(float));
         }
 
-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const char * mask_row = mask ? (const char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3] : NULL;
+        // an i32 mask is the visible cell range [begin, begin + count) of each row
+        const int32_t     * rp = mask && mask->type == GGML_TYPE_I32 ? (const int32_t *) mask_row : NULL;
+        const ggml_fp16_t * mp = rp ? NULL : (const ggml_fp16_t *) mask_row;
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -8300,6 +8303,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+            if (rp && (ic < rp[0] || ic >= (int64_t) rp[0] + rp[1])) {
+                continue;
+            }
             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
                 continue;
@@ -8563,9 +8569,14 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             if (mask) {
                 bool can_skip = true;
                 for (int tq = 0; tq < tile_rows; tq++) {
-                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                    const char * mask_row = (const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3];
+                    // an i32 mask is the visible cell range [begin, begin + count) of each row
+                    const int32_t     * rp_row = mask->type == GGML_TYPE_I32 ? (const int32_t *) mask_row : NULL;
+                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *) mask_row;
                     for (int tk = 0; tk < kv_tile; tk++) {
-                        mask32[tq * KV_TILE_SZ + tk] = slope * GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                        mask32[tq * KV_TILE_SZ + tk] = rp_row ?
+                            (ic + tk >= rp_row[0] && ic + tk < (int64_t) rp_row[0] + rp_row[1] ? 0.0f : -INFINITY) :
+                            slope * GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
                         if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
                             can_skip = false;
                         }

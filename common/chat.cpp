@@ -1645,6 +1645,132 @@ static common_chat_params common_chat_params_init_gigachat_v3(
     return data;
 }
 
+// R190: Muse Glimmer (Meta). The assistant turn is a list of messages, each with a recipient:
+//   <|start|>assistant to=self<|message|>REASONING<|eom|>
+//   <|start|>assistant to=commentary<|message|>TEXT BEFORE A TOOL CALL<|eom|>
+//   <|start|>assistant to=NAME<|message|><atem:function_calls>\n<atem:invoke name="NAME">\n
+//       <atem:parameter name="ARG">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>
+//   <|start|>assistant to=user<|message|>ANSWER<|eot|>
+// The generation prompt is "<|start|>assistant". Several tool calls are several messages.
+static common_chat_params common_chat_params_init_muse_glimmer(const common_chat_template &    tmpl,
+                                                               const autoparser::generation_params & inputs) {
+    common_chat_params data;
+
+    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking  = true;
+    data.thinking_start_tag = " to=self<|message|>";
+    data.thinking_end_tag   = "<|eom|>";
+    data.preserved_tokens   = {
+        "<|start|>", "<|message|>", "<|eom|>",
+    };
+
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto use_tools           = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto include_grammar     = has_response_format || use_tools;
+    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+
+    const std::string MESSAGE   = "<|message|>";
+    const std::string EOM       = "<|eom|>";
+    const std::string PARAM_END = "</atem:parameter>";
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto start = p.rule("start", p.literal("<|start|>assistant"));
+        auto end   = p.end();
+
+        if (extract_reasoning) {
+            p.rule("analysis", p.literal(" to=self" + MESSAGE) + p.reasoning(p.until(EOM)) + p.literal(EOM));
+        } else {
+            p.rule("analysis", p.literal(" to=self" + MESSAGE) + p.content(p.until(EOM)) + p.literal(EOM));
+        }
+        auto analysis = p.ref("analysis");
+        auto preamble = p.rule("preamble", p.literal(" to=commentary" + MESSAGE) + p.content(p.until(EOM)) + p.literal(EOM));
+        auto aside    = p.rule("aside", analysis | preamble);
+
+        auto to_user   = p.optional(p.literal(" to=user")) + p.literal(MESSAGE);
+        auto final_msg = p.rule("final", to_user + p.content(p.until(EOM)));
+
+        if (has_response_format) {
+            auto response = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+            auto response_format = p.rule("response-format", to_user +
+                ((p.literal("```json") + p.space() + response + p.space() + p.literal("```")) | response));
+            return p.zero_or_more(start + analysis) + start + response_format + end;
+        }
+
+        if (!use_tools) {
+            // nothing constrains the model here: drop what it writes after its answer or to a tool it does not have
+            auto unsolicited = p.rule("unsolicited", p.literal(" to=") + p.rest());
+            return p.zero_or_more(start + aside) + start + ((final_msg + p.optional(p.literal(EOM) + p.rest())) | unsolicited) + end;
+        }
+
+        auto tool_choice = p.choice();
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & function = tool.at("function");
+            std::string  name     = function.at("name");
+            auto         params   = function.contains("parameters") ? function.at("parameters") : json::object();
+
+            auto schema_info = common_schema_info();
+            schema_info.resolve_refs(params);
+
+            // arguments in any order, strings raw, everything else as JSON
+            auto any_arg  = p.choice();
+            bool has_args = false;
+            foreach_parameter(function, [&](const std::string & param_name, const json & param_schema, bool) {
+                auto value = schema_info.resolves_to_string(param_schema) ?
+                    p.tool_arg_raw_string(p.until(PARAM_END)) :
+                    p.tool_arg_json_value(p.schema(p.json(), "tool-" + name + "-arg-" + param_name + "-schema", param_schema, false));
+
+                any_arg |= p.rule("tool-" + name + "-arg-" + param_name, p.tool_arg(
+                    p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(p.literal(param_name)) + p.literal("\">")) +
+                    value +
+                    p.tool_arg_close(p.literal(PARAM_END))));
+                has_args = true;
+            });
+            auto args = has_args ? p.zero_or_more(any_arg + p.space()) : p.eps();
+
+            tool_choice |= p.rule("tool-" + name, p.tool(
+                p.tool_open(p.literal(" to=") + p.tool_name(p.literal(name)) + p.literal(MESSAGE + "<atem:function_calls>") + p.space() +
+                            p.literal("<atem:invoke name=\"" + name + "\">") + p.space()) +
+                args +
+                p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>"))));
+        });
+
+        auto tool_calls = p.rule("tool-calls", inputs.parallel_tool_calls ?
+            tool_choice + p.zero_or_more(p.literal(EOM) + start + tool_choice) :
+            p.eps() + tool_choice);
+
+        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            return p.zero_or_more(start + aside) + start + tool_calls + p.optional(p.literal(EOM)) + end;
+        }
+        // an answer may still be followed by calls
+        auto answer = final_msg + p.optional(p.literal(EOM) + start + tool_calls);
+        return p.zero_or_more(start + aside) + start + (tool_calls | answer) + p.optional(p.literal(EOM)) + end;
+    });
+
+    data.parser = parser.save();
+
+    if (include_grammar) {
+        // Every message starts with its recipient, so the grammar holds from the first token: the model cannot address a
+        // tool that does not exist.
+        data.grammar_lazy = false;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
+                builder.resolve_refs(schema);
+            });
+            if (has_response_format) {
+                auto schema = inputs.json_schema;
+                builder.resolve_refs(schema);
+            }
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+    }
+
+    return data;
+}
+
 static common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_template &    tmpl,
                                                                  const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -1824,6 +1950,32 @@ static void map_developer_role_to_system(json & messages) {
     }
 }
 
+
+// Puts the name of the called tool into every tool result that lacks it. The template of Muse Glimmer needs the name
+// and otherwise searches the whole conversation for the call, for every result: 15 s per turn at 1600 messages
+// (upstream issue 35808).
+static void tool_result_names(json & messages) {
+    const auto text = [](const json & obj, const char * key) {
+        const auto it = obj.find(key);
+        return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string();
+    };
+    std::map<std::string, std::string> names;
+    for (auto & msg : messages) {
+        if (msg.contains("tool_calls") && msg.at("tool_calls").is_array()) {
+            for (const auto & call : msg.at("tool_calls")) {
+                if (call.contains("function")) {
+                    names[text(call, "id")] = text(call.at("function"), "name");
+                }
+            }
+        }
+        if (text(msg, "role") == "tool" && text(msg, "name").empty()) {
+            const auto it = names.find(text(msg, "tool_call_id"));
+            if (it != names.end() && !it->second.empty()) {
+                msg["name"] = it->second;
+            }
+        }
+    }
+}
 
 // if first message is system and template does not support it, merge it with next message
 static void system_message_not_supported(json & messages) {
@@ -2089,6 +2241,12 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_deepseek_v3_2(tmpl, params);
     }
 
+    // Muse Glimmer: messages with a recipient, tool calls in <atem:...> markup
+    if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
+        LOG_DBG("Using specialized template: Muse Glimmer\n");
+        return common_chat_params_init_muse_glimmer(tmpl, params);
+    }
+
     // Gemma4 format detection
     if (src.find("'<|tool_call>call:'") != std::string::npos) {
         if (src.find("{#- OpenAI Chat Completions:") == std::string::npos) {
@@ -2163,6 +2321,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
     if (!tmpl.original_caps().supports_system_role) {
         workaround::system_message_not_supported(params.messages);
+    }
+
+    if (src.find("<atem:function_calls>") != std::string::npos) {
+        workaround::tool_result_names(params.messages);
     }
 
     if (tmpl.original_caps().supports_tool_calls) {
