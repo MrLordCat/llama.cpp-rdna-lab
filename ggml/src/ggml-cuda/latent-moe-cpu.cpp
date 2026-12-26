@@ -233,9 +233,118 @@ void ggml_lmoe_cpu_down(const uint8_t * down, int r0, int r1, const ggml_lmoe_bl
     }
 }
 
+static LMOE_INLINE void lmoe_pack(const ggml_lmoe_block & b, ggml_lmoe_x8 & g, int i) {
+    const __m256i q = _mm256_loadu_si256((const __m256i *) b.q);
+    // bytes + 128 summed in groups of 8, minus the offset
+    const __m256i s = _mm256_sad_epu8(_mm256_xor_si256(q, _mm256_set1_epi8(-128)), _mm256_setzero_si256());
+    const __m128i t = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+    g.c[i] = 12 * (_mm_cvtsi128_si32(t) + _mm_extract_epi32(t, 2) - 128 * GGML_LMOE_QK);
+    g.d[i] = b.d;
+    for (int k = 0; k < 8; k++) {
+        memcpy(g.q[k] + 4 * i, b.q + 4 * k, 4);
+    }
+}
+
+LMOE_TARGET void ggml_lmoe_cpu_pack(const ggml_lmoe_block * in, ggml_lmoe_x8 * out, int n_groups) {
+    for (int b = 0; b < 8 * n_groups; b++) {
+        lmoe_pack(in[b], out[b / 8], b % 8);
+    }
+}
+
+// one row of NG groups of 8 blocks times the vectors of n tokens; y[t * stride]
+template <int NG>
+static LMOE_INLINE void lmoe_row8(const uint8_t * w, const ggml_lmoe_x8 * const * x, int n, float * y, int stride) {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
+    const __m256i m4  = _mm256_set1_epi8(15);
+    const __m256i one = _mm256_set1_epi16(1);
+    __m256 acc[GGML_LMOE_CPU_TOKENS][4];
+    for (int t = 0; t < n; t++) {
+        for (int i = 0; i < 4; i++) {
+            acc[t][i] = _mm256_setzero_ps();
+        }
+    }
+    for (int g = 0; g < NG; g++) {
+        const uint8_t * p = w + (size_t) g * 8 * GGML_LMOE_BLOCK;
+        uint64_t e = 0;
+        for (int i = 0; i < 8; i++) {
+            e |= (uint64_t) p[i * GGML_LMOE_BLOCK] << (8 * i);
+        }
+        const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) e)), 23));
+        __m256i r[4];
+        for (int i = 0; i < 4; i++) {
+            r[i] = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) (p + i * GGML_LMOE_BLOCK + 1))),
+                    _mm_loadu_si128((const __m128i *) (p + (i + 4) * GGML_LMOE_BLOCK + 1)), 1);
+        }
+        const __m256i a0 = _mm256_unpacklo_epi32(r[0], r[1]), a1 = _mm256_unpackhi_epi32(r[0], r[1]);
+        const __m256i a2 = _mm256_unpacklo_epi32(r[2], r[3]), a3 = _mm256_unpackhi_epi32(r[2], r[3]);
+        const __m256i b[4] = { _mm256_unpacklo_epi64(a0, a2), _mm256_unpackhi_epi64(a0, a2), _mm256_unpacklo_epi64(a1, a3), _mm256_unpackhi_epi64(a1, a3) };
+        __m256i v[8];  // the low nibbles are the values 0-15 of a block, the high ones 16-31
+        for (int i = 0; i < 4; i++) {
+            v[i]     = _mm256_shuffle_epi8(lut, _mm256_and_si256(b[i], m4));
+            v[i + 4] = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(b[i], 4), m4));
+        }
+        for (int t = 0; t < n; t++) {
+            const ggml_lmoe_x8 & xg = x[t][g];
+            // a pair is at most 2 * 24 * 127, four of them fit 16 bits
+            __m256i s0 = _mm256_maddubs_epi16(v[0], _mm256_load_si256((const __m256i *) xg.q[0]));
+            __m256i s1 = _mm256_maddubs_epi16(v[4], _mm256_load_si256((const __m256i *) xg.q[4]));
+            for (int k = 1; k < 4; k++) {
+                s0 = _mm256_add_epi16(s0, _mm256_maddubs_epi16(v[k],     _mm256_load_si256((const __m256i *) xg.q[k])));
+                s1 = _mm256_add_epi16(s1, _mm256_maddubs_epi16(v[k + 4], _mm256_load_si256((const __m256i *) xg.q[k + 4])));
+            }
+            const __m256i s = _mm256_sub_epi32(_mm256_add_epi32(_mm256_madd_epi16(s0, one), _mm256_madd_epi16(s1, one)),
+                    _mm256_load_si256((const __m256i *) xg.c));
+            acc[t][g & 3] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_load_ps(xg.d)), _mm256_cvtepi32_ps(s), acc[t][g & 3]);
+        }
+    }
+    for (int t = 0; t < n; t++) {
+        y[t * stride] = lmoe_sum(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+    }
+}
+
+LMOE_TARGET void ggml_lmoe_cpu_expert(const uint8_t * up, const uint8_t * down, const ggml_lmoe_x8 * const * x, ggml_lmoe_x8 * h, float * const * out,
+        int n_all, float inv_limit, float limit) {
+    const __m256 vi = _mm256_set1_ps(inv_limit);
+    const __m256 vl = _mm256_set1_ps(limit);
+    for (int first = 0; first < n_all; first += GGML_LMOE_CPU_TOKENS) {
+        const int n = std::min(n_all - first, GGML_LMOE_CPU_TOKENS);
+        const ggml_lmoe_x8 * hp[GGML_LMOE_CPU_TOKENS];
+        for (int t = 0; t < n; t++) {
+            hp[t] = h + (size_t) t * GGML_LMOE_NG_FF;
+        }
+        for (int b = 0; b < GGML_LMOE_NB_FF; b++) {
+            alignas(32) float y[GGML_LMOE_CPU_TOKENS][GGML_LMOE_QK];
+            for (int r = 0; r < GGML_LMOE_QK; r++) {
+                const uint8_t * p = up + (size_t) (b * GGML_LMOE_QK + r) * GGML_LMOE_ROW_UP;
+                for (size_t o = 0; o < GGML_LMOE_ROW_UP; o += 64) {
+                    _mm_prefetch((const char *) p + 2048 + o, _MM_HINT_T0);
+                }
+                lmoe_row8<GGML_LMOE_NG_IN>(p, x + first, n, y[0] + r, GGML_LMOE_QK);
+            }
+            for (int t = 0; t < n; t++) {
+                for (int r = 0; r < GGML_LMOE_QK; r += 8) {
+                    _mm256_store_ps(y[t] + r, lmoe_act(_mm256_load_ps(y[t] + r), vi, vl));
+                }
+                ggml_lmoe_block q;
+                lmoe_quantize(y[t], q);
+                lmoe_pack(q, h[(size_t) t * GGML_LMOE_NG_FF + b / 8], b % 8);
+            }
+        }
+        for (int r = 0; r < GGML_LMOE_N_IN; r++) {
+            float y[GGML_LMOE_CPU_TOKENS];
+            lmoe_row8<GGML_LMOE_NG_FF>(down + (size_t) r * GGML_LMOE_ROW_DOWN, hp, n, y, 1);
+            for (int t = 0; t < n; t++) {
+                out[first + t][r] = y[t];
+            }
+        }
+    }
+}
+
 #else
 
 bool ggml_lmoe_cpu_supported() { return false; }
+void ggml_lmoe_cpu_pack(const ggml_lmoe_block *, ggml_lmoe_x8 *, int) {}
+void ggml_lmoe_cpu_expert(const uint8_t *, const uint8_t *, const ggml_lmoe_x8 * const *, ggml_lmoe_x8 *, float * const *, int, float, float) {}
 void ggml_lmoe_cpu_quantize(const float *, ggml_lmoe_block *, int) {}
 void ggml_lmoe_cpu_up(const uint8_t *, int, int, const ggml_lmoe_block * const *, ggml_lmoe_block * const *, int, float, float) {}
 void ggml_lmoe_cpu_down(const uint8_t *, int, int, const ggml_lmoe_block * const *, float * const *, int) {}

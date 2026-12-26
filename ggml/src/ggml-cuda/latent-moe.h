@@ -85,3 +85,20 @@ void ggml_lmoe_cpu_up(const uint8_t * up, int b0, int b1, const ggml_lmoe_block 
 
 // rows [r0, r1) of the output of one expert, for n tokens
 void ggml_lmoe_cpu_down(const uint8_t * down, int r0, int r1, const ggml_lmoe_block * const * h, float * const * out, int n);
+
+// R195: the same results for many tokens of an expert. Eight blocks interleaved by groups of four values, so that a dot
+// product ends in one lane per block without horizontal sums, and the weights of a row are unpacked once for all tokens.
+struct alignas(32) ggml_lmoe_x8 {
+    int8_t  q[8][32];  // [group of 4 values][block * 4 + value]
+    float   d[8];
+    int32_t c[8];      // 12 * sum of the block: the weights are used with an offset of 12, which makes them unsigned
+};
+constexpr int GGML_LMOE_NG_IN = GGML_LMOE_NB_IN / 8;
+constexpr int GGML_LMOE_NG_FF = GGML_LMOE_NB_FF / 8;
+constexpr int GGML_LMOE_CPU_TOKENS = 8;  // tokens that share a pass over the weights
+
+void ggml_lmoe_cpu_pack(const ggml_lmoe_block * in, ggml_lmoe_x8 * out, int n_groups);
+
+// one expert, whole, for n tokens: x[i] = packed input, out[i] = result of token i; h: room for GGML_LMOE_CPU_TOKENS * GGML_LMOE_NG_FF
+void ggml_lmoe_cpu_expert(const uint8_t * up, const uint8_t * down, const ggml_lmoe_x8 * const * x, ggml_lmoe_x8 * h, float * const * out, int n,
+        float inv_limit, float limit);

@@ -25,8 +25,8 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 | 2 cards | Qwen4-35B-A3B Q6 | 4721 / 96 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
 | 2 cards | Qwen3.8-27B Q4_K_M | **1939 / 57** | 1431 / 29 | VRAM |
 | 2 cards | Qwen3.8-27B Q4_K_M, MTP | **1909 / 92** | 1503 / 58 | VRAM |
-| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2476 / 60 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
-| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL, MTP, 128K context | 2480 / 64 | no plan | the same, fewer experts cached |
+| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2468 / 63 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
+| 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL, MTP, 128K context | 2473 / 67 | no plan | the same, fewer experts cached |
 | 2 cards | Muse Glimmer 1.5 30B Q6_K_XL | 1766 / **42** | no plan | VRAM |
 | 1 card, x8 slot | Qwen4-35B-A3B Q4 | **3672 / 78** | see below | KV and 29 of 40 expert layers in RAM |
 | 1 card, x8 slot | Qwen4-35B-A3B Q6 | **3219 / 65** | see below | KV and 34 of 40 expert layers in RAM |
@@ -35,7 +35,7 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 | 1 card | Qwen3.8-27B IQ4_XS, 31K prompt | 1103 / 40 | not measured | VRAM, 48K context |
 | 1 card | Qwen3.8-27B IQ4_XS, MTP, 31K prompt | does not fit | 866 / 57 | VRAM, 48K context |
 
-- ROCm: Qwen4 measured on 2026-12-26, the other models on 2026-12-25; Vulkan on 2026-12-20. One run each, every answer
+- ROCm: Qwen4 and NemoChonk measured on 2026-12-26, the other models on 2026-12-25; Vulkan on 2026-12-20. One run each, every answer
   correct. The prompt is the same text for all: 64K tokens, 53K for NemoChonk and Muse Glimmer.
 - **Qwen4 on one card reads 1.4-1.8x faster** than in the table before (2683, 2196, 1758 and 1213 t/s), mostly from a prompt batch of 8192 tokens
   ([R194](research/experiments/R194_one_card_prompts.md)).
@@ -43,7 +43,9 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
   and it reads about 3870 and writes 86.
 - **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 on two cards got the same in [R192](research/experiments/R192_qwen38_both_cards.md); before it 1779 / 35, with MTP 1629 / 70.
   Qwen4 Q4 with MTP wrote 126-136 in earlier runs; how many drafts are accepted (147 of 276 this time) depends on the text. NemoChonk wrote 56 before
-  [R189](research/experiments/R189_nemochonk_small_ops.md).
+  [R189](research/experiments/R189_nemochonk_small_ops.md) and 60 (64 with MTP) before [R195](research/experiments/R195_nemochonk_short_prompts.md).
+- **Short prompts of NemoChonk are read 2-4x faster** since R195, here with MTP at 128K: 120 tokens in 0.39 s (1.09 before), 500 in 0.62 (2.49),
+  1000 in 0.88 (2.95), 4000 in 2.32 (4.31).
 - **One slow slot.** One card of this machine runs at PCIe 4.0 x4 because of a hardware fault. Plans that keep experts in RAM read about 1.5-1.8x
   faster in the x8 slot. There Vulkan read and wrote 2582 / 71 (Q4) and 1980 / 61 (Q6) on 2026-12-15, with the cards tuned a few
   percent above stock.

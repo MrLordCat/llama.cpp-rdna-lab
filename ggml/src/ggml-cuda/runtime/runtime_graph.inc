@@ -4836,10 +4836,13 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
     return true;
 }
 
+static bool ggml_cuda_expert_select_batch(int device, int64_t n_tok);
+static bool ggml_cuda_prefetch_pending(int device);
+
 #if defined(GGML_USE_HIP)
 // R185: MUL_MAT_ID(up) -> SCALE -> TANH -> SCALE -> RELU -> SQR -> MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs ->
 // n-1 ADDs (NemoChonk, build_moe_ffn) in the four launches of latent-moe.cu. Experts behind a cache: the ones it does not hold are
-// computed on the CPU (runtime_expert_cpu.inc). Returns the number of nodes after i it computed too, 0 = none, not even i.
+// computed on the CPU (runtime_expert_cpu.inc). R195: the same for a short prompt batch (runtime_expert_prompt.inc). Returns the number of nodes after i it computed too, 0 = none, not even i.
 // GGML_CUDA_LATENT_MOE=0: off.
 static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     static const bool enabled = ggml_cuda_expert_cpu_env("GGML_CUDA_LATENT_MOE", 1) != 0;
@@ -4852,7 +4855,17 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
     const ggml_tensor * ids = up->src[2];
     const int64_t n_used = ids->ne[0];
     const int64_t n_tok  = ids->ne[1];
-    if (n_used < 2 || n_used * n_tok > GGML_LMOE_MAX_IN || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+    const bool prompt = n_used * n_tok > GGML_LMOE_MAX_IN || ggml_cuda_expert_arenas[ctx.device].shorts;
+    if (prompt) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+        // copies ahead of the graph: the ubatch before has already sent the experts of this layer
+        if (ggml_cuda_lmoe_prompt_mode() == 0 || cap != cudaStreamCaptureStatusNone || !ggml_cuda_expert_select_batch(ctx.device, n_tok) ||
+                ggml_cuda_prefetch_pending(ctx.device)) {
+            return 0;
+        }
+    }
+    if (n_used < 2 || n_used > 32 || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
             x->type != GGML_TYPE_F32 || x->ne[0] != GGML_LMOE_N_IN || x->ne[1] != 1 || x->ne[2] != n_tok || x->ne[3] != 1 ||
             up->src[0]->ne[0] != GGML_LMOE_N_IN || up->src[0]->ne[1] != GGML_LMOE_N_FF || up->src[0]->nb[1] != GGML_LMOE_ROW_UP) {
         return 0;
@@ -4897,7 +4910,7 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
             return 0;
         }
     }
-    ggml_op ops[8 + 2 * GGML_LMOE_MAX_IN];
+    ggml_op ops[8 + 2 * 32];
     for (int k = 0; k < count; k++) {
         ops[k] = n[k]->op;
     }
@@ -4930,6 +4943,9 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         return buf != nullptr && buf->buft == ggml_backend_cuda_buffer_type(ctx.device);
     };
     if (in_vram(up->src[0]) && in_vram(down->src[0])) {
+        if (prompt) {
+            return 0;
+        }
         lw.up          = (const char *) up->src[0]->data;
         lw.down        = (const char *) down->src[0]->data;
         lw.stride_up   = up->src[0]->nb[2];
@@ -4977,6 +4993,21 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         lw.cap         = lead->slots;
         lw.slots       = lead->in_use();
         lw.job         = (uint64_t) (uintptr_t) lead->lmoe_job.get();
+    }
+    if (prompt) {
+        // the output of up, which nobody reads, is the scratch; the one of down holds the results until they are summed
+        const auto apart = [](const ggml_tensor * a, const ggml_tensor * b) {
+            return (const char *) a->data + ggml_nbytes(a) <= (const char *) b->data || (const char *) b->data + ggml_nbytes(b) <= (const char *) a->data;
+        };
+        const ggml_cuda_expert_arena & arena = ggml_cuda_expert_arenas[ctx.device];
+        const int hole0 = lead->arena != nullptr ? std::min(arena.hole0, lw.slots) : 0;
+        const int hole1 = lead->arena != nullptr ? std::min(arena.hole1, lw.slots) : 0;
+        if (lw.slots - (hole1 - hole0) < 16 || !in_vram(up) || !in_vram(down) || !ggml_is_contiguous(up) || !ggml_is_contiguous(down) || !apart(up, down) || !apart(down, out)) {
+            return 0;
+        }
+        ggml_cuda_lmoe_prompt_run(ctx, lw, c, *lead->lmoe_job, hole0, hole1, (ggml_lmoe_block *) up->data, (float *) down->data);
+        ggml_cuda_fusion_trace("LATENT_MOE_PROMPT");
+        return count - 1;
     }
     if (!ggml_lmoe_call_ok(lw, c)) {
         return 0;
@@ -5119,6 +5150,7 @@ struct ggml_cuda_expert_prefetch {
     cudaEvent_t  filled[GGML_CUDA_DISK_PIPE_SLOTS]     = {};
     cudaEvent_t  copied[GGML_CUDA_DISK_PIPE_SLOTS]     = {};
     bool         copied_rec[GGML_CUDA_DISK_PIPE_SLOTS] = {};
+    bool         used      = false;    // there has been a ring
     int          n_slots   = 0;
     char *       slot[GGML_CUDA_EXPERT_PREFETCH_MAX]      = {};
     size_t       size      = 0;
@@ -5143,6 +5175,10 @@ static int ggml_cuda_expert_prefetch_depth() {
 }
 
 static ggml_cuda_expert_prefetch ggml_cuda_expert_prefetches[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_cuda_prefetch_pending(int device) {
+    return ggml_cuda_expert_prefetches[device].n_pending > 0;
+}
 
 static bool ggml_cuda_prefetch_candidate(const ggml_tensor * node, int64_t min_tokens) {
     if (node->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_host_stage_whole(node, min_tokens)) {
@@ -5228,8 +5264,11 @@ static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cud
     }
     pf.n_slots = n;
     pf.size    = sz;
-    GGML_LOG_INFO("%s: device %d: expert prefetch ring %d x %.1f MiB%s\n", __func__, ctx.device, n, sz / 1024.0 / 1024.0,
-            n < depth ? " (fewer slots than GGML_CUDA_EXPERT_PREFETCH_DEPTH: no VRAM)" : "");
+    if (!pf.used) {
+        GGML_LOG_INFO("%s: device %d: expert prefetch ring %d x %.1f MiB%s\n", __func__, ctx.device, n, sz / 1024.0 / 1024.0,
+                n < depth ? " (fewer slots than GGML_CUDA_EXPERT_PREFETCH_DEPTH: no VRAM)" : "");
+    }
+    pf.used = true;
     return true;
 }
 
@@ -5594,27 +5633,42 @@ static void ggml_cuda_prefetch_release(int device) {
 static void ggml_cuda_expert_arena_sync(ggml_backend_cuda_context & ctx) {
     ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx.device];
     const int rows = a.rows();
-    if (rows == a.active) {
+    int h0, h1;
+    a.hole(h0, h1);
+    if (a.keep && a.hole1 > a.hole0 && h1 > h0) {
+        // tensors of an earlier split of the graph may still be read
+        h0 = std::min(h0, a.hole0);
+        h1 = std::max(h1, a.hole1);
+    }
+    if (rows == a.active && h0 == a.hole0 && h1 == a.hole1) {
         return;
     }
     ggml_cuda_lmoe_settle(ctx, true);
+    const auto had = [&](int s) { return s < a.active && (s < a.hole0 || s >= a.hole1); };
+    const auto has = [&](int s) { return s < rows     && (s < h0      || s >= h1); };
     for (const ggml_cuda_expert_cache * c : a.caches) {
+        for (int s0 = 0, s1; s0 < c->slots; s0 = s1) {
+            s1 = s0 + 1;
+            while (s1 < c->slots && had(s1) == had(s0) && has(s1) == has(s0)) {
+                s1++;
+            }
+            if (had(s0) == has(s0)) {
+                continue;
+            }
 #if defined(GGML_USE_HIP)
-        if (rows > a.active && c->lead != nullptr && c->lead->lmoe_job != nullptr) {
-            ggml_lmoe_zero_pad(c->w, c->stride, c->pad, std::min(c->slots, a.active), std::min(c->slots, rows), ctx.stream());
-        }
+            if (has(s0) && c->lead != nullptr && c->lead->lmoe_job != nullptr) {
+                ggml_lmoe_zero_pad(c->w, c->stride, c->pad, s0, s1, ctx.stream());
+            }
 #endif
-        if (c->meta == nullptr || (c->lead != nullptr && c->lead != c)) {
-            continue;
-        }
-        const int s0 = std::min(c->slots, std::min(rows, a.active));
-        const int s1 = std::min(c->slots, std::max(rows, a.active));
-        if (s0 < s1) {
-            ggml_cuda_expert_cache_resize_kernel<<<1, 256, 0, ctx.stream()>>>(c->meta, c->n_exp, c->slots, s0, s1, rows > a.active);
-            CUDA_CHECK(cudaGetLastError());
+            if (c->meta != nullptr && (c->lead == nullptr || c->lead == c)) {
+                ggml_cuda_expert_cache_resize_kernel<<<1, 256, 0, ctx.stream()>>>(c->meta, c->n_exp, c->slots, s0, s1, has(s0));
+                CUDA_CHECK(cudaGetLastError());
+            }
         }
     }
     a.active = rows;
+    a.hole0  = h0;
+    a.hole1  = h1;
 }
 
 // scratch for a prompt graph, launched so far or not: the caches lose the rows under it before its first use
@@ -5671,7 +5725,7 @@ static void ggml_cuda_expert_arena_layout(ggml_backend_cuda_context & ctx, const
     }
     a.row    = (row + unit - 1) / unit * unit;
     a.cap    = (int) std::min<size_t>(a.size / a.row, n_exp);
-    a.active = 0;
+    a.active = a.hole0 = a.hole1 = 0;
     a.epoch++;
     size_t off = 0;
     for (auto * c : a.caches) {
@@ -5690,10 +5744,11 @@ static void ggml_cuda_expert_arena_layout(ggml_backend_cuda_context & ctx, const
         CUDA_CHECK(cudaMemsetAsync(c->meta + c->n_exp + c->slots, 0,
                                    (c->meta_ints() - c->n_exp - c->slots) * sizeof(int32_t), ctx.stream()));
     }
-    const bool   decode = a.decode;
-    a.decode = false;
+    const bool   decode = a.decode, keep = a.keep;
+    a.decode = a.keep = false;
     const int    rows_pp = a.rows();
     a.decode = decode;
+    a.keep   = keep;
     GGML_LOG_INFO("%s: device %d: %zu expert tensors, rows of %.1f MiB, %d of %d experts cached in decode, %d next to a prompt\n",
             __func__, ctx.device, a.caches.size(), a.row / 1024.0 / 1024.0, a.cap, n_exp, rows_pp);
 }
@@ -5791,11 +5846,35 @@ static void ggml_cuda_expert_cache_check(ggml_backend_cuda_context & ctx) {
             (long long) graphs[ctx.device] - 1, (long long) checked, (long long) bad);
 }
 
+// R195: the expert layers of the graph outside VRAM: 0 = none, 1 = all of them can run as in runtime_expert_prompt.inc, 2 = others
+static int ggml_cuda_lmoe_prompt_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    int kind = 0;
+#if defined(GGML_USE_HIP)
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op != GGML_OP_MUL_MAT_ID || !(ggml_cuda_tensor_is_host_direct(n->src[0]) || ggml_cuda_tensor_is_disk(n->src[0]))) {
+            continue;
+        }
+        const int64_t n_tok = n->src[2]->ne[1];
+        const bool    few   = n->src[2]->ne[0] * n_tok <= GGML_LMOE_MAX_IN;
+        if (n->src[0]->type != GGML_TYPE_MXFP4 || (few && (n_tok < GGML_CUDA_LMOE_PROMPT_MIN || ggml_cuda_expert_arenas[ctx.device].decode)) ||
+                ggml_cuda_lmoe_prompt_mode() == 0 ||
+                !ggml_cuda_expert_select_batch(ctx.device, n->src[2]->ne[1]) || ggml_cuda_prefetch_pending(ctx.device)) {
+            return 2;
+        }
+        kind = 1;
+    }
+#endif
+    (void) ctx;
+    return kind;
+}
+
 // Before a graph (outside a capture)
 static void ggml_cuda_expert_arena_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
     ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx.device];
     ctx.prompt_graph = false;
     a.ctx            = nullptr;
+    a.shorts         = false;
     if (a.base == nullptr || ggml_cuda_expert_cache_slots(ctx.device) <= 0) {
         return;
     }
@@ -5817,6 +5896,13 @@ static void ggml_cuda_expert_arena_begin(ggml_backend_cuda_context & ctx, const 
         ctx.prompt_graph = true;
         a.ctx            = &ctx;
     }
+    const int kind = ggml_cuda_lmoe_prompt_graph(ctx, cgraph);
+    if (a.decode || kind == 2) {
+        a.keep = false;
+    } else if (kind == 1) {
+        a.keep = true;
+    }
+    a.shorts = a.keep && kind == 1;
     if (fresh) {
         ggml_cuda_expert_arena_layout(ctx, cgraph);
     }
@@ -5847,12 +5933,31 @@ static void ggml_backend_cuda_expert_arena_set_decode(ggml_backend_t backend, bo
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx->device];
-    if (a.base == nullptr || a.decode == decode) {
+    if (a.base == nullptr) {
+        return;
+    }
+    if (decode) {
+        // R195: the scratch goes back too. The next prompt takes what it needs right below its compute buffer
+        for (auto & pool : ctx->prompt_pools[ctx->device]) {
+            if (pool) {
+                ggml_cuda_set_device(ctx->device);
+                CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+                pool.reset();
+            }
+        }
+    }
+    if (a.decode == decode) {
         return;
     }
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
-    ggml_cuda_prefetch_drain(ctx->device);
+    if (decode) {
+        // R195: the ring goes back, a prompt that needs it takes it again. The next short prompt does not (runtime_expert_prompt.inc),
+        // and the experts in these rows stay cached for it
+        ggml_cuda_prefetch_release(ctx->device);
+    } else {
+        ggml_cuda_prefetch_drain(ctx->device);
+    }
     a.decode = decode;
 }
 
@@ -5996,10 +6101,11 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     }
     ggml_tensor * src0 = node->src[0];
     ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[ctx.device];
-    if (ggml_cuda_expert_arenas[ctx.device].decode) {
+    if (ggml_cuda_expert_arenas[ctx.device].decode || ggml_cuda_expert_arenas[ctx.device].keep) {
         // the ring is the caches' now, and this graph has more experts than they serve: end their phase
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
         ggml_cuda_expert_arenas[ctx.device].decode = false;
+        ggml_cuda_expert_arenas[ctx.device].keep   = false;
         ggml_cuda_expert_arena_sync(ctx);
     }
     if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0))) {
@@ -6171,7 +6277,7 @@ static void ggml_cuda_kv_prefetch_plan(ggml_backend_cuda_context & ctx, const gg
     const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
     // an expert ring on this device: part of a split graph may hold no expert node, the link is busy all the same
     // (R173 section 3s: next to a ring of three slots it gave nothing either, and next to four it spilled VRAM)
-    if (!enabled || pf.failed || min_tokens <= 0 || ggml_cuda_expert_prefetches[ctx.device].size > 0) {
+    if (!enabled || pf.failed || min_tokens <= 0 || ggml_cuda_expert_prefetches[ctx.device].used) {
         return;
     }
 
@@ -7855,7 +7961,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_expert_cache_check(*cuda_ctx);
     ggml_cuda_expert_feed_busy(cuda_ctx, true);
     ggml_cuda_lmoe_busy(cuda_ctx, true);
-    cuda_ctx->d149_slow_graph = ggml_cuda_graph_streams_experts(cuda_ctx, cgraph);
+    cuda_ctx->d149_slow_graph = ggml_cuda_graph_streams_experts(cuda_ctx, cgraph) || ggml_cuda_expert_arenas[cuda_ctx->device].shorts;
     if (cuda_ctx->d149_slow_graph) {
         ggml_cuda_lmoe_settle(*cuda_ctx, false);  // R185: whole tensors refill the caches
     }

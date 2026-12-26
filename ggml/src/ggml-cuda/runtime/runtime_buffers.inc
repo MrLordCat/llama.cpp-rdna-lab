@@ -955,7 +955,9 @@ static std::vector<int> ggml_cuda_env_per_device(const char * v, int def) {
 //   - the caches share it from the bottom in rows, a row being one slot of every cache: row = [expert s of tensor 0]
 //     [expert s of tensor 1]... A cache is then a tensor with a wide stride (nb[2] = row), its slot numbers are the
 //     same in both phases, and shrinking the caches only means dropping the slots from some row on;
-//   - during a prompt the caches own the rows below the lowest lent byte, during decode every row.
+//   - during a prompt the caches own the rows below the lowest lent byte, during decode every row;
+//   - R195: a short prompt uses the first part of a compute buffer that is made for a full ubatch. If all of its expert
+//     layers run as in runtime_expert_prompt.inc, the caches keep every row but those under its tensors (the hole).
 // llama_context says which phase it is in (ggml_backend_cuda_expert_arena_set_decode), after both schedulers are idle.
 // GGML_CUDA_EXPERT_ARENA=MiB (per device: "ROCm0=9000,ROCm1=11000"): size; unset or 0: caches with buffers of their own.
 struct ggml_cuda_expert_cache;
@@ -964,6 +966,7 @@ struct ggml_cuda_expert_arena {
     struct span {
         size_t off;
         size_t size;
+        size_t used = SIZE_MAX;  // compute buffer: bytes from the start that the tensors of its graph take
     };
     bool                                  failed   = false;
     ggml_backend_buffer_t                 buf      = nullptr;
@@ -977,6 +980,10 @@ struct ggml_cuda_expert_arena {
     int                                   active   = 0;        // rows the cache states know about
     ggml_backend_cuda_context *           ctx      = nullptr;  // of the prompt graph that is being launched
     bool                                  decode   = false;    // the lent part serves the caches
+    bool                                  keep     = false;    // R195: a short prompt, the caches have all rows but
+    int                                   hole0    = 0;        // [hole0, hole1), as far as their states know
+    int                                   hole1    = 0;
+    bool                                  shorts   = false;    // the current graph is such a prompt
     bool                                  building = false;
     uint64_t                              epoch    = 0;        // layouts so far
 
@@ -984,8 +991,21 @@ struct ggml_cuda_expert_arena {
         if (row == 0) {
             return 0;
         }
-        const size_t end = decode || lent.empty() ? size : lent.front().off;
+        const size_t end = decode || keep || lent.empty() ? size : lent.front().off;
         return std::min(cap, (int) (end / row));
+    }
+
+    // rows under the lent pieces, as far as they are in use
+    void hole(int & h0, int & h1) const {
+        h0 = h1 = 0;
+        if (keep && row != 0 && !lent.empty()) {
+            size_t end = 0;
+            for (const span & s : lent) {
+                end = std::max(end, s.off + std::min(s.used, s.size));
+            }
+            h0 = std::min(cap, (int) (lent.front().off / row));
+            h1 = std::max(h0, std::min(cap, (int) ((end + row - 1) / row)));
+        }
     }
 };
 
@@ -1070,6 +1090,38 @@ static bool ggml_cuda_expert_arena_give_back(int device, const void * ptr) {
 
 static void ggml_cuda_prefetch_release(int device);  // runtime_graph.inc
 
+// R195: how much of its compute buffer a graph uses. The allocator resets the buffer, then places every tensor of the graph
+static void ggml_backend_cuda_expert_arena_buffer_reset(ggml_backend_buffer_t buffer) {
+    const auto * ctx = (const ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx->device];
+    if (a.keep) {
+        // the inputs of the new graph may go where the graph before still reads an expert
+        ggml_cuda_set_device(ctx->device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_expert_arena_mutex);
+    for (auto & s : a.lent) {
+        if (a.base + s.off == (const char *) ctx->dev_ptr) {
+            s.used = 0;
+        }
+    }
+}
+
+static enum ggml_status ggml_backend_cuda_expert_arena_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+    const auto * ctx = (const ggml_backend_cuda_buffer_context *) buffer->context;
+    if (tensor->view_src == nullptr) {
+        const size_t end = (const char *) tensor->data - (const char *) ctx->dev_ptr + ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
+        ggml_cuda_expert_arena & a = ggml_cuda_expert_arenas[ctx->device];
+        std::lock_guard<std::mutex> lock(ggml_cuda_expert_arena_mutex);
+        for (auto & s : a.lent) {
+            if (a.base + s.off == (const char *) ctx->dev_ptr && s.used != SIZE_MAX) {
+                s.used = std::max(s.used, end);
+            }
+        }
+    }
+    return ggml_backend_cuda_buffer_init_tensor(buffer, tensor);
+}
+
 // compute buffers of the prompt scheduler: from the arena, or as usual when it has no room. The buffer names the normal
 // buffer type, so nothing else has to know
 static ggml_backend_buffer_t ggml_backend_cuda_expert_arena_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -1088,7 +1140,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_expert_arena_alloc_buffer(ggml_ba
     }
     auto * ctx = new ggml_backend_cuda_buffer_context(device, ptr);
     ctx->lent  = true;
-    return ggml_backend_buffer_init(normal, ggml_backend_cuda_buffer_interface, ctx, size);
+    ggml_backend_buffer_i iface = ggml_backend_cuda_buffer_interface;
+    iface.reset       = ggml_backend_cuda_expert_arena_buffer_reset;
+    iface.init_tensor = ggml_backend_cuda_expert_arena_buffer_init_tensor;
+    return ggml_backend_buffer_init(normal, iface, ctx, size);
 }
 
 // nullptr when no arena is asked for on this device

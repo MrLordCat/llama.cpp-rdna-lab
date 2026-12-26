@@ -67,17 +67,17 @@ RX 9070 XT 16 GB at stock settings.
   the chat after 0.5 s ([R183](docs/research/experiments/R183_side_requests.md)).
 - **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at
   300-360 t/s ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
-- **NemoChonk** is 50 GB of weights on 32 GB of VRAM. A request with 300-2000 new tokens starts after 2.3-4.3 s,
-  because the experts it needs come over PCIe. While it writes, the processor computes the experts that are not in VRAM
-  ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). It always reasons before it answers, so its work takes longer.
+- **NemoChonk** is 50 GB of weights on 32 GB of VRAM. The processor computes experts that are not in VRAM, while it writes
+  ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)) and in short prompts: 500-2000 new tokens are read in 0.6-1.4 s, 2.5-3.5 s before
+  ([R195](docs/research/experiments/R195_nemochonk_short_prompts.md)). It always reasons before it answers, so its work takes longer.
 - **Dense models use both cards on every layer.** They read all their weights for every token, so on ROCm each card computes one half of
   every layer at the same time: Muse Glimmer writes 42 t/s instead of 23 ([R191](docs/research/experiments/R191_two_cards_one_layer.md)),
   Qwen3.8 48 instead of 29, 70 instead of 52 with MTP ([R192](docs/research/experiments/R192_qwen38_both_cards.md)).
 - **Muse Glimmer** is the quality choice: a dense model in 6 bits that reasons before every answer. It keeps 475K of context on the two cards
   ([R190](docs/research/experiments/R190_muse_glimmer.md)).
 - All sessions in the table made every tool call as asked and recalled every hidden record. Measured on 2026-12-23, NemoChonk
-  on 2026-12-24, Muse Glimmer and Qwen3.8 on 2026-12-25, one run each. The NemoChonk rows without MTP are older than the last speedup
-  ([R189](docs/research/experiments/R189_nemochonk_small_ops.md), 7-10% in short tests).
+  on 2026-12-24, Muse Glimmer and Qwen3.8 on 2026-12-25, one run each. The NemoChonk rows are older than the faster short
+  prompts (R195), those without MTP also older than [R189](docs/research/experiments/R189_nemochonk_small_ops.md) (writing 7-10% faster in short tests).
 
 One card, Qwen4 Q6, the L3 bench (a 64K prompt on every plan) and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
 How the bench works and what it fixed: [R178](docs/research/experiments/R178_agent_sessions.md).

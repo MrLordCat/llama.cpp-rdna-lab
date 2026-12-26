@@ -751,7 +751,7 @@ llama_context::llama_context(
                 sched_drop_inactive_pp = false;
                 // room for the slices of a short prompt, see expert_arena_ubatch
                 if (getenv("LLAMA_TG_SCHED_MAX_SEQ_TOKENS") == nullptr) {
-                    sched_tg_max_seq_tokens = std::max(sched_tg_max_seq_tokens, std::min(32u, cparams.n_ubatch));
+                    sched_tg_max_seq_tokens = std::max(sched_tg_max_seq_tokens, std::min(model.arch == LLM_ARCH_NEMOCHONK ? 16u : 32u, cparams.n_ubatch));
                 }
                 LLAMA_LOG_INFO("%s: the PP compute buffers live in the expert arena and stay reserved\n", __func__);
             }
@@ -899,14 +899,15 @@ void llama_context::sched_release_inactive_pp() {
 // R177: with an expert arena a prompt graph streams every expert tensor and takes the VRAM of the cached experts, a few
 // seconds and a cold cache even for a short message. Up to LLAMA_EXPERT_ARENA_SMALL_BATCH tokens (0 = off)
 // a batch runs on the decode scheduler instead, in slices whose experts surely fit the caches.
-// R194: the default is 256 for NemoChonk, whose missing experts the CPU computes (R185). Other models fetch them over PCIe for
-// every slice again; since R179 a prompt graph copies only the experts it needs, once, and is faster from about 40 tokens on.
+// R194: other models than NemoChonk fetch the experts over PCIe for every slice again; since R179 a prompt graph copies only
+// the experts it needs, once, and is faster from about 40 tokens on. R195: NemoChonk, whose experts the CPU computes too, has a
+// path of its own for short prompts (runtime_expert_prompt.inc), which is faster from 17 tokens on and keeps the cached experts.
 uint32_t llama_context::expert_arena_ubatch(uint32_t n_tokens) const {
     static const int n_env = [] {
         const char * e = getenv("LLAMA_EXPERT_ARENA_SMALL_BATCH");
         return e != nullptr ? std::max(0, atoi(e)) : -1;
     }();
-    const uint32_t n_max = n_env >= 0 ? (uint32_t) n_env : model.arch == LLM_ARCH_NEMOCHONK ? 256u : 32u;
+    const uint32_t n_max = n_env >= 0 ? (uint32_t) n_env : model.arch == LLM_ARCH_NEMOCHONK ? 16u : 32u;
     // a verify of drafts (up to n_rs_seq + 1 rows) must stay one ubatch: the rollback drops what the last one kept
     if (expert_arena_batch == nullptr || (!sched_tg && !sched_is_tg) || n_tokens <= 1 || n_tokens > n_max ||
             (cparams.n_rs_seq > 0 && n_tokens <= cparams.n_rs_seq + 1)) {

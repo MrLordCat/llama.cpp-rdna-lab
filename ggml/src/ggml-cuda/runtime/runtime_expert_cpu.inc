@@ -45,6 +45,7 @@ struct ggml_cuda_lmoe {  // of a backend context
     ggml_lmoe_scratch s;
     uint32_t          served = 0;      // poller
     bool              busy   = false;  // a graph may be in flight (owner of the context)
+    std::shared_ptr<struct ggml_cuda_lmoe_prompt> prompt;  // R195, runtime_expert_prompt.inc
 };
 
 static int ggml_cuda_expert_cpu_env(const char * name, int def) {
@@ -151,6 +152,7 @@ struct ggml_cuda_lmoe_loader {
     bool                    stop   = false;
     bool                    dirty  = false;  // main thread: a cache may have slots without their expert
     std::vector<cudaStream_t> mains;         // streams of the contexts that use the loader
+    std::atomic<bool> lent{false};           // R195: a prompt has used the stream and the stage, its last copies may still run
 
     cudaStream_t stream     = nullptr;
     char *       stage         = nullptr;  // RING pairs of up and down, then the tables of tickets
@@ -244,6 +246,9 @@ struct ggml_cuda_lmoe_loader {
     void load(const item & it) {
         const ggml_cuda_expert_cache * c[2] = { it.job->up, it.job->down };
         const int64_t t0 = ggml_time_us();
+        if (lent.exchange(false)) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         collect(flying.size() >= RING, false);
         const int64_t t1 = ggml_time_us();
         const int     r  = (int) (n_copies++ % RING);
@@ -353,6 +358,30 @@ struct ggml_cuda_lmoe_loader {
         draining = false;
     }
 };
+
+// The first use of experts in this process: the pages may be on the drive, and the view is not read ahead.
+static void ggml_cuda_lmoe_touch(ggml_cuda_lmoe_job & job, const std::vector<int> & experts) {
+#if defined(_WIN32)
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> range;
+    for (const int e : experts) {
+        if (job.touched[e]) {
+            continue;
+        }
+        job.touched[e] = 1;
+        for (int i = 0; i < 2; i++) {
+            if (!job.pinned[i]) {
+                range.push_back({ (void *) (job.src[i] + (size_t) e * GGML_LMOE_EXPERT), GGML_LMOE_EXPERT });
+            }
+        }
+    }
+    if (!range.empty()) {
+        PrefetchVirtualMemory(GetCurrentProcess(), range.size(), range.data(), 0);
+    }
+#else
+    (void) job;
+    (void) experts;
+#endif
+}
 
 // Computes the experts of the open request. The streams of the cards take turns, so one request at a time is enough.
 struct ggml_cuda_lmoe_pool {
@@ -478,24 +507,9 @@ struct ggml_cuda_lmoe_pool {
             ex[m] = { job->src[0] + (size_t) e * GGML_LMOE_EXPERT, job->src[1] + (size_t) e * GGML_LMOE_EXPERT, 0, 0 };
             up_done[m].store(0, std::memory_order_relaxed);
             job->want[miss_s[m]].store(miss_w[m], std::memory_order_relaxed);
-#if defined(_WIN32)
             if (!job->touched[e]) {
-                // the first use in this process: the pages may be on the drive, and the view is not read ahead
-                job->touched[e] = 1;
-                WIN32_MEMORY_RANGE_ENTRY range[2];
-                ULONG n = 0;
-                for (int i = 0; i < 2; i++) {
-                    if (!job->pinned[i]) {
-                        range[n].VirtualAddress = (void *) (job->src[i] + (size_t) e * GGML_LMOE_EXPERT);
-                        range[n].NumberOfBytes  = GGML_LMOE_EXPERT;
-                        n++;
-                    }
-                }
-                if (n > 0) {
-                    PrefetchVirtualMemory(GetCurrentProcess(), n, range, 0);
-                }
+                ggml_cuda_lmoe_touch(*job, { e });
             }
-#endif
         }
         for (int p = 0; p < n_pair; p++) {
             ex[b->pair_m[p]].n++;
@@ -692,6 +706,8 @@ static ggml_cuda_lmoe * ggml_cuda_lmoe_get(ggml_backend_cuda_context & ctx) {
     return ctx.lmoe;
 }
 
+static void ggml_cuda_lmoe_crew_stop();  // R195
+
 // before the context goes; its stream is idle
 static void ggml_cuda_lmoe_free(ggml_backend_cuda_context * ctx) {
     ggml_cuda_lmoe * f = ctx->lmoe;
@@ -702,6 +718,13 @@ static void ggml_cuda_lmoe_free(ggml_backend_cuda_context * ctx) {
     ggml_cuda_lmoe_pool::get().remove(f);
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_lmoe_loader::get(ctx->device).drain();
+    if (f->prompt) {
+        CUDA_CHECK(cudaStreamSynchronize(ggml_cuda_lmoe_loader::get(ctx->device).stream));
+        f->prompt.reset();
+    }
+    if (ggml_cuda_lmoe_pool::get().streams.empty()) {
+        ggml_cuda_lmoe_crew_stop();
+    }
     ggml_cuda_lmoe_loader::get(ctx->device).finish(ctx->stream());
     CUDA_CHECK(cudaFreeHost(f->s.box));
     CUDA_CHECK(cudaFree(f->s.base));

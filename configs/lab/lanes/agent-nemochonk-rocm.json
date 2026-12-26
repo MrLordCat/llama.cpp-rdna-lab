@@ -1,6 +1,6 @@
 {
   "lane": "agent-nemochonk-rocm",
-  "description": "Agent session (lab agent) at 128K and 256K: NemoChonk-Nano-95B-A7B UD-Q4_K_XL, two cards, ROCm build-rocm102, serve plan nemochonk (R177). The model always reasons first, so every answer gets room for it. A turn of more than 256 new tokens streams every expert layer over PCIe once, 4.2 s whatever its size, so the first word limit starts at 5 s (R178).",
+  "description": "Agent session (lab agent) at 128K and 256K: NemoChonk-Nano-95B-A7B UD-Q4_K_XL, two cards, ROCm build-rocm102, serve plan nemochonk (R177). The model always reasons first, so every answer gets room for it. A turn of 500-4000 new tokens is read in 0.6-2.3 s since R195 (4.2 s whatever its size when the first word limit of 5 s was set, R178).",
   "binary": "build-rocm102/bin/llama-server.exe",
   "plan": {
     "serve": {

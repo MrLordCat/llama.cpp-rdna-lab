@@ -96,6 +96,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - A layer split serializes a token: the second card adds memory, not decode speed. `-sm row` gave 1.4 t/s, peer copies do
   not exist on RDNA4 under Windows (D104, D138). Kernels that exchange halves through coherent host memory, without the runtime, do:
   a dense model went from 23 to 42 t/s (R191).
+- **Single copies leave the link idle while the CPU is busy:** 0.91 ms per expert of 3.3 MB where 0.50 is possible (x4), 0.69 against 0.25 (x8). A kernel that
+  copies four experts from pinned memory at once keeps the full speed (R195).
+- Do not put a copy right before a captured graph that reads the target. 4 of 80 prompts seem to have read the old data; a kernel that does the copy fixed it (R195).
 - **A query does not reliably submit a stream.** HIP on Windows submits launches in groups of 129. The rest that a `hipStreamQuery` submits
   did not start about once in 100 times while a kernel of another queue ran. If that kernel waits for it, both cards stop. Fill the
   group up with empty kernels (R191).
@@ -139,6 +142,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   NemoChonk in a simulation). The lever is the time of a draft step (R188).
 - Send the input of a missing expert to the CPU, not the expert to the card: 3 KB instead of 3.2 MB, about 0.1 ms with 6 threads. Both sides
   need the same arithmetic to the bit, or the text depends on the cache (R185).
+- In a short prompt most experts serve a few tokens only. Sort the missing ones by tokens, let the link take the frequent and the CPU the rare ones, from both
+  ends at once: 1000 tokens in 0.9 s instead of 3.0 (R195).
 - The answer uses other experts than the prompt: 3.2-3.7 of 8 shared with the last prompt tokens, 4.8-5.1 with the end of
   the last answer. Warm-up at the tail of the queue saves 24% of the misses and is close to the best possible policy; LFU
   is worse, predicting layer l+1 from layer l finds under 1% (D159).

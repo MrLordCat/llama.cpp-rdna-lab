@@ -72,6 +72,9 @@ Logprobs of the top 5 tokens are equal in all 72 positions of three prompts.
 | 128 tokens | 744 -> 390 ms | 2091 -> 1029 ms |
 | 256 tokens | 1306 -> 472 ms | 3895 -> 1280 ms |
 
+The Q4 column was measured before the batch grew to 8192. With it the larger compute buffer leaves the expert cache less room, and the final build takes
+430 and 548 ms (measured in [R195](R195_nemochonk_short_prompts.md)).
+
 ### 4d. Where the time goes now
 
 At 8192 tokens the card in the x8 slot is busy for 95% of the time, so PCIe no longer limits it. The matrices of the experts take the largest part (about 590 of
@@ -101,9 +104,9 @@ load. No plan here is limited by it.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Time, s | 1.17 | 2.39 | 2.93 | 3.45 | 4.42 |
 
-Measured without MTP. The time hardly depends on the length: it is the transfer of the experts over one link, then the other. An expert takes 0.26 ms over x8 and 0.52 ms over x4. On the CPU
+Measured with the MTP plan at 128K (an earlier version of this note said "without MTP"). The time hardly depends on the length: it is the transfer of the experts over one link, then the other. An expert takes 0.26 ms over x8 and 0.52 ms over x4. On the CPU
 it takes 0.083 ms for up to 3 tokens and 25-36 us for each further token. So experts that few tokens need would be cheaper on the CPU.
-Estimate, not measured: 1024 tokens in about 1.3 s instead of 2.9.
+Estimate, not measured: 1024 tokens in about 1.3 s instead of 2.9. Done in [R195](R195_nemochonk_short_prompts.md): 0.9 s.
 
 ## 6. What did not work
 
@@ -120,4 +123,4 @@ Estimate, not measured: 1024 tokens in about 1.3 s instead of 2.9.
 ## 7. Next
 
 - Merge the hyper-connection chain of Qwen4 and the norms of q and k.
-- Compute rare experts of a NemoChonk prompt on the CPU while the frequent ones travel over PCIe.
+- Compute rare experts of a NemoChonk prompt on the CPU while the frequent ones travel over PCIe: done in [R195](R195_nemochonk_short_prompts.md).
