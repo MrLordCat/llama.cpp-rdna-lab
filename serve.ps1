@@ -47,15 +47,15 @@ Set-Location $PSScriptRoot
 # S: its 64-slot VRAM cache, L: layers, kv/idx: KiB per token of f8 KV / indexer cache (all layers),
 # rs: recurrent state MiB per card, attn: attention (KV) layers.
 # Two cards (D168): lw / ex: file MiB of each layer / of its experts, out: output layer, mtpw: MTP block (blk.L),
-# emb: token_embd, pad: what the Vulkan buffers add (Q6_K rows are padded); the KV layers are every 4th, from 3.
+# one: VRAM MiB of everything but the experts on one card, emb: token_embd, pad: what the Vulkan buffers add (Q6_K rows are padded); the KV layers are every 4th, from 3.
 $presets = @{
     q6 = @{ name = 'Qwen4-35B-A3B UD-Q6_K_XL'; moe = $true; W = 27792; E = 636; S = 159; L = 40; kv = 10; idx = 2.66; rs = 37; attn = 10
-            lw = @(678, 718, 678, 674) + @(678, 678, 678, 674) * 9; ex = @(630) * 40; out = 519.5; mtpw = 873; emb = 515.3; pad = 1.009
+            lw = @(678, 718, 678, 674) + @(678, 678, 678, 674) * 9; ex = @(630) * 40; one = 2442; out = 519.5; mtpw = 873; emb = 515.3; pad = 1.009
             file = 'models/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
             hf = 'hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K_XL/*" --local-dir models/Qwen4-35B-A3B' }
     q4 = @{ name = 'Qwen4-35B-A3B UD-Q4_K_M'; moe = $true; W = 21674; E = 459; S = 112; L = 40; kv = 10; idx = 2.66; rs = 37; attn = 10
             lw = @(496, 536, 496, 492, 496, 496, 496, 492) + @(512, 512, 512, 508) * 6 + @(610, 610, 610, 606) * 2
-            ex = @(448) * 8 + @(464) * 24 + @(562) * 8; out = 519.5; mtpw = 566; emb = 333.4; pad = 1.0015
+            ex = @(448) * 8 + @(464) * 24 + @(562) * 8; one = 2442; out = 519.5; mtpw = 566; emb = 333.4; pad = 1.0015
             file = 'models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'
             hf = 'hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B' }
     qwen38 = @{ name = 'Qwen3.8-27B (dense)'; moe = $false; kv = 32; kvq4 = 18; rs = 150; attn = 16
@@ -430,7 +430,8 @@ if ($Model -eq 'nemochonk') {
             # pool mask is gone, 323 before) and, with layers on disk, the pinned disk ring (2 x 224 MiB) and the
             # decode staging (64 of 256 experts of the largest layer, ~0.31 E). On 32 GB that moves one RAM layer
             # to disk.
-            $pinCap = 0.44 * $ramMiB - $hostKv - $(if ($gpus[0].dev -like 'ROCm*') { 140 } else { 70 })
+            # R198: HIP on Windows fails near 24 GiB of pinned memory per process, whatever the RAM (Q6 with all experts in RAM, 24.6 GiB)
+            $pinCap = if ($gpus[0].dev -like 'ROCm*') { [math]::Min(0.44 * $ramMiB - 140, 23000) - $hostKv } else { 0.44 * $ramMiB - $hostKv - 70 }
             $kr = [math]::Max(0, [math]::Min($p.L - $kv, [math]::Floor($pinCap / $p.E)))
             if ($p.L - $kv - $kr -gt 0) {
                 $pinCap -= 448 + [math]::Ceiling(0.31 * $p.E)
@@ -440,13 +441,7 @@ if ($Model -eq 'nemochonk') {
         }
         $one = & $planOne 0
         if ($one.kv -lt 0) { throw "this card has $($gpus[0].free) MiB free; $($p.name) needs at least $($one.need) MiB" }
-        if ($Mtp -and $gpus[0].dev -like 'ROCm*') {
-            # R181: plain decode with the expert arena is faster. Q4: prose 73 t/s against 60 with MTP, a code edit with 98% of
-            # the drafts accepted 55 against 55; Q6 55 / 45 and 40 / 43. A verify of 3 rows misses 4 experts per layer.
-            $Mtp = $false
-            $notes += 'MTP is off: on one ROCm card Qwen4 writes prose 14-18% slower with it, and edits no more than 7% faster (R181)'
-        }
-        if ($Mtp) {
+        if ($Mtp -and $gpus[0].dev -notlike 'ROCm*') {
             # D164 (32 GB): the MTP block, its draft context and KV (the KV in RAM: 0.27 MiB per 1K) take VRAM from
             # the experts, and where that put layers on disk Qwen4 Q4 wrote 53.6 t/s with MTP, 62.2 without. With no
             # layer on disk MTP pays on 64 GB (D169 section 16).
@@ -461,9 +456,32 @@ if ($Model -eq 'nemochonk') {
         $kv = $one.kv; $kr = $one.kr; $kd = $one.kd
         if ($gpus[0].dev -like 'ROCm*' -and $kv -lt $p.L) {
             # R180: what the layers above leave of the card is one block, the expert arena (R177): prompts borrow it for
-            # their buffers, answers cache experts in all of it. Q4 100 slots per layer instead of 60 (52 -> 75 t/s), Q6 88.
+            # their buffers, answers cache experts in all of it.
             # 1040: recurrent state, decode buffers, the block cache of the KV and what the runtime holds (two plans)
-            $arena = [int][math]::Floor(($gpus[0].free - $margin - $dense - $kv * $p.E - $ctxK * $p.idx - 1040) / 50) * 50
+            $left = $gpus[0].free - $margin - $ctxK * $p.idx - 1040
+            if ($kd -eq 0) {
+                # R198: all cached experts are one pool, so a layer that is in VRAM whole only wastes room on experts nobody asks
+                # for: as many layers in RAM as can be pinned
+                $room = [math]::Min(0.44 * $ramMiB - 140, 23000) - $hostKv
+                $inRam = 0; $sum = 0
+                foreach ($e in $p.ex) { if ($sum + $e -gt $room) { break }; $sum += $e; $inRam++ }
+                $kr = [math]::Max($kr, $inRam); $kv = $p.L - $kr
+                $left -= $p.one + ($p.ex | Select-Object -Last $kv | Measure-Object -Sum).Sum
+                # Q4, six texts: 94 t/s without MTP, 108 with it. Q6 with 6 layers outside the pool: 70 and 65, a step with
+                # drafts misses too many of its 69 experts per layer
+                if ($Mtp -and $kv -gt 0) {
+                    $Mtp = $false
+                    $notes += 'MTP is off: too few experts of this model fit next to it on one card, it wrote 7% slower with it (R198)'
+                }
+                if ($Mtp) { $left -= $p.mtpw + 673 + 0.27 * $ctxK }
+            } else {
+                $left -= $dense + $kv * $p.E
+                if ($Mtp) {
+                    $Mtp = $false
+                    $notes += 'MTP is off: with experts on disk Qwen4 writes slower with it than without (D164, R181)'
+                }
+            }
+            $arena = [int][math]::Floor($left / 50) * 50
             if ($arena -ge 4000) {
                 $env_.GGML_CUDA_EXPERT_ARENA = "$($gpus[0].dev)=$arena"
                 $cardLines += "{0}: expert arena {1:N0} MiB" -f $gpus[0].dev, $arena

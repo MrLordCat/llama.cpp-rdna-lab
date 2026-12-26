@@ -7,6 +7,7 @@
 | State | done, 2026-12-23; default on |
 | Best result | writing at a 2.5-4K context: Q4 one card 36 -> 55 t/s, Q6 one card 29 -> 40, Q6 two cards 69 -> 102 |
 | Also decided | `serve.ps1` turns `-Mtp` off for Qwen4 on one ROCm card |
+| Later | [R198](R198_expert_pool.md): with one pool for the experts of all layers MTP pays on one card, for Q4 |
 | Next step | none here; the misses of the expert caches are what is left of a one-card token |
 
 Switch: `GGML_CUDA_KV_POOL_CACHE_ROWS=N` (default 8, 0 = the old paths). Harness: `build_logs/nemochonk/qseq.py`

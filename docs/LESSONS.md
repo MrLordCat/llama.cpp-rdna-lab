@@ -143,6 +143,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
 
 - A miss of the expert cache costs link speed, about 61 us per expert at 31 GB/s and 130 us at 14.6; an expert from a cold
   drive about 1 ms. Decode loss is misses times that price, so slots and the x8 card decide.
+- One pool of cached experts for all layers beats equal shares: 40% fewer misses with the same VRAM, half with drafts. Layers kept in VRAM whole waste
+  it on cold experts. Replay a recorded routing (`GGML_CUDA_EXPERT_TRACE`) before you build a policy; LRU was as good as any count of uses (R198).
+- A victim list that is renewed in the middle of a step must leave out what the step has already taken. Two experts in one slot give fluent, slightly
+  wrong text; only `GGML_CUDA_EXPERT_CACHE_CHECK` shows it (R198).
 - Do not put a host function between two kernels of a decode graph: the stream stops for it. A kernel that waits for a flag
   while CPU threads copy costs only the copy (the expert feeder, -20% per token, R184).
 - With experts outside VRAM a draft token is not free: it brings its own misses (+5 to 9 ms per token on NemoChonk, +3 to 4 since the CPU

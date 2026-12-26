@@ -7,6 +7,7 @@
 | State | done, 2026-12-23; on in the one-card `serve.ps1` plans of a ROCm build, without `-Mtp` |
 | Best result | writing after an 8K prompt: Q4 51.7 -> 75.0 t/s, Q6 41.7 -> 55-59; prompts as fast as before |
 | Also fixed | a long prompt after a short first one read 14-17% slower wherever the prompt scheduler is kept |
+| Later | [R198](R198_expert_pool.md): the arena is one pool for all layers now, no layer stays in VRAM whole |
 | Next step | none; `-Mtp` on one card is answered in [R181](R181_host_kv_short_context.md) |
 
 Harness: `build_logs/nemochonk/{qarena,qseq,qprobs}.py` (git-ignored). Related:

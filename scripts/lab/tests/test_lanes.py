@@ -62,6 +62,7 @@ EXPECTED_LANES = {
     "readme-q4-1card-rocm",
     "readme-q4-mtp",
     "readme-q4-mtp-1card",
+    "readme-q4-mtp-1card-rocm",
     "readme-q4-mtp-rocm",
     "readme-q4-rocm",
     "readme-q6",

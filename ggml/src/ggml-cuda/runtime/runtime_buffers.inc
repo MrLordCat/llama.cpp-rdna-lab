@@ -962,6 +962,16 @@ static std::vector<int> ggml_cuda_env_per_device(const char * v, int def) {
 // GGML_CUDA_EXPERT_ARENA=MiB (per device: "ROCm0=9000,ROCm1=11000"): size; unset or 0: caches with buffers of their own.
 struct ggml_cuda_expert_cache;
 
+// R198: layers whose experts have about the same size and share their slots (runtime_expert_pool.inc)
+struct ggml_cuda_expert_class {
+    size_t    off    = 0;        // of slot 0 in the arena
+    size_t    rec    = 0;        // bytes of a slot
+    size_t    at     = 0;        // of its state in pool_state
+    int       cap    = 0;        // slots
+    int       layers = 0;
+    int32_t * state  = nullptr;
+};
+
 struct ggml_cuda_expert_arena {
     struct span {
         size_t off;
@@ -986,13 +996,19 @@ struct ggml_cuda_expert_arena {
     bool                                  shorts   = false;    // the current graph is such a prompt
     bool                                  building = false;
     uint64_t                              epoch    = 0;        // layouts so far
+    // R198: with classes the caches are one pool, and a row is a slot of classes[0], the one at the top of the block
+    std::vector<ggml_cuda_expert_class>   classes;
+    size_t                                low        = 0;       // bytes below the rows: the other classes
+    int32_t *                             pool_state = nullptr;
+    int32_t *                             metas      = nullptr;  // maps and miss lists of the layers, pitch ints each
+    int                                   pitch      = 0;
 
     int rows() const {
         if (row == 0) {
             return 0;
         }
         const size_t end = decode || keep || lent.empty() ? size : lent.front().off;
-        return std::min(cap, (int) (end / row));
+        return std::min(cap, (int) ((std::max(end, low) - low) / row));
     }
 
     // rows under the lent pieces, as far as they are in use
@@ -1060,6 +1076,12 @@ static void ggml_cuda_expert_arena_release(int device) {
     {
         std::lock_guard<std::mutex> lock(ggml_cuda_expert_arena_mutex);
         if (a.buf != nullptr && a.lent.empty() && a.caches.empty()) {
+            for (int32_t * p : { a.pool_state, a.metas }) {
+                if (p != nullptr) {
+                    ggml_cuda_set_device(device);
+                    CUDA_CHECK(cudaFree(p));
+                }
+            }
             buf = a.buf;
             const uint64_t epoch = a.epoch;
             a = {};
@@ -1773,6 +1795,7 @@ struct ggml_cuda_expert_cache {
     size_t       ebytes = 0;
     size_t       stride = 0;        // from one slot to the next, ebytes without an arena
     size_t       pad    = 0;        // bytes to zero behind a filled slot (arena; a buffer of its own is padded once)
+    ggml_type    type   = GGML_TYPE_COUNT;
     size_t       tsize  = 1;        // bytes of a quantization block
     ggml_backend_buffer_t buf = nullptr;  // device buffer holding w
     char *       w      = nullptr;  // slot 0 in VRAM; nullptr = allocation failed, do not retry
@@ -1796,10 +1819,19 @@ struct ggml_cuda_expert_cache {
     std::shared_ptr<struct ggml_cuda_feed_job> feed_job;  // R184, lead only: the group's disk tensors for the feeder
     std::shared_ptr<struct ggml_cuda_lmoe_job> lmoe_job;  // R185, lead only: missing experts are computed on the CPU
 
+    // R198: a layer of the pool. slots = those of its class, meta = its part of arena->metas: map[n_exp] hdr[4] and the lists
+    bool     pooled = false;
+    int      cls    = 0;
+    int      layer  = 0;
+    int      member = 0;      // which of the group
+    uint32_t warmed = 0;      // lead only: members that have followed the last warm-up
+
     size_t meta_ints() const { return (size_t) n_exp + 4 * (size_t) slots + 5 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN; }
     int32_t * state() const { return lead ? lead->meta : meta; }
-    int32_t * hdr() const { return state() + n_exp + 3 * (size_t) slots; }
-    int in_use() const { return arena ? std::min(slots, arena->active) : slots; }  // slots a step may use now
+    int state_slots() const { return pooled ? 0 : slots; }  // those with owner, ref and use behind the map
+    int32_t * hdr() const { return state() + n_exp + 3 * (size_t) state_slots(); }
+    // slots a step may use now
+    int in_use() const { return arena && (!pooled || cls == 0) ? std::min(slots, arena->active) : slots; }
 };
 
 static std::mutex                                           ggml_cuda_expert_cache_mutex;
@@ -1827,7 +1859,7 @@ static void ggml_cuda_expert_cache_drop_range(int device, const char * lo, const
             } else if ((*it)->buf) {
                 ggml_backend_buffer_free((*it)->buf);
             }
-            if ((*it)->meta) {
+            if ((*it)->meta && !(*it)->pooled) {
                 CUDA_CHECK(cudaFree((*it)->meta));
             }
             if ((*it)->host_miss) {
