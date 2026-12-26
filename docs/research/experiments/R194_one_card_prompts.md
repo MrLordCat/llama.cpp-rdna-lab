@@ -91,8 +91,10 @@ Estimate, not measured: 1024 tokens in about 1.3 s instead of 2.9.
 
 - **`CONV_PROMPT` for Qwen3.8 and NemoChonk.** Their memory plan lets the output overlap the input, so the merge refuses. A detour through a spare buffer
   made it run with the same bits, but not faster: 1954 -> 1949 and 2487 -> 2501 t/s at L3. Removed.
-- **Q6 on two cards read 3853 / 86 instead of 4663 / 98** on the day of these tests. Other programs held about 100 MiB more on each card, so the plan
-  put two expert layers in RAM. With both merges off the same plan gave 3821 / 86. Compare the plans before comparing speeds.
+- **Q6 on two cards read 3853 / 86 instead of 4663 / 98** on the day of these tests, and 3873 / 85 in a repeat. A process of AMD Software (`AMDRSSrcExt`)
+  held 78 MiB on ROCm0, so other programs had 113 MiB there instead of 35. From 64 MiB on `serve.ps1` treats a card as shared and plans with 14,970 MiB instead
+  of 15,721, which put two expert layers in RAM. With both merges off the same plan gave 3821 / 86. Compare the plans before comparing speeds.
+  Whether 78 MiB of an idle program really need that much room was not tested.
 - In that plan the second and third 64K prompt read at 2300 t/s, with and without the merges. The cause is not known.
 - **Qwen3.8 on two cards is not always repeatable:** one of eight runs gave other logprobs for one of three prompts (0.10 apart), and a run with the same settings did not. The merges are
   not the cause, since the odd run had them off. Not investigated.

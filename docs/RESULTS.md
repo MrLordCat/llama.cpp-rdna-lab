@@ -39,7 +39,8 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
   correct. The prompt is the same text for all: 64K tokens, 53K for NemoChonk and Muse Glimmer.
 - **Qwen4 on one card reads 1.4-1.8x faster** than in the table before (2683, 2196, 1758 and 1213 t/s), mostly from a prompt batch of 8192 tokens
   ([R194](research/experiments/R194_one_card_prompts.md)).
-- **Q6 on two cards only just fits.** With 100 MiB more held by other programs on each card the plan puts two expert layers in RAM, and it read 3853 and wrote 86.
+- **Q6 on two cards only just fits.** The first card has to be free of other programs (under 64 MiB). With AMD Software holding 78 MiB there
+  the plan puts two expert layers in RAM, and it read 3853-3873 and wrote 85-86.
 - **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 on two cards got the same in [R192](research/experiments/R192_qwen38_both_cards.md); before it 1779 / 35, with MTP 1629 / 70.
   Qwen4 Q4 with MTP wrote 126-136 in earlier runs; how many drafts are accepted (147 of 276 this time) depends on the text. NemoChonk wrote 56 before
   [R189](research/experiments/R189_nemochonk_small_ops.md).
