@@ -152,12 +152,17 @@ foreach ($gpu in ($listed.Values | Sort-Object dev)) {
     # the HIP resource cache, the kernel code), and its physical total reads 113 MiB below Vulkan's heap. Q6 on two
     # cards with everything in VRAM peaked at 16,183 MB there and read prompts at 1900-2000 t/s instead of ~4500.
     if ($gpu.dev -like 'ROCm*') { $limit -= 120 }
+    $limitLast = [math]::Min($limit, $gpu.free + 60)
+    # R194: an idle program is not a desktop. AMD Software with 78 MiB on the first card cost Q6 two expert layers (3873 / 85
+    # instead of 4721 / 96). With 89 MiB held there the plan of a clean card ran at 4690 / 96 without a spill. The last card
+    # and Vulkan were not tested and keep the rule above.
+    if ($gpu.dev -like 'ROCm*' -and $others -ge 64 -and $others -lt 128) { $limit = $gpu.total - 350 - 120 - $others }
     # 12-15: the card that holds the output layer spills where the other one does not. Q6 at 98K, measured peaks:
     # 15,745 on the first card read prompts at 4856 t/s, while 15,724 on the last card gave 1708-4805 t/s from run
     # to run (its logits and output buffers come on top of the counted peak). Keep the last card inside the budget.
     $gpu | Add-Member others $others
     $gpu | Add-Member limit $limit
-    $gpu | Add-Member limitLast ([math]::Min($limit, $gpu.free + 60))
+    $gpu | Add-Member limitLast $limitLast
     $gpus += $gpu
 }
 if ($Devices) {

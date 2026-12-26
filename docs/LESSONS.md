@@ -20,7 +20,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 
 - **WDDM budget.** 15,419-15,421 MiB of 16,304 per card. Past it prompts get 2-10x slower. The card with the output layer must
   stay inside it (305 MiB over gave 1708, 3559 or 4805 t/s from run to run); the other card ran at full speed 326 MiB over,
-  but not when a desktop lives on it (128 MiB over cut prompts 4x). `serve.ps1` knows this (D168).
+  but not when a desktop lives on it (128 MiB over cut prompts 4x). `serve.ps1` knows this (D168). An idle program with up to 90 MiB is not a desktop (R194, ROCm).
+- AMD Software starts again by itself after it is closed and may hold 78 MiB on a card. Look at `others_mib` in `lane.json` before blaming code.
 - **Slow prompt at normal decode speed means spilled VRAM**, not a slow kernel. Memory counters of a fast and a slow run can
   be equal to the MiB, because they do not show which heap a buffer is in.
 - **PCIe.** Lanes 8-15 of the CPU do not work: with two cards the lower slot is x4 (7.2 GB/s), the upper x8 (14.4 GB/s).

@@ -22,7 +22,7 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 | --- | --- | ---: | ---: | --- |
 | 2 cards | Qwen4-35B-A3B Q4 | **5524** / 100 | 4905 / 100 | VRAM |
 | 2 cards | Qwen4-35B-A3B Q4, MTP | **5334** / 128 | 4862 / 134 | VRAM |
-| 2 cards | Qwen4-35B-A3B Q6 | 4663 / 98 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
+| 2 cards | Qwen4-35B-A3B Q6 | 4721 / 96 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
 | 2 cards | Qwen3.8-27B Q4_K_M | **1939 / 57** | 1431 / 29 | VRAM |
 | 2 cards | Qwen3.8-27B Q4_K_M, MTP | **1909 / 92** | 1503 / 58 | VRAM |
 | 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2476 / 60 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
@@ -35,12 +35,12 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 | 1 card | Qwen3.8-27B IQ4_XS, 31K prompt | 1103 / 40 | not measured | VRAM, 48K context |
 | 1 card | Qwen3.8-27B IQ4_XS, MTP, 31K prompt | does not fit | 866 / 57 | VRAM, 48K context |
 
-- ROCm: Qwen4 measured on 2026-12-26 (Q6 on two cards on 2026-12-25), the other models on 2026-12-25; Vulkan on 2026-12-20. One run each, every answer
+- ROCm: Qwen4 measured on 2026-12-26, the other models on 2026-12-25; Vulkan on 2026-12-20. One run each, every answer
   correct. The prompt is the same text for all: 64K tokens, 53K for NemoChonk and Muse Glimmer.
 - **Qwen4 on one card reads 1.4-1.8x faster** than in the table before (2683, 2196, 1758 and 1213 t/s), mostly from a prompt batch of 8192 tokens
   ([R194](research/experiments/R194_one_card_prompts.md)).
-- **Q6 on two cards only just fits.** The first card has to be free of other programs (under 64 MiB). With AMD Software holding 78 MiB there
-  the plan puts two expert layers in RAM, and it read 3853-3873 and wrote 85-86.
+- **Q6 on two cards only just fits.** Other programs may hold up to 127 MiB on the first card. With more the plan puts two expert layers in RAM,
+  and it reads about 3870 and writes 86.
 - **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 on two cards got the same in [R192](research/experiments/R192_qwen38_both_cards.md); before it 1779 / 35, with MTP 1629 / 70.
   Qwen4 Q4 with MTP wrote 126-136 in earlier runs; how many drafts are accepted (147 of 276 this time) depends on the text. NemoChonk wrote 56 before
   [R189](research/experiments/R189_nemochonk_small_ops.md).
