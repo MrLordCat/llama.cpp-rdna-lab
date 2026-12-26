@@ -474,8 +474,15 @@ class ConfigAndPlanTests(_GateTestBase):
         self.assertEqual(list(vk["models"]), ["q38", "q4"])
         self.assertEqual(vk["models"]["q38"]["fusion_not_bitwise"], ["ADD_RMS"])
         self.assertEqual(vk["models"]["q4"]["fusion_not_bitwise"], ["TOPK_MOE"])
-        self.assertEqual(rocm["models"]["q38"]["fusion_not_bitwise"], ["SILU_MUL", "MMVQ_GLU"])
-        self.assertEqual(rocm["models"]["q4"]["fusion_not_bitwise"], ["MMVQ_GLU", "TOPK_MOE"])
+        self.assertEqual(
+            rocm["models"]["q38"]["fusion_not_bitwise"],
+            ["SILU_MUL", "MMVQ_GLU", "DENSE_PROMPT_GATED", "DENSE_PROMPT_L2"],
+        )
+        self.assertEqual(
+            rocm["models"]["q4"]["fusion_not_bitwise"],
+            ["MMVQ_GLU", "TOPK_MOE", "HC_PROMPT", "MOE_PROMPT", "DENSE_PROMPT_SHEXP", "DENSE_PROMPT_GATED",
+             "DENSE_PROMPT_L2"],
+        )
         self.assertEqual(
             [c["name"] for c in vk["checks"]],
             ["zero-draft", "fusion", "golden", "ngram-v2 ub32", "prompt KLD", "decode KLD"],
@@ -538,7 +545,8 @@ class ConfigAndPlanTests(_GateTestBase):
         }
         self.assertEqual(rocm_plans["unfused"]["env_extra"], {"GGML_CUDA_DISABLE_FUSION": "1"})
         self.assertEqual(
-            rocm_plans["fusion_skip"]["env_extra"], {"GGML_CUDA_FUSION_SKIP": "SILU_MUL,MMVQ_GLU"}
+            rocm_plans["fusion_skip"]["env_extra"],
+            {"GGML_CUDA_FUSION_SKIP": "SILU_MUL,MMVQ_GLU,DENSE_PROMPT_GATED,DENSE_PROMPT_L2"},
         )
         rocm_argv = rocm_plans["default"]["argv_tokens"]
         self.assertEqual(rocm_argv[rocm_argv.index("-dev") + 1], "ROCm1,ROCm0")

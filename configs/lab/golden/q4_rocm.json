@@ -4,11 +4,11 @@
   "model_file": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
   "model_path": "models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
   "model_bytes": 35184587040,
-  "binary_combined_sha256": "ccde4816461b05ea30813189c0c8524c744cd66c8b270a073f75b5629777f6a9",
-  "commit": "84a0a7313-dirty",
+  "binary_combined_sha256": "4ca16bc658b7259b9cb2493ac7ba39871e995cbb917510ba93d6852ee0b9b02f",
+  "commit": "1de7d01a8-dirty",
   "dirty": true,
-  "date": "2026-12-21",
-  "note": "stage 3 first golden, after V175 PLE fix",
+  "date": "2026-12-26",
+  "note": "R196: prompt batches of the hyper-connections, the experts, the shared expert and the gated outputs use f16 activations instead of 8 bits. With GGML_CUDA_DENSE_PROMPT=0, GGML_CUDA_HC_PROMPT=0 and GGML_CUDA_MOE_PROMPT=0 the golden before matches 4/4 for both models",
   "server_argv": [
     "build-rocm102/bin/llama-server.exe",
     "-c",
@@ -44,25 +44,31 @@
   ],
   "prompts": {
     "ru_list": {
-      "text_sha256": "32e54c99b461778eaedd2fad6006bec6e0eacc6e534a6df7d19671ac4d7c6815",
-      "logprob_sha256": "f1b35bee947b9667e1aa7e4900cbf239a6c650423c499b6659b1c8cf898bcc70",
+      "text_sha256": "51e52fa1da9fa0a3d5e339fd27ed9a64c1d676e856f665b3c9429484dcf0bbe7",
+      "logprob_sha256": "c8d5a711f9165f7ef7b590f9cb3c895badc3d96cab26cb3a339a0df5102d9cb3",
       "n_tokens": 128
     },
     "en_math": {
       "text_sha256": "45a9b446e2bf719c668166662f212aaba9e8c9145ba51f30083000480be48324",
-      "logprob_sha256": "81e26b1ba4c6fae281f003c10541e085bdf11fdee6a04bdf1689bbd7de9de8fd",
+      "logprob_sha256": "06025a95cffa4e3faf79b6214f078984d18181d9c0c3e839e892f21f4d43771c",
       "n_tokens": 128
     },
     "py_hints": {
       "text_sha256": "db6862d7692793f38027204884a96fd1c5890741663a9e302a4b9dbbc494cbd7",
-      "logprob_sha256": "1962a3af60d07b1263dc4413228ba26ecb556d3aab97519499f08d690067f612",
+      "logprob_sha256": "39038e438e8850fa05dfc182600b8dd22589ecdf4e115bf59cc4227e5fe414bc",
       "n_tokens": 128
     },
     "ru_edit": {
       "text_sha256": "a28ef007eb4a1f279093e4de937eb1319fa7dafef5d3b4f14219025f8cd23043",
-      "logprob_sha256": "b19c4818f8789c4ff13f4a69ab7748690fb264645f6b71f15ee1615b7d6b385f",
+      "logprob_sha256": "441b3cc44813b2eb94308f3951e8152d10b4d5f0389c87b300f7554dbbf7417e",
       "n_tokens": 128
     }
   },
-  "history": []
+  "history": [
+    {
+      "date": "2026-12-21",
+      "commit": "84a0a7313-dirty",
+      "note": "stage 3 first golden, after V175 PLE fix"
+    }
+  ]
 }

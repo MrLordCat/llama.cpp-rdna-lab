@@ -8,6 +8,8 @@
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <future>
 
 // D147: bad metadata must be catchable: GGML_ASSERT aborts the whole process (upstream qwen4exp_require_nonzero)
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1845,6 +1847,8 @@ public:
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
 
+    std::vector<std::future<void>> prefetch;  // page requests under way, they own what they read
+
     const llama_model_qwen4exp & pmodel;
 };
 
@@ -1998,28 +2002,46 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     const ggml_tensor * table = pmodel.per_layer_tok_embd;
     if (ple_prefetch && table->data != nullptr && table->buffer != nullptr &&
             ggml_backend_buffer_is_host(table->buffer)) {
-        constexpr uintptr_t page = 4096;
         const uintptr_t base = (uintptr_t) table->data;
         const size_t    nb1  = table->nb[1];
-        std::vector<uintptr_t> pages;
-        pages.reserve(idx.size() * 2);
-        for (const int32_t r : idx) {
-            const uintptr_t a = base + (uintptr_t) r * nb1;
-            for (uintptr_t p = a / page; p <= (a + nb1 - 1) / page; ++p) {
-                pages.push_back(p);
+        const auto request = [base, nb1](const int32_t * rows, size_t n) {
+            constexpr uintptr_t page = 4096;
+            std::vector<uintptr_t> pages;
+            pages.reserve(n * 2);
+            for (size_t i = 0; i < n; ++i) {
+                const uintptr_t a = base + (uintptr_t) rows[i] * nb1;
+                for (uintptr_t p = a / page; p <= (a + nb1 - 1) / page; ++p) {
+                    pages.push_back(p);
+                }
+            }
+            std::sort(pages.begin(), pages.end());
+            std::vector<std::pair<const void *, size_t>> ranges;
+            for (size_t i = 0; i < pages.size();) {
+                size_t j = i + 1;
+                while (j < pages.size() && pages[j] <= pages[j - 1] + 1) {
+                    ++j;
+                }
+                ranges.emplace_back((const void *) (pages[i] * page), (size_t) (pages[j - 1] - pages[i] + 1) * page);
+                i = j;
+            }
+            llama_prefetch_memory(ranges);
+        };
+        // R196: sorting and requesting the pages of 8192 tokens took 26 ms, all of them with the GPU idle. A prompt
+        // batch is requested in four parts beside the work that follows, which waits for a page only if it gets there
+        // first. The parts of the ubatch before are done by now: its rows were read long ago.
+        prefetch.clear();
+        if (n_tokens < 512) {
+            request(idx.data(), idx.size());
+        } else {
+            const auto rows_all = std::make_shared<std::vector<int32_t>>(std::move(idx));
+            constexpr size_t n_part = 4;
+            for (size_t i = 0; i < n_part; ++i) {
+                prefetch.push_back(std::async(std::launch::async, [rows_all, request, i] {
+                    const size_t a = rows_all->size() * i / n_part, b = rows_all->size() * (i + 1) / n_part;
+                    request(rows_all->data() + a, b - a);
+                }));
             }
         }
-        std::sort(pages.begin(), pages.end());
-        std::vector<std::pair<const void *, size_t>> ranges;
-        for (size_t i = 0; i < pages.size();) {
-            size_t j = i + 1;
-            while (j < pages.size() && pages[j] <= pages[j - 1] + 1) {
-                ++j;
-            }
-            ranges.emplace_back((const void *) (pages[i] * page), (size_t) (pages[j - 1] - pages[i] + 1) * page);
-            i = j;
-        }
-        llama_prefetch_memory(ranges);
     }
 }
 

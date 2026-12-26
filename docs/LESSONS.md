@@ -98,6 +98,13 @@ Add an entry only if it is final and would be hit again. A result of one study b
   a dense model went from 23 to 42 t/s (R191).
 - **Single copies leave the link idle while the CPU is busy:** 0.91 ms per expert of 3.3 MB where 0.50 is possible (x4), 0.69 against 0.25 (x8). A kernel that
   copies four experts from pinned memory at once keeps the full speed (R195).
+- **Activations stored row by row in shared memory cost four times the time.** 16 lanes that read the same column of 16 rows meet in one bank when the row is 256 or
+  512 bytes long. Keep tiles of 16 x 16 together, and let every lane fetch its own row from VRAM: such loads are cheap (R196).
+- `__syncthreads()` also waits for loads from VRAM and drops the cache. A barrier for shared memory alone lets data for the next round load during this one (R196).
+- **Time a kernel in series of 10-20 launches.** A single launch is only good to 0.3 ms on Windows (R196).
+- When faster kernels stop helping, look at who waits. On one card the prompt was limited by kernels, then by PCIe, and each step moved the limit (R196).
+- **Before memory changes hands, stop everything that writes to it.** The background loader of the expert caches was stopped at the start of the next graph, after its inputs had
+  been uploaded into the same memory (R196). A log of writes into lent memory proved it in one short run, which many repeated prompts had not.
 - Do not put a copy right before a captured graph that reads the target. 4 of 80 prompts seem to have read the old data; a kernel that does the copy fixed it (R195).
 - **A query does not reliably submit a stream.** HIP on Windows submits launches in groups of 129. The rest that a `hipStreamQuery` submits
   did not start about once in 100 times while a kernel of another queue ran. If that kernel waits for it, both cards stop. Fill the

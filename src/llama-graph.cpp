@@ -1132,9 +1132,10 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
             LLAMA_LOG_INFO("%s: set input %zu/%zu type=%s ptr=%p\n",
                     __func__, i + 1, inputs.size(), typeid(*input_ptr).name(), (void *) input_ptr);
         }
+        const int64_t t_start_us = trace_inputs ? ggml_time_us() : 0;
         input_ptr->set_input(ubatch);
         if (trace_inputs) {
-            LLAMA_LOG_INFO("%s: set input %zu/%zu done\n", __func__, i + 1, inputs.size());
+            LLAMA_LOG_INFO("%s: set input %zu/%zu done in %.3f ms\n", __func__, i + 1, inputs.size(), (ggml_time_us() - t_start_us)*1e-3);
         }
         ++i;
     }

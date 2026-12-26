@@ -2305,11 +2305,15 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_GET_ROWS:
+            {
+                // the cost of launching additional threads decreases performance with GPU offloading for the few
+                // rows of a decode step. R196: the embeddings of a prompt batch are worth it (8192 tokens of Qwen4:
+                // 31 ms on one thread, with the GPU idle)
+                n_tasks = ggml_nelements(node->src[1]) >= 512 ? n_threads : 1;
+            } break;
         case GGML_OP_SET_ROWS:
             {
-                // FIXME: get_rows can use additional threads, but the cost of launching additional threads
-                // decreases performance with GPU offloading
-                //n_tasks = n_threads;
+                // FIXME: as get_rows
                 n_tasks = 1;
             } break;
         case GGML_OP_SCALE:

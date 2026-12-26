@@ -30,7 +30,7 @@
   "models": {
     "q38": {
       "path": "models/Qwen3.8-27B-UD-Q4_K_M.gguf",
-      "fusion_not_bitwise": ["SILU_MUL", "MMVQ_GLU"],
+      "fusion_not_bitwise": ["SILU_MUL", "MMVQ_GLU", "DENSE_PROMPT_GATED", "DENSE_PROMPT_L2"],
       "kld": {
         "prompt": {
           "ctx": 1024,
@@ -49,7 +49,7 @@
     },
     "q4": {
       "path": "models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
-      "fusion_not_bitwise": ["MMVQ_GLU", "TOPK_MOE"],
+      "fusion_not_bitwise": ["MMVQ_GLU", "TOPK_MOE", "HC_PROMPT", "MOE_PROMPT", "DENSE_PROMPT_SHEXP", "DENSE_PROMPT_GATED", "DENSE_PROMPT_L2"],
       "kld": {
         "prompt": {
           "ctx": 1024,

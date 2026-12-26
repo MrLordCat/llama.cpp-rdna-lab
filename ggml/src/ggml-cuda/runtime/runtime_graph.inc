@@ -275,8 +275,15 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 //   TOPK_MOE_LATE_SOFTMAX  try_fuse: argsort first (gpt-oss), softmax after GET_ROWS
 //   HC_SEG                 ggml_cuda_hc_seg_try (R172 K10): decode hc segment as one kernel, GGML_CUDA_HC_SEG=1
 //   HC_SPLIT               ggml_cuda_try_hc_split_fuse (R172 K18): hc segment in three launches, GGML_CUDA_HC_SPLIT
+//   DENSE_PROMPT_SHEXP, DENSE_PROMPT_GATED, DENSE_PROMPT_L2   ggml_cuda_try_dense_prompt (R196): the shared expert, the
+//                          gated output of a GDN or attention layer and the l2 norm of q and k in a prompt batch,
+//                          GGML_CUDA_DENSE_PROMPT
+//   HC_PROMPT              ggml_cuda_try_hc_prompt (R196): the hc segment of a prompt batch in three launches with f16
+//                          activations, GGML_CUDA_HC_PROMPT
 //   CONV_PROMPT            ggml_cuda_try_conv_prompt_fuse (R194): the same nodes of a prompt batch, without the
 //                          transposed window, GGML_CUDA_CONV_PROMPT_FUSE
+//   MOE_PROMPT             ggml_cuda_try_moe_prompt (R196): all matmuls of the experts of a prompt batch and their sum,
+//                          GGML_CUDA_MOE_PROMPT
 //   MOE_PROMPT_SUM         ggml_cuda_try_moe_prompt_sum_fuse (R194): router weights and sum of the experts of a prompt
 //                          batch, GGML_CUDA_MOE_PROMPT_SUM
 //   CONV_STATE             ggml_cuda_try_conv_state_fuse (R172 K19): CONCAT + state CPY + SSM_CONV [+ SILU],
@@ -1839,6 +1846,390 @@ static bool ggml_cuda_hc_seg_alloc(ggml_backend_cuda_context * ctx, ggml_cuda_hc
     return true;
 }
 
+// R196: the hc segment of a prompt batch, [SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST ->] RMS_NORM -> MUL -> MUL_MAT(down,
+// inject) -> CONT(lo) -> SCALE -> SILU -> MUL_MAT(gate) -> DSV4_HC_PRE, with the kernels of hc-prompt.cu. The normalized
+// streams and lo are f16 and live in the outputs of the MUL and of the gate, which nobody else reads. Other bits than the
+// single nodes (f16 activations instead of 8 bits). GGML_CUDA_HC_PROMPT=0 turns it off. Returns the nodes behind i to skip.
+#if defined(GGML_USE_HIP)
+static int ggml_cuda_try_hc_prompt(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_HC_PROMPT");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    ggml_tensor * n = cg->nodes[i];
+    if (!enabled || (n->op != GGML_OP_SCALE && n->op != GGML_OP_RMS_NORM) || n->ne[2] * n->ne[1] <= 32 || i + 7 >= cg->n_nodes || ctx->curr_stream_no != 0) {
+        return 0;
+    }
+    ggml_hc_prompt_call c;
+    int j = i;
+    const ggml_tensor * scale_in = nullptr, * post = nullptr;
+    if (n->op == GGML_OP_SCALE) {
+        const ggml_tensor * sig = cg->nodes[i + 1], * scale_out = cg->nodes[i + 2];
+        post = cg->nodes[i + 3];
+        if (post->op != GGML_OP_DSV4_HC_POST || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || scale_out->op != GGML_OP_SCALE ||
+                sig->src[0] != n || scale_out->src[0] != sig || post->src[2] != scale_out || post->src[3] != nullptr ||
+                ggml_get_op_params_f32(n, 1) != 0.0f || ggml_get_op_params_f32(scale_out, 1) != 0.0f) {
+            return 0;
+        }
+        scale_in   = n;
+        c.post_in  = ggml_get_op_params_f32(n, 0);
+        c.post_out = ggml_get_op_params_f32(scale_out, 0);
+        j = ggml_cuda_hc_seg_next(cg, i + 4);
+    }
+    // the nodes that are launched, in their order
+    ggml_tensor * node[8];
+    static constexpr ggml_op chain[8] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_CONT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
+    for (int k = 0; k < 8; k++, j = k < 8 ? ggml_cuda_hc_seg_next(cg, j + 1) : j) {
+        if (j >= cg->n_nodes || cg->nodes[j]->op != chain[k]) {
+            return 0;
+        }
+        node[k] = cg->nodes[j];
+    }
+    ggml_tensor * rms = node[0], * mul = node[1], * down = node[2], * cont = node[3], * scale = node[4], * silu = node[5], * gate = node[6], * pre = node[7];
+    if (ggml_cuda_fusion_skipped("HC_PROMPT") || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx->device].cc)) {
+        return 0;
+    }
+
+    const ggml_tensor * x  = rms->src[0];
+    const ggml_tensor * wn = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    const auto f32 = [](const ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t ne2) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1 && ggml_is_contiguous(t) && t->data != nullptr;
+    };
+    const auto weight = [&](const ggml_tensor * t) {
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        return base->buffer != nullptr && base->buffer->buft == ggml_backend_cuda_buffer_type(ctx->device);
+    };
+    c.n_embd = (int) x->ne[0];
+    c.hc     = (int) x->ne[1];
+    c.n_tok  = (int) x->ne[2];
+    c.n_lo   = (int) cont->ne[0];
+    c.n_down = (int) down->ne[0];
+    const int64_t wide = (int64_t) c.n_embd * c.hc;
+    if (c.n_tok <= 32 || !ggml_hc_prompt_shape_ok(c) || !f32(x, c.n_embd, c.hc, c.n_tok) || !f32(wn, c.n_embd, c.hc, 1) || !weight(wn) || (mul->src[0] != rms && mul->src[1] != rms) ||
+            !f32(mul, c.n_embd, c.hc, c.n_tok) || !f32(down, c.n_down, c.n_tok, 1) || !f32(cont, c.n_lo, c.n_tok, 1) || !f32(silu, c.n_lo, c.n_tok, 1) || !f32(gate, wide, c.n_tok, 1) ||
+            !f32(pre, c.n_embd, c.n_tok, 1) || !ggml_cuda_hc_seg_reads(down->src[1], mul, wide * c.n_tok) || !ggml_cuda_hc_seg_weight(down->src[0], ctx->device, wide, c.n_down) ||
+            cont->src[0]->op != GGML_OP_VIEW || cont->src[0]->src[0] != down || cont->src[0]->data != down->data || cont->src[0]->nb[1] != down->nb[1] || cont->src[0]->ne[0] != c.n_lo ||
+            scale->src[0] != cont || ggml_get_op_params_f32(scale, 1) != 0.0f || silu->src[0] != scale || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+            gate->src[1] != silu || !ggml_cuda_hc_seg_weight(gate->src[0], ctx->device, c.n_lo, wide) || ggml_get_op_params_i32(pre, 1) == 0 ||
+            !ggml_cuda_hc_seg_reads(pre->src[0], mul, wide * c.n_tok) || !ggml_cuda_hc_seg_reads(pre->src[1], gate, wide * c.n_tok) ||
+            pre->src[0]->ne[0] != c.n_embd || pre->src[0]->ne[1] != c.hc || pre->src[1]->ne[0] != c.n_embd || pre->src[1]->ne[1] != c.hc) {
+        return 0;
+    }
+    if (post != nullptr) {
+        const ggml_tensor * bo = post->src[0], * pw = scale_in->src[0];
+        if (x != post || !f32(post->src[1], c.n_embd, c.hc, c.n_tok) || bo->type != GGML_TYPE_F32 || bo->ne[0] != c.n_embd || ggml_nelements(bo) != (int64_t) c.n_embd * c.n_tok ||
+                bo->ne[1] != c.n_tok || bo->nb[0] != sizeof(float) || pw->type != GGML_TYPE_F32 || pw->nb[0] != sizeof(float) || pw->ne[0] != c.hc || pw->ne[1] != c.n_tok ||
+                ggml_nelements(pw) != (int64_t) c.hc * c.n_tok) {
+            return 0;
+        }
+        c.block_out        = (const char *) bo->data;
+        c.block_out_stride = bo->nb[1];
+        c.post             = (const char *) pw->data;
+        c.post_stride      = pw->nb[1];
+        c.res_out          = (float *) post->data;
+    }
+    c.res = (const float *) (post != nullptr ? post->src[1] : x)->data;
+
+    // nobody reads what is left out: all but the residual, the inject rows of down and the mix
+    std::vector<ggml_op> ops;
+    std::vector<int>     outputs;
+    for (int k = i; k <= j; k++) {
+        const ggml_tensor * t = cg->nodes[k];
+        ops.push_back(t->op);
+        if (t == post || t == down || t == pre || (t->op == GGML_OP_VIEW && t->view_src == down && t != cont->src[0])) {
+            outputs.push_back(k);
+        }
+    }
+    if (!ggml_can_fuse_subgraph(cg, i, (int) ops.size(), ops.data(), outputs.data(), (int) outputs.size())) {
+        return 0;
+    }
+
+    // xn: a half of the MUL's output or of the gate's that the inputs of the first launch, dead for the allocator by then,
+    // do not touch. lo: another part of the gate's output
+    const size_t need_xn = ggml_hc_prompt_xn_size(c), need_lo = ggml_hc_prompt_lo_size(c);
+    const auto apart = [](const void * a, size_t na, const void * b, size_t nb) {
+        return (const char *) a + na <= (const char *) b || (const char *) b + nb <= (const char *) a;
+    };
+    const auto free_part = [&](char * p, size_t size) {
+        return apart(p, size, c.res, wide * c.n_tok * sizeof(float)) && (post == nullptr || (apart(p, size, c.block_out, c.block_out_stride * c.n_tok) &&
+               apart(p, size, c.post, c.post_stride * c.n_tok) && apart(p, size, c.res_out, wide * c.n_tok * sizeof(float))));
+    };
+    char * const half[4] = { (char *) mul->data, (char *) mul->data + need_xn, (char *) gate->data, (char *) gate->data + need_xn };
+    for (int k = 0; k < 4 && c.xn == nullptr; k++) {
+        if (free_part(half[k], need_xn)) {
+            c.xn = half[k];
+            c.lo = k == 2 ? half[3] : half[2];
+        }
+    }
+    if (c.xn == nullptr || need_lo > need_xn) {
+        ggml_cuda_fusion_trace("HC_PROMPT refused (scratch)");
+        return 0;
+    }
+
+    c.w_norm    = (const float *) wn->data;
+    c.eps       = ggml_get_op_params_f32(rms, 0);
+    c.w_down    = down->src[0]->data;
+    c.lo_scale  = ggml_get_op_params_f32(scale, 0);
+    c.down      = (float *) down->data;
+    c.w_up      = gate->src[0]->data;
+    c.mix_scale = ggml_get_op_params_f32(pre, 0);
+    c.mixed     = (float *) pre->data;
+    ggml_hc_prompt_norm(c, ctx->stream());
+    ggml_hc_prompt_down(c, ctx->stream());
+    ggml_hc_prompt_mix(c, ctx->stream());
+    ggml_cuda_fusion_trace("HC_PROMPT");
+    return j - i;
+}
+#endif
+
+// R196: groups of nodes around dense matrices of a prompt batch with the kernels of dense-prompt.cu (f16 activations instead
+// of 8 bits, so other bits than the single nodes). GGML_CUDA_DENSE_PROMPT=0 turns all of them off. Each returns the nodes
+// behind i to skip.
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_dense_prompt_apart(const void * a, size_t na, const void * b, size_t nb) {
+    return (const char *) a + na <= (const char *) b || (const char *) b + nb <= (const char *) a;
+}
+
+// a matrix in this device's own VRAM that the kernels can decode
+static bool ggml_cuda_dense_prompt_weight(const ggml_tensor * w, int device, int64_t ne0, int64_t ne1) {
+    const ggml_tensor * base = w->view_src ? w->view_src : w;
+    return w->data != nullptr && base->buffer != nullptr && base->buffer->buft == ggml_backend_cuda_buffer_type(device) && ggml_is_contiguous(w) &&
+           w->ne[0] == ne0 && w->ne[1] == ne1 && w->ne[2] == 1 && w->ne[3] == 1;
+}
+
+static bool ggml_cuda_dense_prompt_f32(const ggml_tensor * t, int64_t ne0, int64_t n) {
+    return t->type == GGML_TYPE_F32 && t->data != nullptr && t->ne[0] == ne0 && ggml_nelements(t) == ne0 * n && ggml_is_contiguous(t);
+}
+
+// nobody but the nodes i ... j reads what they leave out: all but node j and the views of tensors from outside
+static bool ggml_cuda_dense_prompt_closed(ggml_cgraph * cg, int i, int j) {
+    std::vector<ggml_op> ops;
+    std::vector<int>     outputs;
+    for (int k = i; k <= j; k++) {
+        const ggml_tensor * t = cg->nodes[k];
+        ops.push_back(t->op);
+        bool outside = false;
+        if (t->view_src != nullptr && t->op != GGML_OP_MUL && t->op != GGML_OP_ADD) {
+            outside = true;
+            for (int m = i; m < k && outside; m++) {
+                outside = cg->nodes[m] != t->view_src;
+            }
+        }
+        if (k == j || outside) {
+            outputs.push_back(k);
+        }
+    }
+    return ggml_can_fuse_subgraph(cg, i, (int) ops.size(), ops.data(), outputs.data(), (int) outputs.size());
+}
+
+// the shared expert: MUL_MAT(gate), MUL_MAT(up) -> SWIGLU -> MUL_MAT(down), MUL_MAT(one row) -> SIGMOID -> MUL -> ADD
+static int ggml_cuda_try_dense_prompt_shexp(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static constexpr ggml_op chain[8] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    if (i + 7 >= cg->n_nodes) {
+        return 0;
+    }
+    for (int k = 1; k < 8; k++) {
+        if (cg->nodes[i + k]->op != chain[k]) {
+            return 0;
+        }
+    }
+    ggml_tensor * const * n = cg->nodes + i;
+    const ggml_tensor * glu = n[2], * down = n[3], * one = n[4], * sig = n[5], * mul = n[6], * add = n[7];
+    const ggml_tensor * gate = glu->src[0], * up = glu->src[1];
+    const ggml_tensor * x    = n[0]->src[1];
+    if (up == nullptr || !((gate == n[0] && up == n[1]) || (gate == n[1] && up == n[0])) || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+            n[1]->src[1] != x || down->src[1] != glu || one->src[1] != x || sig->src[0] != one || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            !((mul->src[0] == down && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == down)) || (add->src[0] != mul && add->src[1] != mul)) {
+        return 0;
+    }
+    const ggml_tensor * rest = add->src[0] == mul ? add->src[1] : add->src[0];
+    const int64_t n_embd = x->ne[0], n_ff = gate->ne[0], n_tok = ggml_nelements(x) / n_embd;
+    const ggml_type type = gate->src[0]->type;
+    if (n_embd % 256 != 0 || n_ff % 256 != 0 || !ggml_dense_prompt_type_ok(type) || up->src[0]->type != type || !ggml_dense_prompt_type_ok(down->src[0]->type) ||
+            !ggml_cuda_dense_prompt_weight(gate->src[0], ctx->device, n_embd, n_ff) || !ggml_cuda_dense_prompt_weight(up->src[0], ctx->device, n_embd, n_ff) ||
+            !ggml_cuda_dense_prompt_weight(down->src[0], ctx->device, n_ff, n_embd) || !ggml_cuda_dense_prompt_weight(one->src[0], ctx->device, n_embd, 1) ||
+            one->src[0]->type != GGML_TYPE_F32 || !ggml_cuda_dense_prompt_f32(x, n_embd, n_tok) || !ggml_cuda_dense_prompt_f32(rest, n_embd, n_tok) ||
+            !ggml_cuda_dense_prompt_f32(add, n_embd, n_tok) || !ggml_cuda_dense_prompt_f32(gate, n_ff, n_tok) || !ggml_cuda_dense_prompt_f32(glu, n_ff, n_tok) ||
+            !ggml_cuda_dense_prompt_closed(cg, i, i + 7)) {
+        return 0;
+    }
+    // h and the gate of the tokens behind it: in an output of the first three nodes that the inputs and the sum do not touch
+    const size_t need_h = GGML_PAD((size_t) (n_ff * n_tok) * sizeof(ggml_fp16_t), 256), need = need_h + n_tok * sizeof(float);
+    char * h = nullptr;
+    for (int k = 0; k < 3 && h == nullptr; k++) {
+        char * p = (char *) n[k]->data;
+        if (need <= ggml_nbytes(n[k]) && ggml_cuda_dense_prompt_apart(p, need, x->data, ggml_nbytes(x)) &&
+                ggml_cuda_dense_prompt_apart(p, need, rest->data, ggml_nbytes(rest)) && ggml_cuda_dense_prompt_apart(p, need, add->data, ggml_nbytes(add))) {
+            h = p;
+        }
+    }
+    if (h == nullptr || !(add->data == rest->data || ggml_cuda_dense_prompt_apart(add->data, ggml_nbytes(add), rest->data, ggml_nbytes(rest)))) {
+        ggml_cuda_fusion_trace("DENSE_PROMPT_SHEXP refused (scratch)");
+        return 0;
+    }
+    ggml_dense_prompt_glu g;
+    g.type     = type;
+    g.gate     = gate->src[0]->data;
+    g.up       = up->src[0]->data;
+    g.shared   = (const float *) one->src[0]->data;
+    g.x        = x->data;
+    g.x_stride = n_embd * sizeof(float);
+    g.h        = h;
+    g.s        = (float *) (h + need_h);
+    g.n_embd   = (int) n_embd;
+    g.n_ff     = (int) n_ff;
+    g.n_tok    = (int) n_tok;
+    ggml_dense_prompt_glu_launch(g, ctx->stream());
+    ggml_dense_prompt_mul m;
+    m.type  = down->src[0]->type;
+    m.w     = down->src[0]->data;
+    m.x     = h;
+    m.out   = (float *) add->data;
+    m.add   = (const float *) rest->data;
+    m.gate  = g.s;
+    m.n_col = (int) n_ff;
+    m.n_row = (int) n_embd;
+    m.n_tok = (int) n_tok;
+    ggml_dense_prompt_mul_launch(m, ctx->stream());
+    ggml_cuda_fusion_trace("DENSE_PROMPT_SHEXP");
+    return 7;
+}
+
+// the gated output of a GDN or an attention layer: [RMS_NORM(x) -> MUL(w) ->] CONT(z) -> SIGMOID -> MUL -> MUL_MAT(out)
+static int ggml_cuda_try_dense_prompt_gated(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static constexpr ggml_op chain[6] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL_MAT };
+    const int first = cg->nodes[i]->op == GGML_OP_RMS_NORM ? 0 : 2;
+    const ggml_tensor * n[6] = {};
+    int j = i;
+    for (int k = first; k < 6; k++) {
+        if (k > first) {
+            j = ggml_cuda_hc_seg_next(cg, j + 1);
+        }
+        if (j >= cg->n_nodes || cg->nodes[j]->op != chain[k]) {
+            return 0;
+        }
+        n[k] = cg->nodes[j];
+    }
+    const ggml_tensor * rms = n[0], * scaled = n[1], * cont = n[2], * sig = n[3], * mul = n[4], * mm = n[5];
+    const ggml_tensor * z   = cont->src[0];
+    const int64_t n_col = mm->src[0]->ne[0], n_row = mm->src[0]->ne[1], n_tok = ggml_nelements(mm->src[1]) / n_col;
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || n_col % 2048 != 0 || n_tok <= 32 || !ggml_cuda_hc_seg_reads(sig->src[0], cont, n_col * n_tok) ||
+            !ggml_cuda_hc_seg_reads(mm->src[1], mul, n_col * n_tok) || !ggml_dense_prompt_type_ok(mm->src[0]->type) ||
+            !ggml_cuda_dense_prompt_weight(mm->src[0], ctx->device, n_col, n_row) || !ggml_cuda_dense_prompt_f32(mm, n_row, n_tok) ||
+            !ggml_are_same_shape(mul->src[0], mul->src[1])) {
+        return 0;
+    }
+    ggml_dense_prompt_gate g;
+    // the other factor may be a reshape, but not one of something in between
+    const ggml_tensor * a = ggml_cuda_hc_seg_reads(mul->src[1], sig, n_col * n_tok) ? mul->src[0] : ggml_cuda_hc_seg_reads(mul->src[0], sig, n_col * n_tok) ? mul->src[1] : nullptr;
+    const ggml_tensor * x = a;
+    if (a == nullptr) {
+        return 0;
+    }
+    if (rms != nullptr) {
+        const ggml_tensor * w = scaled->src[0] == rms ? scaled->src[1] : scaled->src[0];
+        if (a != scaled || (scaled->src[0] != rms && scaled->src[1] != rms) || rms->src[0]->ne[0] != 128 || !ggml_cuda_dense_prompt_weight(w, ctx->device, 128, 1) || w->type != GGML_TYPE_F32) {
+            return 0;
+        }
+        x     = rms->src[0];
+        g.w   = (const float *) w->data;
+        g.eps = ggml_get_op_params_f32(rms, 0);
+    }
+    if (!ggml_cuda_dense_prompt_f32(x, x->ne[0], ggml_nelements(x) / x->ne[0]) || ggml_nelements(x) != n_col * n_tok || z->type != GGML_TYPE_F32 || z->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    // z: a row per token, or heads with something between them
+    const int64_t head = z->ne[0];
+    if (head == n_col && z->ne[1] == n_tok && ggml_nelements(z) == n_col * n_tok) {
+        g.z_stride = z->nb[1];
+        g.z_head   = 256 * sizeof(float);
+    } else if (head == 256 && z->ne[1] * 256 == n_col && z->ne[2] == n_tok && z->ne[3] == 1) {
+        g.z_stride = z->nb[2];
+        g.z_head   = z->nb[1];
+    } else {
+        return 0;
+    }
+    if (!ggml_cuda_dense_prompt_closed(cg, i, j)) {
+        return 0;
+    }
+    const size_t need = (size_t) (n_col * n_tok) * sizeof(ggml_fp16_t);
+    char * h = nullptr;
+    for (const ggml_tensor * t : { scaled, cont, sig, mul }) {
+        for (int half = 0; t != nullptr && half < 2 && h == nullptr; half++) {
+            char * p = (char *) t->data + half * need;
+            if (ggml_cuda_dense_prompt_apart(p, need, x->data, ggml_nbytes(x)) && ggml_cuda_dense_prompt_apart(p, need, z->data, ggml_nbytes(z)) &&
+                    ggml_cuda_dense_prompt_apart(p, need, mm->data, ggml_nbytes(mm))) {
+                h = p;
+            }
+        }
+    }
+    if (h == nullptr) {
+        ggml_cuda_fusion_trace("DENSE_PROMPT_GATED refused (scratch)");
+        return 0;
+    }
+    g.x        = x->data;
+    g.x_stride = n_col * sizeof(float);
+    g.z        = z->data;
+    g.out      = h;
+    g.n_col    = (int) n_col;
+    g.n_tok    = (int) n_tok;
+    ggml_dense_prompt_gate_launch(g, ctx->stream());
+    ggml_dense_prompt_mul m;
+    m.type  = mm->src[0]->type;
+    m.w     = mm->src[0]->data;
+    m.x     = h;
+    m.out   = (float *) mm->data;
+    m.n_col = (int) n_col;
+    m.n_row = (int) n_row;
+    m.n_tok = (int) n_tok;
+    ggml_dense_prompt_mul_launch(m, ctx->stream());
+    ggml_cuda_fusion_trace("DENSE_PROMPT_GATED");
+    return j - i;
+}
+
+// RMS_NORM -> SCALE over heads of 128, in place of a view with a row per token
+static int ggml_cuda_try_dense_prompt_l2(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    const ggml_tensor * rms = cg->nodes[i], * scale = i + 1 < cg->n_nodes ? cg->nodes[i + 1] : nullptr;
+    const ggml_tensor * x   = rms->src[0];
+    if (scale == nullptr || scale->op != GGML_OP_SCALE || scale->src[0] != rms || ggml_get_op_params_f32(scale, 1) != 0.0f || x->type != GGML_TYPE_F32 || x->ne[0] != 128 ||
+            x->ne[1] % 16 != 0 || x->ne[3] != 1 || x->nb[0] != sizeof(float) || x->nb[1] != 128 * sizeof(float) || scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) ||
+            !ggml_can_fuse(cg, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }) ||
+            !(ggml_cuda_dense_prompt_apart(scale->data, ggml_nbytes(scale), x->data, ggml_nbytes(x)) || (scale->data == x->data && ggml_is_contiguous(x)))) {
+        return 0;
+    }
+    ggml_dense_prompt_l2 l;
+    l.x        = x->data;
+    l.x_stride = x->nb[2];
+    l.out      = (float *) scale->data;
+    l.eps      = ggml_get_op_params_f32(rms, 0);
+    l.scale    = ggml_get_op_params_f32(scale, 0);
+    l.n_head   = (int) x->ne[1];
+    l.n_tok    = (int) x->ne[2];
+    ggml_dense_prompt_l2_launch(l, ctx->stream());
+    ggml_cuda_fusion_trace("DENSE_PROMPT_L2");
+    return 1;
+}
+
+static int ggml_cuda_try_dense_prompt(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_DENSE_PROMPT");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    const ggml_tensor * n = cg->nodes[i];
+    if (!enabled || (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_RMS_NORM && n->op != GGML_OP_CONT) || n->ne[0] == 0 || ctx->curr_stream_no != 0 ||
+            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx->device].cc)) {
+        return 0;
+    }
+    if (n->op == GGML_OP_MUL_MAT) {
+        return ggml_nelements(n) / n->ne[0] <= 32 || ggml_cuda_fusion_skipped("DENSE_PROMPT_SHEXP") ? 0 : ggml_cuda_try_dense_prompt_shexp(ctx, cg, i);
+    }
+    if (const int k = ggml_cuda_fusion_skipped("DENSE_PROMPT_GATED") ? 0 : ggml_cuda_try_dense_prompt_gated(ctx, cg, i); k > 0) {
+        return k;
+    }
+    return n->op != GGML_OP_RMS_NORM || n->ne[2] <= 32 || ggml_cuda_fusion_skipped("DENSE_PROMPT_L2") ? 0 : ggml_cuda_try_dense_prompt_l2(ctx, cg, i);
+}
+#endif
+
 // at node i: launch the segment if it starts here; returns the nodes to skip (0: not matched, or verify mode)
 static int ggml_cuda_hc_seg_try(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
     static const bool enabled = [] {
@@ -3246,6 +3637,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (const int seg = ggml_cuda_hc_seg_try(cuda_ctx, cgraph, i); seg > 0) {
         return seg;
     }
+
+#if defined(GGML_USE_HIP)
+    // R196: the hc segment of a prompt batch
+    if (const int n = ggml_cuda_try_hc_prompt(cuda_ctx, cgraph, i); n > 0) {
+        return n;
+    }
+#endif
+
+#if defined(GGML_USE_HIP)
+    if (const int n = ggml_cuda_try_dense_prompt(cuda_ctx, cgraph, i); n > 0) {
+        return n;
+    }
+#endif
 
     // R172 K18: the hc segment in three launches
     if (const int n = ggml_cuda_try_hc_split_fuse(cuda_ctx, cgraph, i); n > 0) {
@@ -5152,6 +5556,7 @@ struct ggml_cuda_expert_prefetch {
     bool         copied_rec[GGML_CUDA_DISK_PIPE_SLOTS] = {};
     bool         used      = false;    // there has been a ring
     int          n_slots   = 0;
+    int          depth     = 0;        // slots asked for
     char *       slot[GGML_CUDA_EXPERT_PREFETCH_MAX]      = {};
     size_t       size      = 0;
     cudaEvent_t  ready[GGML_CUDA_EXPERT_PREFETCH_MAX]     = {};
@@ -5162,19 +5567,31 @@ struct ggml_cuda_expert_prefetch {
     int          pending_slot[GGML_CUDA_EXPERT_PREFETCH_MAX] = {};
     bool         pending_sel[GGML_CUDA_EXPERT_PREFETCH_MAX]  = {};  // R179: only the experts of the layer's selection
     int          n_pending = 0;
+    int          n_held    = 0;  // R196: slots of nodes that are staged and not launched yet
     int          next_slot = 0;  // round robin: a slot comes back after the N-1 copies that follow it
 };
 
-static int ggml_cuda_expert_prefetch_depth() {
+// R196: three slots hold one layer, and they come free only when its experts run, at the end of the layer. So a layer in which
+// the copies take a little longer than the rest always waited, and the slack of the longer layers was lost. That matters where
+// the two are close, in ubatches above 4096 tokens; below, the link is the limit anyway. Next to an expert arena a slot more
+// costs no VRAM, only cached experts, which the prompt itself (ggml_cuda_expert_resident_plan) and the decode after it use.
+static int ggml_cuda_expert_prefetch_depth(int device, int64_t n_tok) {
     static const int depth = [] {
         const char * v = getenv("GGML_CUDA_EXPERT_PREFETCH_DEPTH");
-        const int d = v ? atoi(v) : 3;
-        return std::max(2, std::min(GGML_CUDA_EXPERT_PREFETCH_MAX, d));
+        return v ? std::max(2, std::min(GGML_CUDA_EXPERT_PREFETCH_MAX, atoi(v))) : 0;
     }();
-    return depth;
+    return depth != 0 ? depth : n_tok > 4096 && ggml_cuda_expert_arenas[device].base != nullptr ? 4 : 3;
 }
 
 static ggml_cuda_expert_prefetch ggml_cuda_expert_prefetches[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_cuda_expert_prefetch_enabled() {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_EXPERT_PREFETCH");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return enabled;
+}
 
 static bool ggml_cuda_prefetch_pending(int device) {
     return ggml_cuda_expert_prefetches[device].n_pending > 0;
@@ -5207,21 +5624,22 @@ static void ggml_cuda_prefetch_free_slot(ggml_cuda_expert_prefetch & pf, int dev
 }
 
 // stream, events and a ring of 2..N slots of at least `bytes`; false when the device cannot have two
-static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, size_t bytes) {
+static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, size_t bytes, int64_t n_tok) {
     if (pf.failed) {
         return false;
     }
-    const int depth = ggml_cuda_expert_prefetch_depth();
+    const int depth = std::max(ggml_cuda_expert_prefetch_depth(ctx.device, n_tok), pf.size > 0 ? pf.depth : 0);
     if (pf.stream == nullptr) {
         pf.stream = ggml_cuda_stream_apart({ ctx.stream() });
-        for (int s = 0; s < depth; s++) {
+        for (int s = 0; s < GGML_CUDA_EXPERT_PREFETCH_MAX; s++) {
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.ready[s], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&pf.freed[s], cudaEventDisableTiming));
         }
     }
-    if (pf.size >= bytes) {
+    if (pf.size >= bytes && pf.depth >= depth) {
         return true;
     }
+    bytes = std::max(bytes, pf.size);
     // grow: nothing may still use the old slots
     CUDA_CHECK(cudaStreamSynchronize(pf.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
@@ -5263,10 +5681,11 @@ static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cud
         return false;
     }
     pf.n_slots = n;
+    pf.depth   = depth;
     pf.size    = sz;
     if (!pf.used) {
         GGML_LOG_INFO("%s: device %d: expert prefetch ring %d x %.1f MiB%s\n", __func__, ctx.device, n, sz / 1024.0 / 1024.0,
-                n < depth ? " (fewer slots than GGML_CUDA_EXPERT_PREFETCH_DEPTH: no VRAM)" : "");
+                n < depth ? " (fewer slots than wanted: no VRAM)" : "");
     }
     pf.used = true;
     return true;
@@ -5336,6 +5755,26 @@ constexpr int32_t GGML_CUDA_EXPERT_ABSENT = -2;
 
 static ggml_cuda_expert_selection ggml_cuda_expert_selections[GGML_CUDA_MAX_DEVICES];
 
+// R196: waiting for the routing pays while it leaves out enough. The other way, all experts that are not cached, copied ahead
+// of the routing next to the compute part (ggml_cuda_expert_resident_plan), is faster once the routed ones are four fifths of
+// them: from 1,500 tokens on with the 256 experts of Qwen4. Each graph that waits is counted, and the next ones of its size and
+// above do what is faster.
+struct ggml_cuda_expert_select_stats {
+    int64_t n_tok = 0;
+    int64_t fetch = 0;  // experts copied
+    int64_t whole = 0;  // experts that were not cached
+    int64_t wide  = INT64_MAX;  // batches from this size on do not wait
+};
+static ggml_cuda_expert_select_stats ggml_cuda_expert_select_stat[GGML_CUDA_MAX_DEVICES];
+
+static void ggml_cuda_expert_select_count(int device) {
+    ggml_cuda_expert_select_stats & st = ggml_cuda_expert_select_stat[device];
+    if (st.whole > 0 && st.n_tok >= 256 && st.fetch * 5 >= st.whole * 4) {
+        st.wide = std::min(st.wide, st.n_tok);
+    }
+    st.fetch = st.whole = 0;
+}
+
 static int64_t ggml_cuda_expert_select_tokens() {
     static const int64_t n = [] {
         const char * v = getenv("GGML_CUDA_EXPERT_SELECT");
@@ -5353,6 +5792,13 @@ static bool ggml_cuda_expert_select_batch(int device, int64_t n_tok) {
     largest[device] = std::max(largest[device], n_tok);
     const bool full = n_tok >= ggml_cuda_prefetch_wrap_tokens() && n_tok % 256 == 0 && n_tok == largest[device];
     return n_tok <= ggml_cuda_expert_select_tokens() && !full;
+}
+
+// R196: and it waits for its routing
+static bool ggml_cuda_expert_select_waits(int device, int64_t n_tok) {
+    // a device that computes experts on the CPU has no such plan (ggml_cuda_prefetch_graph_begin), so waiting stays right there
+    return ggml_cuda_expert_select_batch(device, n_tok) &&
+           (ggml_cuda_lmoe_used(device) || n_tok < std::max(ggml_cuda_prefetch_wrap_tokens(), ggml_cuda_expert_select_stat[device].wide));
 }
 
 static __global__ void ggml_cuda_expert_routed_kernel(const char * __restrict__ ids, const size_t ids_nb0, const size_t ids_nb1,
@@ -5374,10 +5820,10 @@ static __global__ void ggml_cuda_expert_routed_kernel(const char * __restrict__ 
 // cached experts into the ring slot. An absent expert only gets its first bytes zeroed: the matmul kernels read the last
 // row of the expert before it up to the row padding, and bytes of another tensor could be a NaN there.
 static __global__ void ggml_cuda_expert_ring_from_cache_kernel(const int32_t * __restrict__ action, const char * __restrict__ w,
-        char * __restrict__ dst, const size_t ebytes, const size_t stride, const size_t pad) {
+        char * __restrict__ dst, const size_t ebytes, const size_t stride, const size_t pad, const int S) {
     const int     e = blockIdx.x;
     const int32_t a = action[e];
-    if (a >= 0) {
+    if (a >= 0 && a < S) {
         ggml_cuda_expert_copy(w + (size_t) a * stride, dst + (size_t) e * ebytes, ebytes, 0);
     } else if (a == GGML_CUDA_EXPERT_ABSENT) {
         ggml_cuda_expert_copy(nullptr, dst + (size_t) e * ebytes, 0, pad);
@@ -5391,7 +5837,7 @@ static ggml_cuda_expert_selection * ggml_cuda_expert_select(ggml_backend_cuda_co
     const ggml_tensor * src0 = node->src[0];
     const ggml_tensor * ids  = node->src[2];
     const int           n    = (int) src0->ne[2];
-    if (!ggml_cuda_expert_select_batch(ctx.device, ggml_cuda_host_stage_tokens(node)) || ids == nullptr || ids->type != GGML_TYPE_I32 ||
+    if (!ggml_cuda_expert_select_waits(ctx.device, ggml_cuda_host_stage_tokens(node)) || ids == nullptr || ids->type != GGML_TYPE_I32 ||
             ids->ne[2] != 1 || ids->ne[3] != 1 || src0->ne[3] != 1 || n > 1024 || src0->nb[2] % 16 != 0) {
         return nullptr;
     }
@@ -5439,6 +5885,10 @@ static ggml_cuda_expert_selection * ggml_cuda_expert_select(ggml_backend_cuda_co
             }
         }
         sel.use    = n_fetch * 10 <= n * 9;
+        ggml_cuda_expert_select_stats & st = ggml_cuda_expert_select_stat[ctx.device];
+        st.n_tok  = ids->ne[1];
+        st.fetch += n_fetch;
+        st.whole += std::count(got.begin() + n, got.end(), -1);
         sel.cgraph = cgraph;
         sel.ids    = ids;
         sel.state  = state;
@@ -5579,29 +6029,195 @@ static int64_t ggml_cuda_prefetch_wrap_tokens() {
     return n;
 }
 
+// R196: a full ubatch needs every expert, but some of them are in the expert caches: a fifth on the one-card plan of Qwen4,
+// whose prompt has to wait for the link. The states of the caches are read once, when the graph begins and the device is
+// idle, and tell which experts the ring need not bring over PCIe. A cache changes only when its own layer has run.
+// GGML_CUDA_EXPERT_RESIDENT=0: off.
+struct ggml_cuda_expert_residents {
+    const ggml_cgraph * cgraph = nullptr;
+    int32_t *           dev    = nullptr;
+    size_t              cap    = 0;
+    std::map<const int32_t *, ggml_cuda_expert_selection> plan;  // by the state of the layer's caches
+    int64_t                n_tok = 0;
+    std::map<int64_t, int> slots;   // by tokens of the batch: what the scratch of such a graph has left of the caches
+};
+static ggml_cuda_expert_residents ggml_cuda_expert_resident[GGML_CUDA_MAX_DEVICES];
+
+static __global__ void ggml_cuda_expert_resident_kernel(const int32_t * __restrict__ map, const int n_exp, const int S, int32_t * __restrict__ out) {
+    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
+        out[e] = map[e] < S ? map[e] : -1;
+    }
+}
+
+static void ggml_cuda_expert_resident_plan(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int64_t min_tokens, int64_t n_tok) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_EXPERT_RESIDENT");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    ggml_cuda_expert_residents & r = ggml_cuda_expert_resident[ctx.device];
+    r.cgraph = nullptr;
+    r.plan.clear();
+    if (!enabled) {
+        return;
+    }
+    // busy for longer than the upload of the inputs: this device waits for another one, and its copies should not
+    const auto t0 = std::chrono::steady_clock::now();
+    while (cudaStreamQuery(ctx.stream()) != cudaSuccess) {
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(1)) {
+            return;
+        }
+        std::this_thread::yield();
+    }
+    int n = 0;
+    for (int j = 0; j < cgraph->n_nodes; j++) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (!ggml_cuda_prefetch_candidate(node, min_tokens)) {
+            continue;
+        }
+        const ggml_tensor * src0 = node->src[0];
+        if (src0->ne[3] != 1 || src0->ne[2] > 1024 || src0->nb[2] % 16 != 0 || (n != 0 && src0->ne[2] != n) ||
+                (ggml_cuda_tensor_is_disk(src0) && (!ggml_cuda_disk_pipeline_enabled() || ggml_nbytes(src0) < GGML_CUDA_DISK_PIPE_MIN))) {
+            continue;
+        }
+        const ggml_cuda_expert_cache * c = ggml_cuda_expert_cache_get(ctx, src0);
+        if (c == nullptr || c->state() == nullptr || c->in_use() <= 0) {
+            continue;
+        }
+        n = (int) src0->ne[2];
+        r.plan[c->state()].max_slot = c->in_use();
+    }
+    if (r.plan.empty()) {
+        return;
+    }
+    const size_t need = r.plan.size() * 3 * n;
+    if (r.cap < need) {
+        if (r.dev != nullptr) {
+            CUDA_CHECK(cudaFree(r.dev));
+        }
+        CUDA_CHECK(cudaMalloc((void **) &r.dev, need * sizeof(int32_t)));
+        r.cap = need;
+    }
+    // the scratch comes later: as much as such a batch took the last time, else as one of about its size, else a tenth
+    const auto above = r.slots.lower_bound(n_tok);
+    const int  known = above != r.slots.end() ? above->second : r.slots.empty() ? 0 : r.slots.rbegin()->second;
+    int k = 0;
+    for (auto & [state, sel] : r.plan) {
+        sel.max_slot = known > 0 ? std::min(known, sel.max_slot) : sel.max_slot * 9 / 10;
+        sel.dev = r.dev + (size_t) k++ * 3 * n;
+        ggml_cuda_expert_resident_kernel<<<1, 256, 0, ctx.stream()>>>(state, n, sel.max_slot, sel.dev + 2 * (size_t) n);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    std::vector<int32_t> got(need);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    CUDA_CHECK(cudaMemcpy(got.data(), r.dev, need * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    k = 0;
+    for (auto & [state, sel] : r.plan) {
+        const int32_t * a = got.data() + (size_t) k++ * 3 * n + 2 * (size_t) n;
+        sel.action.assign(a, a + n);  // -1 is GGML_CUDA_EXPERT_FETCH
+        sel.max_slot = *std::max_element(a, a + n);
+        sel.use      = std::count(a, a + n, GGML_CUDA_EXPERT_FETCH) * 10 <= n * 9;
+    }
+    r.cgraph = cgraph;
+    r.n_tok  = n_tok;
+}
+
+static ggml_cuda_expert_selection * ggml_cuda_expert_resident_get(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_tensor * src0) {
+    ggml_cuda_expert_residents & r = ggml_cuda_expert_resident[ctx.device];
+    if (r.cgraph != cgraph) {
+        return nullptr;
+    }
+    const ggml_cuda_expert_cache * c = ggml_cuda_expert_cache_get(ctx, src0);
+    const auto it = c != nullptr ? r.plan.find(c->state()) : r.plan.end();
+    return it != r.plan.end() && it->second.use && (int64_t) it->second.action.size() == src0->ne[2] ? &it->second : nullptr;
+}
+
+// the scratch of the graph has taken rows of the caches since the plan was made: their experts follow now, and the next
+// plan for such a batch does without them
+static void ggml_cuda_expert_resident_lost(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, const ggml_tensor * src0, int s,
+        const ggml_cuda_expert_selection & sel, int S) {
+    ggml_cuda_expert_resident[ctx.device].slots[ggml_cuda_expert_resident[ctx.device].n_tok] = S;
+    ggml_cuda_expert_selection lost;
+    lost.action.assign(sel.action.size(), GGML_CUDA_EXPERT_ABSENT);
+    for (size_t e = 0; e < sel.action.size(); e++) {
+        if (sel.action[e] >= S) {
+            lost.action[e] = GGML_CUDA_EXPERT_FETCH;
+        }
+    }
+    ggml_cuda_prefetch_selected(ctx, pf, src0, lost, pf.slot[s]);
+    CUDA_CHECK(cudaEventRecord(pf.ready[s], pf.stream));
+}
+
+static int ggml_cuda_lmoe_prompt_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+
+static void ggml_cuda_prefetch_end_decode(ggml_backend_cuda_context & ctx) {
+    if (ggml_cuda_expert_arenas[ctx.device].decode || ggml_cuda_expert_arenas[ctx.device].keep) {
+        // the ring is the caches' now, and this graph has more experts than they serve: end their phase
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        ggml_cuda_expert_arenas[ctx.device].decode = false;
+        ggml_cuda_expert_arenas[ctx.device].keep   = false;
+        ggml_cuda_expert_arena_sync(ctx);
+    }
+}
+
 // start of a graph: keep copies left over from the previous graph only if this one begins with them. Any other graph
 // waits for them, because the disk reads of its expert caches use the same staging buffer.
+// R196: a large batch fills the ring right away, not only when its first expert layer is reached.
 static void ggml_cuda_prefetch_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, bool captured) {
     ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[ctx.device];
     ggml_cuda_expert_selections[ctx.device].cgraph = nullptr;  // R179: a plan is good for one evaluation
-    if (pf.n_pending == 0) {
-        return;
-    }
-    if (!captured) {
-        const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
-        for (int j = 0; j < cgraph->n_nodes; j++) {
-            if (ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
-                if (cgraph->nodes[j]->src[0]->data == pf.pending_key[0]) {
-                    return;
-                }
-                break;
-            }
+    ggml_cuda_expert_resident[ctx.device].cgraph   = nullptr;
+    ggml_cuda_expert_select_count(ctx.device);
+    const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
+    int first = -1;
+    for (int j = 0; !captured && first < 0 && j < cgraph->n_nodes; j++) {
+        if (ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
+            first = j;
         }
     }
+    bool keep = first >= 0 && pf.n_pending > 0 && cgraph->nodes[first]->src[0]->data == pf.pending_key[0];
     for (int k = 0; k < pf.n_pending; k++) {
-        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[pf.pending_slot[k]], 0));
+        keep = keep && !pf.pending_sel[k];  // what a plan left out is in no cache any more
     }
-    pf.n_pending = 0;
+    if (!keep) {
+        for (int k = 0; k < pf.n_pending; k++) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[pf.pending_slot[k]], 0));
+        }
+        pf.n_pending = 0;
+    }
+    // not next to experts computed on the CPU: one answer in about 60 of NemoChonk on two cards had other logprobs with it, none
+    // in 90 without it, and the reason is not known
+    if (first < 0 || !ggml_cuda_expert_prefetch_enabled() || ggml_cuda_lmoe_used(ctx.device)) {
+        return;
+    }
+    const int64_t n_tok = ggml_cuda_host_stage_tokens(cgraph->nodes[first]);
+    if (n_tok < ggml_cuda_prefetch_wrap_tokens() || ggml_cuda_expert_select_waits(ctx.device, n_tok) || ggml_cuda_lmoe_prompt_graph(ctx, cgraph) == 1) {
+        return;
+    }
+    const ggml_tensor * src0 = cgraph->nodes[first]->src[0];
+    ggml_cuda_prefetch_end_decode(ctx);
+    if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0), n_tok)) {
+        return;
+    }
+    ggml_cuda_expert_resident_plan(ctx, cgraph, min_tokens, n_tok);
+    if (pf.n_pending > 0) {
+        return;  // the layers behind them follow when these are used
+    }
+    for (int j = first; j < cgraph->n_nodes && pf.n_pending < pf.n_slots; j++) {
+        if (!ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
+            continue;
+        }
+        const ggml_tensor * nx = cgraph->nodes[j]->src[0];
+        if (ggml_nbytes(nx) + ggml_cuda_host_stage_row_pad(nx) > pf.size) {
+            break;
+        }
+        const ggml_cuda_expert_selection * sel = ggml_cuda_expert_resident_get(ctx, cgraph, nx);
+        const int t = ggml_cuda_prefetch_take_slot(pf);
+        ggml_cuda_prefetch_enqueue(ctx, pf, nx, t, sel);
+        pf.pending_key[pf.n_pending]  = nx->data;
+        pf.pending_slot[pf.n_pending] = t;
+        pf.pending_sel[pf.n_pending]  = sel != nullptr;
+        pf.n_pending++;
+    }
 }
 
 // before a context of the device goes away: no copy may still read the weights or the model file
@@ -5951,6 +6567,7 @@ static void ggml_backend_cuda_expert_arena_set_decode(ggml_backend_t backend, bo
     }
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+    ggml_cuda_lmoe_quiet(ctx->device);
     if (decode) {
         // R195: the ring goes back, a prompt that needs it takes it again. The next short prompt does not (runtime_expert_prompt.inc),
         // and the experts in these rows stay cached for it
@@ -6087,11 +6704,7 @@ static void ggml_cuda_prefetch_check(ggml_backend_cuda_context & ctx, const ggml
 
 static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
         ggml_tensor * node, ggml_cuda_host_stage & st, int64_t min_tokens) {
-    static const bool enabled = [] {
-        const char * v = getenv("GGML_CUDA_EXPERT_PREFETCH");
-        return v == nullptr || atoi(v) != 0;
-    }();
-    if (!enabled || cgraph == nullptr || !ggml_cuda_prefetch_candidate(node, min_tokens)) {
+    if (!ggml_cuda_expert_prefetch_enabled() || cgraph == nullptr || !ggml_cuda_prefetch_candidate(node, min_tokens)) {
         return false;
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -6101,20 +6714,14 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     }
     ggml_tensor * src0 = node->src[0];
     ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[ctx.device];
-    if (ggml_cuda_expert_arenas[ctx.device].decode || ggml_cuda_expert_arenas[ctx.device].keep) {
-        // the ring is the caches' now, and this graph has more experts than they serve: end their phase
-        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-        ggml_cuda_expert_arenas[ctx.device].decode = false;
-        ggml_cuda_expert_arenas[ctx.device].keep   = false;
-        ggml_cuda_expert_arena_sync(ctx);
-    }
-    if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0))) {
+    ggml_cuda_prefetch_end_decode(ctx);
+    const int64_t n_tok = ggml_cuda_host_stage_tokens(node);
+    if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0), n_tok)) {
         return false;
     }
     // R179: a batch that may select its experts copies nothing ahead of the routing, so only the tensors of this layer
-    const int64_t n_tok = ggml_cuda_host_stage_tokens(node);
-    const bool    short_batch = ggml_cuda_expert_select_batch(ctx.device, n_tok);
-    const ggml_cuda_expert_selection * sel = ggml_cuda_expert_select(ctx, cgraph, i, node);
+    const bool    short_batch = ggml_cuda_expert_select_waits(ctx.device, n_tok);
+    const ggml_cuda_expert_selection * sel = short_batch ? ggml_cuda_expert_select(ctx, cgraph, i, node) : ggml_cuda_expert_resident_get(ctx, cgraph, src0);
     int s;
     if (pf.n_pending > 0 && pf.pending_key[0] == src0->data && (sel != nullptr || !pf.pending_sel[0])) {
         s = pf.pending_slot[0];
@@ -6134,12 +6741,16 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
         s = ggml_cuda_prefetch_take_slot(pf);
         ggml_cuda_prefetch_enqueue(ctx, pf, src0, s, sel);
     }
+    const ggml_cuda_expert_cache * c = sel != nullptr ? ggml_cuda_expert_cache_get(ctx, src0) : nullptr;
+    const int S = c != nullptr ? c->in_use() : 0;
+    if (sel != nullptr && !short_batch && sel->max_slot >= S) {
+        ggml_cuda_expert_resident_lost(ctx, pf, src0, s, *sel, S);
+    }
     CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[s], 0));
     if (sel != nullptr) {
-        const ggml_cuda_expert_cache * c = ggml_cuda_expert_cache_get(ctx, src0);
         ggml_cuda_expert_ring_from_cache_kernel<<<dim3((unsigned) src0->ne[2], 16), 256, 0, ctx.stream()>>>(
             sel->dev + 2 * src0->ne[2], c ? c->w : nullptr, pf.slot[s], src0->nb[2], c ? c->stride : 0,
-            GGML_PAD(ggml_cuda_host_stage_row_pad(src0), 16));
+            GGML_PAD(ggml_cuda_host_stage_row_pad(src0), 16), S);
         CUDA_CHECK(cudaGetLastError());
     } else {
         ggml_cuda_prefetch_check(ctx, src0, pf.slot[s]);
@@ -6151,7 +6762,7 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     int ahead = 0;
     // an uneven ubatch is the tail of its prompt: decode follows, which would wait for copies it has no use for
     const int n_scan = !short_batch && n_tok >= ggml_cuda_prefetch_wrap_tokens() && n_tok % 256 == 0 ? cgraph->n_nodes + i : cgraph->n_nodes;
-    for (int jj = i + 1; jj < n_scan && ahead < pf.n_slots - 1; jj++) {
+    for (int jj = i + 1; jj < n_scan && ahead < pf.n_slots - 1 - pf.n_held; jj++) {
         const int j = jj % cgraph->n_nodes;
         if (!ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
             continue;
@@ -6161,8 +6772,8 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
             if (cgraph->nodes[j]->src[2] != node->src[2]) {
                 break;
             }
-            const ggml_cuda_expert_cache * c = sel != nullptr ? ggml_cuda_expert_cache_get(ctx, nx) : nullptr;
-            if (sel != nullptr && ((c != nullptr ? c->state() : nullptr) != sel->state || nx->ne[2] != src0->ne[2] ||
+            const ggml_cuda_expert_cache * cn = sel != nullptr ? ggml_cuda_expert_cache_get(ctx, nx) : nullptr;
+            if (sel != nullptr && ((cn != nullptr ? cn->state() : nullptr) != sel->state || nx->ne[2] != src0->ne[2] ||
                     nx->nb[2] % 16 != 0 || ggml_cuda_tensor_is_disk(nx) != ggml_cuda_tensor_is_disk(src0))) {
                 break;
             }
@@ -6177,10 +6788,12 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
             }
             const int t = ggml_cuda_prefetch_take_slot(pf);
             GGML_ASSERT(t != s);
-            ggml_cuda_prefetch_enqueue(ctx, pf, nx, t, sel);
+            // the caches of the next graph's first layers have changed by then
+            const ggml_cuda_expert_selection * nx_sel = short_batch ? sel : jj < cgraph->n_nodes ? ggml_cuda_expert_resident_get(ctx, cgraph, nx) : nullptr;
+            ggml_cuda_prefetch_enqueue(ctx, pf, nx, t, nx_sel);
             pf.pending_key[pf.n_pending]  = nx->data;
             pf.pending_slot[pf.n_pending] = t;
-            pf.pending_sel[pf.n_pending]  = sel != nullptr;
+            pf.pending_sel[pf.n_pending]  = nx_sel != nullptr;
             pf.n_pending++;
         }
         ahead++;
@@ -6195,6 +6808,7 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     st.pf           = &pf;
     st.pf_slot      = s;
     st.pf_stream    = ctx.stream();
+    pf.n_held++;
     ggml_cuda_host_stage_warm(ctx, node, st);
     return true;
 }
@@ -6647,6 +7261,7 @@ static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
         // the slot may be refilled once the node (and the warm-up reading it) has run
         CUDA_CHECK(cudaEventRecord(st.pf->freed[st.pf_slot], st.pf_stream));
         st.pf->freed_rec[st.pf_slot] = true;
+        st.pf->n_held--;
         st.pf = nullptr;
     }
     if (st.kvpf != nullptr) {
@@ -6665,6 +7280,146 @@ static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
     }
     st.active = false;
 }
+
+// R196: MUL_MAT_ID(gate), MUL_MAT_ID(up) -> SWIGLU -> MUL_MAT_ID(down) -> MUL(router weights) -> S VIEWs -> S-1 ADDs of a
+// prompt batch with the kernels of moe-prompt.cu. The outputs of the nodes in between, which nobody reads, are their
+// scratch. Experts outside VRAM come through the prefetch ring as for single nodes: gate and up wait for each other, so the
+// ring keeps one copy less in flight for that moment. Other bits than the single nodes (f16 activations instead of 8 bits).
+// GGML_CUDA_MOE_PROMPT=0 turns it off. Returns the number of nodes behind i that are done, 0 = not such a layer.
+#if defined(GGML_USE_HIP)
+static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_MOE_PROMPT");
+        const char * d = getenv("GGML_CUDA_DISABLE_FUSION");  // not called from ggml_cuda_try_fuse
+        return (v == nullptr || atoi(v) != 0) && (d == nullptr || atoi(d) == 0);
+    }();
+    if (!enabled || i + 5 >= cg->n_nodes || cg->nodes[i + 1]->op != GGML_OP_MUL_MAT_ID || cg->nodes[i + 2]->op != GGML_OP_GLU ||
+            cg->nodes[i + 3]->op != GGML_OP_MUL_MAT_ID || cg->nodes[i + 4]->op != GGML_OP_MUL || ggml_cuda_fusion_skipped("MOE_PROMPT") ||
+            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
+        return 0;
+    }
+    ggml_tensor * glu  = cg->nodes[i + 2];
+    ggml_tensor * down = cg->nodes[i + 3];
+    ggml_tensor * mul  = cg->nodes[i + 4];
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    if (!((gate == cg->nodes[i] && up == cg->nodes[i + 1]) || (gate == cg->nodes[i + 1] && up == cg->nodes[i])) ||
+            ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || down->src[1] != glu) {
+        return 0;
+    }
+    const ggml_tensor * x   = gate->src[1];
+    const ggml_tensor * ids = gate->src[2];
+    const ggml_tensor * w   = mul->src[1];
+    ggml_moe_prompt_call c;
+    c.n_embd = (int) gate->src[0]->ne[0];
+    c.n_ff   = (int) gate->src[0]->ne[1];
+    c.n_exp  = (int) gate->src[0]->ne[2];
+    c.n_used = (int) ids->ne[0];
+    c.n_tok  = (int) ids->ne[1];
+    c.type_ffn  = gate->src[0]->type;
+    c.type_down = down->src[0]->type;
+    const auto exps = [](const ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t ne2) {
+        return t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1 && ggml_is_contiguous(t);
+    };
+    const int S = c.n_used;
+    if (c.n_tok <= 32 || c.n_tok > 65535 || S < 1 || S > 16 || c.n_embd % 512 != 0 || c.n_ff % 256 != 0 || c.n_exp > 1024 || !ggml_moe_prompt_types_ok(c.type_ffn, c.type_down) ||
+            up->src[0]->type != c.type_ffn || !exps(up->src[0], c.n_embd, c.n_ff, c.n_exp) || !exps(down->src[0], c.n_ff, c.n_embd, c.n_exp) || !exps(gate->src[0], c.n_embd, c.n_ff, c.n_exp) ||
+            up->src[1] != x || up->src[2] != ids || down->src[2] != ids || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) ||
+            x->type != GGML_TYPE_F32 || x->ne[0] != c.n_embd || x->ne[1] != 1 || x->ne[2] != c.n_tok || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
+            mul->src[0] != down || w->type != GGML_TYPE_F32 || w->ne[0] != 1 || w->ne[1] != S || w->ne[2] != c.n_tok || w->ne[3] != 1) {
+        return 0;
+    }
+    const int count = 5 + S + (S - 1);
+    if (i + count > cg->n_nodes) {
+        return 0;
+    }
+    const auto row_shape = [&](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == c.n_embd && t->ne[1] == c.n_tok && ggml_nelements(t) == (int64_t) c.n_embd * c.n_tok;
+    };
+    std::vector<ggml_op> ops = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID, GGML_OP_MUL };
+    for (int s = 0; s < S; s++) {
+        const ggml_tensor * v = cg->nodes[i + 5 + s];
+        if (v->op != GGML_OP_VIEW || v->src[0] != mul || !row_shape(v) || v->nb[1] != mul->nb[2] || v->view_offs != s * mul->nb[1]) {
+            return 0;
+        }
+        ops.push_back(GGML_OP_VIEW);
+    }
+    for (int k = 0; k < S - 1; k++) {
+        const ggml_tensor * a = cg->nodes[i + 5 + S + k];
+        if (a->op != GGML_OP_ADD || !row_shape(a) || a->src[0] != cg->nodes[k == 0 ? i + 5 : i + 4 + S + k] || a->src[1] != cg->nodes[i + 6 + k]) {
+            return 0;
+        }
+        ops.push_back(GGML_OP_ADD);
+    }
+    const int           out_idx = i + count - 1;
+    const ggml_tensor * out     = cg->nodes[out_idx];
+    const int64_t       min_tokens = ggml_cuda_host_stage_min_tokens();
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+    for (ggml_tensor * n : { gate, up, down }) {
+        const bool outside = ggml_cuda_tensor_is_host_direct(n->src[0]) || ggml_cuda_tensor_is_disk(n->src[0]);
+        if (outside && (cap != cudaStreamCaptureStatusNone || !ggml_cuda_prefetch_candidate(n, min_tokens))) {
+            return 0;
+        }
+    }
+    if (!ggml_is_contiguous(out) || !ggml_can_fuse_subgraph(cg, i, count, ops.data(), &out_idx, 1)) {
+        return 0;
+    }
+
+    // x: the end of the first node's output, which x cannot share. h: the start of the SWIGLU's, which lives until down has
+    // run. o: the end of down's output that the result does not touch
+    const ggml_moe_prompt_sizes need = ggml_moe_prompt_scratch(c);
+    const auto   part  = [](const ggml_tensor * t, bool end, size_t n) {
+        const uintptr_t lo = GGML_PAD((uintptr_t) t->data, 256), hi = ((uintptr_t) t->data + ggml_nbytes(t)) & ~(uintptr_t) 255;
+        return hi < lo + n ? (char *) nullptr : (char *) (end ? hi - n : lo);
+    };
+    const auto   apart = [](const void * a, size_t na, const void * b, size_t nb) {
+        return (const char *) a + na <= (const char *) b || (const char *) b + nb <= (const char *) a;
+    };
+    c.sx = part(cg->nodes[i], true, need.x);
+    c.sh = part(glu, false, need.h);
+    c.so = part(down, false, need.o);
+    if (c.so != nullptr && !apart(c.so, need.o, out->data, ggml_nbytes(out))) {
+        c.so = part(down, true, need.o);
+    }
+    if (c.sx == nullptr || c.sh == nullptr || c.so == nullptr || !apart(c.sx, need.x, c.sh, need.h) || !apart(c.sx, need.x, x->data, ggml_nbytes(x)) ||
+            !apart(c.so, need.o, c.sh, need.h) || !apart(c.so, need.o, out->data, ggml_nbytes(out))) {
+        return ggml_cuda_moe_tail_trace("MOE_PROMPT refused (scratch)", gate);
+    }
+
+    c.x = (const char *) x->data;
+    c.x_stride   = x->nb[2];
+    c.ids        = (const char *) ids->data;
+    c.ids_stride = ids->nb[1];
+    c.w = (const char *) w->data;
+    c.w_nb0 = w->nb[1];
+    c.w_nb1 = w->nb[2];
+    c.out        = (char *) out->data;
+    c.out_stride = (size_t) c.n_embd * sizeof(float);
+    {
+        ggml_cuda_host_stage st[2];
+        ggml_cuda_host_stage_begin(ctx, cg->nodes[i],     st[0], cg, i);
+        ggml_cuda_host_stage_begin(ctx, cg->nodes[i + 1], st[1], cg, i + 1);
+        c.gate        = (const char *) gate->src[0]->data;
+        c.up          = (const char *) up->src[0]->data;
+        c.stride_gate = gate->src[0]->nb[2];
+        c.stride_up   = up->src[0]->nb[2];
+        ggml_moe_prompt_ffn(c, ctx.stream());
+        ggml_cuda_host_stage_end(st[0]);
+        ggml_cuda_host_stage_end(st[1]);
+    }
+    {
+        ggml_cuda_host_stage st;
+        ggml_cuda_host_stage_begin(ctx, down, st, cg, i + 3);
+        c.down        = (const char *) down->src[0]->data;
+        c.stride_down = down->src[0]->nb[2];
+        ggml_moe_prompt_down(c, ctx.stream());
+        ggml_cuda_host_stage_end(st);
+    }
+    ggml_cuda_fusion_trace("MOE_PROMPT");
+    return count - 1;
+}
+#endif
 
 // R172 NS (diagnostic, GGML_R172_NODE_STAMPS=1): per-node GPU time of the captured decode graphs. A 1-thread stamp
 // kernel before every launched node adds the wall-clock time since the previous stamp to the previous node's slot,
@@ -7333,6 +8088,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (node->op == GGML_OP_MUL_MAT_ID && stream_ctx.concurrent_events.empty()) {
 #if defined(GGML_USE_HIP)
                     latent_moe = ggml_cuda_try_latent_moe(*cuda_ctx, cgraph, i);
+                    if (latent_moe == 0) {
+                        latent_moe = ggml_cuda_try_moe_prompt(*cuda_ctx, cgraph, i);  // R196
+                    }
 #endif
                     if (latent_moe == 0 && ggml_cuda_expert_group_step(*cuda_ctx, cgraph, i, expert_patch)) {
 #if defined(GGML_USE_HIP)
@@ -7957,6 +8715,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // R173 P2c: pending decode block cache resets go into the stream before this graph
     ggml_cuda_kv_pool_cache_graph_begin(*cuda_ctx, cgraph);
+    if (ggml_cuda_graph_streams_experts(cuda_ctx, cgraph)) {
+        ggml_cuda_lmoe_quiet(cuda_ctx->device);  // R196
+    }
     ggml_cuda_expert_arena_begin(*cuda_ctx, cgraph);
     ggml_cuda_expert_cache_check(*cuda_ctx);
     ggml_cuda_expert_feed_busy(cuda_ctx, true);

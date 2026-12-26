@@ -756,6 +756,27 @@ static void ggml_cuda_lmoe_settle(ggml_backend_cuda_context & ctx, bool all) {
     l.dirty = others;
 }
 
+// R196: the rows of the caches are about to become the memory of a prompt, or that memory rows again. The loader copies
+// experts behind the last decode graph, and a graph of another context of the card (the MTP draft) may still ask for more. In 3 of
+// 22 turns of NemoChonk its copies went on into the compute buffer of the next prompt.
+static void ggml_cuda_lmoe_quiet(int device) {
+    auto & l = ggml_cuda_lmoe_loader::get(device);
+    if (l.mains.empty()) {
+        return;
+    }
+    for (const cudaStream_t s : l.mains) {
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    }
+    l.drain();
+    if (l.lent.exchange(false)) {
+        CUDA_CHECK(cudaStreamSynchronize(l.stream));
+    }
+}
+
+static bool ggml_cuda_lmoe_used(int device) {
+    return !ggml_cuda_lmoe_loader::get(device).mains.empty();
+}
+
 // the graph steps caches some other way than ggml_cuda_try_latent_moe
 static void ggml_cuda_lmoe_legacy_step(ggml_backend_cuda_context & ctx, const ggml_cuda_expert_cache * lead) {
     if (lead->lmoe_job == nullptr) {
@@ -774,6 +795,8 @@ static void ggml_cuda_lmoe_legacy_step(ggml_backend_cuda_context & ctx, const gg
 static void ggml_cuda_lmoe_busy(ggml_backend_cuda_context *, bool) {}
 static void ggml_cuda_lmoe_free(ggml_backend_cuda_context *) {}
 static void ggml_cuda_lmoe_settle(ggml_backend_cuda_context &, bool) {}
+static void ggml_cuda_lmoe_quiet(int) {}
+static bool ggml_cuda_lmoe_used(int) { return false; }
 static cudaStream_t ggml_cuda_stream_apart(const std::vector<cudaStream_t> &) {
     cudaStream_t s;
     CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));

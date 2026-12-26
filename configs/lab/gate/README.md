@@ -141,6 +141,7 @@ skipping fewer names is not.
 | --- | --- | --- | --- |
 | Vulkan | q38 | `ADD_RMS` | `RMS_NORM_MUL` alone is bitwise |
 | Vulkan | q4 | `TOPK_MOE` | `TOPK_QSA` alone is bitwise |
+| ROCm | q38, q4 | `DENSE_PROMPT_*`, for q4 also `HC_PROMPT`, `MOE_PROMPT` | R196: f16 activations instead of 8 bits in prompt batches, on purpose. With their switches off the hashes from before R196 match |
 | ROCm | q38 | `SILU_MUL`, `MMVQ_GLU` | `SILU_MUL` differs from the first prompt token, `MMVQ_GLU` from the first decode token; both stay non-bitwise with `GGML_CUDA_Q8_PRODUCE=0`, so the K9 q8_1 copy is not the cause |
 | ROCm | q4 | `MMVQ_GLU`, `TOPK_MOE` | either one alone is not enough |
 
