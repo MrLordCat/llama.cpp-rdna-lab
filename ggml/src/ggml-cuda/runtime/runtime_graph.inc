@@ -275,6 +275,10 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 //   TOPK_MOE_LATE_SOFTMAX  try_fuse: argsort first (gpt-oss), softmax after GET_ROWS
 //   HC_SEG                 ggml_cuda_hc_seg_try (R172 K10): decode hc segment as one kernel, GGML_CUDA_HC_SEG=1
 //   HC_SPLIT               ggml_cuda_try_hc_split_fuse (R172 K18): hc segment in three launches, GGML_CUDA_HC_SPLIT
+//   CONV_PROMPT            ggml_cuda_try_conv_prompt_fuse (R194): the same nodes of a prompt batch, without the
+//                          transposed window, GGML_CUDA_CONV_PROMPT_FUSE
+//   MOE_PROMPT_SUM         ggml_cuda_try_moe_prompt_sum_fuse (R194): router weights and sum of the experts of a prompt
+//                          batch, GGML_CUDA_MOE_PROMPT_SUM
 //   CONV_STATE             ggml_cuda_try_conv_state_fuse (R172 K19): CONCAT + state CPY + SSM_CONV [+ SILU],
 //                          GGML_CUDA_CONV_STATE_FUSE
 //   NORM_GATE              ggml_cuda_try_norm_gate_fuse (R172 K20): RMS_NORM -> MUL -> SIGMOID -> MUL,
@@ -2295,6 +2299,72 @@ static int ggml_cuda_try_conv_state_fuse(ggml_backend_cuda_context * ctx, ggml_c
     return end - i;
 }
 
+// R194: the same three nodes of a prompt batch. The window [3 + tokens, channels] is a transposed copy of the whole batch that
+// only the convolution and the state read: 5.7 ms per layer at 8192 tokens, where rows of a power of two of bytes hit
+// the same memory channels. The convolution reads the untransposed rows instead. GGML_CUDA_CONV_PROMPT_FUSE=0 turns it off.
+static int ggml_cuda_try_conv_prompt_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_CONV_PROMPT_FUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    const ggml_tensor * cat = cg->nodes[i];
+    if (!enabled || cat->op != GGML_OP_CONCAT || ggml_cuda_fusion_skipped("CONV_PROMPT") || ggml_get_op_params_i32(cat, 0) != 0 ||
+            cat->type != GGML_TYPE_F32 || cat->ne[0] <= 32 + 3 || cat->ne[2] != 1 || cat->ne[3] != 1 || !ggml_is_contiguous(cat)) {
+        return 0;
+    }
+    const int64_t       n_ch  = cat->ne[1];
+    const int64_t       n_tok = cat->ne[0] - 3;
+    const ggml_tensor * st    = cat->src[0];
+    const ggml_tensor * xn    = cat->src[1];
+    if (st->type != GGML_TYPE_F32 || st->ne[0] != 3 || st->ne[1] != n_ch || xn->type != GGML_TYPE_F32 || xn->ne[0] != n_tok ||
+            xn->nb[1] != sizeof(float) || xn->nb[0] < n_ch * sizeof(float) || xn->nb[0] % sizeof(float) != 0) {
+        return 0;
+    }
+    const int j = ggml_cuda_hc_seg_next(cg, i + 1);
+    if (j >= cg->n_nodes || cg->nodes[j]->op != GGML_OP_CPY) {
+        return 0;
+    }
+    const ggml_tensor * tail   = cg->nodes[j]->src[0];
+    const ggml_tensor * sdst   = cg->nodes[j]->src[1];
+    const bool          by_tok = tail->ne[1] == n_ch && tail->nb[0] == sizeof(float) && tail->nb[1] == cat->nb[1];
+    const bool          by_ch  = tail->ne[0] == n_ch && tail->nb[1] == sizeof(float) && tail->nb[0] == cat->nb[1];
+    const int64_t       n_tail = by_tok ? tail->ne[0] : tail->ne[1];
+    if ((!by_tok && !by_ch) || tail->view_src != cat || n_tail < 1 || n_tail > n_tok || ggml_nelements(tail) != n_tail * n_ch ||
+            tail->view_offs != (size_t) (n_tok + 3 - n_tail) * sizeof(float) || sdst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(sdst) || ggml_nelements(sdst) != n_tail * n_ch) {
+        return 0;
+    }
+    const int k = ggml_cuda_hc_seg_next(cg, j + 1);
+    if (k >= cg->n_nodes || cg->nodes[k]->op != GGML_OP_SSM_CONV || cg->nodes[k]->src[0] != cat ||
+            ggml_node_get_use_count(cg, i) != 2 || (cat->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    ggml_tensor * conv = cg->nodes[k];
+    ggml_tensor * silu = ggml_cuda_can_fuse(cg, k, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU }) ? cg->nodes[k + 1] : nullptr;
+    const ggml_tensor * out = silu != nullptr ? silu : conv;
+
+    const ggml_cuda_conv_state_io io = {
+        (const float *) st->data, (int64_t) (st->nb[1] / sizeof(float)), (int64_t) (st->nb[0] / sizeof(float)),
+        (const float *) xn->data, (int64_t) (xn->nb[0] / sizeof(float)),
+        (float *) sdst->data, by_tok ? n_tail : 1, by_tok ? 1 : n_ch,
+    };
+    // the state is written after everything has been read, the output while other blocks still read
+    const auto ov = [](const void * p, size_t np, const void * q, size_t nq) {
+        return (const char *) p < (const char *) q + nq && (const char *) q < (const char *) p + np;
+    };
+    const size_t nx = (size_t) (n_tok - 1) * xn->nb[0] + n_ch * sizeof(float);
+    const size_t ns = (n_ch - 1) * st->nb[1] + 2 * st->nb[0] + sizeof(float);
+    // the allocator may put the output over the rows of the batch, whose last reader is the window (Qwen3.8, NemoChonk): a detour
+    // through the window gave no measurable speed there
+    const size_t no = ggml_nbytes(out);
+    if (ov(out->data, no, xn->data, nx) || ov(out->data, no, st->data, ns) || ov(out->data, no, sdst->data, ggml_nbytes(sdst)) ||
+            ov(sdst->data, ggml_nbytes(sdst), xn->data, nx) || !ggml_cuda_op_ssm_conv_prompt(*ctx, conv, silu, io, n_tok, n_tail)) {
+        return ggml_cuda_moe_tail_trace("CONV_PROMPT refused (aliasing or shape)", cat);
+    }
+    ggml_cuda_fusion_trace("CONV_PROMPT");
+    return k + (silu != nullptr) - i;
+}
+
 // R172 K20: build_norm_gated (the qwen4exp GDN output): RMS_NORM -> MUL(w) -> UNARY(SIGMOID, z) -> MUL in one
 // launch (ggml_cuda_op_rms_norm_gated) instead of rms_norm_fused + unary_mul. GGML_CUDA_NORM_GATE_FUSE=0 turns it off.
 static int ggml_cuda_try_norm_gate_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
@@ -2850,6 +2920,106 @@ static int ggml_cuda_try_moe_sum_fuse(ggml_backend_cuda_context * cuda_ctx, ggml
     return count - 1;
 }
 
+// R194: MUL(experts, router weights) -> S VIEWs -> S-1 ADDs of a prompt batch in one pass over the experts' output (64 KB per
+// token) instead of three (read and write by the MUL, read by the ADDs). Every product and every sum is rounded on
+// its own and in the order of the nodes, so the bits stay the same. GGML_CUDA_MOE_PROMPT_SUM=0 turns it off.
+static __global__ void ggml_cuda_moe_weights_kernel(const char * __restrict__ w, const size_t nb1, const size_t nb2, const int S,
+        const int n, float * __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = *(const float *) (w + (size_t) (i / S) * nb2 + (size_t) (i % S) * nb1);
+    }
+}
+
+template <int S>
+static __global__ void ggml_cuda_moe_prompt_sum_kernel(const char * __restrict__ x, const size_t nb1, const size_t nb2,
+        const float * __restrict__ w, const int n_embd, float * __restrict__ out) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_embd) {
+        return;
+    }
+    const int64_t t  = blockIdx.y;
+    const char *  xt = x + t * nb2 + (size_t) r * sizeof(float);
+    float v[S], f[S];
+#pragma unroll
+    for (int k = 0; k < S; k++) {
+        v[k] = *(const float *) (xt + k * nb1);
+        f[k] = w[t * S + k];
+    }
+    float s;
+    {
+#pragma clang fp reassociate(off) contract(off)
+        s = v[0] * f[0];
+#pragma unroll
+        for (int k = 1; k < S; k++) {
+            const float p = v[k] * f[k];
+            s = s + p;
+        }
+    }
+    out[t * n_embd + r] = s;
+}
+
+static int ggml_cuda_try_moe_prompt_sum_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_MOE_PROMPT_SUM");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    const ggml_tensor * mul = cg->nodes[i];
+    if (!enabled || mul->op != GGML_OP_MUL || ggml_cuda_fusion_skipped("MOE_PROMPT_SUM")) {
+        return 0;
+    }
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * w = mul->src[1];
+    const int64_t n_embd = mul->ne[0], S = mul->ne[1], n_tok = mul->ne[2];
+    if ((S != 8 && S != 10) || n_tok <= 32 || n_tok > 65535 || mul->ne[3] != 1 || mul->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(x, mul) || x->nb[0] != sizeof(float) || w->type != GGML_TYPE_F32 || w->ne[0] != 1 || w->ne[1] != S ||
+            w->ne[2] != n_tok || w->ne[3] != 1) {
+        return 0;
+    }
+    const int count = (int) (1 + S + (S - 1));
+    if (i + count > cg->n_nodes) {
+        return 0;
+    }
+    const auto row_shape = [&](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == n_embd && t->ne[1] == n_tok && ggml_nelements(t) == n_embd * n_tok;
+    };
+    for (int s = 0; s < S; s++) {
+        const ggml_tensor * v = cg->nodes[i + 1 + s];
+        if (v->op != GGML_OP_VIEW || v->src[0] != mul || !row_shape(v) || v->nb[1] != mul->nb[2] || v->view_offs != s * mul->nb[1]) {
+            return 0;
+        }
+    }
+    for (int k = 0; k < S - 1; k++) {
+        const ggml_tensor * a = cg->nodes[i + 1 + S + k];
+        if (a->op != GGML_OP_ADD || !row_shape(a) || a->src[0] != cg->nodes[k == 0 ? i + 1 : i + S + k] || a->src[1] != cg->nodes[i + 2 + k]) {
+            return 0;
+        }
+    }
+    const int           out_idx = i + count - 1;
+    const ggml_tensor * out     = cg->nodes[out_idx];
+    std::vector<ggml_op> ops = { GGML_OP_MUL };
+    ops.insert(ops.end(), (size_t) S, GGML_OP_VIEW);
+    ops.insert(ops.end(), (size_t) (S - 1), GGML_OP_ADD);
+    if (!ggml_is_contiguous(out) || ggml_cuda_r172_overlap(out, x) || !ggml_can_fuse_subgraph(cg, i, count, ops.data(), &out_idx, 1)) {
+        return ggml_cuda_moe_tail_trace("MOE_PROMPT_SUM refused (aliasing or uses)", mul);
+    }
+    // the weights die here, so the allocator likes to put the result on them
+    ggml_cuda_pool_alloc<float> wc(ctx->pool(), (size_t) (S * n_tok));
+    const int nw = (int) (S * n_tok);
+    ggml_cuda_moe_weights_kernel<<<(nw + 255) / 256, 256, 0, ctx->stream()>>>((const char *) w->data, w->nb[1], w->nb[2], (int) S, nw, wc.get());
+    const dim3 grid((n_embd + 255) / 256, n_tok);
+    if (S == 8) {
+        ggml_cuda_moe_prompt_sum_kernel<8><<<grid, 256, 0, ctx->stream()>>>((const char *) x->data, x->nb[1], x->nb[2], wc.get(),
+            (int) n_embd, (float *) out->data);
+    } else {
+        ggml_cuda_moe_prompt_sum_kernel<10><<<grid, 256, 0, ctx->stream()>>>((const char *) x->data, x->nb[1], x->nb[2], wc.get(),
+            (int) n_embd, (float *) out->data);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_fusion_trace("MOE_PROMPT_SUM");
+    return count - 1;
+}
+
 // F2: MUL_MAT(x) -> [MUL_MAT(gate, one value)] -> SIGMOID(gate) -> MUL(x, sigmoid) -> ADD(residual, .) (qwen
 // shared expert). The gate matvec runs first on its own, then x with the epilogue: 2 launches for 5 nodes.
 static int ggml_cuda_try_gate_add_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -3084,6 +3254,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // R172 K19: CONCAT + conv-state CPY + SSM_CONV (+ SILU) of a decode GDN layer
     if (const int n = ggml_cuda_try_conv_state_fuse(cuda_ctx, cgraph, i); n > 0) {
+        return n;
+    }
+
+    if (const int n = ggml_cuda_try_conv_prompt_fuse(cuda_ctx, cgraph, i); n > 0) {
+        return n;
+    }
+    if (const int n = ggml_cuda_try_moe_prompt_sum_fuse(cuda_ctx, cgraph, i); n > 0) {
         return n;
     }
 

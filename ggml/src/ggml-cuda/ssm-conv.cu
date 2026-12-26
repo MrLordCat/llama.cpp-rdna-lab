@@ -214,6 +214,88 @@ bool ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * 
     return true;
 }
 
+// R194: a block computes SSM_CONV_PROMPT_TOK tokens of SSM_CONV_PROMPT_CH channels, reading and writing whole pieces of rows
+constexpr int SSM_CONV_PROMPT_CH  = 256;
+constexpr int SSM_CONV_PROMPT_TOK = 16;
+
+template <bool apply_silu>
+static __global__ void __launch_bounds__(SSM_CONV_PROMPT_CH) ssm_conv_prompt_f32(const float * __restrict__ st_in, const int64_t in_sc,
+        const int64_t in_sj, const float * __restrict__ x_new, const int64_t x_stride, const char * __restrict__ weight, const size_t w_nb1,
+        float * __restrict__ dst, const int64_t dst_stride, const int64_t n_ch, const int64_t n_tok) {
+    const int64_t c = (int64_t) blockIdx.x * SSM_CONV_PROMPT_CH + threadIdx.x;
+    if (c >= n_ch) {
+        return;
+    }
+    const int64_t t0 = (int64_t) blockIdx.y * SSM_CONV_PROMPT_TOK;
+    const int     n  = (int) min((int64_t) SSM_CONV_PROMPT_TOK, n_tok - t0);
+
+    const float * wc = (const float *) (weight + c * w_nb1);
+    float w[4];
+    float x[4] = {};
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        w[j] = wc[j];
+    }
+#pragma unroll
+    for (int j = 0; j < 3; j++) {
+        const int64_t q = t0 + j;  // column of the window
+        x[j + 1] = q < 3 ? st_in[c * in_sc + q * in_sj] : x_new[(q - 3) * x_stride + c];
+    }
+    for (int i = 0; i < n; i++) {
+        x[0] = x[1];
+        x[1] = x[2];
+        x[2] = x[3];
+        x[3] = x_new[(t0 + i) * x_stride + c];
+        float sumf;
+        {
+            // the order of ssm_conv_long_token_f32 as compiled, see the note on the one-token kernel above
+#pragma clang fp reassociate(off)
+            sumf = x[0] * w[0];
+            sumf = fmaf(x[1], w[1], sumf);
+            sumf = fmaf(x[2], w[2], sumf);
+            sumf = fmaf(x[3], w[3], sumf);
+        }
+        dst[(t0 + i) * dst_stride + c] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+    }
+}
+
+static __global__ void ssm_conv_prompt_tail(const float * __restrict__ x_last, const int64_t x_stride, float * __restrict__ st_out,
+        const int64_t out_sc, const int64_t out_sj, const int64_t n_ch) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t j = blockIdx.y;
+    if (c < n_ch) {
+        st_out[c * out_sc + j * out_sj] = x_last[j * x_stride + c];
+    }
+}
+
+bool ggml_cuda_op_ssm_conv_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst,
+        const ggml_cuda_conv_state_io & io, int64_t n_tok, int64_t n_tail) {
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * out  = silu_dst != nullptr ? silu_dst : dst;
+    const int64_t       n_ch = out->ne[0];
+    if (src1->ne[0] != 4 || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) || src1->ne[1] != n_ch ||
+            out->type != GGML_TYPE_F32 || out->ne[1] != n_tok || out->ne[2] != 1 || out->ne[3] != 1 || n_tail > n_tok ||
+            !ggml_is_contiguous(out)) {
+        return false;
+    }
+    const dim3 grid((n_ch + SSM_CONV_PROMPT_CH - 1) / SSM_CONV_PROMPT_CH, (n_tok + SSM_CONV_PROMPT_TOK - 1) / SSM_CONV_PROMPT_TOK);
+    const auto launch = [&](auto silu) {
+        ssm_conv_prompt_f32<decltype(silu)::value><<<grid, SSM_CONV_PROMPT_CH, 0, ctx.stream()>>>(io.st_in, io.in_sc, io.in_sj,
+            io.x_new, io.x_new_stride, (const char *) src1->data, src1->nb[1],
+            (float *) out->data, n_ch, n_ch, n_tok);
+    };
+    if (silu_dst != nullptr) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+    // after the convolution: the new state may replace the one it has read
+    ssm_conv_prompt_tail<<<dim3((n_ch + 255) / 256, n_tail), 256, 0, ctx.stream()>>>(io.x_new + (n_tok - n_tail) * io.x_new_stride,
+        io.x_new_stride, io.st_out, io.out_sc, io.out_sj, n_ch);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight

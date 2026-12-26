@@ -425,7 +425,7 @@ if ($Model -eq 'nemochonk') {
             # pool mask is gone, 323 before) and, with layers on disk, the pinned disk ring (2 x 224 MiB) and the
             # decode staging (64 of 256 experts of the largest layer, ~0.31 E). On 32 GB that moves one RAM layer
             # to disk.
-            $pinCap = 0.44 * $ramMiB - $hostKv - 70
+            $pinCap = 0.44 * $ramMiB - $hostKv - $(if ($gpus[0].dev -like 'ROCm*') { 140 } else { 70 })
             $kr = [math]::Max(0, [math]::Min($p.L - $kv, [math]::Floor($pinCap / $p.E)))
             if ($p.L - $kv - $kr -gt 0) {
                 $pinCap -= 448 + [math]::Ceiling(0.31 * $p.E)
@@ -462,6 +462,9 @@ if ($Model -eq 'nemochonk') {
             if ($arena -ge 4000) {
                 $env_.GGML_CUDA_EXPERT_ARENA = "$($gpus[0].dev)=$arena"
                 $cardLines += "{0}: expert arena {1:N0} MiB" -f $gpus[0].dev, $arena
+                # R194: a prompt batch costs one pass of the RAM experts over PCIe whatever its size, and the larger compute
+                # buffer comes out of the arena. 64K prompt, 4096 -> 8192: Q4 2746 -> 3283 t/s, Q6 2195 -> 2981; same decode, same peak
+                $batch = 8192; $ubatch = 8192
             }
         }
         if ($kr -gt 0) { $env_.LLAMA_VK_EXPERTS_HOST = 'blk[.](' + ((0..($kr - 1)) -join '|') + ')[.]ffn_.*_exps' }

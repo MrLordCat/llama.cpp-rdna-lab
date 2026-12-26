@@ -19,3 +19,8 @@ struct ggml_cuda_conv_state_io {
 };
 bool ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node,
         ggml_tensor * silu_dst, const ggml_cuda_conv_state_io & io);
+
+// R194: the same for a prompt batch of n_tok tokens: x_new is the first of n_tok rows of channels, x_new_stride apart.
+// The window [d_conv-1 + n_tok, channels] is never built; its last n_tail columns go to st_out.
+bool ggml_cuda_op_ssm_conv_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst,
+        const ggml_cuda_conv_state_io & io, int64_t n_tok, int64_t n_tail);
