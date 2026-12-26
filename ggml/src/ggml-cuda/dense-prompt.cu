@@ -3,6 +3,8 @@
 
 #if defined(GGML_USE_HIP)
 
+#include <algorithm>
+
 #define DP_TYPES(X) X(GGML_TYPE_Q4_K) X(GGML_TYPE_Q5_K) X(GGML_TYPE_Q6_K) X(GGML_TYPE_IQ4_XS) X(GGML_TYPE_Q8_0)
 
 bool ggml_dense_prompt_type_ok(ggml_type type) {
@@ -18,85 +20,110 @@ bool ggml_dense_prompt_type_ok(ggml_type type) {
 
 constexpr int DP_X = PM_T * PM_K / 8;  // activations of a round in the shared memory, pm_h8
 
-// what a lane brings of a round: eight tiles of 16 columns for the token that it has as a row
-struct dp_input {
+// What a lane brings of a round of 1024 / NT columns: eight tiles of 16 columns for the token that it has as a row
+template <int NT> struct dp_input {
+    static constexpr int NC = 1024 / NT;
     const char * p;     // of the token, the first of the columns
+    int          xc;    // the first column of this warp
     int          at;    // in the shared memory
     int          side;
-    bool         f32;
 
     __device__ __forceinline__ dp_input(const void * x, size_t stride, int n_col, int t0, int n) {
-        const int lane = threadIdx.x % 32, xt = threadIdx.x / 64, xc = (threadIdx.x / 32) % 2 * 8;
+        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, xt = warp / (8 / NT);
         const size_t tok = t0 + min(xt * 16 + lane % 16, n - 1);
-        f32  = stride != 0;
+        xc   = warp % (8 / NT) * 128;
         side = lane / 16;
-        p    = (const char *) x + tok * (f32 ? stride : (size_t) n_col * 2) + (xc * 16 + side * 8) * (f32 ? 4 : 2);
-        at   = (xc * (PM_T / 16) + xt) * 32 + lane;
-    }
-    __device__ __forceinline__ int column(int i) const {
-        return (threadIdx.x / 32) % 2 * 128 + side * 8 + i * 16;
+        p    = (const char *) x + tok * (stride != 0 ? stride : (size_t) n_col * 2);
+        at   = (xc / 16 * NT + xt) * 32 + lane;
     }
 };
 
-template <bool f32>
-PM_FORCE void dp_fill(const dp_input & in, pm_h8 * sx, int kb, float * dot = nullptr, const float * v = nullptr) {
+template <int run, bool f32, int NT>
+PM_FORCE void dp_load(const dp_input<NT> & in, pm_h8 (&a)[8], int c0, float * dot = nullptr, const float * v = nullptr) {
 #pragma unroll
     for (int i = 0; i < 8; i++) {
-        pm_h8 a;
+        const int col = c0 + in.xc + pm_col<run>(i, in.side);
         if constexpr (f32) {
-            const pm_f8 x = pm_load<pm_f8>(in.p + (size_t) (kb * PM_K + i * 16) * 4);
-            a = pm_half8(x);
+            const pm_f8 x = pm_load<pm_f8>(in.p + (size_t) col * 4);
+            a[i] = pm_half8(x);
             if (dot != nullptr) {
-                const pm_f8 y = pm_load<pm_f8>(v + kb * PM_K + in.column(i));
+                const pm_f8 y = pm_load<pm_f8>(v + col);
 #pragma unroll
                 for (int k = 0; k < 8; k++) {
                     *dot += x[k] * y[k];
                 }
             }
         } else {
-            a = pm_load<pm_h8>(in.p + (size_t) (kb * PM_K + i * 16) * 2);
+            a[i] = pm_load<pm_h8>(in.p + (size_t) col * 2);
         }
-        sx[in.at + i * (PM_T / 16) * 32] = a;
     }
 }
 
-// blockIdx.x: 512 rows, blockIdx.y: 64 tokens. A warp has 64 rows
+template <int NT>
+PM_FORCE void dp_fill(const dp_input<NT> & in, pm_h8 * sx, const pm_h8 (&a)[8]) {
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        sx[in.at + i * NT * 32] = a[i];
+    }
+}
+
+// A warp takes 32 rows and 128 tokens: 64 x 64 would decode and load the weights twice as often
+constexpr int DP_NT = 8, DP_NR = 2;     // tiles of 16 tokens and of 16 rows in a warp
+constexpr int DP_T  = DP_NT * 16;       // tokens of a block
+constexpr int DP_R  = DP_NR * 16 * 8;   // rows of a block
+
+// All tokens meet n_chunk blocks of rows before the next rows come, so the weights are read from the L2 cache and not once
+// per block from the VRAM.
+constexpr int DP_CHUNK = 4600 * 1024;  // of the 8 MiB
+
 template <ggml_type type, bool f32, bool add>
-static __global__ void __launch_bounds__(256) dp_mul_kernel(const ggml_dense_prompt_mul c) {
+static __global__ void __launch_bounds__(256) dp_mul_kernel(const ggml_dense_prompt_mul c, const int n_chunk) {
     using Q = pm_q<type>;
+    constexpr int NT = DP_NT, NR = DP_NR;
     extern __shared__ char smem[];
     pm_h8 * sx  = (pm_h8 *) smem;
     pm_h2 * lut = (pm_h2 *) (sx + DP_X);
     pm_lut<type>(lut);
 
     const int lane = threadIdx.x % 32, row = lane % 16, side = lane / 16;
-    const int t0   = blockIdx.y * PM_T, n = min(PM_T, c.n_tok - t0);
-    const int r0   = blockIdx.x * 512 + (threadIdx.x / 32) * 64;
+    const int nt   = (c.n_tok + DP_T - 1) / DP_T, chunk = blockIdx.x / (nt * n_chunk) * n_chunk;
+    const int at   = blockIdx.x - chunk * nt, nr = min(n_chunk, (c.n_row + DP_R - 1) / DP_R - chunk);
+    const int t0   = at / nr * DP_T, n = min(DP_T, c.n_tok - t0), n_group = (n + 15) / 16;
+    const int r0   = (chunk + at % nr) * DP_R + (threadIdx.x / 32) * (NR * 16);
     const size_t nb_row = (size_t) (c.n_col / PM_K) * Q::size;
-    const char * wr[4];  // rows behind the last one are computed with other weights and dropped, tokens too
+    const char * wr[NR];  // rows behind the last one are computed with other weights and dropped, tokens too
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < NR; i++) {
         wr[i] = (const char *) c.w + min(r0 + i * 16 + row, c.n_row - 1) * nb_row;
     }
-    const dp_input in(c.x, c.x_stride, c.n_col, t0, n);
+    const dp_input<NT> in(c.x, c.x_stride, c.n_col, t0, n);
 
-    pm_f8 acc[1][4][PM_T / 16] = {};
+    pm_f8 acc[1][NR][NT] = {};
     for (int kb = 0; kb < c.n_col / PM_K; kb++) {
-        pm_sync_shared();
-        dp_fill<f32>(in, sx, kb);
-        pm_sync_shared();
-        const char * const w[1][4] = { { wr[0] + kb * Q::size, wr[1] + kb * Q::size, wr[2] + kb * Q::size, wr[3] + kb * Q::size } };
-        pm_round<type, 1, 4>(acc, w, sx, lut, PM_T / 16);
+        const char * w[1][NR];
+#pragma unroll
+        for (int i = 0; i < NR; i++) {
+            w[0][i] = wr[i] + kb * Q::size;
+        }
+#pragma unroll
+        for (int k0 = 0; k0 < 16; k0 += in.NC / 16) {
+            pm_h8 a[8];
+            dp_load<Q::run, f32>(in, a, kb * PM_K + k0 * 16);
+            pm_sync_shared();
+            dp_fill(in, sx, a);
+            pm_sync_shared();
+            pm_round<type, 64 / NT>(acc, w, sx, lut, n_group, k0);
+        }
     }
 
 #pragma unroll
-    for (int j = 0; j < PM_T / 16; j++) {
+    for (int j = 0; j < NT; j++) {
         const int tok = j * 16 + row;
         if (tok < n) {
             const size_t to = (size_t) (t0 + tok) * c.n_row;
             const float  g  = (add ? c.gate[t0 + tok] : 1.0f) * (1.0f / PM_W);
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < NR; i++) {
                 const int r = r0 + i * 16 + side * 8;
                 pm_f8 y = acc[0][i][j] * g;
                 if (r + 8 <= c.n_row) {
@@ -129,23 +156,25 @@ static __global__ void __launch_bounds__(256) dp_glu_kernel(const ggml_dense_pro
     const size_t nb_row = (size_t) (c.n_embd / PM_K) * Q::size;
     const char * wg = (const char *) c.gate + (r0 + row) * nb_row;
     const char * wu = (const char *) c.up   + (r0 + row) * nb_row;
-    const dp_input in(c.x, c.x_stride, c.n_embd, t0, n);
+    const dp_input<4> in(c.x, c.x_stride, c.n_embd, t0, n);
 
     float dot = 0.0f;
     pm_f8 acc[2][2][PM_T / 16] = {};
     for (int kb = 0; kb < c.n_embd / PM_K; kb++) {
-        pm_sync_shared();
+        pm_h8 a[8];
         if (blockIdx.x == 0) {
-            dp_fill<true>(in, sx, kb, &dot, c.shared);
+            dp_load<Q::run, true>(in, a, kb * PM_K, &dot, c.shared);
         } else {
-            dp_fill<true>(in, sx, kb);
+            dp_load<Q::run, true>(in, a, kb * PM_K);
         }
+        pm_sync_shared();
+        dp_fill(in, sx, a);
         pm_sync_shared();
         const char * const w[2][2] = {
             { wg + kb * Q::size, wg + 16 * nb_row + kb * Q::size },
             { wu + kb * Q::size, wu + 16 * nb_row + kb * Q::size },
         };
-        pm_round<type, 2, 2>(acc, w, sx, lut, PM_T / 16);
+        pm_round<type>(acc, w, sx, lut, PM_T / 16);
     }
 
     if (blockIdx.x == 0) {
@@ -218,17 +247,18 @@ static __global__ void __launch_bounds__(256) dp_l2_kernel(const ggml_dense_prom
     pm_store(c.out + tok * (c.n_head * 128) + i * 8, x * (c.scale * dp_head_rms_inv(x, c.eps)));
 }
 
-constexpr size_t DP_SMEM = DP_X * sizeof(pm_h8) + 256 * sizeof(pm_h2);
+template <ggml_type type> constexpr size_t DP_SMEM = DP_X * sizeof(pm_h8) + (type == GGML_TYPE_IQ4_XS ? 256 * sizeof(pm_h2) : 0);
 
 template <ggml_type type>
 static void dp_mul_launch(const ggml_dense_prompt_mul & c, cudaStream_t stream) {
-    const dim3 grid((c.n_row + 511) / 512, (c.n_tok + PM_T - 1) / PM_T);
+    const int grid = ((c.n_row + DP_R - 1) / DP_R) * ((c.n_tok + DP_T - 1) / DP_T);
+    const int n_chunk = std::max<int>(1, DP_CHUNK / (DP_R * (c.n_col / PM_K) * pm_q<type>::size));
     if (c.add != nullptr) {
-        dp_mul_kernel<type, false, true><<<grid, 256, DP_SMEM, stream>>>(c);
+        dp_mul_kernel<type, false, true><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
     } else if (c.x_stride == 0) {
-        dp_mul_kernel<type, false, false><<<grid, 256, DP_SMEM, stream>>>(c);
+        dp_mul_kernel<type, false, false><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
     } else {
-        dp_mul_kernel<type, true, false><<<grid, 256, DP_SMEM, stream>>>(c);
+        dp_mul_kernel<type, true, false><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
     }
 }
 
@@ -247,7 +277,7 @@ void ggml_dense_prompt_glu_launch(const ggml_dense_prompt_glu & c, cudaStream_t 
     GGML_ASSERT(c.n_embd % PM_K == 0 && c.n_ff % 256 == 0);
     const dim3 grid(c.n_ff / 256, (c.n_tok + PM_T - 1) / PM_T);
     switch (c.type) {
-#define X(T) case T: dp_glu_kernel<T><<<grid, 256, DP_SMEM, stream>>>(c); break;
+#define X(T) case T: dp_glu_kernel<T><<<grid, 256, DP_SMEM<T>, stream>>>(c); break;
         DP_TYPES(X)
 #undef X
         default: GGML_ABORT("dense prompt: type");

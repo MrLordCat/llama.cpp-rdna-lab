@@ -1663,6 +1663,38 @@ static bool ggml_cuda_mul_mat_slices(ggml_backend_cuda_context & ctx, const ggml
     return true;
 }
 
+// R197: a quantized matrix in this device's VRAM times a prompt batch, both as f16 (dense-prompt.cu). It takes the place of
+// dequantizing the matrix to a scratch buffer and hipBLAS. For short prompts the kernels with 8-bit activations are faster.
+static bool ggml_cuda_mul_mat_prompt(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_DENSE_PROMPT");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    const int64_t n_col = src0->ne[0], n_row = src0->ne[1], n_tok = ggml_nrows(src1);
+    if (!enabled || n_tok <= 32 || n_col % 256 != 0 || !ggml_dense_prompt_type_ok(src0->type) || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0) || src0->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
+            src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+            ggml_get_op_params_i32(dst, 0) != GGML_PREC_DEFAULT) {
+        return false;
+    }
+    ggml_dense_prompt_mul m;
+    m.type     = src0->type;
+    m.w        = src0->data;
+    m.x        = src1->data;
+    m.x_stride = src1->nb[1];
+    m.out      = (float *) dst->data;
+    m.n_col    = (int) n_col;
+    m.n_row    = (int) n_row;
+    m.n_tok    = (int) n_tok;
+    ggml_dense_prompt_mul_launch(m, ctx.stream());
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const bool split = ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 
@@ -1789,6 +1821,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     } else if (!split && use_mul_mat_vec_q) {
         log_mul_mat_route("mul_mat_vec_q_direct");
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+    } else if (!split && !bad_padding_clear && (!use_mul_mat_q || (src0->type == GGML_TYPE_Q8_0 && ggml_nrows(src1) > 256)) &&
+            ggml_cuda_mul_mat_prompt(ctx, src0, src1, dst)) {
+        // q8_0 from 257 tokens on: as fast as the kernels with 8-bit activations, KLD of Qwen4 0.0094 instead of 0.0132
+        log_mul_mat_route("dense_prompt");
     } else if (!split && use_mul_mat_q) {
         log_mul_mat_route("mul_mat_q_direct");
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);

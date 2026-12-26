@@ -81,21 +81,21 @@ static __global__ void __launch_bounds__(256) moe_prompt_ffn_kernel(const char *
 
     // the token and the columns that a lane brings to the shared memory
     const int xt = threadIdx.x / 64, xc = (threadIdx.x / 32) % 2 * 8;
-    const pm_h8 * xr = x16 + (size_t) (pairs[t.first + min(xt * 16 + row, t.n - 1)] / n_used) * (n_embd / 8) + xc * 2 + side;
+    const pm_h8 * xr = x16 + (size_t) (pairs[t.first + min(xt * 16 + row, t.n - 1)] / n_used) * (n_embd / 8) + xc * 2;
 
     pm_f8 acc[2][2][PM_T / 16] = {};
     for (int kb = 0; kb < n_embd / PM_K; kb++) {
         pm_sync_shared();
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            sx[((xc + i) * (PM_T / 16) + xt) * 32 + lane] = xr[kb * (PM_K / 8) + i * 2];
+            sx[((xc + i) * (PM_T / 16) + xt) * 32 + lane] = xr[kb * (PM_K / 8) + pm_col<Q::run>(i, side) / 8];
         }
         pm_sync_shared();
         const char * const w[2][2] = {
             { wg + kb * Q::size, wg + 16 * nb_row + kb * Q::size },
             { wu + kb * Q::size, wu + 16 * nb_row + kb * Q::size },
         };
-        pm_round<type, 2, 2>(acc, w, sx, lut, n_group);
+        pm_round<type>(acc, w, sx, lut, n_group);
     }
 
 #pragma unroll
@@ -138,19 +138,19 @@ static __global__ void __launch_bounds__(256) moe_prompt_down_kernel(const char 
     const char * wd = down + t.e * stride + (r0 + row) * nb_row;
 
     const int xt = threadIdx.x / 64, xc = (threadIdx.x / 32) % 2 * 8;
-    const pm_h8 * xr = h16 + (size_t) (t.first + min(xt * 16 + row, t.n - 1)) * (n_ff / 8) + xc * 2 + side;
+    const pm_h8 * xr = h16 + (size_t) (t.first + min(xt * 16 + row, t.n - 1)) * (n_ff / 8) + xc * 2;
 
     pm_f8 acc[1][4][PM_T / 16] = {};
     for (int kb = 0; kb < n_ff / PM_K; kb++) {
         pm_sync_shared();
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            sx[((xc + i) * (PM_T / 16) + xt) * 32 + lane] = xr[kb * (PM_K / 8) + i * 2];
+            sx[((xc + i) * (PM_T / 16) + xt) * 32 + lane] = xr[kb * (PM_K / 8) + pm_col<Q::run>(i, side) / 8];
         }
         pm_sync_shared();
         const char * w0 = wd + kb * Q::size;
         const char * const w[1][4] = { { w0, w0 + 16 * nb_row, w0 + 32 * nb_row, w0 + 48 * nb_row } };
-        pm_round<type, 1, 4>(acc, w, sx, lut, n_group);
+        pm_round<type>(acc, w, sx, lut, n_group);
     }
 
 #pragma unroll

@@ -116,6 +116,6 @@ is the better judge.
 
 ## 7. Next
 
-- The q8_0 decoder reaches 76 TFLOPS where q4_K reaches 111. The big input matrix of linear attention still uses the general kernel.
+- The q8_0 decoder reaches 76 TFLOPS where q4_K reaches 111. The big input matrix of linear attention still uses the general path. Done in [R197](R197_dense_prompt_kernels.md).
 - On one card, transfer and GPU work of the streamed layers now take about the same time. Faster kernels help only together with less transfer.
 - Find the cause of the odd NemoChonk answers.

@@ -79,9 +79,18 @@ constexpr int   PM_T = 64;    // tokens of a tile
 constexpr int   PM_K = 256;   // columns of the weights per round, a superblock of the k-quants
 constexpr float PM_W = 8.0f;  // the weights are multiplied by this to stay clear of the f16 denormals
 
-// Decoders. A superblock has 256 weights: n_g groups g, in it parts r of 32, in it two halves of 16; a lane
-// takes 8 weights of a half (side). head: the scales of a superblock, group: the bits of 256 / n_g weights of this lane's side.
+// Decoders. A superblock has 256 columns: n_g groups g of tiles k of 16. A lane loads 16 bytes at once, so the columns of a
+// tile are not neighbours: side takes eight columns from pm_col on. head: what a superblock has once, group: the bits of
+// 256 / n_g weights of this lane's side.
 template <ggml_type type> struct pm_q;
+
+// the first of the eight columns that a side has in tile k; a side owns runs of `run` columns
+template <int run> PM_FORCE int pm_col(int k, int side) {
+    constexpr int n = run / 8;
+    return k / n * (2 * run) + side * run + k % n * 8;
+}
+
+PM_FORCE uint2 pm_part(const uint4 & v, int i) { return i == 0 ? make_uint2(v.x, v.y) : make_uint2(v.z, v.w); }
 
 struct pm_scale_k {  // q4_K, q5_K
     float    d, dmin;
@@ -104,43 +113,41 @@ struct pm_scale_k {  // q4_K, q5_K
 template <> struct pm_q<GGML_TYPE_Q4_K> {
     static constexpr int size = sizeof(block_q4_K);
     static constexpr int n_g  = 2;
-    using head = pm_scale_k;
-    struct group { uint2 q[2][2]; };  // [64 weights][half]
+    static constexpr int run  = 16;
+    struct head : pm_scale_k {
+        __device__ __forceinline__ void load(const char * b, int) { pm_scale_k::load(b); }
+    };
+    struct group { uint4 q[2]; };  // [64 weights]
 
     PM_FORCE group bits(const char * b, int g, int side) {
-        group r;
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            r.q[i / 2][i % 2] = pm_load<uint2>(b + 16 + g * 64 + (i / 2) * 32 + (i % 2) * 16 + side * 8);
-        }
-        return r;
+        return { { pm_load<uint4>(b + 16 + g * 64 + side * 16), pm_load<uint4>(b + 48 + g * 64 + side * 16) } };
     }
-    PM_FORCE pm_h8 decode(const head & h, const group & b, int g, int r, int half, const pm_h2 *) {
-        const uint2 q = b.q[r / 2][half];
-        const int   s = (r % 2) * 4;
-        return pm_bytes((q.x >> s) & 0x0f0f0f0fu, (q.y >> s) & 0x0f0f0f0fu, 0.0f, h.scale(g * 4 + r), h.min(g * 4 + r));
+    PM_FORCE pm_h8 decode(const head & h, const group & b, int k, int, const pm_h2 *) {
+        const uint2 q = pm_part(b.q[k / 4 % 2], k % 2);
+        const int   j = k / 2, s = j % 2 * 4;
+        return pm_bytes((q.x >> s) & 0x0f0f0f0fu, (q.y >> s) & 0x0f0f0f0fu, 0.0f, h.scale(j), h.min(j));
     }
 };
 
 template <> struct pm_q<GGML_TYPE_Q5_K> {
     static constexpr int size = sizeof(block_q5_K);
     static constexpr int n_g  = 2;
-    using head = pm_scale_k;
-    struct group { uint2 q[2][2]; uint2 h[2]; };
+    static constexpr int run  = 16;
+    struct head : pm_scale_k {
+        uint4 h;  // the fifth bits of all 256 weights
+        __device__ __forceinline__ void load(const char * b, int side) {
+            pm_scale_k::load(b);
+            h = pm_load<uint4>(b + 16 + side * 16);
+        }
+    };
+    struct group { uint4 q[2]; };
 
     PM_FORCE group bits(const char * b, int g, int side) {
-        group r;
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            r.q[i / 2][i % 2] = pm_load<uint2>(b + 48 + g * 64 + (i / 2) * 32 + (i % 2) * 16 + side * 8);
-        }
-        r.h[0] = pm_load<uint2>(b + 16 + side * 8);
-        r.h[1] = pm_load<uint2>(b + 32 + side * 8);
-        return r;
+        return { { pm_load<uint4>(b + 48 + g * 64 + side * 16), pm_load<uint4>(b + 80 + g * 64 + side * 16) } };
     }
-    PM_FORCE pm_h8 decode(const head & h, const group & b, int g, int r, int half, const pm_h2 *) {
-        const uint2 q = b.q[r / 2][half], t = b.h[half];
-        const int   s = (r % 2) * 4, j = g * 4 + r;
+    PM_FORCE pm_h8 decode(const head & h, const group & b, int k, int, const pm_h2 *) {
+        const uint2 q = pm_part(b.q[k / 4 % 2], k % 2), t = pm_part(h.h, k % 2);
+        const int   j = k / 2, s = j % 2 * 4;
         return pm_bytes(((q.x >> s) & 0x0f0f0f0fu) | (((t.x >> j) & 0x01010101u) << 4), ((q.y >> s) & 0x0f0f0f0fu) | (((t.y >> j) & 0x01010101u) << 4),
                 0.0f, h.scale(j), h.min(j));
     }
@@ -149,45 +156,40 @@ template <> struct pm_q<GGML_TYPE_Q5_K> {
 template <> struct pm_q<GGML_TYPE_Q6_K> {
     static constexpr int size = sizeof(block_q6_K);
     static constexpr int n_g  = 2;
+    static constexpr int run  = 16;
     struct head {
         float d;
-        uint4 s;
-        __device__ __forceinline__ void load(const char * b) {
+        uint4 s;  // 16 scales, of 16 weights each
+        __device__ __forceinline__ void load(const char * b, int) {
             d = (float) pm_load<_Float16>(b + 208) * PM_W;
             s = pm_load<uint4>(b + 192);
         }
-        __device__ __forceinline__ float scale(int i) const {
-            const uint32_t w = i / 4 == 0 ? s.x : i / 4 == 1 ? s.y : i / 4 == 2 ? s.z : s.w;
-            return d * (float) (int8_t) (w >> (8 * (i % 4)));
+        __device__ __forceinline__ float scale(int j, int side) const {
+            const uint32_t w = j / 2 == 0 ? s.x : j / 2 == 1 ? s.y : j / 2 == 2 ? s.z : s.w;
+            return d * (float) (int8_t) (w >> (j % 2 * 16 + side * 8));
         }
     };
-    struct group { uint2 q[2][2]; uint2 h[2]; };  // [low or high 32][half]
+    struct group { uint4 q[2], h; };  // [low or high 32]
 
     PM_FORCE group bits(const char * b, int g, int side) {
-        group r;
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            r.q[i / 2][i % 2] = pm_load<uint2>(b + g * 64 + (i / 2) * 32 + (i % 2) * 16 + side * 8);
-        }
-        r.h[0] = pm_load<uint2>(b + 128 + g * 32 + side * 8);
-        r.h[1] = pm_load<uint2>(b + 128 + g * 32 + 16 + side * 8);
-        return r;
+        return { { pm_load<uint4>(b + g * 64 + side * 16), pm_load<uint4>(b + 32 + g * 64 + side * 16) }, pm_load<uint4>(b + 128 + g * 32 + side * 16) };
     }
-    PM_FORCE pm_h8 decode(const head & h, const group & b, int g, int r, int half, const pm_h2 *) {
-        const uint2 q = b.q[r % 2][half], t = b.h[half];
-        const int   s = (r / 2) * 4;
+    PM_FORCE pm_h8 decode(const head & h, const group & b, int k, int side, const pm_h2 *) {
+        const int   j = k / 2, r = j % 4, s = r / 2 * 4;
+        const uint2 q = pm_part(b.q[r % 2], k % 2), t = pm_part(b.h, k % 2);
         return pm_bytes(((q.x >> s) & 0x0f0f0f0fu) | (((t.x >> (2 * r)) & 0x03030303u) << 4),
-                         ((q.y >> s) & 0x0f0f0f0fu) | (((t.y >> (2 * r)) & 0x03030303u) << 4), -32.0f, h.scale((g * 4 + r) * 2 + half), 0.0f);
+                         ((q.y >> s) & 0x0f0f0f0fu) | (((t.y >> (2 * r)) & 0x03030303u) << 4), -32.0f, h.scale(j, side), 0.0f);
     }
 };
 
 template <> struct pm_q<GGML_TYPE_IQ4_XS> {
     static constexpr int size = sizeof(block_iq4_xs);
     static constexpr int n_g  = 2;
+    static constexpr int run  = 32;  // 16 bytes are 32 weights with one scale
     struct head {
         float    d;
         uint32_t hi, lo;
-        __device__ __forceinline__ void load(const char * b) {
+        __device__ __forceinline__ void load(const char * b, int) {
             const uint2 u = pm_load<uint2>(b);
             d  = (float) __builtin_bit_cast(pm_h2, u.x).x * PM_W;
             hi = u.x >> 16;
@@ -197,21 +199,18 @@ template <> struct pm_q<GGML_TYPE_IQ4_XS> {
             return d * (float) ((int) (((lo >> (4 * j)) & 0x0f) | (((hi >> (2 * j)) & 0x03) << 4)) - 32);
         }
     };
-    struct group { uint2 q[4]; };
+    struct group { uint4 q[2]; };
 
     PM_FORCE group bits(const char * b, int g, int side) {
-        group r;
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            r.q[i] = pm_load<uint2>(b + 8 + g * 64 + i * 16 + side * 8);
-        }
-        return r;
+        return { { pm_load<uint4>(b + 8 + g * 64 + side * 16), pm_load<uint4>(b + 40 + g * 64 + side * 16) } };
     }
     // lut: the values of two codes
-    PM_FORCE pm_h8 decode(const head & h, const group & b, int g, int r, int half, const pm_h2 * lut) {
-        const uint32_t q0 = (b.q[r].x >> (4 * half)) & 0x0f0f0f0fu, q1 = (b.q[r].y >> (4 * half)) & 0x0f0f0f0fu;
+    PM_FORCE pm_h8 decode(const head & h, const group & b, int k, int side, const pm_h2 * lut) {
+        const uint2    q  = pm_part(b.q[k / 4 % 2], k % 2);
+        const int      s  = k / 2 % 2 * 4;
+        const uint32_t q0 = (q.x >> s) & 0x0f0f0f0fu, q1 = (q.y >> s) & 0x0f0f0f0fu;
         const uint32_t i0 = q0 | (q0 >> 4), i1 = q1 | (q1 >> 4);
-        const pm_h2   s2 = (pm_h2) (_Float16) h.scale(g * 4 + r);
+        const pm_h2    s2 = (pm_h2) (_Float16) h.scale(k / 4 * 2 + side);
         pm_h8 v;
         v.lo.lo = lut[(i0 >>  0) & 0xff] * s2;
         v.lo.hi = lut[(i0 >> 16) & 0xff] * s2;
@@ -224,24 +223,25 @@ template <> struct pm_q<GGML_TYPE_IQ4_XS> {
 template <> struct pm_q<GGML_TYPE_Q8_0> {
     static constexpr int size = 8 * sizeof(block_q8_0);
     static constexpr int n_g  = 4;
+    static constexpr int run  = 16;
     struct head {
-        __device__ __forceinline__ void load(const char *) {}
+        __device__ __forceinline__ void load(const char *, int) {}
     };
-    struct group { float d[2]; uint2 q[2][2]; };  // [block][half]
+    struct group { float d[2]; uint4 q[2]; };  // [block]
 
     PM_FORCE group bits(const char * b, int g, int side) {
         group r;
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             const char * p = b + (g * 2 + i) * sizeof(block_q8_0);
-            r.d[i]    = (float) pm_load<_Float16>(p) * PM_W;
-            r.q[i][0] = pm_load<uint2>(p + 2 + side * 8);
-            r.q[i][1] = pm_load<uint2>(p + 18 + side * 8);
+            r.d[i] = (float) pm_load<_Float16>(p) * PM_W;
+            r.q[i] = pm_load<uint4>(p + 2 + side * 16);
         }
         return r;
     }
-    PM_FORCE pm_h8 decode(const head &, const group & b, int, int r, int half, const pm_h2 *) {
-        return pm_bytes(b.q[r][half].x ^ 0x80808080u, b.q[r][half].y ^ 0x80808080u, -128.0f, b.d[r], 0.0f);
+    PM_FORCE pm_h8 decode(const head &, const group & b, int k, int, const pm_h2 *) {
+        const uint2 q = pm_part(b.q[k / 2 % 2], k % 2);
+        return pm_bytes(q.x ^ 0x80808080u, q.y ^ 0x80808080u, -128.0f, b.d[k / 2 % 2], 0.0f);
     }
 };
 
@@ -255,43 +255,43 @@ template <ggml_type type> PM_FORCE void pm_lut(pm_h2 * lut) {
     }
 }
 
-// x: the activations in the tiles that a warp reads, [16 columns][16 tokens][lane], because row by row 16 lanes would meet in
-// the same banks of the shared memory. The rows of the weights that a warp holds: NW matrices of NR x 16 rows at w[...], for 256
-// columns. acc[matrix][16 rows][16 tokens]
-template <ggml_type type, int NW, int NR>
-PM_FORCE void pm_round(pm_f8 (&acc)[NW][NR][PM_T / 16], const char * const (&w)[NW][NR], const pm_h8 * x, const pm_h2 * lut, const int n_group) {
+// x: the activations in the tiles that a warp reads, [tile of 16 columns][16 tokens][lane], because row by row 16 lanes would
+// meet in the same banks of the shared memory; which columns a lane has says pm_col. The rows of the weights that a warp holds:
+// NW matrices of NR x 16 rows at w[...], of a superblock. A round takes the tiles k0 ... k0 + NK - 1 of its 16.
+// acc[matrix][16 rows][16 tokens]
+template <ggml_type type, int NK = 16, int NW, int NR, int NT>
+PM_FORCE void pm_round(pm_f8 (&acc)[NW][NR][NT], const char * const (&w)[NW][NR], const pm_h8 * x, const pm_h2 * lut, const int n_group, const int k0 = 0) {
     using Q = pm_q<type>;
+    constexpr int n_k = 16 / Q::n_g;
+    static_assert(NK % n_k == 0);
     const int lane = threadIdx.x % 32, side = lane / 16;
     typename Q::head h[NW][NR];
 #pragma unroll
     for (int i = 0; i < NW * NR; i++) {
-        h[i / NR][i % NR].load(w[i / NR][i % NR]);
+        h[i / NR][i % NR].load(w[i / NR][i % NR], side);
     }
 #pragma unroll
-    for (int g = 0; g < Q::n_g; g++) {
+    for (int g = k0 / n_k; g < (k0 + NK) / n_k; g++) {
         typename Q::group b[NW][NR];
 #pragma unroll
         for (int i = 0; i < NW * NR; i++) {
             b[i / NR][i % NR] = Q::bits(w[i / NR][i % NR], g, side);
         }
 #pragma unroll
-        for (int r = 0; r < 8 / Q::n_g; r++) {
+        for (int k = g * n_k; k < (g + 1) * n_k; k++) {
+            pm_h8 v[NW][NR];
 #pragma unroll
-            for (int half = 0; half < 2; half++) {
-                pm_h8 v[NW][NR];
+            for (int i = 0; i < NW * NR; i++) {
+                v[i / NR][i % NR] = Q::decode(h[i / NR][i % NR], b[i / NR][i % NR], k, side, lut);
+            }
+            const pm_h8 * xc = x + (k - k0) * (NT * 32) + lane;
 #pragma unroll
-                for (int i = 0; i < NW * NR; i++) {
-                    v[i / NR][i % NR] = Q::decode(h[i / NR][i % NR], b[i / NR][i % NR], g, r, half, lut);
-                }
-                const pm_h8 * xc = x + ((g * (8 / Q::n_g) + r) * 2 + half) * (PM_T * 2) + lane;
+            for (int t = 0; t < NT; t++) {
+                if (t < n_group) {
+                    const pm_h8 a = xc[t * 32];
 #pragma unroll
-                for (int t = 0; t < PM_T / 16; t++) {
-                    if (t < n_group) {
-                        const pm_h8 a = xc[t * 32];
-#pragma unroll
-                        for (int i = 0; i < NW * NR; i++) {
-                            pm_mma(acc[i / NR][i % NR][t], v[i / NR][i % NR], a);
-                        }
+                    for (int i = 0; i < NW * NR; i++) {
+                        pm_mma(acc[i / NR][i % NR][t], v[i / NR][i % NR], a);
                     }
                 }
             }

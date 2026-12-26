@@ -102,6 +102,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
   512 bytes long. Keep tiles of 16 x 16 together, and let every lane fetch its own row from VRAM: such loads are cheap (R196).
 - `__syncthreads()` also waits for loads from VRAM and drops the cache. A barrier for shared memory alone lets data for the next round load during this one (R196).
 - **Time a kernel in series of 10-20 launches.** A single launch is only good to 0.3 ms on Windows (R196).
+- **Compare a slow kernel on a small and on a large matrix before touching its code.** 74 TFLOPS on 1003 rows and 40 on 12288 meant memory, not the decoder: the weights did not stay in the
+  8 MiB of L2. Another order of the blocks alone gave 1.8x (R197).
+- The order of the columns in a sum is free. Permute it, the same for weights and activations, so that a lane loads 16 bytes at once (R197).
+- A kernel that wins on 8192 tokens can lose on 100. Measure short prompts too before it becomes the default (R197).
 - When faster kernels stop helping, look at who waits. On one card the prompt was limited by kernels, then by PCIe, and each step moved the limit (R196).
 - **Before memory changes hands, stop everything that writes to it.** The background loader of the expert caches was stopped at the start of the next graph, after its inputs had
   been uploaded into the same memory (R196). A log of writes into lent memory proved it in one short run, which many repeated prompts had not.
