@@ -124,6 +124,9 @@ LLAMA_API bool llama_select_nextn_device_row(struct llama_context * ctx, uint32_
 LLAMA_API bool llama_decode_late_begin(struct llama_context * ctx);
 LLAMA_API bool llama_decode_late_token(struct llama_context * ctx, llama_token token);
 
+// R201: two devices compute one half of the logits of small batches each. Then llama_set_logits_topk works for an MTP context too
+LLAMA_API bool llama_model_output_halves(const struct llama_model * model);
+
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 

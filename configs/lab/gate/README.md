@@ -165,6 +165,7 @@ every gate run; a fusion in a list is covered only by the KLD checks.
 | --- | --- | --- |
 | the same build and arguments run twice | bitwise | measured once per backend (2026-12-21); every gate arm relies on it |
 | ngram-v2 with zero drafts (`--spec-ngram-v2-n-match 256`) vs no speculative decoding | bitwise | `zero-draft` |
+| ROCm, Qwen4: each card computes half of the logits (`LLAMA_OUTPUT_HALVES=1`, R201) vs the whole matrix | bitwise | `zero-draft`: its second arm sets it, `v2_ub32` too |
 | fused, with `fusion_not_bitwise` skipped, vs all fusion off | bitwise | `fusion` |
 | greedy output of the default arm vs the committed hashes | bitwise | `golden` |
 | another ubatch size (`-ub 64` prompt, `-ub 1` decode) vs upstream at the same size | KLD | `prompt KLD`, `decode KLD` |

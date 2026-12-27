@@ -389,7 +389,15 @@ if ($Model -eq 'nemochonk') {
             $tier = "experts ($($plan.k) layers in RAM)"
         } elseif ($plan.kvRam) { $tier = 'kv-ram' } elseif ($plan.kvFirst) { $tier = 'kv-ram (first card)' } else { $tier = 'full' }
         if ($plan.rank -eq 3) { $notes += "even with $($plan.k) expert layers in RAM a card is $([int](-$s.spare)) MiB short: expect it to run slowly; lower -Ctx" }
-        $cardLines += "{0}: layers 0-{1}, peak ~{2:N0} MiB of {3:N0}" -f $gpus[0].dev, ($s.n0 - 1), $s.need[0], $gpus[0].limit
+        # R201: the first card gets a copy of half of the output matrix and each card computes its half of the logits:
+        # Qwen4 Q4 writes 139 t/s instead of 128, 216 instead of 187 with MTP, same texts. Only where that half fits
+        # next to the plan. $env:LLAMA_OUTPUT_HALVES = '0' turns it off
+        $halfMiB = [int]($p.out / 2 + 10)
+        $halves = $tier -eq 'full' -and $gpus[0].dev -like 'ROCm*' -and $env:LLAMA_OUTPUT_HALVES -ne '0' -and
+            $gpus[0].limit - $s.need[0] -ge $halfMiB
+        if ($gpus[0].dev -like 'ROCm*') { $env_.LLAMA_OUTPUT_HALVES = "$([int]$halves)" }
+        if ($halves) { $s.need[0] += $halfMiB }
+        $cardLines += "{0}: layers 0-{1}{2}, peak ~{3:N0} MiB of {4:N0}" -f $gpus[0].dev, ($s.n0 - 1), $(if ($halves) { ' + half of the output matrix' } else { '' }), $s.need[0], $gpus[0].limit
         $cardLines += "{0}: layers {1}-{2} + output{3}, peak ~{4:N0} MiB of {5:N0}" -f $gpus[1].dev, $s.n0, ($p.L - 1), $(if ($Mtp) { ' + MTP' } else { '' }), $s.need[1], $gpus[1].limitLast
     } else {
         # one card: last k layers of experts in VRAM, then RAM up to the pinned cap, the rest on disk

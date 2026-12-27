@@ -78,6 +78,9 @@ RX 9070 XT 16 GB at stock settings.
 - All sessions in the table made every tool call as asked and recalled every hidden record. Measured on 2026-12-23, NemoChonk
   on 2026-12-24, Muse Glimmer and Qwen3.8 on 2026-12-25, one run each. The NemoChonk rows are older than the faster short
   prompts (R195), those without MTP also older than [R189](docs/research/experiments/R189_nemochonk_small_ops.md) (writing 7-10% faster in short tests).
+- **Qwen4 on two ROCm cards writes faster than the table says**, by about 20%, with MTP by 50%: after the 64K prompt of the short test 126 t/s instead of 103, with
+  MTP 191 instead of 128 ([R199](docs/research/experiments/R199_decode_kernels.md), [R200](docs/research/experiments/R200_no_idle_device.md),
+  [R201](docs/research/experiments/R201_output_halves.md)). The sessions are not measured again yet.
 
 One card, Qwen4 Q6, the L3 bench (a 64K prompt on every plan) and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
 How the bench works and what it fixed: [R178](docs/research/experiments/R178_agent_sessions.md).

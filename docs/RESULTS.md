@@ -10,7 +10,7 @@ the headline numbers; this file keeps the settings behind them.
 
 ## Current tables
 
-### L3: 64K prompt, every plan (ROCm 2026-12-26)
+### L3: 64K prompt, every plan (ROCm 2026-12-27)
 
 The quick speed check, kept next to the [agent sessions](#agent-sessions) of the README: one prompt and one answer per run, so
 it covers every plan, one-card plans included, and compares builds and versions directly. Run it with
@@ -20,36 +20,38 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 
 | Machine | Model | ROCm | Vulkan | Where the model is |
 | --- | --- | ---: | ---: | --- |
-| 2 cards | Qwen4-35B-A3B Q4 | **7529 / 114** | 4905 / 100 | VRAM |
-| 2 cards | Qwen4-35B-A3B Q4, MTP | **7314 / 152** | 4862 / 134 | VRAM |
+| 2 cards | Qwen4-35B-A3B Q4 | **7471 / 126** | 4905 / 100 | VRAM |
+| 2 cards | Qwen4-35B-A3B Q4, MTP | **7287 / 191** | 4862 / 134 | VRAM |
 | 2 cards | Qwen4-35B-A3B Q6 | 4721 / 96 | 4909 / 94 | VRAM; on ROCm one card's KV in RAM |
-| 2 cards | Qwen3.8-27B Q4_K_M | **2065 / 53** | 1431 / 29 | VRAM |
-| 2 cards | Qwen3.8-27B Q4_K_M, MTP | **1909 / 92** | 1503 / 58 | VRAM |
+| 2 cards | Qwen3.8-27B Q4_K_M | **2096 / 57** | 1431 / 29 | VRAM |
+| 2 cards | Qwen3.8-27B Q4_K_M, MTP | **2070 / 86** | 1503 / 58 | VRAM |
 | 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL | 2468 / 63 | no plan | 5 expert layers in VRAM, 9 in RAM, 14 on NVMe |
 | 2 cards | **NemoChonk Nano 95B-A7B** Q4_K_XL, MTP, 128K context | 2451 / 64 | no plan | the same, fewer experts cached |
 | 2 cards | Muse Glimmer 1.5 30B Q6_K_XL | 1766 / **42** | no plan | VRAM |
-| 1 card, x8 slot | Qwen4-35B-A3B Q4 | **5250 / 89** | see below | KV and all experts in RAM, 57% of them cached in VRAM |
-| 1 card, x8 slot | Qwen4-35B-A3B Q4, MTP | **5130 / 107** | not measured | the same, 50% cached |
+| 1 card, x8 slot | Qwen4-35B-A3B Q4 | **5309 / 92** | see below | KV and all experts in RAM, 57% of them cached in VRAM |
+| 1 card, x8 slot | Qwen4-35B-A3B Q4, MTP | **5065 / 110** | not measured | the same, 50% cached |
 | 1 card, x8 slot | Qwen4-35B-A3B Q6 | **4351 / 64** | see below | KV and 34 of 40 expert layers in RAM |
 | 1 card, x4 slot | Qwen4-35B-A3B Q4 | **3762 / 65** | 1667 / 52 | KV and 29 of 40 expert layers in RAM |
 | 1 card, x4 slot | Qwen4-35B-A3B Q6 | **2239 / 48** | 1155 / 40 | KV and 34 of 40 expert layers in RAM |
 | 1 card | Qwen3.8-27B IQ4_XS, 31K prompt | 1103 / 40 | not measured | VRAM, 48K context |
 | 1 card | Qwen3.8-27B IQ4_XS, MTP, 31K prompt | does not fit | 866 / 57 | VRAM, 48K context |
 
-- ROCm: Qwen4, NemoChonk and Qwen3.8 without MTP on two cards measured on 2026-12-26, the others on 2026-12-25; Vulkan on 2026-12-20. One run each, every answer
+- ROCm: Qwen4 Q4 on two cards and in the x8 slot and Qwen3.8 on two cards measured on 2026-12-27, the other Qwen4 rows and NemoChonk on 2026-12-26, the rest on 2026-12-25; Vulkan on 2026-12-20. One run each, every answer
   correct where it was checked: not for Q4 with MTP, in the x4 slot and Q6 on one card. The prompt is the same text for all: 64K tokens, 53K for NemoChonk and Muse Glimmer.
 - **Qwen4 Q4 reads 26-39% faster since [R196](research/experiments/R196_one_card_long_prompts.md)**, Q6 on one card 35% (before: 5524, 5334, 3672, 3219 and 2864 t/s from top to
-  bottom). Not measured again: Q6 on two cards and in the x4 slot, Qwen3.8 with MTP and on one card, NemoChonk without MTP, Muse. Earlier the same day one card had gained 1.4-1.8x, mostly from a prompt batch of 8192 tokens
+  bottom). Not measured again: Q6 on two cards and in the x4 slot, Qwen3.8 on one card, NemoChonk without MTP, Muse. Earlier the same day one card had gained 1.4-1.8x, mostly from a prompt batch of 8192 tokens
   ([R194](research/experiments/R194_one_card_prompts.md)).
 - **Qwen3.8 reads 6% faster and prompts of 400-1024 tokens 17-38% faster since [R197](research/experiments/R197_dense_prompt_kernels.md)**, Qwen4 Q4 on two cards 3%.
-  Measured again for it: Q4 without MTP on two cards and in the x8 slot, Qwen3.8 on two cards, NemoChonk with MTP. Qwen3.8 writes as fast as before: this time
-  its answer held nothing for ngram drafts, which had given 47 of 256 tokens (57 t/s).
+  How fast Qwen3.8 writes here depends on the ngram drafts its answer allows: 53 t/s without any, 57 when they give 47 of 256 tokens. With MTP it wrote 92 on 2026-12-25; now the answer
+  quotes the prompt, and 281 more draft tokens were proposed in vain.
 - **One card writes faster since [R198](research/experiments/R198_expert_pool.md)**: one pool of cached experts for all layers, and MTP pays there now. After short
   prompts Q4 writes 94 t/s instead of 82, with MTP 108; Q6 70 instead of 66.
 - **Qwen4 writes 8-19% faster since [R199](research/experiments/R199_decode_kernels.md)**: fewer and cheaper kernels per token. Before, from top to bottom: 103, 128, 83 and
   90 t/s. After short prompts two cards write 123 t/s, with MTP 168, one card 102 and 125. Measured again for this table: the four Q4 rows on two cards and in the x8 slot, not Q6.
 - **All ROCm models write faster since [R200](research/experiments/R200_no_idle_device.md)**: the cards no longer stand idle between two graphs. After short prompts Qwen4 Q4 writes 128 t/s on two
-  cards, with MTP 185, one card 105 and 134; Qwen3.8 and NemoChonk with MTP +4%. The table above is not measured again yet.
+  cards, with MTP 185, one card 105 and 134; Qwen3.8 and NemoChonk with MTP +4%.
+- **Qwen4 Q4 on two cards writes 8-14% faster since [R201](research/experiments/R201_output_halves.md)**: each card computes one half of the logits. After short prompts 139 t/s, with MTP 212. The table
+  holds both steps: 114 and 152 before them. NemoChonk and Muse are not measured again.
 - **Q6 on two cards only just fits.** Other programs may hold up to 127 MiB on the first card. With more the plan puts two expert layers in RAM,
   and it reads about 3870 and writes 86.
 - **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 on two cards got the same in [R192](research/experiments/R192_qwen38_both_cards.md); before it 1779 / 35, with MTP 1629 / 70.

@@ -6,6 +6,7 @@
 #include "llama-adapter.h"
 #include "llama-tp.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 #include <memory>
@@ -754,6 +755,15 @@ public:
     ggml_tensor * t_topk_ids  = nullptr; // D165 H5: [k, n_outputs] I32
     ggml_tensor * t_topk_vals = nullptr; // D165 H5: [k, n_outputs] F32
 
+    // R201: instead of t_logits, t_topk_ids and t_topk_vals: the same for each half of the vocabulary, every half on a
+    // device of its own. The ids count from the start of the half
+    struct half {
+        ggml_tensor * logits = nullptr;
+        ggml_tensor * ids    = nullptr;
+        ggml_tensor * vals   = nullptr;
+    };
+    std::array<half, 2> t_half;
+
     std::vector<llm_graph_input_ptr> inputs;
 
     ggml_context_ptr ctx_compute;
@@ -1146,6 +1156,9 @@ struct llm_graph_context {
 
     // D165 H5: top-k of the logits for the reduced readback
     void build_logits_topk() const;
+
+    // R201: the logits of a few rows from two devices, res->t_half. false: the graph has to build them as usual
+    bool build_output_halves(const llama_model & model, ggml_tensor * cur) const;
 
     //
     // dense (out)

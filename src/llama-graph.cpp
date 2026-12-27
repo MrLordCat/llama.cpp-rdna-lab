@@ -17,6 +17,7 @@
 #include <cstring>
 #include <numeric>
 #include <sstream>
+#include <tuple>
 #include <typeinfo>
 #include <unordered_set>
 
@@ -1105,6 +1106,7 @@ void llm_graph_result::reset() {
 
     t_topk_ids  = nullptr;
     t_topk_vals = nullptr;
+    t_half      = {};
 
     params = {};
 
@@ -1189,6 +1191,13 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_topk_vals != nullptr) {
         ggml_set_output(t_topk_vals);
+    }
+    for (const auto & h : t_half) {
+        for (ggml_tensor * t : { h.logits, h.ids, h.vals }) {
+            if (t != nullptr) {
+                ggml_set_output(t);
+            }
+        }
     }
 }
 
@@ -3251,27 +3260,57 @@ void llm_graph_context::build_pooling(
 // D165 H5: the k largest logits of every output row and their token ids. The host reads these
 // (k * n_outputs values) instead of n_vocab * n_outputs; a sampler chain that starts with top-k <= k
 // sees the same candidates, so the result is the same.
+static std::pair<ggml_tensor *, ggml_tensor *> build_topk(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits, int32_t k, const char * suffix) {
+    const int64_t n_out = logits->ne[1];
+
+    ggml_tensor * ids = ggml_top_k(ctx, logits, k); // [k, n_out] I32
+    ggml_format_name(ids, "logits_topk_ids%s", suffix);
+
+    ggml_tensor * rows = ggml_reshape_3d(ctx, logits, 1, logits->ne[0], n_out);
+    ggml_tensor * vals = ggml_get_rows(ctx, rows, ids);       // [1, k, n_out]
+    vals = ggml_reshape_2d(ctx, vals, k, n_out);
+    ggml_format_name(vals, "logits_topk_vals%s", suffix);
+
+    ggml_build_forward_expand(gf, ids);
+    ggml_build_forward_expand(gf, vals);
+    return { ids, vals };
+}
+
 void llm_graph_context::build_logits_topk() const {
     ggml_tensor * logits = res->t_logits;
     if (logits_topk <= 0 || logits == nullptr || !samplers.empty() || logits->ne[0] <= logits_topk ||
             !ggml_is_contiguous(logits) || logits->type != GGML_TYPE_F32) {
         return;
     }
-    const int64_t n_out = logits->ne[1];
+    std::tie(res->t_topk_ids, res->t_topk_vals) = build_topk(ctx0, gf, logits, logits_topk, "");
+}
 
-    ggml_tensor * ids = ggml_top_k(ctx0, logits, logits_topk); // [k, n_out] I32
-    ggml_set_name(ids, "logits_topk_ids");
-
-    ggml_tensor * rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_out);
-    ggml_tensor * vals = ggml_get_rows(ctx0, rows, ids);       // [1, k, n_out]
-    vals = ggml_reshape_2d(ctx0, vals, logits_topk, n_out);
-    ggml_set_name(vals, "logits_topk_vals");
-
-    res->t_topk_ids  = ids;
-    res->t_topk_vals = vals;
-
-    ggml_build_forward_expand(gf, ids);
-    ggml_build_forward_expand(gf, vals);
+// The output matrix is the largest one a token reads, and the device of the first layers has nothing to do by then. So each
+// device multiplies one half of the rows and picks the k largest of its half, and the host puts the two short lists together.
+// Every logit is the same as with the whole matrix
+bool llm_graph_context::build_output_halves(const llama_model & model, ggml_tensor * cur) const {
+    constexpr int64_t ROWS_MAX = 8;
+    if (model.output_first == nullptr || logits_topk <= 0 || !samplers.empty() || n_outputs < 1 || n_tokens > ROWS_MAX ||
+            model.output_s != nullptr || (loras != nullptr && !loras->empty())) {
+        return false;
+    }
+    const int64_t n = model.output_first->ne[1];
+    ggml_tensor * w[2] = {
+        model.output_first,
+        ggml_view_2d(ctx0, model.output, model.output->ne[0], n, model.output->nb[1], n*model.output->nb[1]),
+    };
+    ggml_build_forward_expand(gf, cur);
+    for (int i = 0; i < 2; ++i) {
+        const int i_node = ggml_graph_n_nodes(gf);
+        auto & half = res->t_half[i];
+        half.logits = ggml_mul_mat(ctx0, w[i], cur);
+        cb(half.logits, i == 0 ? "result_output_first" : "result_output_second", -1);
+        ggml_build_forward_expand(gf, half.logits);
+        std::tie(half.ids, half.vals) = build_topk(ctx0, gf, half.logits, logits_topk, i == 0 ? "_first" : "_second");
+        // the scheduler does not know the device of a view of a weight
+        llama_tp_pin(i == 0 ? model.dev_layer(0) : model.dev_output(), sched, gf, i_node, ggml_graph_n_nodes(gf));
+    }
+    return true;
 }
 
 void llm_graph_context::build_sampling() const {

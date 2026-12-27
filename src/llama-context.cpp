@@ -1619,7 +1619,8 @@ float * llama_context::get_logits() {
 void llama_context::set_logits_topk(int32_t k, bool keep_full) {
     // R183: the tail stays in the graphs, so a huge k must not: it would cost more than the full logits
     const int32_t k_limit = 1024;
-    logits_topk      = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || k <= 0 || k > k_limit ? 0 : k;
+    const bool    target  = cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.output_first != nullptr;
+    logits_topk      = !target || k <= 0 || k > k_limit ? 0 : k;
     logits_topk_max  = std::max(logits_topk_max, logits_topk);
     logits_topk_keep = keep_full;
 }
@@ -1628,13 +1629,23 @@ bool llama_context::logits_full_fetch() {
     if (logits_full.ready) {
         return true;
     }
-    if (logits_full.tensor == nullptr || logits.data == nullptr) {
+    if ((logits_full.tensor == nullptr && logits_full.half[0] == nullptr) || logits.data == nullptr) {
         return false;
     }
     const int64_t n_vocab = model.vocab.n_tokens();
     GGML_ASSERT((size_t) (n_outputs*n_vocab) <= logits.size);
-    ggml_backend_tensor_get(logits_full.tensor, logits.data, 0, n_outputs*n_vocab*sizeof(float));
-    logits_full.tensor = nullptr;
+    if (logits_full.tensor != nullptr) {
+        ggml_backend_tensor_get(logits_full.tensor, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+    } else {
+        for (int64_t i = 0; i < 2*(int64_t) n_outputs; ++i) {
+            const size_t n = ggml_row_size(GGML_TYPE_F32, n_vocab/2);
+            ggml_backend_tensor_get(logits_full.half[i % 2], (char *) logits.data + i*n, i/2*n, n);
+        }
+    }
+    logits_full.tensor  = nullptr;
+    logits_full.half[0] = nullptr;
+    logits_full.half[1] = nullptr;
+    merge_topk_halves();
     // the values read back by the decode prove that nothing has written over the graph's output since
     for (int64_t j = 0; j < (int64_t) n_outputs*logits_topk_last; ++j) {
         const float * row = logits.data + (j/logits_topk_last)*n_vocab;
@@ -1648,10 +1659,35 @@ bool llama_context::logits_full_fetch() {
     return true;
 }
 
+// The k largest of a row are among the k largest of each half
+void llama_context::merge_topk_halves() {
+    const int64_t     k      = logits_topk_last;
+    const llama_token n_half = (llama_token) (model.vocab.n_tokens()/2);
+
+    std::vector<std::pair<float, llama_token>> all;
+    for (const int64_t row : topk_half.rows) {
+        all.clear();
+        for (int h = 0; h < 2; ++h) {
+            for (int64_t j = row*k; j < (row + 1)*k; ++j) {
+                all.emplace_back(topk_half.vals[h][j], topk_half.ids[h][j] + h*n_half);
+            }
+        }
+        std::nth_element(all.begin(), all.begin() + k - 1, all.end(), [](const auto & a, const auto & b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        for (int64_t j = 0; j < k; ++j) {
+            logits_topk_vals[row*k + j] = all[j].first;
+            logits_topk_ids [row*k + j] = all[j].second;
+        }
+    }
+    topk_half.rows.clear();
+}
+
 int32_t llama_context::get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals) {
     if (d143_poisoned || logits_topk_last <= 0) {
         return 0;
     }
+    merge_topk_halves();
     output_reorder();
 
     try {
@@ -2082,7 +2118,26 @@ bool llama_context::late_begin() {
         return false;
     }
     late.backend = backend;
+    late.second  = nullptr;
+    if (const ggml_tensor * t = res->t_half[0].logits; t != nullptr) {
+        // its results are read while the next step stands in the queue, so the second device waits at a gate too
+        late.second = ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(t));
+        if (late.second == nullptr || late.second == backend || !late.begin(late.second)) {
+            late.second = nullptr;
+            late_open();
+            return false;
+        }
+    }
     return true;
+}
+
+void llama_context::late_open() {
+    late.open(late.backend);
+    if (late.second != nullptr) {
+        late.open(late.second);
+    }
+    late.backend = nullptr;
+    late.second  = nullptr;
 }
 
 bool llama_context::late_token(llama_token token) {
@@ -2100,8 +2155,10 @@ bool llama_context::late_token(llama_token token) {
         ggml_get_type_traits(w->type)->to_float(row, (float *) e->data, w->ne[0]);
     }
     const bool ok = late.patch(late.backend, e->data);
-    late.open(late.backend);
-    late.backend = nullptr;
+    late_open();
+    if (gf_res_prev->t_half[0].ids != nullptr) {
+        topk_half.rows.assign(1, 0);
+    }
     return ok;
 }
 
@@ -2588,8 +2645,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (late.backend != nullptr && !can_reuse_graph) {
         // R200: a new graph needs memory, and that can wait for the device, which waits for this thread: nothing is launched
-        late.open(late.backend);
-        late.backend = nullptr;
+        late_open();
         ret = GGML_STATUS_ABORTED;
         return nullptr;
     }
@@ -3281,6 +3337,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
         synchronize();
         logits_topk_ids.resize((size_t) n_outputs_all * topk_req);
         logits_topk_vals.resize((size_t) n_outputs_all * topk_req);
+        if (model.output_first != nullptr) {
+            for (int h = 0; h < 2; ++h) {
+                topk_half.ids [h].resize(logits_topk_ids.size());
+                topk_half.vals[h].resize(logits_topk_vals.size());
+            }
+        }
+    }
+    if (!late_step) {
+        topk_half.rows.clear();
     }
     int n_ubatch_topk = 0;
     int n_ubatch_full = 0;
@@ -3468,48 +3533,69 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         extract_layer_inputs(res, (size_t) n_tokens_prev, ubatch.n_tokens);
 
+        // R201: the logits of this graph may be in two halves
+        const auto & t_half      = res->t_half;
+        const bool   halves      = t_half[0].logits != nullptr;
+        const bool   have_logits = logits.data && (t_logits || halves) && n_outputs > 0;
+        const auto get_async = [&](ggml_tensor * t, void * dst, size_t offs, size_t size) {
+            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+            GGML_ASSERT(backend != nullptr);
+            ggml_backend_tensor_get_async(backend, t, dst, offs, size);
+        };
+        const auto get_logits_async = [&] {
+            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+            GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+            if (!halves) {
+                get_async(t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                return;
+            }
+            const size_t n = n_vocab/2*sizeof(float);
+            for (size_t i = 0; i < 2*(size_t) n_outputs; ++i) {
+                get_async(t_half[i % 2].logits, (char *) logits_out + i*n, i/2*n, n);
+            }
+        };
+
         // D165 H5: extract the top-k logits instead of the full rows
-        if (topk_req > 0 && res->t_topk_ids && res->t_topk_vals && n_outputs > 0) {
-            GGML_ASSERT(res->t_topk_ids->ne[0] == topk_req && res->t_topk_ids->ne[1] == n_outputs);
-            GGML_ASSERT((n_outputs_prev + n_outputs) * topk_req <= (int64_t) logits_topk_ids.size());
-            ggml_backend_t backend_ids  = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_topk_ids);
-            ggml_backend_t backend_vals = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_topk_vals);
-            GGML_ASSERT(backend_ids != nullptr && backend_vals != nullptr);
-            ggml_backend_tensor_get_async(backend_ids, res->t_topk_ids, logits_topk_ids.data() + n_outputs_prev*topk_req,
-                    0, n_outputs*topk_req*sizeof(llama_token));
-            ggml_backend_tensor_get_async(backend_vals, res->t_topk_vals, logits_topk_vals.data() + n_outputs_prev*topk_req,
-                    0, n_outputs*topk_req*sizeof(float));
+        if (topk_req > 0 && n_outputs > 0 && (halves || (res->t_topk_ids && res->t_topk_vals))) {
+            const size_t first = n_outputs_prev*topk_req;
+            const size_t count = n_outputs*topk_req;
+            GGML_ASSERT(first + count <= logits_topk_ids.size());
+            if (halves) {
+                for (int h = 0; h < 2; ++h) {
+                    GGML_ASSERT(t_half[h].ids->ne[0] == topk_req && t_half[h].ids->ne[1] == n_outputs);
+                    get_async(t_half[h].ids,  topk_half.ids [h].data() + first, 0, count*sizeof(llama_token));
+                    get_async(t_half[h].vals, topk_half.vals[h].data() + first, 0, count*sizeof(float));
+                }
+                for (int64_t i = 0; i < n_outputs; ++i) {
+                    topk_half.rows.push_back(n_outputs_prev + i);
+                }
+            } else {
+                GGML_ASSERT(res->t_topk_ids->ne[0] == topk_req && res->t_topk_ids->ne[1] == n_outputs);
+                get_async(res->t_topk_ids,  logits_topk_ids.data()  + first, 0, count*sizeof(llama_token));
+                get_async(res->t_topk_vals, logits_topk_vals.data() + first, 0, count*sizeof(float));
+            }
             n_ubatch_topk++;
 
             // R183: the last graph keeps the full logits on the device until the next decode; the rows of an
             // earlier graph are read now
-            if (logits_topk_keep && logits.data && t_logits) {
+            if (logits_topk_keep && have_logits) {
                 if (n_outputs == n_outputs_all && n_tokens_prev + ubatch.n_tokens == n_tokens_all) {
-                    logits_full.tensor = t_logits;
+                    logits_full.tensor  = t_logits;
+                    logits_full.half[0] = t_half[0].logits;
+                    logits_full.half[1] = t_half[1].logits;
                 } else {
-                    GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                    ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), t_logits), t_logits,
-                            logits.data + n_outputs_prev*n_vocab, 0, n_outputs*n_vocab*sizeof(float));
+                    get_logits_async();
                     logits_full.ready = true;
                 }
             }
-        } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        } else if (have_logits && needs_raw_logits(ubatch, sampling.samplers)) {
             n_ubatch_full++;
         }
 
         // extract logits
-        if (n_ubatch_topk == 0 && logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
-
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
-
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
-            }
+        if (n_ubatch_topk == 0 && have_logits && needs_raw_logits(ubatch, sampling.samplers)) {
+            get_logits_async();
         }
 
         // extract embeddings
@@ -4059,7 +4145,8 @@ int32_t llama_context::logits_topk_capacity(int32_t k) {
 
 int32_t llama_context::graph_logits_topk() const {
     // D165 H5: only the target context, without backend samplers and outside embedding mode
-    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || !sampling.samplers.empty() || cparams.embeddings) {
+    // R201: and an MTP context whose logits come from two devices
+    if ((cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.output_first == nullptr) || !sampling.samplers.empty() || cparams.embeddings) {
         return 0;
     }
     // R183: once a request has asked for it the tail stays, whatever the next requests read: an agent's side
@@ -5521,6 +5608,10 @@ bool llama_decode_late_begin(llama_context * ctx) {
 
 bool llama_decode_late_token(llama_context * ctx, llama_token token) {
     return ctx->late_token(token);
+}
+
+bool llama_model_output_halves(const llama_model * model) {
+    return model->output_first != nullptr;
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

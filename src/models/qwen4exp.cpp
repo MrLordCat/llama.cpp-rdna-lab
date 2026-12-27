@@ -3,6 +3,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
+#include "llama-tp.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -156,6 +157,8 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         case 48: type = LLM_TYPE_A3B;     break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    llama_output_halves_split(ml, devices, params, hparams.n_layer);
 }
 
 void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
@@ -176,6 +179,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
+    output_first = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", 0), { n_embd, n_vocab/2 }, TENSOR_NOT_REQUIRED);
 
     // flat [ple_head_dim, n_rows] gather target; n_rows is padded, so read it back
     if (hparams.ple_n_heads > 0) {
@@ -683,6 +687,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
+    if (build_output_halves(model, cur)) {
+        return;
+    }
+
     cur = build_lora_mm(model.output, cur, model.output_s);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -824,6 +832,10 @@ void llama_model_qwen4exp::graph::build_graph_mtp() {
             nullptr, nullptr, nullptr, il);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    if (build_output_halves(model, cur)) {
+        return;
+    }
 
     cur = build_lora_mm(model.output, cur, model.output_s);
     cb(cur, "result_output", -1);

@@ -7,7 +7,7 @@
 | State | done, default on (every ROCm model) |
 | Best result | Qwen4 Q4 with MTP on two cards: 170 -> **185** t/s, one card 126 -> **134**. Without MTP +3.6%, Qwen3.8 with MTP +4%, NemoChonk with MTP +4% |
 | Quality | the same texts and the same drafts, character by character, on seven lanes |
-| Next step | the output matrix on both cards; then the first draft step and the target graph launched ahead as well |
+| Next step | the output matrix on both cards: done in [R201](R201_output_halves.md); then the first draft step and the target graph launched ahead as well |
 
 Switches: `GGML_HIP_SUBMIT_EVENT=0`, `GGML_HIP_GRAPH_REPLAY=0`, `GGML_CUDA_MEMORY_SYNC=0`, `GGML_CUDA_SHARE_STREAM=0`, `GGML_CUDA_GATE=0`, `GGML_CUDA_COPY_KERNEL=0`, see
 [ENV_VARS](../ENV_VARS.md). Harness (git-ignored): `build_logs/r200-gaps/` (`tl.ps1` + `gaps.py` timeline of one text, `ab.ps1` old against new path, one small test per question).

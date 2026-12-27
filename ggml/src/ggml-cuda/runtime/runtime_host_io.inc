@@ -271,7 +271,7 @@ static bool ggml_backend_cuda_gate_begin(ggml_backend_t backend) {
     }
     ggml_backend_cuda_context & ctx = *(ggml_backend_cuda_context *) backend->context;
     if (!ggml_cuda_memory_sync_enabled() || !ctx.replayed || ctx.gated || !ggml_cuda_d2h_ring(ctx) ||
-            ctx.h2d_ring_off + 1024*1024 > ctx.h2d_ring_cap) {
+            (ctx.h2d_ring != nullptr && ctx.h2d_ring_off + 1024*1024 > ctx.h2d_ring_cap)) {
         return false;
     }
     ggml_cuda_set_device(ctx.device);

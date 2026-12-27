@@ -15,8 +15,8 @@
 #include <stdexcept>
 #include <string>
 
-bool llama_tp_usable(const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer) {
-    const char * env = getenv("LLAMA_TP");
+static bool two_devices_usable(const char * name, const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer) {
+    const char * env = getenv(name);
     if (env == nullptr || atoi(env) == 0) {
         return false;
     }
@@ -41,10 +41,25 @@ bool llama_tp_usable(const std::vector<llama_device> & devices, const llama_mode
         }
     }
     if (!why.empty()) {
-        LLAMA_LOG_WARN("%s: LLAMA_TP=1 is ignored: %s\n", __func__, why.c_str());
+        LLAMA_LOG_WARN("%s: %s=1 is ignored: %s\n", __func__, name, why.c_str());
         return false;
     }
     return true;
+}
+
+bool llama_tp_usable(const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer) {
+    return two_devices_usable("LLAMA_TP", devices, params, n_layer);
+}
+
+void llama_output_halves_split(llama_model_loader & ml, const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer) {
+    const std::string name = "output.weight";
+    const auto * w = ml.get_weight(name.c_str());
+    if (w == nullptr || w->tensor->ne[1] % 2 != 0 || !two_devices_usable("LLAMA_OUTPUT_HALVES", devices, params, n_layer)) {
+        return;
+    }
+    const int64_t half = w->tensor->ne[1]/2;
+    ml.split_weight(name, {{ "blk.0.nextn.shared_head_head.weight", 1, 0, half }, { name, -1, 0, 0 }});
+    LLAMA_LOG_INFO("%s: both devices compute the logits of small batches\n", __func__);
 }
 
 void llama_tp_split(llama_model_loader & ml, llama_hparams & hparams) {
@@ -240,10 +255,14 @@ ggml_tensor * llama_tp_graph::join(ggml_cgraph * gf, ggml_tensor * cur) {
 }
 
 void llama_tp_pin(const llama_model & model, ggml_backend_sched_t sched, ggml_cgraph * gf, int i0, int i1, int il) {
+    llama_tp_pin(model.dev_layer(il), sched, gf, i0, i1);
+}
+
+void llama_tp_pin(ggml_backend_dev_t dev, ggml_backend_sched_t sched, ggml_cgraph * gf, int i0, int i1) {
     ggml_backend_t backend = nullptr;
     for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); i++) {
         ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
-        if (ggml_backend_get_device(b) == model.dev_layer(il)) {
+        if (ggml_backend_get_device(b) == dev) {
             backend = b;
         }
     }

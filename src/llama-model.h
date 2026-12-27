@@ -577,6 +577,8 @@ struct llama_model {
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_s        = nullptr;
+    // R201: a copy of the first half of the rows of `output` on the device of the first layer, see build_output_halves
+    struct ggml_tensor * output_first    = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
     // feature-fusion layer used by drafter models such as EAGLE3

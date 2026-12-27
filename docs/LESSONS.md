@@ -141,6 +141,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - Work can be launched before its input is known: behind a kernel that waits for a word in coherent memory it starts 4 us after the host sets it, a launch takes 100-250 us (R200).
   Wait in the same queue: a spinning kernel in a second queue slows the others.
 - A step that is tried and refused must put back everything it touched, also the counters of results that nobody has read yet (R200).
+- The output matrix is the largest one a token reads, and with whole layers per card the first card is idle by then. Give it half of the rows and let each card pick its own top-k: nothing but
+  two short lists travels (R201).
+- The scheduler does not know the device of a view of a weight: such a product runs on the CPU unless its nodes are pinned (R201).
 - A KLD over 1,000 tokens can move by 20% through rounding alone. Decide on 8,000 against the f32 reference (R199).
 - **Price small operations before you merge them:** launch them a second time into a scratch buffer. Text and expert misses stay the same, the slowdown is
   their cost. A launch removed from a captured graph saved about 2 us on NemoChonk (R189).

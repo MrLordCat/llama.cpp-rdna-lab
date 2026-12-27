@@ -71,12 +71,14 @@
     {"name": "default"},
     {
       "name": "zero_draft",
+      "env": {"LLAMA_OUTPUT_HALVES": "1"},
       "args": ["--spec-type", "ngram-v2", "--spec-ngram-v2-n-match", "256"]
     },
     {"name": "fusion_skip", "env": {"{skip_env}": "{fusion_not_bitwise}"}},
     {"name": "unfused", "env": {"{disable_env}": "1"}},
     {
       "name": "v2_ub32",
+      "env": {"LLAMA_OUTPUT_HALVES": "1"},
       "args": ["--spec-type", "ngram-v2"],
       "set": {"-ub": "32"}
     }

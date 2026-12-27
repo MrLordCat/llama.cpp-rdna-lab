@@ -2231,6 +2231,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
 
     llama_output_prec_f32(llm->res->get_logits());
+    for (const auto & half : llm->res->t_half) {
+        llama_output_prec_f32(half.logits);
+    }
     if (arch == LLM_ARCH_QWEN4EXP) {
         llama_qwen4_prec_f32(llm->res->get_gf());
     }

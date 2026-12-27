@@ -350,7 +350,9 @@ private:
         bool (*patch)(ggml_backend_t, const void *) = nullptr;
         void (*open) (ggml_backend_t)               = nullptr;
         ggml_backend_t backend = nullptr; // where it waits
+        ggml_backend_t second  = nullptr; // R201: the device that computes the other half of its logits
     } late;
+    void late_open();
 
     bool ensure_nextn_device_output(ggml_backend_t backend, uint32_t n_rows);
     bool store_nextn_device_output(ggml_backend_t backend, const ggml_tensor * src, uint32_t first_row, uint32_t n_rows, uint32_t capacity);
@@ -386,10 +388,19 @@ private:
     // R183: the full logits next to a top-k readback: still on the device (tensor), or in logits.data (ready)
     struct {
         ggml_tensor * tensor = nullptr;
+        ggml_tensor * half[2] = {}; // R201
         bool          ready  = false;
     } logits_full;
     std::vector<llama_token> logits_topk_ids;
     std::vector<float>       logits_topk_vals;
+
+    // R201: the lists of the two halves of the vocabulary (llm_graph_result::t_half) and the rows that are to be put together
+    struct {
+        std::vector<llama_token> ids[2];
+        std::vector<float>       vals[2];
+        std::vector<int64_t>     rows;
+    } topk_half;
+    void merge_topk_halves();
 
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE

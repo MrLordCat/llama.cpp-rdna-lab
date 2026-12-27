@@ -30,6 +30,11 @@ struct ggml_tensor;
 // LLAMA_TP=1 and two devices that can exchange. Otherwise the layers are split between the devices as usual
 bool llama_tp_usable(const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer);
 
+// R201: LLAMA_OUTPUT_HALVES=1 and two devices with whole layers each: a copy of the first half of the output matrix goes to the
+// first device (nextn.shared_head_head of layer 0), so that both compute the logits of a few rows, see
+// llm_graph_context::build_output_halves
+void llama_output_halves_split(llama_model_loader & ml, const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer);
+
 // cuts the weights of a dense transformer and doubles its layers in hparams, before the tensors are created.
 // The output matrix is cut too: the first half and a copy of the output norm become nextn.shared_head_head and
 // nextn.shared_head_norm of the last layer of the first device.
@@ -70,3 +75,4 @@ struct llama_tp_graph {
 
 // the nodes [i0, i1) of the graph run on the device of layer il
 void llama_tp_pin(const llama_model & model, ggml_backend_sched_t sched, ggml_cgraph * gf, int i0, int i1, int il);
+void llama_tp_pin(ggml_backend_dev_t dev, ggml_backend_sched_t sched, ggml_cgraph * gf, int i0, int i1);

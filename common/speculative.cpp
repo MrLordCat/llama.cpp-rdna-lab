@@ -1097,6 +1097,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     uint32_t deferred_device_first_row = 0;
 
     int32_t n_devices = 1;    // of the target
+    bool    output_halves = false; // R201, see llama_model_output_halves
     float   step_rate = 1.0f; // R200: how often a step was followed by another one
 
     // LLAMA_MTP_DRAFT_TRACE=FILE (one slot): per draft the confidences of its tokens and how many were accepted
@@ -1165,7 +1166,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // offload draft sampling to the backend
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling) {
+        output_halves = llama_model_output_halves(llama_get_model(ctx_dft));
+        if (output_halves) {
+            llama_set_logits_topk(ctx_dft, 10, false);  // R201: the devices pick the largest logits themselves
+        } else if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
@@ -1663,9 +1667,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             // R200: the next step is launched while this one runs, its token comes when it is known. A step that is not
-            // wanted then runs for nothing: on two devices while the first one checks the draft before it
+            // wanted then runs for nothing: on two devices while the first one checks the draft before it, unless that one
+            // computes logits of the step as well (R201)
             ahead = false;
-            if (device_handoff && i + 1 < params.n_max && (n_devices > 1 || step_rate > 0.85f) && llama_decode_late_begin(ctx_dft)) {
+            if (device_handoff && i + 1 < params.n_max && ((n_devices > 1 && !output_halves) || step_rate > 0.85f) && llama_decode_late_begin(ctx_dft)) {
                 common_batch_clear(batch);
                 common_batch_add(batch, 0, dparams[0].n_past + i + 1, { 0 }, true);
                 ahead = decode_hidden_batch(ctx_dft, ctx_dft, 1) == 0;  // otherwise it is decoded as usual below
