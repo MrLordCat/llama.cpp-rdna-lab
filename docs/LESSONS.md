@@ -127,6 +127,15 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - q8_0 KV drops NemoChonk to dense attention (561 t/s); use `f8_e4m3`. NVFP4 files ran at 79 t/s on ROCm 7.2.
 - Bit-exact kernels under `-ffast-math`: `#pragma clang fp reassociate(off)`, `fmaf`, and `asm volatile("" : "+v"(v))`. Pin a value only where
   the original wrote it to memory: inside one expression of the original the compiler reorders too (`silu(x) * y`, R189).
+- The compiler does not fuse a square with the first addition when a loop lies between them. Written as one expression it does, and the last bit changes: `#pragma clang fp
+  contract(off)` around the square. To find the order of a sum, try all orders against the old kernel in a small test, 24 for four terms (R199).
+- **A fusion that fits only one of two graph shapes must give the exact bits of the nodes.** With and without rollback snapshots the graphs differ, and so did the text (R199).
+- **Look at the registers of a kernel before its arithmetic.** An unrolled loop loads all its rows at once; 224-256 registers let 6 waves run per SIMD, 94-200 made the same kernel 1.3x
+  faster (`#pragma unroll 1`). `-S` prints the count (R199).
+- Matrix rows for one to eight tokens: give a lane 64 columns next to each other and keep their activations in registers for all rows. That reaches 85-97% of the memory speed (R199).
+- The HIP header sends `__shfl_xor_sync` through the LDS hardware. `permlane16` / `permlanex16` do the same in the ALU, bit for bit (R199).
+- With one workgroup only, a register array with a computed index is slow: it goes through memory (R199).
+- A KLD over 1,000 tokens can move by 20% through rounding alone. Decide on 8,000 against the f32 reference (R199).
 - **Price small operations before you merge them:** launch them a second time into a scratch buffer. Text and expert misses stay the same, the slowdown is
   their cost. A launch removed from a captured graph saved about 2 us on NemoChonk (R189).
 - A merge needs neighbours, and the allocator puts its output on inputs that other tokens still read. Reorder the graph in the model code (small batches

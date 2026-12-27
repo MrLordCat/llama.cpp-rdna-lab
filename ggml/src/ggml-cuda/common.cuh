@@ -410,6 +410,33 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
+#if defined(GGML_USE_HIP)
+// R199: the value of the lane whose index differs in the bit `offset` (1..16); 0 when that lane is not active, as with the
+// function of the HIP header, which sends every such exchange through the LDS hardware (ds_bpermute). On RDNA3/4 two vector
+// instructions do the same without leaving the ALU. GGML_CUDA_NO_PERMLANE at compile time: the header's way.
+template <typename T>
+static __device__ __forceinline__ T ggml_cuda_lane_xor(const T v, const int offset) {
+#if (defined(RDNA3) || defined(RDNA4)) && !defined(GGML_CUDA_NO_PERMLANE)
+    if constexpr (sizeof(T) == sizeof(unsigned int)) {
+        const unsigned int x = __builtin_bit_cast(unsigned int, v);
+        unsigned int       r = 0;
+        switch (offset) {
+            case 16: r = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, true); break;
+            case  8: r = __builtin_amdgcn_permlane16 (x, x, 0xfedcba98u, 0x76543210u, false, true); break;
+            case  4: r = __builtin_amdgcn_permlane16 (x, x, 0x32107654u, 0xba98fedcu, false, true); break;
+            case  2: r = __builtin_amdgcn_permlane16 (x, x, 0x54761032u, 0xdcfe98bau, false, true); break;
+            case  1: r = __builtin_amdgcn_permlane16 (x, x, 0x67452301u, 0xefcdab89u, false, true); break;
+            default: return __shfl_xor(v, offset, WARP_SIZE);
+        }
+        return __builtin_bit_cast(T, r);
+    }
+#endif
+    return __shfl_xor(v, offset, WARP_SIZE);
+}
+#undef  __shfl_xor_sync
+#define __shfl_xor_sync(mask, var, laneMask, width) ggml_cuda_lane_xor(var, laneMask)
+#endif // GGML_USE_HIP
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
@@ -1566,6 +1593,9 @@ struct ggml_backend_cuda_context {
 
     // R185: scratch and mailbox of the NemoChonk experts (runtime_expert_cpu.inc)
     struct ggml_cuda_lmoe * lmoe = nullptr;
+
+    // R199: intermediate results of the decode fusions (runtime_decode_rows.inc)
+    char * rows_scratch = nullptr;
 
     char * h2d_ring     = nullptr;
     size_t h2d_ring_cap = 0;

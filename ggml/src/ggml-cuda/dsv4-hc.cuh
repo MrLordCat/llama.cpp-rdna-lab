@@ -46,6 +46,11 @@ struct ggml_cuda_hc_seg_args {
     block_q8_1 *  mixed_q8      = nullptr;  // optional q8_1 copy of mixed for the next matmul (K9)
     int64_t       mixed_q8_ne10        = 0;
     int64_t       mixed_q8_ne10_padded = 0;
+    // R199, K18 only: the rows of a decode-sized batch. Everything above repeats n_tok times, block_out, res, res_out, xn and
+    // mixed without a gap, post and lo every post_stride and lo_stride floats; the weights are shared
+    int     n_tok       = 1;
+    int64_t post_stride = 0;
+    int64_t lo_stride   = 0;
     // shape and synchronisation
     int            n_embd = 0;
     int            hc     = 0;
@@ -71,6 +76,8 @@ void ggml_cuda_hc_seg_launch(const ggml_cuda_hc_seg_args & a, int grid, cudaStre
 
 // R172 K18: the same segment as three ordinary launches. Kernel A = [hc_post] + rms_norm * w_norm (+ xn_q8, if set),
 // then the down matmul (launched by the caller), then kernel C = silu -> W_up -> DSV4_HC_PRE (+ mixed_q8, if set).
-// A needs block_out (a segment that starts at its hc_post). Same arithmetic as hc_seg_kernel: bit-identical.
+// A needs block_out (a segment that starts at its hc_post) and is bit-identical to the original launches; C differs in the last
+// bit (R199). A row gives the same bits in a batch of any size.
+static constexpr int GGML_CUDA_HC_MAX_TOK = 8;
 void ggml_cuda_hc_norm_launch(const ggml_cuda_hc_seg_args & a, cudaStream_t stream);
 void ggml_cuda_hc_gate_launch(const ggml_cuda_hc_seg_args & a, cudaStream_t stream);

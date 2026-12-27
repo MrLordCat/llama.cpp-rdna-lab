@@ -55,7 +55,7 @@ void ggml_cuda_gdp_output(const ggml_cuda_gdp_output_args & a, int n_tok, bool o
 
 // several copies of whole 16-byte units
 struct ggml_cuda_multi_copy_args {
-    static constexpr int MAX = 6;
+    static constexpr int MAX = 12;
     const void * src[MAX] = {};
     void *       dst[MAX] = {};
     int          end[MAX] = {};  // running sum of the units

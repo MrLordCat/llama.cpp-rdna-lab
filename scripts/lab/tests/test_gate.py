@@ -480,8 +480,8 @@ class ConfigAndPlanTests(_GateTestBase):
         )
         self.assertEqual(
             rocm["models"]["q4"]["fusion_not_bitwise"],
-            ["MMVQ_GLU", "TOPK_MOE", "HC_PROMPT", "MOE_PROMPT", "DENSE_PROMPT_SHEXP", "DENSE_PROMPT_GATED",
-             "DENSE_PROMPT_L2"],
+            ["MMVQ_GLU", "TOPK_MOE", "MOE_DECODE", "HC_SPLIT", "GDN_ROWS_GATES", "HC_PROMPT", "MOE_PROMPT",
+             "DENSE_PROMPT_SHEXP", "DENSE_PROMPT_GATED", "DENSE_PROMPT_L2"],
         )
         self.assertEqual(
             [c["name"] for c in vk["checks"]],

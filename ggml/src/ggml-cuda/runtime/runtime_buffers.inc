@@ -216,6 +216,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             e.buf = nullptr;
         }
     }
+    if (rows_scratch != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaStreamSynchronize(stream()));
+        CUDA_CHECK(cudaFree(rows_scratch));
+        rows_scratch = nullptr;
+    }
     if (h2d_ring != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaStreamSynchronize(stream()));

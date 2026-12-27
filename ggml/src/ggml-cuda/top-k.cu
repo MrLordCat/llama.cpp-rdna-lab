@@ -628,6 +628,200 @@ static __global__ void __launch_bounds__(TOP_K_ROW_BLOCK) top_k_bsearch_row(
     }
 }
 
+// R199: the k <= 64 largest of a vocabulary-sized row (the read-back of the best logits after every decode, the sampler of a
+// draft) in two launches instead of the ten of the radix select, 65-85 us. The first takes the maximum of every block of 128
+// columns. The k best of these maxima name k blocks (ties: the lowest blocks), and no other block can hold one of the k largest
+// values, so the second launch, one workgroup per row, searches those blocks only: both searches are that of
+// top_k_bsearch_row. The set is that of the radix select, ties in column order included.
+constexpr int TOP_K_MAX_BLOCK  = 128;
+constexpr int TOP_K_BLOCKS_MAX = 64;  // k
+
+static __global__ void top_k_block_max(const float * __restrict__ src, uint32_t * __restrict__ max_key, const int ncols, const int nb) {
+    constexpr int PER_WARP = 4;
+    const int lane = threadIdx.x;
+    const float * x = src + (int64_t) blockIdx.y*ncols;
+#pragma unroll
+    for (int i = 0; i < PER_WARP; ++i) {
+        const int b = (blockIdx.x*blockDim.y + threadIdx.y)*PER_WARP + i;
+        uint32_t m = 0;
+#pragma unroll
+        for (int j = 0; j < TOP_K_MAX_BLOCK/WARP_SIZE; ++j) {
+            const int col = b*TOP_K_MAX_BLOCK + j*WARP_SIZE + lane;
+            m = max(m, col < ncols ? top_k_float_to_ordered(x[col]) : 0u);
+        }
+#pragma unroll
+        for (int o = WARP_SIZE/2; o > 0; o >>= 1) {
+            m = max(m, __shfl_xor_sync(0xffffffff, m, o, WARP_SIZE));
+        }
+        if (lane == 0 && b < nb) {
+            max_key[(int64_t) blockIdx.y*nb + b] = m;
+        }
+    }
+}
+
+// The largest T with at least k keys >= T, for the KPT keys that every thread of a workgroup holds (see top_k_bsearch_row)
+template <int KPT>
+static __device__ __forceinline__ uint32_t top_k_kth_key(const uint32_t (&key)[KPT], const int k, int * cnt) {
+    if (threadIdx.x < 3) {
+        cnt[threadIdx.x] = 0;
+    }
+    __syncthreads();
+    uint32_t t_key = 0;
+    int      slot  = 0;
+#pragma unroll 1
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint32_t cand = t_key | (1u << bit);
+        int c = 0;
+#pragma unroll
+        for (int j = 0; j < KPT; ++j) {
+            c += __popc((uint32_t) __ballot_sync(0xffffffffull, key[j] >= cand));
+        }
+        if (threadIdx.x % WARP_SIZE == 0 && c != 0) {
+            atomicAdd(&cnt[slot], c);
+        }
+        __syncthreads();
+        if (cnt[slot] >= k) {
+            t_key = cand;
+        }
+        if (threadIdx.x == 0) {
+            cnt[(slot + 2) % 3] = 0;
+        }
+        slot = (slot + 1) % 3;
+    }
+    __syncthreads();
+    return t_key;
+}
+
+// exclusive prefix of v over the threads of a workgroup of 1024, and the total
+static __device__ __forceinline__ int top_k_block_scan(const int v, int * wsum, int & total) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int s    = top_k_row_warp_scan(v, lane);
+    __syncthreads();
+    if (lane == WARP_SIZE - 1) {
+        wsum[warp] = s;
+    }
+    __syncthreads();
+    const int ws = top_k_row_warp_scan(wsum[lane], lane);
+    total = __shfl_sync(0xffffffff, ws, WARP_SIZE - 1, WARP_SIZE);
+    return s - v + (warp > 0 ? __shfl_sync(0xffffffff, ws, warp - 1, WARP_SIZE) : 0);
+}
+
+// out[0..k) = name(j) of the keys above T and of the first ties of T, key j of thread t being number j*1024 + t
+template <int KPT, typename F>
+static __device__ __forceinline__ void top_k_take(const uint32_t (&key)[KPT], const bool (&valid)[KPT], const uint32_t t_key, const int k,
+        int * wsum, int * out, F && name) {
+    // keys above T in the low 16 bits, ties in the high ones (at most 8192 of either)
+    int v = 0;
+#pragma unroll
+    for (int j = 0; j < KPT; ++j) {
+        v += valid[j] ? (key[j] > t_key) + ((key[j] == t_key) << 16) : 0;
+    }
+    int total = 0;
+    const int s         = top_k_block_scan(v, wsum, total);
+    const int n_greater = total & 0xFFFF;
+    const bool all_ties = (total >> 16) == k - n_greater;
+    int pg = s & 0xFFFF;
+    int pt = n_greater + (s >> 16);
+#pragma unroll
+    for (int j = 0; j < KPT; ++j) {
+        if (valid[j] && key[j] > t_key) {
+            out[pg++] = name(j);
+        } else if (valid[j] && key[j] == t_key && all_ties) {
+            out[pt++] = name(j);
+        }
+    }
+    if (all_ties) {
+        return;
+    }
+    // more ties than places (rare): the first ones in the order of their numbers. The index into the registers goes through memory
+    int base = n_greater;
+#pragma unroll 1
+    for (int j = 0; j < KPT && base < k; ++j) {
+        const bool tie = valid[j] && key[j] == t_key;
+        int n = 0;
+        const int q = base + top_k_block_scan(tie, wsum, n);
+        if (tie && q < k) {
+            out[q] = name(j);
+        }
+        base += n;
+    }
+}
+
+template <int KB>
+static __global__ void __launch_bounds__(TOP_K_ROW_BLOCK) top_k_blocks_row(const float * __restrict__ src, const uint32_t * __restrict__ max_key,
+        int * __restrict__ dst, const int ncols, const int nb, const int k) {
+    static_assert(TOP_K_ROW_BLOCK == 1024 && WARP_SIZE == 32, "a warp sum per lane");
+    constexpr int KPT = TOP_K_BLOCKS_MAX*TOP_K_MAX_BLOCK/TOP_K_ROW_BLOCK;
+    __shared__ int cnt[3];
+    __shared__ int wsum[WARP_SIZE];
+    __shared__ int found[TOP_K_BLOCKS_MAX];
+    __shared__ int block[TOP_K_BLOCKS_MAX];
+    const int     tid = threadIdx.x;
+    const float * x   = src + (int64_t) blockIdx.x*ncols;
+
+    {
+        uint32_t key[KB];
+        bool     valid[KB];
+#pragma unroll
+        for (int j = 0; j < KB; ++j) {
+            const int b = j*TOP_K_ROW_BLOCK + tid;
+            valid[j] = b < nb;
+            key[j]   = valid[j] ? max_key[(int64_t) blockIdx.x*nb + b] : 0u;
+        }
+        const uint32_t t = top_k_kth_key(key, k, cnt);
+        top_k_take(key, valid, t, k, wsum, found, [&](int j) { return j*TOP_K_ROW_BLOCK + tid; });
+        __syncthreads();
+    }
+    // the blocks in column order, for the ties
+    if (tid < k) {
+        int r = 0;
+        for (int j = 0; j < k; ++j) {
+            r += found[j] < found[tid];
+        }
+        block[r] = found[tid];
+    }
+    __syncthreads();
+
+    uint32_t key[KPT];
+    int      col[KPT];
+    bool     valid[KPT];
+#pragma unroll
+    for (int j = 0; j < KPT; ++j) {
+        const int p = j*TOP_K_ROW_BLOCK + tid;
+        const int b = p / TOP_K_MAX_BLOCK;
+        col[j]   = b < k ? block[b]*TOP_K_MAX_BLOCK + p % TOP_K_MAX_BLOCK : ncols;
+        valid[j] = col[j] < ncols;
+        key[j]   = valid[j] ? top_k_float_to_ordered(x[col[j]]) : 0u;
+    }
+    const uint32_t t = top_k_kth_key(key, k, cnt);
+    top_k_take(key, valid, t, k, wsum, dst + (int64_t) blockIdx.x*k, [&](int j) { return col[j]; });
+}
+
+// GGML_CUDA_TOP_K_BLOCKS=0 goes back to the radix select
+static bool top_k_blocks_ok(const int device, const int64_t ncols, const int64_t k) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_BLOCKS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled && k <= TOP_K_BLOCKS_MAX && ncols > 16384 && ncols <= 4*TOP_K_ROW_BLOCK*TOP_K_MAX_BLOCK &&
+           ggml_cuda_info().devices[device].warp_size == WARP_SIZE;
+}
+
+static void top_k_blocks_cuda(ggml_cuda_pool & pool, const float * src, int * dst, const int ncols, const int nrows, const int k,
+        cudaStream_t stream) {
+    const int nb = (ncols + TOP_K_MAX_BLOCK - 1) / TOP_K_MAX_BLOCK;
+    ggml_cuda_pool_alloc<uint32_t> max_key(pool, (size_t) nrows*nb);
+    const dim3 block(WARP_SIZE, 8);
+    top_k_block_max<<<dim3((nb + 31) / 32, nrows), block, 0, stream>>>(src, max_key.get(), ncols, nb);
+    if (nb <= 2*TOP_K_ROW_BLOCK) {
+        top_k_blocks_row<2><<<nrows, TOP_K_ROW_BLOCK, 0, stream>>>(src, max_key.get(), dst, ncols, nb, k);
+    } else {
+        top_k_blocks_row<4><<<nrows, TOP_K_ROW_BLOCK, 0, stream>>>(src, max_key.get(), dst, ncols, nb, k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Where K26 wins on an RX 9070 XT (test-backend-ops perf, one row, k 512): 1984 cols 5.7 us (top_k_radix_row 6.4),
 // 4096 6.6 us (9.2), 8064 8.4 us (radix 42.7), 16128 13.0 us (49.8). With 32 keys per thread (17920-32767 cols)
 // it is 37-43 us on one row but 56-60 us on 2-8 rows (radix 49-55), so the default stops at 16384 columns.
@@ -888,6 +1082,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
 #ifndef GGML_CUDA_USE_CUB
+    // R199: 18-22 us for 1-3 rows of 248320 columns and any k up to 64; the chunked path keeps the smallest k (7-16 us)
+    if (top_k_blocks_ok(device, ncols, k) && (k > GGML_CUDA_TOP_K_CHUNKED_PREFERRED_MAX_K || (nrows > 1 && k > 2))) {
+        top_k_blocks_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
+        return;
+    }
     // D147: keep the D145 chunked path only for the shapes it wins on (see
     // GGML_CUDA_TOP_K_CHUNKED_PREFERRED_MAX_K in top-k.cuh); the radix select handles
     // the rest of the small-k long rows

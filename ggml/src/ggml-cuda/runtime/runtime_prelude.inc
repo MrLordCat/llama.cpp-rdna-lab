@@ -74,6 +74,8 @@
 #include "ggml-cuda/dense-prompt.cuh"
 #include "ggml-cuda/hc-streams.cuh"
 #include "ggml-cuda/gdp.cuh"
+#include "ggml-cuda/moe-decode.cuh"
+#include "ggml-cuda/gdn-rows.cuh"
 #include "ggml.h"
 
 #include <algorithm>

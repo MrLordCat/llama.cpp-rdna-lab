@@ -7,7 +7,8 @@
 | State | the pool and MTP on one card are done, 2026-12-26; default on |
 | Best result | Qwen4 Q4 on one card, six texts: 82.5 -> **94** t/s, with MTP **108**. Q6: 66 -> 70 |
 | Same bits | all 12 texts (Q4 and Q6) equal those of the old caches |
-| Next step | section 5: missing experts on the CPU, then the kernels of a decode step |
+| Later | [R199](R199_decode_kernels.md), the kernels of a decode step: **102** t/s, with MTP **125** |
+| Next step | section 5: missing experts on the CPU |
 
 Switch: `GGML_CUDA_EXPERT_POOL=0`. Harness (git-ignored): `build_logs/r198-decode/` (`dec.py` six texts of 384 tokens, `cmp.py`, `sim.py` and `sim2.py`
 cache policies on a recorded routing, `rounds.py` parts of an MTP round). Related: [R180](R180_one_card_expert_arena.md), [R181](R181_host_kv_short_context.md),

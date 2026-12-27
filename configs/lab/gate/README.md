@@ -144,6 +144,7 @@ skipping fewer names is not.
 | ROCm | q38, q4 | `DENSE_PROMPT_*`, for q4 also `HC_PROMPT`, `MOE_PROMPT` | R196: f16 activations instead of 8 bits in prompt batches, on purpose. With their switches off the hashes from before R196 match, checked again for R197 |
 | ROCm | q38 | `SILU_MUL`, `MMVQ_GLU` | `SILU_MUL` differs from the first prompt token, `MMVQ_GLU` from the first decode token; both stay non-bitwise with `GGML_CUDA_Q8_PRODUCE=0`, so the K9 q8_1 copy is not the cause |
 | ROCm | q4 | `MMVQ_GLU`, `TOPK_MOE` | either one alone is not enough |
+| ROCm | q4 | `MOE_DECODE`, `HC_SPLIT`, `GDN_ROWS_GATES` | R199: the same integers, the floats added in another order. With these three skipped the golden from before R199 matches |
 
 The non-bitwise fusions round differently; they do not lose quality: ROCm q38 prompt KLD is 0.000470
 fused and 0.000544 with `SILU_MUL` skipped or with fusion off.
