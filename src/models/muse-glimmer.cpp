@@ -45,6 +45,7 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
         const int il = n_layer/2 - 1;
         layers[il].nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), {n_embd}, 0);
         layers[il].nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), {n_embd, n_vocab/2}, 0);
+        output_first = llama_output_halves_tp() ? layers[il].nextn.shared_head_head : nullptr;
     }
 
     for (int i = 0; i < n_layer; ++i) {
@@ -296,13 +297,19 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         }
 
         // lm_head
-        cur = build_lora_mm(last ? model.output : half.shared_head_head, cur);
-        if (n_side > 1) {
-            cb(cur, "result_half", -1);
-            cur = tp.join(gf, cur);
+        const bool halves = n_side > 1 && output_halves(model);
+        if (halves) {
+            ggml_build_forward_expand(gf, cur);
+            cur = build_output_half(model, cur, side);
+        } else {
+            cur = build_lora_mm(last ? model.output : half.shared_head_head, cur);
+            if (n_side > 1) {
+                cb(cur, "result_half", -1);
+                cur = tp.join(gf, cur);
+            }
         }
 
-        if (last) {
+        if (last || halves) {
             const float softcap = hparams.f_final_logit_softcapping;
             if (softcap > 0.0f) {
                 cur = ggml_scale(ctx0, cur, hparams.f_logit_scale/softcap);
@@ -312,10 +319,14 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
                 cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
             }
 
-            cb(cur, "result_output", -1);
-            res->t_logits = cur;
+            if (halves) {
+                set_output_half(cur, side);
+            } else {
+                cb(cur, "result_output", -1);
+                res->t_logits = cur;
 
-            ggml_build_forward_expand(gf, cur);
+                ggml_build_forward_expand(gf, cur);
+            }
         }
 
         if (n_side > 1) {

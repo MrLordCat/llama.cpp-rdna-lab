@@ -251,6 +251,11 @@ static bool ggml_cuda_graph_replay(ggml_backend_cuda_context & ctx, ggml_cuda_gr
                 return false;
             }
             CUDA_CHECK(hipGraphKernelNodeGetParams(nodes[i], &launches[i]));
+            if (launches[i].kernelParams == nullptr || launches[i].extra != nullptr) {
+                // R202: a kernel of rocBLAS (GEMM) has its arguments in one buffer and its grid in threads
+                GGML_LOG_DEBUG("%s: node %zu of %zu is a kernel of a module\n", __func__, i, n);
+                return false;
+            }
         }
         graph.launches = std::move(launches);
     }

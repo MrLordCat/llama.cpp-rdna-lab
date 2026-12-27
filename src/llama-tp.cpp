@@ -62,6 +62,11 @@ void llama_output_halves_split(llama_model_loader & ml, const std::vector<llama_
     LLAMA_LOG_INFO("%s: both devices compute the logits of small batches\n", __func__);
 }
 
+bool llama_output_halves_tp() {
+    const char * env = getenv("LLAMA_OUTPUT_HALVES");
+    return env == nullptr || env[0] == '\0' || atoi(env) != 0;
+}
+
 void llama_tp_split(llama_model_loader & ml, llama_hparams & hparams) {
     const uint32_t n_nextn = hparams.nextn_predict_layers;
     const uint32_t n       = hparams.n_layer - n_nextn;

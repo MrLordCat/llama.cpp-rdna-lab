@@ -8,7 +8,7 @@
 | Best result | Qwen4 Q4 with MTP on two cards: 185 -> **212** t/s, without MTP 128 -> **139** |
 | Quality | the same texts, drafts and probabilities, character by character |
 | Cost | 260 MiB on the first card |
-| Next step | the same for the draft heads of Qwen3.8 and NemoChonk; the first draft step and the target graph behind a gate |
+| Next step | the same for Qwen3.8 and NemoChonk: done in [R202](R202_halves_and_three_bugs.md); the first draft step and the target graph behind a gate |
 
 Switch: `LLAMA_OUTPUT_HALVES`, see [ENV_VARS](../ENV_VARS.md). Harness (git-ignored): `build_logs/r198-decode/dec.py` (six texts), `build_logs/r200-gaps/func.py` (17 kinds of requests).
 Before this: [R200](R200_no_idle_device.md).

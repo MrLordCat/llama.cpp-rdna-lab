@@ -144,6 +144,13 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - The output matrix is the largest one a token reads, and with whole layers per card the first card is idle by then. Give it half of the rows and let each card pick its own top-k: nothing but
   two short lists travels (R201).
 - The scheduler does not know the device of a view of a weight: such a product runs on the CPU unless its nodes are pinned (R201).
+- **An asynchronous read has two ways to end: a `synchronize` of the backend and an event.** The copies of a sequence state wait for an event only. A read that finished in `synchronize` gave them old
+  bytes, and parked prompts came back wrong (R202).
+- **Equal long texts do not prove that a change of the synchronisation is right.** Turn the prompt cache on, ask short prompts of many lengths twice, change the kind of request, and pause in between:
+  `lab ext repeat <lane>` (R202).
+- A card is idle when everything launched has ended, not when the results are there: work behind a gate may still need the host (R202).
+- A captured HIP graph may hold a kernel of rocBLAS. Its arguments are in `extra`, not in `kernelParams`, and its grid counts threads (R202).
+- To compare an answer with itself, turn drafts off. After a prompt from the cache the draft head has seen other tokens, proposes another number of drafts, and another batch width rounds differently (R202).
 - A KLD over 1,000 tokens can move by 20% through rounding alone. Decide on 8,000 against the f32 reference (R199).
 - **Price small operations before you merge them:** launch them a second time into a scratch buffer. Text and expert misses stay the same, the slowdown is
   their cost. A launch removed from a captured graph saved about 2 us on NemoChonk (R189).

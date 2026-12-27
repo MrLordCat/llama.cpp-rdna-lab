@@ -314,6 +314,12 @@ before the commit. After a change of a fusion or of `ggml-alloc`, run that check
 with `GGML_ALLOC_BY_SIZE=2` as well: another tensor layout shows kernels that read
 memory the allocator has already given away (R178).
 
+The gate runs without the prompt cache. After a change of launches, synchronisation, reads
+from a card or state copies run `lab ext repeat <lane>` as well (1.5 to 3 minutes: short
+prompts, prompts from the cache and changing kinds of requests, each asked twice), on
+`readme-q4-mtp-rocm` and `readme-nemochonk-mtp`. R200 passed the gate with wrong bytes in
+every parked prompt (R202).
+
 Always finish with `git diff --check`. Do not run GPU server probes merely to
 print version/help output.
 

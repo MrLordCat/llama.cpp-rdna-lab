@@ -119,6 +119,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_flush") == 0) {
         return (void *)ggml_backend_cuda_flush;
     }
+    if (strcmp(name, "ggml_backend_get_result_async") == 0) {
+        return (void *)ggml_backend_cuda_get_result_async;
+    }
     if (strcmp(name, "ggml_backend_gate_begin") == 0) {
         return (void *)ggml_backend_cuda_gate_begin;
     }

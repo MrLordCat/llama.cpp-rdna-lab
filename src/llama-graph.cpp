@@ -3288,25 +3288,38 @@ void llm_graph_context::build_logits_topk() const {
 // The output matrix is the largest one a token reads, and the device of the first layers has nothing to do by then. So each
 // device multiplies one half of the rows and picks the k largest of its half, and the host puts the two short lists together.
 // Every logit is the same as with the whole matrix
-bool llm_graph_context::build_output_halves(const llama_model & model, ggml_tensor * cur) const {
+bool llm_graph_context::output_halves(const llama_model & model) const {
     constexpr int64_t ROWS_MAX = 8;
-    if (model.output_first == nullptr || logits_topk <= 0 || !samplers.empty() || n_outputs < 1 || n_tokens > ROWS_MAX ||
-            model.output_s != nullptr || (loras != nullptr && !loras->empty())) {
+    return model.output_first != nullptr && logits_topk > 0 && samplers.empty() && n_outputs > 0 && n_tokens <= ROWS_MAX &&
+            model.output_s == nullptr && (loras == nullptr || loras->empty());
+}
+
+ggml_tensor * llm_graph_context::build_output_half(const llama_model & model, ggml_tensor * cur, int i) const {
+    const int64_t n = model.output_first->ne[1];
+
+    ggml_tensor * w = i == 0 ? model.output_first : model.output;
+    if (w->ne[1] != n) {
+        w = ggml_view_2d(ctx0, w, w->ne[0], n, w->nb[1], n*w->nb[1]);
+    }
+    return ggml_mul_mat(ctx0, w, cur);
+}
+
+void llm_graph_context::set_output_half(ggml_tensor * logits, int i) const {
+    auto & half = res->t_half[i];
+    half.logits = logits;
+    cb(half.logits, i == 0 ? "result_output_first" : "result_output_second", -1);
+    ggml_build_forward_expand(gf, half.logits);
+    std::tie(half.ids, half.vals) = build_topk(ctx0, gf, half.logits, logits_topk, i == 0 ? "_first" : "_second");
+}
+
+bool llm_graph_context::build_output_halves(const llama_model & model, ggml_tensor * cur) const {
+    if (!output_halves(model)) {
         return false;
     }
-    const int64_t n = model.output_first->ne[1];
-    ggml_tensor * w[2] = {
-        model.output_first,
-        ggml_view_2d(ctx0, model.output, model.output->ne[0], n, model.output->nb[1], n*model.output->nb[1]),
-    };
     ggml_build_forward_expand(gf, cur);
     for (int i = 0; i < 2; ++i) {
         const int i_node = ggml_graph_n_nodes(gf);
-        auto & half = res->t_half[i];
-        half.logits = ggml_mul_mat(ctx0, w[i], cur);
-        cb(half.logits, i == 0 ? "result_output_first" : "result_output_second", -1);
-        ggml_build_forward_expand(gf, half.logits);
-        std::tie(half.ids, half.vals) = build_topk(ctx0, gf, half.logits, logits_topk, i == 0 ? "_first" : "_second");
+        set_output_half(build_output_half(model, cur, i), i);
         // the scheduler does not know the device of a view of a weight
         llama_tp_pin(i == 0 ? model.dev_layer(0) : model.dev_output(), sched, gf, i_node, ggml_graph_n_nodes(gf));
     }

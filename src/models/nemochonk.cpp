@@ -12,6 +12,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-tp.h"
 
 #include <algorithm>
 
@@ -79,6 +80,8 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     }
 
     type = LLM_TYPE_UNKNOWN;
+
+    llama_output_halves_split(ml, devices, params, hparams.n_layer);
 }
 
 void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
@@ -89,6 +92,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
     output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+    output_first = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", 0), {n_embd, n_vocab/2}, TENSOR_NOT_REQUIRED);
     output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), {n_embd}, 0);
     hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, 0);
 
@@ -306,6 +310,10 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
+    if (build_output_halves(model, cur)) {
+        return;
+    }
+
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -401,6 +409,10 @@ void llama_model_nemochonk::graph::build_mtp() {
     }
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    if (build_output_halves(model, cur)) {
+        return;
+    }
 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);

@@ -79,11 +79,19 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
         ggml_cuda_q3k_copy_padded_storage_to_host(tensor, data, offset, size, cuda_ctx->stream());
         return;
     }
-    if (ggml_cuda_get_small(*cuda_ctx, (const char *) tensor->data + offset, data, size)) {
-        return;
-    }
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+}
+
+// R202: a small result of a graph, faster than get_tensor_async. It arrives with the next synchronize of the backend: whoever
+// waits for an event instead (the copies of a state) would read old bytes. false: not this way
+static bool ggml_backend_cuda_get_result_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
+    return !ggml_backend_cuda_async_io_on_host(cuda_ctx, buf) && buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) &&
+            !ggml_cuda_q3k_padded_storage_tensor_physical(tensor) &&
+            ggml_cuda_get_small(*cuda_ctx, (const char *) tensor->data + offset, data, size);
 }
 
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
@@ -888,16 +896,20 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 #if defined(GGML_USE_HIP)
     if (ggml_cuda_timeline_enabled()) {
         const int64_t t0 = ggml_time_us();
-        ggml_cuda_wait_end(*cuda_ctx);
+        const bool    idle = ggml_cuda_wait_end(*cuda_ctx);
         ggml_cuda_timeline_sync(cuda_ctx->device, t0, ggml_time_us());
-        ggml_cuda_expert_feed_busy(cuda_ctx, false);
-        ggml_cuda_lmoe_busy(cuda_ctx, false);
+        if (idle) {
+            ggml_cuda_expert_feed_busy(cuda_ctx, false);
+            ggml_cuda_lmoe_busy(cuda_ctx, false);
+        }
         return;
     }
 #endif
-    ggml_cuda_wait_end(*cuda_ctx);
-    ggml_cuda_expert_feed_busy(cuda_ctx, false);
-    ggml_cuda_lmoe_busy(cuda_ctx, false);
+    // the graph behind a gate may still ask the host for experts
+    if (ggml_cuda_wait_end(*cuda_ctx)) {
+        ggml_cuda_expert_feed_busy(cuda_ctx, false);
+        ggml_cuda_lmoe_busy(cuda_ctx, false);
+    }
 
     GGML_UNUSED(backend);
 }

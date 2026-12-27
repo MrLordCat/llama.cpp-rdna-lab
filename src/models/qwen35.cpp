@@ -61,6 +61,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         const int il = (int) (hparams.n_layer - hparams.nextn_predict_layers)/2 - 1;
         layers[il].nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd }, 0);
         layers[il].nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab/2 }, 0);
+        output_first = llama_output_halves_tp() ? layers[il].nextn.shared_head_head : nullptr;
     } else {
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
     }
@@ -362,7 +363,11 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         if (n_side > 1) {
             // the nodes up to here have to be the same on both sides, without the view of a part of the matrix in between
             ggml_build_forward_expand(gf, cur);
-
+        }
+        const bool halves = n_side > 1 && output_halves(model);
+        if (halves) {
+            set_output_half(build_output_half(model, cur, side), side);
+        } else if (n_side > 1) {
             cur = build_lora_mm(tp.output_half(last ? model.output : half.shared_head_head, model.vocab.n_tokens()), cur);
             cb(cur, "result_half", -1);
             cur = tp.join(gf, cur);
@@ -370,7 +375,7 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             cur = build_lora_mm(model.output, cur);
         }
 
-        if (last) {
+        if (last && !halves) {
             cb(cur, "result_output", -1);
             res->t_logits = cur;
 
@@ -964,6 +969,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     GGML_ASSERT(head_w && "Qwen35 MTP: missing LM head");
+    if (head_w == model.output && build_output_halves(model, cur)) {
+        return;
+    }
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 

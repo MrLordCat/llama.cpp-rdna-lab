@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-from labkit import cli_ext, ext_strata, jsonio
+from labkit import cli_ext, ext_repeat, ext_strata, jsonio
 from tests import test_lanes
 
 LOG = """\
@@ -54,6 +54,29 @@ class ServerTotalsTests(test_lanes.unittest.TestCase):
                                         "chat_template_kwargs": {"enable_thinking": True}})
         self.assertEqual(got, {"seed": 1, "reasoning_effort": "xhigh",
                                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "xhigh"}})
+
+
+class RepeatTests(test_lanes.unittest.TestCase):
+    @staticmethod
+    def _answer(p: float | None, token: int = 7):
+        return ext_repeat.digest({"tokens": [token], "completion_probabilities": [
+            {"id": token, "logprob": p, "top_logprobs": [{"id": token, "logprob": p}, {"id": 9, "logprob": -3.0}]}]})
+
+    def test_same_and_different(self):
+        self.assertIsNone(ext_repeat.first_difference(self._answer(-0.5), self._answer(-0.5)))
+        self.assertIn("2.5e-01", ext_repeat.first_difference(self._answer(-0.5), self._answer(-0.25)))
+        self.assertIn("another", ext_repeat.first_difference(self._answer(-0.5), self._answer(-0.5, token=8)))
+        self.assertEqual(ext_repeat.first_difference(["a", []], ["b", []]), "other tokens")
+
+    def test_two_equal_nans_are_an_error(self):
+        check = ext_repeat.Check("")
+        with contextlib.redirect_stdout(io.StringIO()):
+            check.result("x", self._answer(None), self._answer(None))
+            check.result("y", self._answer(-1.0), self._answer(-1.0))
+        self.assertEqual((check.bad, check.seen), (1, 2))
+
+    def test_prompt_cache_is_on(self):
+        self.assertIn("--cache-ram=4096", cli_ext.SERVER_SETS["repeat"])
 
 
 class ExtRunTests(test_lanes.LaneEndToEndTests):

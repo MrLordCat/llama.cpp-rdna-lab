@@ -1160,6 +1160,12 @@ struct llm_graph_context {
     // R201: the logits of a few rows from two devices, res->t_half. false: the graph has to build them as usual
     bool build_output_halves(const llama_model & model, ggml_tensor * cur) const;
 
+    // R202: the same for a graph with one chain per device (llama-tp.h): whether it ends this way, the product of device i
+    // with its half of the matrix, and what follows that product. The caller pins the nodes
+    bool output_halves(const llama_model & model) const;
+    ggml_tensor * build_output_half(const llama_model & model, ggml_tensor * cur, int i) const;
+    void set_output_half(ggml_tensor * logits, int i) const;
+
     //
     // dense (out)
     //

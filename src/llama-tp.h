@@ -35,6 +35,9 @@ bool llama_tp_usable(const std::vector<llama_device> & devices, const llama_mode
 // llm_graph_context::build_output_halves
 void llama_output_halves_split(llama_model_loader & ml, const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer);
 
+// R202: with LLAMA_TP the first device has that half anyway, so there the default is on. LLAMA_OUTPUT_HALVES=0 turns it off
+bool llama_output_halves_tp();
+
 // cuts the weights of a dense transformer and doubles its layers in hparams, before the tensors are created.
 // The output matrix is cut too: the first half and a copy of the output norm become nextn.shared_head_head and
 // nextn.shared_head_norm of the last layer of the first device.

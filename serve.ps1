@@ -81,7 +81,7 @@ $presets = @{
     # state, decode buffers, what the runtime holds), perK: MiB per 1K of context (f8 KV, indexer keys, decode buffer)
     nemochonk = @{ name = 'NemoChonk-Nano-95B-A7B UD-Q4_K_XL'; moe = $true; ts = @(17, 24)
             ram = '17|18|19|20|22|23|24|25|27'; disk = '7|8|9|10|12|13|14|15|28|29|30|32|33|34'
-            fix = @(6968, 6735); perK = @(2.11, 3.37)
+            fix = @(6968, 6735); perK = @(2.11, 3.37); halfOut = 408   # R202: half of the output matrix
             # R184: -Mtp. The MTP block is layer 40, its experts stay in its own file (the head of the model card)
             mtpTs = @(17, 25); mtpDisk = '40'; mtpFix = @(0, 165); mtpPerK = @(0.9, 3.8)
             head = 'models/NemoChonk-Nano-95B-A7B/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf'
@@ -314,6 +314,14 @@ if ($Model -eq 'nemochonk') {
         $a = [int][math]::Floor(($room - $held) / 50) * 50
         # below that the prompt buffers (2.9 GiB and headroom), the ring (1.6) and a useful cache do not fit
         if ($a -lt 6000) { throw "$($g.dev): $a MiB left for the expert arena, the plan needs 6000; lower -Ctx or close programs that use this card" }
+        if ($i -eq 0) {
+            # R202: each card computes its half of the logits; the copy of half of the output matrix costs fewer cached
+            # experts than it gives: with MTP 81 -> 88 t/s. $env:LLAMA_OUTPUT_HALVES = '0' turns it off
+            $less = [int][math]::Floor(($room - $held - $p.halfOut) / 50) * 50
+            $halves = $env:LLAMA_OUTPUT_HALVES -ne '0' -and $less -ge 6000
+            $env_.LLAMA_OUTPUT_HALVES = "$([int]$halves)"
+            if ($halves) { $a = $less }
+        }
         $arena += "$($g.dev)=$a"
         $cardLines += "{0}: {1} layers, expert arena {2:N0} MiB" -f $g.dev, $ts[$i], $a
     }

@@ -3000,6 +3000,24 @@ static std::map<llama_seq_id, uint32_t> build_seq_to_output_row(const llama_ubat
     return seq_to_row;
 }
 
+// The results of a decode. They are there after a synchronize of the backend, an event does not wait for them
+static void get_result_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    typedef bool (*get_t)(ggml_backend_t, const ggml_tensor *, void *, size_t, size_t);
+    static thread_local ggml_backend_reg_t known = nullptr;
+    static thread_local get_t              get   = nullptr;
+
+    GGML_ASSERT(backend != nullptr);
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg != known) {
+        known = reg;
+        get   = reg ? (get_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_result_async") : nullptr;
+    }
+    if (get == nullptr || !get(backend, tensor, data, offset, size)) {
+        ggml_backend_tensor_get_async(backend, tensor, data, offset, size);
+    }
+}
+
 static void copy_tensor_async_ints(
     const std::map<llama_seq_id, ggml_tensor*> & tensor_map,
     const buffer_view<llama_token> & sampled,
@@ -3021,7 +3039,7 @@ static void copy_tensor_async_ints(
         GGML_ASSERT(ggml_is_contiguous(tensor) && "sampled tokens tensor must be contiguous for async copy");
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
-        ggml_backend_tensor_get_async(backend, tensor, sampled.data + row, 0, sizeof(sampled.data[row]));
+        get_result_async(backend, tensor, sampled.data + row, 0, sizeof(sampled.data[row]));
     }
 }
 
@@ -3049,7 +3067,7 @@ static void copy_tensor_async_floats(
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
         float * row_ptr = dst.data + (size_t) row * stride;
-        ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
+        get_result_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
 
         // Update the actual number of logits/probabilities that were written for this row.
         counts[row] = ggml_nelements(tensor);
@@ -3080,7 +3098,7 @@ static void copy_tensor_async_candidates(
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
         llama_token * row_ptr = dst.data + (size_t) row * stride;
-        ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
+        get_result_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
 
         // Update the actual number of candidates that were written.
         counts[row] = ggml_nelements(tensor);
@@ -3527,7 +3545,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd_out;
 
                 GGML_ASSERT((offset + n_rows)*n_embd_out <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd_out*sizeof(float));
+                get_result_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd_out*sizeof(float));
             }
         }
 
@@ -3538,9 +3556,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
         const bool   halves      = t_half[0].logits != nullptr;
         const bool   have_logits = logits.data && (t_logits || halves) && n_outputs > 0;
         const auto get_async = [&](ggml_tensor * t, void * dst, size_t offs, size_t size) {
-            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
-            GGML_ASSERT(backend != nullptr);
-            ggml_backend_tensor_get_async(backend, t, dst, offs, size);
+            get_result_async(ggml_backend_sched_get_tensor_backend(sched.get(), t), t, dst, offs, size);
         };
         const auto get_logits_async = [&] {
             GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);

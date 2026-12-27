@@ -151,14 +151,15 @@ static void ggml_cuda_flush(ggml_backend_cuda_context & ctx) {
     }
 }
 
-static void ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
+// false: a graph behind a gate is still to run
+static bool ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
     cudaStream_t s = ctx.stream_if_any();
     if (s == nullptr) {
-        return;
+        return true;
     }
     if (!ggml_cuda_memory_sync_enabled() || !ggml_cuda_d2h_ring(ctx)) {
         CUDA_CHECK(cudaStreamSynchronize(s));
-        return;
+        return true;
     }
     if (ctx.mark_uses != ctx.n_uses) {
         ggml_cuda_mark_end(ctx, s);
@@ -169,7 +170,7 @@ static void ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
         // what stands before the gate
         (void) ggml_cuda_wait_mark(ctx, s, ctx.gate_mark);
         ggml_cuda_d2h_deliver(ctx, ctx.gate_items);
-        return;
+        return false;
     }
     if (ggml_cuda_wait_mark(ctx, s, ctx.mark_seq) && !ctx.hip_behind) {
         std::lock_guard<std::mutex> lock(ggml_cuda_behind_mutex);
@@ -177,6 +178,7 @@ static void ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
         ggml_cuda_behind.push_back(&ctx);
     }
     ggml_cuda_d2h_deliver(ctx, ctx.d2h_items);
+    return true;
 }
 // Before work that does not go through the stream of a context, like a copy on another stream: HIP flushes the caches of
 // the device when it sees the end of the kernels
@@ -216,7 +218,8 @@ static void ggml_cuda_host_io_free(ggml_backend_cuda_context & ctx) {
     }
 }
 
-// false: the caller copies through HIP
+// The bytes are at dst after a synchronize of the backend, not after an event, and only one thread may ask: for the results of
+// a decode, see ggml_backend_cuda_get_result_async. false: the caller copies through HIP
 static bool ggml_cuda_get_small(ggml_backend_cuda_context & ctx, const char * src, void * dst, size_t size) {
     if (!ggml_cuda_memory_sync_enabled() || size == 0 || size > GGML_CUDA_D2H_MAX || size % 4 != 0 || (uintptr_t) src % 4 != 0 ||
             !ggml_cuda_d2h_ring(ctx)) {
@@ -329,8 +332,9 @@ static bool ggml_backend_cuda_gate_begin(ggml_backend_t) { return false; }
 static bool ggml_backend_cuda_gate_patch(ggml_backend_t, const void *) { return false; }
 static void ggml_backend_cuda_gate_open(ggml_backend_t) {}
 static void ggml_cuda_flush(ggml_backend_cuda_context &) {}
-static void ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
+static bool ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    return true;
 }
 static void ggml_cuda_settle(int) {}
 static void ggml_cuda_host_io_free(ggml_backend_cuda_context &) {}

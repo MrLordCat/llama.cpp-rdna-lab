@@ -40,13 +40,56 @@ struct ggml_cuda_expert_feed {  // of a backend context: its stream has at most 
     bool       busy    = false;    // a graph may be in flight (owner of the context)
 };
 
+// When a thread that polls the mailboxes of the devices may rest
+struct ggml_cuda_poll_rest {
+    std::atomic<int>      n_busy{0};    // contexts with a graph that may be in flight
+    std::atomic<uint32_t> n_launch{0};  // graphs so far
+    std::atomic<bool>     naps{false};
+    uint32_t              seen = 0;     // polling thread
+
+    void launched(std::mutex & mutex, std::condition_variable & cv) {
+        n_launch.fetch_add(1);
+        if (naps.load()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            cv.notify_all();
+        }
+    }
+
+    // idle: us since the last request or launch. true: it begins anew
+    template <typename F>
+    bool rest(std::mutex & mutex, std::condition_variable & cv, int64_t idle, int64_t yield_us, F && wake) {
+        if (const uint32_t n = n_launch.load(); n != seen) {
+            seen = n;
+            return true;
+        }
+        if (n_busy.load() == 0 && idle > 2000) {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return wake() || n_busy.load() > 0; });
+            return true;
+        }
+        if (idle > 1000000) {
+            // R202: nobody has waited for the last graph, as at the end of an answer. A server without work used to keep
+            // a core busy here. A graph that still runs, a long prompt, gets its answer a few ms later
+            std::unique_lock<std::mutex> lock(mutex);
+            naps = true;
+            const bool anew = cv.wait_for(lock, std::chrono::milliseconds(1), [&] { return wake() || n_launch.load() != seen; });
+            naps = false;
+            return anew;
+        }
+        if (idle > yield_us) {
+            std::this_thread::yield();  // a long prompt graph
+        }
+        return false;
+    }
+};
+
 struct ggml_cuda_feeder {
     std::mutex                           mutex;    // feeds, threads, the condition variables
     std::condition_variable              cv_poll;
     std::condition_variable              cv_work;
     std::vector<ggml_cuda_expert_feed *> feeds;
     std::vector<std::thread>             threads;
-    std::atomic<int>                     n_busy{0};
+    ggml_cuda_poll_rest                  poll;
     std::atomic<int>                     n_asleep{0};
     std::atomic<uint32_t>                version{0};  // of feeds
     std::atomic<bool>                    stop{false};
@@ -172,13 +215,8 @@ struct ggml_cuda_feeder {
             if (spin % 64 != 0) {
                 continue;
             }
-            const int64_t idle = ggml_time_us() - last;
-            if (n_busy.load() == 0 && idle > 2000) {
-                std::unique_lock<std::mutex> lock(mutex);
-                cv_poll.wait(lock, [&] { return stop || n_busy.load() > 0 || seen != version.load(); });
+            if (poll.rest(mutex, cv_poll, ggml_time_us() - last, 2000, [&] { return stop || seen != version.load(); })) {
                 last = ggml_time_us();
-            } else if (idle > 2000) {
-                std::this_thread::yield();  // a long prompt graph
             }
         }
     }
@@ -245,17 +283,19 @@ static void ggml_cuda_expert_feed_busy(ggml_backend_cuda_context * ctx, bool bus
     if (f == nullptr) {
         return;
     }
-    if (!busy) {
+    auto & s = ggml_cuda_feeder::get();
+    if (busy) {
+        s.poll.launched(s.mutex, s.cv_poll);
+    } else {
         ggml_cuda_expert_feed_check(ctx);
     }
     if (f->busy == busy) {
         return;
     }
     f->busy = busy;
-    auto & s = ggml_cuda_feeder::get();
     if (!busy) {
-        s.n_busy.fetch_sub(1);
-    } else if (s.n_busy.fetch_add(1) == 0) {
+        s.poll.n_busy.fetch_sub(1);
+    } else if (s.poll.n_busy.fetch_add(1) == 0) {
         std::lock_guard<std::mutex> lock(s.mutex);
         s.cv_poll.notify_all();
     }

@@ -66,14 +66,20 @@ def _strata_prompts(c: Call) -> list[str]:
             "--url", c.url, "--model", c.alias, "--out", str(c.out)]
 
 
+def _repeat(c: Call) -> list[str]:
+    return [str(Path(__file__).with_name("ext_repeat.py")), "--url", c.url]
+
+
 # tool -> the arguments the runner has to give; everything that shapes the measurement comes with --args
 TOOLS: dict[str, Callable[[Call], list[str]]] = {
     "betterbench": _betterbench,
     "llama-benchy": _llama_benchy,
     "speedbench": _speedbench,
     "strata-prompts": _strata_prompts,
+    "repeat": _repeat,
 }
-NO_VENV = {"strata-prompts"}  # standard library only: runs with the interpreter of the lab
+NO_VENV = {"strata-prompts", "repeat"}  # standard library only: runs with the interpreter of the lab
+SERVER_SETS = {"repeat": ["--cache-ram=4096"]}  # what a tool needs of the server; the lanes turn the prompt cache off
 
 
 def tool_python(tool: str) -> Path:
@@ -304,7 +310,7 @@ def _cmd_ext(args: argparse.Namespace) -> int:
             print("ext: preflight: " + "; ".join(problems), file=sys.stderr)
             return 2
         resolved = lanes.resolve_lane(lanes.load_lane(args.lane), lanes.Overrides(
-            devices=args.devices, ctx=args.ctx, sets=list(args.sets), adds=list(args.adds), envs=list(args.envs),
+            devices=args.devices, ctx=args.ctx, sets=[*SERVER_SETS.get(args.tool, []), *args.sets], adds=list(args.adds), envs=list(args.envs),
             plan_file=args.plan_file, tag=args.tag))
     except (lanes.LaneError, RuntimeError) as exc:
         print(f"ext {args.lane}: {exc}", file=sys.stderr)
@@ -317,6 +323,8 @@ def _cmd_ext(args: argparse.Namespace) -> int:
     result = run_ext(args.tool, resolved, tool_args, tag=args.tag, port=port, timeout_s=args.timeout * 60.0,
                      stop_on_new_events=not args.ignore_events)
     print(summary_md(result))
+    if args.tool == "repeat":
+        print(_read_log(Path(result["run_dir"]) / "tool.log"))
     print(f"run: {result['run_dir']}")
     return int(result["exit_code"])
 

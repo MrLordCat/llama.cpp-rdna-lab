@@ -392,7 +392,7 @@ struct ggml_cuda_lmoe_pool {
     std::condition_variable       cv_work;
     std::vector<ggml_cuda_lmoe *> streams;
     std::vector<std::thread>      threads;
-    std::atomic<int>              n_busy{0};
+    ggml_cuda_poll_rest           poll;
     std::atomic<int>              n_asleep{0};
     std::atomic<uint32_t>         version{0};  // of streams
     std::atomic<bool>             stop{false};
@@ -601,13 +601,8 @@ struct ggml_cuda_lmoe_pool {
             if (spin % 64 != 0) {
                 continue;
             }
-            const int64_t idle = ggml_time_us() - last;
-            if (n_busy.load() == 0 && idle > 2000) {
-                std::unique_lock<std::mutex> lock(mutex);
-                cv_poll.wait(lock, [&] { return stop || n_busy.load() > 0 || seen != version.load(); });
+            if (poll.rest(mutex, cv_poll, ggml_time_us() - last, 20000, [&] { return stop || seen != version.load(); })) {
                 last = ggml_time_us();
-            } else if (idle > 20000) {
-                std::this_thread::yield();  // a long prompt graph
             }
         }
     }
@@ -622,7 +617,7 @@ struct ggml_cuda_lmoe_pool {
             }
             ggml_cuda_feeder::relax();
             // awake through a token that misses nothing for a while: to wake up costs as much as an expert
-            if (spin % 64 == 0 && ggml_time_us() - last > (n_busy.load() > 0 ? 5000 : 1000)) {
+            if (spin % 64 == 0 && ggml_time_us() - last > (poll.n_busy.load() > 0 ? 5000 : 1000)) {
                 n_asleep.fetch_add(1);
                 {
                     std::unique_lock<std::mutex> lock(mutex);
@@ -667,14 +662,17 @@ static void ggml_cuda_lmoe_busy(ggml_backend_cuda_context * ctx, bool busy) {
         GGML_ABORT("ggml_cuda: device %d waited more than 1 s for experts computed on the CPU (GGML_CUDA_EXPERT_CPU=0 computes "
                    "all of them on the card)", ctx->device);
     }
+    auto & p = ggml_cuda_lmoe_pool::get();
+    if (busy) {
+        p.poll.launched(p.mutex, p.cv_poll);
+    }
     if (f->busy == busy) {
         return;
     }
     f->busy = busy;
-    auto & p = ggml_cuda_lmoe_pool::get();
     if (!busy) {
-        p.n_busy.fetch_sub(1);
-    } else if (p.n_busy.fetch_add(1) == 0) {
+        p.poll.n_busy.fetch_sub(1);
+    } else if (p.poll.n_busy.fetch_add(1) == 0) {
         std::lock_guard<std::mutex> lock(p.mutex);
         p.cv_poll.notify_all();
     }
