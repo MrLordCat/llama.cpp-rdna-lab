@@ -118,6 +118,7 @@ drafts 0 of 28 differ, and 0 of 40 when the whole prompt is read twice.
 ## 6. Open
 
 - The first draft step and the target graph behind a gate: up to -0.3 ms per round.
-- Halves without a copy: the second card keeps only its half. That would give NemoChonk its 408 MiB back and allow halves for Qwen4 at 475K and Q6.
+- Halves without a copy: the second card keeps only its half, which frees 408 MiB there with NemoChonk and 260 with Qwen4 Q4. The first card is full with Qwen4 at 475K and with Q6, so a layer would have to
+  move to the second one. All open work in order: [DEFERRED.md](../../../DEFERRED.md#next-on-rocm-2026-12-27).
 - A shorter first ngram draft for Qwen3.8: in L3 341 of 517 proposed tokens did not fit.
 - Muse answers a chat request with a GBNF grammar with HTTP 500: the grammar also binds its reasoning block, and the server cannot parse the result. Not a matter of the cards.
