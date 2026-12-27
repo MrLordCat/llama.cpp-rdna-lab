@@ -339,6 +339,7 @@ void llama_model_nemochonk::graph::build_mtp() {
 
     ggml_tensor * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, inp_h->tokens) : inp_h->embd;
     cb(e, "mtp_tok_embd", il);
+    res->t_mtp_tok_embd = e;
 
     ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
     ggml_set_input(h);

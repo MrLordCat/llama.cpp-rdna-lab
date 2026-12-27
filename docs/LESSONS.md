@@ -135,6 +135,12 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - Matrix rows for one to eight tokens: give a lane 64 columns next to each other and keep their activations in registers for all rows. That reaches 85-97% of the memory speed (R199).
 - The HIP header sends `__shfl_xor_sync` through the LDS hardware. `permlane16` / `permlanex16` do the same in the ALU, bit for bit (R199).
 - With one workgroup only, a register array with a computed index is slow: it goes through memory (R199).
+- **Do not use `hipStreamQuery` to send launches off.** The worker thread of HIP then waits for the end of all work before it encodes the next: 0.15-0.25 ms of idle card. Record an event
+  instead (R200). The source of the runtime (ROCm/rocm-systems, `projects/clr/rocclr/device/pal`) explains such things faster than tests.
+- End a submission with a short kernel. Behind one of more than 20 us the card needs 70-90 us to start the next submission (R200).
+- Work can be launched before its input is known: behind a kernel that waits for a word in coherent memory it starts 4 us after the host sets it, a launch takes 100-250 us (R200).
+  Wait in the same queue: a spinning kernel in a second queue slows the others.
+- A step that is tried and refused must put back everything it touched, also the counters of results that nobody has read yet (R200).
 - A KLD over 1,000 tokens can move by 20% through rounding alone. Decide on 8,000 against the f32 reference (R199).
 - **Price small operations before you merge them:** launch them a second time into a scratch buffer. Text and expert misses stay the same, the slowdown is
   their cost. A launch removed from a captured graph saved about 2 us on NemoChonk (R189).

@@ -94,8 +94,9 @@ L3 (64K prompt), reading / writing, answers right:
 A round with MTP on two cards now takes about 13.4 ms. About 9.4 ms of it is reading weights: the output matrix three times, the attention inputs, the experts. Two draft steps take
 2.5 ms, the host between the graphs 1.5 ms. More kernel work on one card at a time cannot give much. Ideas, largest first:
 
-1. **Both cards on every layer**, as for Muse and Qwen3.8 ([R191](R191_two_cards_one_layer.md), [R192](R192_qwen38_both_cards.md)): estimated -4 ms per round. A large job.
-2. **Both draft steps in one submission**: up to -1.5 ms.
+1. **Both cards on every layer**, as for Muse and Qwen3.8 ([R191](R191_two_cards_one_layer.md), [R192](R192_qwen38_both_cards.md)): first estimated at -4 ms per round. Counted again
+   in R200, with only the large matrices split: 2 to 2.5 ms. A large job.
+2. **Both draft steps in one submission**: up to -1.5 ms. Done in another way in [R200](R200_no_idle_device.md): -1.1 ms.
 3. A smaller copy of the full output matrix for draft steps only: about -0.75 ms for 300 MB, may cost accepted drafts.
 4. On one card, missing experts on the CPU ([R185](R185_experts_on_the_cpu.md)).
 5. The first layer still runs its experts the old way: the table lookups of the embeddings lie between its nodes.

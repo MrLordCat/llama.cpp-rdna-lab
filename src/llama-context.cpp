@@ -665,6 +665,30 @@ llama_context::llama_context(
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
                 }
+                // R200
+                if (auto * flush = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_flush")) {
+                    flush_fns.emplace_back(backend.get(), flush);
+                }
+                if (late.begin == nullptr) {
+                    late.begin = (decltype(late.begin)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_gate_begin");
+                    late.patch = (decltype(late.patch)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_gate_patch");
+                    late.open  = (decltype(late.open))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_gate_open");
+                }
+            }
+        }
+
+        // R200: the MTP head and its target work in turn, so they take one queue of each device
+        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr) {
+            for (auto & backend : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                auto * share = reg ? (bool (*)(ggml_backend_t, ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_share_stream") : nullptr;
+                for (auto & other : params.ctx_other->backends) {
+                    if (share != nullptr && ggml_backend_get_device(other.get()) == dev && share(backend.get(), other.get())) {
+                        shared_queues.emplace_back(other.get(), backend.get());
+                        LLAMA_LOG_INFO("%s: shares the queue of %s with the target\n", __func__, ggml_backend_name(backend.get()));
+                    }
+                }
             }
         }
 
@@ -2041,7 +2065,47 @@ void llama_context::clear_nextn_device_input() {
     nextn_device_input = {};
 }
 
-bool llama_context::select_nextn_device_row(uint32_t row) {
+bool llama_context::late_begin() {
+    const auto * res = gf_res_prev.get();
+    if (late.begin == nullptr || late.backend != nullptr || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !sched_is_tg || shared_queues.empty() ||
+            res == nullptr || res->t_h_nextn == nullptr || res->t_mtp_tok_embd == nullptr) {
+        return false;
+    }
+    // the CPU looks up the embedding: late_token does it again
+    const ggml_tensor * e = res->t_mtp_tok_embd;
+    if (e->op != GGML_OP_GET_ROWS || e->ne[1] != 1 || e->buffer == nullptr || !ggml_backend_buffer_is_host(e->buffer) ||
+            e->src[0]->buffer == nullptr || !ggml_backend_buffer_is_host(e->src[0]->buffer)) {
+        return false;
+    }
+    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_h_nextn);
+    if (backend == nullptr || ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU || !late.begin(backend)) {
+        return false;
+    }
+    late.backend = backend;
+    return true;
+}
+
+bool llama_context::late_token(llama_token token) {
+    if (late.backend == nullptr) {
+        return false;
+    }
+    const ggml_tensor * e = gf_res_prev->t_mtp_tok_embd;
+    const ggml_tensor * w = e->src[0];
+    GGML_ASSERT(token >= 0 && token < w->ne[1]);
+
+    const void * row = (const char *) w->data + token*w->nb[1];
+    if (w->type == GGML_TYPE_F32) {
+        memcpy(e->data, row, w->ne[0]*sizeof(float));
+    } else {
+        ggml_get_type_traits(w->type)->to_float(row, (float *) e->data, w->ne[0]);
+    }
+    const bool ok = late.patch(late.backend, e->data);
+    late.open(late.backend);
+    late.backend = nullptr;
+    return ok;
+}
+
+bool llama_context::select_nextn_device_row(uint32_t row, const llama_context * via) {
     auto & state = nextn_device_output;
     if (!state.enabled || !state.tensor || row >= state.rows_valid) {
         return false;
@@ -2052,7 +2116,13 @@ bool llama_context::select_nextn_device_row(uint32_t row) {
 
     auto src = nextn_tensor_row_view(state.tensor, row, 1);
     auto dst = nextn_tensor_row_view(state.tensor, 0, 1);
-    ggml_backend_tensor_copy_async(state.backend, state.backend, &src, &dst);
+    ggml_backend_t backend = state.backend;
+    if (via != nullptr) {
+        for (const auto & q : via->shared_queues) {
+            backend = q.first == state.backend ? q.second : backend;
+        }
+    }
+    ggml_backend_tensor_copy_async(backend, backend, &src, &dst);
     state.rows_valid = std::max<uint32_t>(state.rows_valid, 1);
     return true;
 }
@@ -2516,6 +2586,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool run_ahead_prefill = getenv("LLAMA_RPC_RUN_AHEAD") != nullptr && ubatch.n_tokens > 1;
     bool can_reuse_graph = !run_ahead_prefill && !graph_reuse_disable && res->can_reuse(gparams);
 
+    if (late.backend != nullptr && !can_reuse_graph) {
+        // R200: a new graph needs memory, and that can wait for the device, which waits for this thread: nothing is launched
+        late.open(late.backend);
+        late.backend = nullptr;
+        ret = GGML_STATUS_ABORTED;
+        return nullptr;
+    }
+
     // D148: the active graph does not fit - try the parked ones, else park it and rebuild in a free
     // (or the least recently used) slot. The scheduler moves with its graph, so nothing is re-split.
     if (!can_reuse_graph && !run_ahead_prefill && tg_graph_slots_active(ubatch)) {
@@ -2557,7 +2635,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
-        if (cparams.pipeline_parallel) {
+        // R200: a backend that shares its queue has taken the inputs of a short batch at the launch
+        if (cparams.pipeline_parallel && !(sched_is_tg && !shared_queues.empty())) {
             ggml_backend_sched_synchronize(sched.get());
         }
 
@@ -3170,6 +3249,24 @@ int llama_context::decode(const llama_batch & batch_inp) {
         break;
     }
 
+    // R200: the results of the step before are still to be read when this one is refused
+    const bool late_step = late.backend != nullptr;
+    struct {
+        std::vector<uint32_t>    logits_count, probs_count, candidates_count;
+        std::vector<llama_token> sampled;
+        decltype(logits_topk_last) topk_last;
+        decltype(logits_full)      full;
+    } before;
+    if (late_step) {
+        GGML_ASSERT(n_outputs_all == 1);
+        before.logits_count.assign    (sampling.logits_count.begin(),     sampling.logits_count.end());
+        before.probs_count.assign     (sampling.probs_count.begin(),      sampling.probs_count.end());
+        before.candidates_count.assign(sampling.candidates_count.begin(), sampling.candidates_count.end());
+        before.sampled.assign(sampling.sampled.data, sampling.sampled.data + sampling.sampled.size);
+        before.topk_last = logits_topk_last;
+        before.full      = logits_full;
+    }
+
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
@@ -3194,6 +3291,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const uint32_t n_tokens_cap = n_tokens_all <= llama_mtp_capture_all(model, cparams) ? 0 : n_tokens_all;
     // R173 section 3v: a sparse batch stages its rows above the tail rows
     const uint32_t nextn_sparse_shift = llama_mtp_sparse_row_shift(model, cparams, n_tokens_cap);
+    const uint32_t nextn_rows_valid = nextn_device_output.rows_valid;
     if (nextn_device_output.enabled && nextn_device_output.capture_enabled) {
         // Row zero carries the selected hidden state across decode calls. Rows
         // one and above are replaced by the current logical batch; a batch that
@@ -3242,6 +3340,21 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         ggml_status status;
         const auto * res = process_ubatch(ubatch, llama_ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (!res && late_step && status == GGML_STATUS_ABORTED) {
+            // R200: as if this step had not been tried. The results of the step before it are still to be read: one row too
+            memory->seq_rm(ubatch.seq_id[0][0], ubatch.pos[0], -1);
+            nextn_device_output.rows_valid = nextn_rows_valid;
+            n_outputs     = n_outputs_all;
+            output_ids[0] = 0;
+            std::copy(before.logits_count.begin(),     before.logits_count.end(),     sampling.logits_count.begin());
+            std::copy(before.probs_count.begin(),      before.probs_count.end(),      sampling.probs_count.begin());
+            std::copy(before.candidates_count.begin(), before.candidates_count.end(), sampling.candidates_count.begin());
+            std::copy(before.sampled.begin(), before.sampled.end(), sampling.sampled.data);
+            logits_topk_last = before.topk_last;
+            logits_full      = before.full;
+            return 2;
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3475,6 +3588,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    for (const auto & f : flush_fns) {
+        f.second(f.first);
+    }
 
     // D165 H5: every output row of this decode must come from the same readback
     GGML_ASSERT(n_ubatch_topk == 0 || n_ubatch_full == 0);
@@ -5394,8 +5511,16 @@ void llama_clear_nextn_device_input(llama_context * ctx) {
     ctx->clear_nextn_device_input();
 }
 
-bool llama_select_nextn_device_row(llama_context * ctx, uint32_t row) {
-    return ctx->select_nextn_device_row(row);
+bool llama_select_nextn_device_row(llama_context * ctx, uint32_t row, const llama_context * via) {
+    return ctx->select_nextn_device_row(row, via);
+}
+
+bool llama_decode_late_begin(llama_context * ctx) {
+    return ctx->late_begin();
+}
+
+bool llama_decode_late_token(llama_context * ctx, llama_token token) {
+    return ctx->late_token(token);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

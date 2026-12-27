@@ -1,4 +1,5 @@
 #include "concat.cuh"
+#include "cpy.cuh"
 
 // contiguous kernels
 template <int dim>
@@ -219,8 +220,12 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             const size_t size0 = ggml_nbytes(src0);
             const size_t size1 = ggml_nbytes(src1);
 
-            CUDA_CHECK(cudaMemcpyAsync(dst_d,           src0_d, size0, cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(dst_d + size0/4, src1_d, size1, cudaMemcpyDeviceToDevice, stream));
+            if (!ggml_cuda_copy_by_kernel(stream, dst_d, src0_d, size0)) {
+                CUDA_CHECK(cudaMemcpyAsync(dst_d, src0_d, size0, cudaMemcpyDeviceToDevice, stream));
+            }
+            if (!ggml_cuda_copy_by_kernel(stream, dst_d + size0/4, src1_d, size1)) {
+                CUDA_CHECK(cudaMemcpyAsync(dst_d + size0/4, src1_d, size1, cudaMemcpyDeviceToDevice, stream));
+            }
         }
     } else if (dim == 0 && src1->nb[1] == sizeof(float) && src1->nb[0] > sizeof(float) && src0->ne[0] <= CONCAT_T_TILE &&
                src1->ne[2] == dst->ne[2] && src1->ne[3] == dst->ne[3] && dst->ne[2]*dst->ne[3] <= 65535 &&

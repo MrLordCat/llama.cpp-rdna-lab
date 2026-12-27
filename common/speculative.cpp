@@ -1096,6 +1096,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool deferred_sparse_prefill = false;
     uint32_t deferred_device_first_row = 0;
 
+    int32_t n_devices = 1;    // of the target
+    float   step_rate = 1.0f; // R200: how often a step was followed by another one
+
     // LLAMA_MTP_DRAFT_TRACE=FILE (one slot): per draft the confidences of its tokens and how many were accepted
     FILE * trace = std::getenv("LLAMA_MTP_DRAFT_TRACE") ? std::fopen(std::getenv("LLAMA_MTP_DRAFT_TRACE"), "w") : nullptr;
     std::vector<float> trace_p;
@@ -1127,6 +1130,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
+        n_devices    = llama_model_n_devices(llama_get_model(ctx_tgt));
 
         cost = common_mtp_draft_cost::get(llama_get_model(ctx_dft), this->params);
         if (cost.enabled()) {
@@ -1569,7 +1573,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             if (device_handoff) {
-                if (!llama_select_nextn_device_row(ctx_tgt, verify_device_rows[seq_id][n_rows - 1])) {
+                if (!llama_select_nextn_device_row(ctx_tgt, verify_device_rows[seq_id][n_rows - 1], ctx_dft)) {
                     SPC_ERR("%s", "failed to select the pending MTP device row\n");
                     return false;
                 }
@@ -1629,6 +1633,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         int i = 0;
 
+        bool ahead = false; // R200: this step was launched in the pass before
+
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
             // KV is per layer. process() filled this layer's KV only for positions < n_past
@@ -1646,12 +1652,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
-            llama_context * hidden_src = i == 0 ? params.ctx_tgt : ctx_dft;
-            const uint32_t hidden_row = i == 0 ? 0 : 1;
-            int ret = decode_hidden_batch(ctx_dft, hidden_src, hidden_row);
-            if (ret != 0) {
-                SPC_ERR("llama_decode[%d] returned %d\n", i, ret);
-                break;
+            if (!ahead) {
+                llama_context * hidden_src = i == 0 ? params.ctx_tgt : ctx_dft;
+                const uint32_t hidden_row = i == 0 ? 0 : 1;
+                int ret = decode_hidden_batch(ctx_dft, hidden_src, hidden_row);
+                if (ret != 0) {
+                    SPC_ERR("llama_decode[%d] returned %d\n", i, ret);
+                    break;
+                }
+            }
+
+            // R200: the next step is launched while this one runs, its token comes when it is known. A step that is not
+            // wanted then runs for nothing: on two devices while the first one checks the draft before it
+            ahead = false;
+            if (device_handoff && i + 1 < params.n_max && (n_devices > 1 || step_rate > 0.85f) && llama_decode_late_begin(ctx_dft)) {
+                common_batch_clear(batch);
+                common_batch_add(batch, 0, dparams[0].n_past + i + 1, { 0 }, true);
+                ahead = decode_hidden_batch(ctx_dft, ctx_dft, 1) == 0;  // otherwise it is decoded as usual below
             }
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
@@ -1682,7 +1699,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens
                 chance[seq_id] *= common_mtp_draft_cost::accepted(cur_p->data[0].p);
-                if (cost.enabled() ? !cost.keep(chance[seq_id]) : cur_p->data[0].p < params.p_min) {
+                const bool keep = cost.enabled() ? cost.keep(chance[seq_id]) : cur_p->data[0].p >= params.p_min;
+                if (i + 1 < params.n_max) {
+                    const bool more = keep && !(cost.enabled() && !cost.more(chance[seq_id]));
+                    step_rate += 0.05f*((more ? 1.0f : 0.0f) - step_rate);
+                }
+                if (ahead) {
+                    // wanted or not, the device waits for it
+                    ahead = llama_decode_late_token(ctx_dft, id);
+                    if (!ahead) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dparams[seq_id].n_past + i + 1, -1);
+                    }
+                }
+                if (!keep) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -1776,7 +1805,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
         if (device_handoff) {
             if ((size_t) i_h >= verify_device_rows[seq_id].size() ||
-                    !llama_select_nextn_device_row(params.ctx_tgt, verify_device_rows[seq_id][i_h])) {
+                    !llama_select_nextn_device_row(params.ctx_tgt, verify_device_rows[seq_id][i_h], params.ctx_dft)) {
                 SPC_ERR("failed to select accepted MTP device row %d for seq %d\n", i_h, (int) seq_id);
                 return;
             }

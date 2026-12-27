@@ -113,7 +113,16 @@ LLAMA_API bool llama_set_nextn_device_input(
         uint32_t first_row,
         uint32_t n_rows);
 LLAMA_API void llama_clear_nextn_device_input(struct llama_context * ctx);
-LLAMA_API bool llama_select_nextn_device_row(struct llama_context * ctx, uint32_t row);
+// via: the MTP context that reads the row. If both share the queue of the device, the copy counts as its work, so nobody
+// waits for it who wants the results of ctx
+LLAMA_API bool llama_select_nextn_device_row(struct llama_context * ctx, uint32_t row, const struct llama_context * via);
+
+// R200: a step of an MTP context that is launched while the step before it still runs. After llama_decode_late_begin the next
+// llama_decode takes a batch of one token with any token in it; the results that can be read then are still those of the
+// step before. llama_decode_late_token gives the token, and the results are those of the new step.
+// false from the first: not possible, decode as usual. false from the second: the step has run with a wrong token
+LLAMA_API bool llama_decode_late_begin(struct llama_context * ctx);
+LLAMA_API bool llama_decode_late_token(struct llama_context * ctx, llama_token token);
 
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);

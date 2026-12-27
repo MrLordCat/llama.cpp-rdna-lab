@@ -655,6 +655,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
         tok_embd = inp->embd;
     }
     cb(tok_embd, "mtp_tok_embd", il);
+    res->t_mtp_tok_embd = tok_embd;
 
     inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
     ggml_set_input(inp->h);

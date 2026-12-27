@@ -87,7 +87,11 @@ struct llama_context {
     void set_embeddings_nextn_device_capture(bool enabled);
     bool set_nextn_device_input(llama_context * src, uint32_t first_row, uint32_t n_rows);
     void clear_nextn_device_input();
-    bool select_nextn_device_row(uint32_t row);
+    bool select_nextn_device_row(uint32_t row, const llama_context * via);
+
+    // R200: see llama_decode_late_begin
+    bool late_begin();
+    bool late_token(llama_token token);
 
     void    set_embeddings_layer_inp(uint32_t lid, bool enable);
     float * get_embeddings_layer_inp(uint32_t lid);
@@ -333,6 +337,20 @@ private:
         uint32_t first_row = 0;
         uint32_t n_rows = 0;
     } nextn_device_input;
+
+    // R200: the backends of ctx_other that share their queue with one of this context, and that one
+    std::vector<std::pair<ggml_backend_t, ggml_backend_t>> shared_queues;
+
+    // R200: backends that hold launches back until they are told
+    std::vector<std::pair<ggml_backend_t, void (*)(ggml_backend_t)>> flush_fns;
+
+    // R200: the graph that waits for its token
+    struct late_state {
+        bool (*begin)(ggml_backend_t)               = nullptr;
+        bool (*patch)(ggml_backend_t, const void *) = nullptr;
+        void (*open) (ggml_backend_t)               = nullptr;
+        ggml_backend_t backend = nullptr; // where it waits
+    } late;
 
     bool ensure_nextn_device_output(ggml_backend_t backend, uint32_t n_rows);
     bool store_nextn_device_output(ggml_backend_t backend, const ggml_tensor * src, uint32_t first_row, uint32_t n_rows, uint32_t capacity);

@@ -79,6 +79,9 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
         ggml_cuda_q3k_copy_padded_storage_to_host(tensor, data, offset, size, cuda_ctx->stream());
         return;
     }
+    if (ggml_cuda_get_small(*cuda_ctx, (const char *) tensor->data + offset, data, size)) {
+        return;
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -279,7 +282,7 @@ static void ggml_cuda_d149_drain(ggml_backend_cuda_context::d149_channel * ch, c
     k_d149_handoff_get<<<1, 1024, 0, dctx->stream()>>>((const uint4 *) ch->host, (uint4 *) ch->scratch, n16,
         ch->flag, ch->counter, ggml_cuda_d149_timeout_ticks(dctx->device), 1);
     CUDA_CHECK(cudaGetLastError());
-    (void) hipStreamQuery(dctx->stream());
+    ggml_cuda_submit(dctx->stream());
 }
 #endif
 
@@ -443,7 +446,7 @@ static bool ggml_cuda_d149_spin_handoff(ggml_backend_cuda_context * ctx_src, ggm
             ch.flag, ch.src_counter, ggml_cuda_d149_timeout_ticks(ctx_src->device));
         CUDA_CHECK(cudaGetLastError());
         // submit the source side now; the destination does not wait on it through the runtime
-        (void) hipStreamQuery(ctx_src->stream());
+        ggml_cuda_submit(ctx_src->stream());
 #ifdef USE_CUDA_GRAPH
         static const bool predict = [] {
             const char * env = getenv("GGML_ROCM_SPIN_HANDOFF_PREDICT");
@@ -529,7 +532,7 @@ static void ggml_cuda_d149_launch_predicted_puts(ggml_backend_cuda_context * ctx
     if (!capturing && !puts.empty()) {
         // a destination graph spins on these puts without the runtime knowing: they must be
         // submitted now, or the host may block on the destination before the source is flushed
-        (void) hipStreamQuery(ctx->stream());
+        ggml_cuda_submit(ctx->stream());
     }
 }
 #endif
@@ -624,6 +627,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         ctx->h2d_ring_off += (nbytes + H2D_RING_ALIGN - 1) & ~(H2D_RING_ALIGN - 1);
 
         memcpy(stage, src->data, nbytes);
+        if (ctx->gated) {
+            ctx->gate_stages.push_back({ src->data, stage, nbytes });
+        }
 #if defined(GGML_USE_HIP)
         if (ggml_cuda_h2d_kernel_enabled()) {
             // the stage is 256-aligned; the 16-byte part needs dst aligned too, otherwise copy bytes
@@ -674,6 +680,14 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     if (backend_src != backend_dst) {
         // copy on src stream
         if (cuda_ctx_src->device == cuda_ctx_dst->device) {
+            // R200: one queue for both, the copy stands between the work before it and the graph that reads it
+            if (cuda_ctx_src->share != nullptr && cuda_ctx_src->share == cuda_ctx_dst->share) {
+                if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || !ggml_cuda_copy_small(*cuda_ctx_dst, src->data, dst->data, ggml_nbytes(dst))) {
+                    ggml_cuda_set_device(cuda_ctx_dst->device);
+                    CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_dst->stream()));
+                }
+                return true;
+            }
             // R188: dst can still be in use by the work queued on its own stream. The copy of the hidden rows into the
             // MTP draft graph overwrote the inputs of the catch-up graph before it, in the same compute buffer.
             // An idle stream needs no event (0.1 ms each on Windows HIP).
@@ -801,7 +815,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                         use_wait_value = false;
                     } else {
                         // submit now: the destination waits on this write in its own queue
-                        (void) hipStreamQuery(cuda_ctx_src->stream());
+                        ggml_cuda_submit(cuda_ctx_src->stream());
                     }
                 }
 
@@ -855,6 +869,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
     } else {
         // src and dst are on the same backend
+        if (ggml_is_contiguous(src) && ggml_is_contiguous(dst) && ggml_cuda_copy_small(*cuda_ctx_src, src->data, dst->data, ggml_nbytes(dst))) {
+            return true;
+        }
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
     }
     return true;
@@ -871,14 +888,14 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 #if defined(GGML_USE_HIP)
     if (ggml_cuda_timeline_enabled()) {
         const int64_t t0 = ggml_time_us();
-        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        ggml_cuda_wait_end(*cuda_ctx);
         ggml_cuda_timeline_sync(cuda_ctx->device, t0, ggml_time_us());
         ggml_cuda_expert_feed_busy(cuda_ctx, false);
         ggml_cuda_lmoe_busy(cuda_ctx, false);
         return;
     }
 #endif
-    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    ggml_cuda_wait_end(*cuda_ctx);
     ggml_cuda_expert_feed_busy(cuda_ctx, false);
     ggml_cuda_lmoe_busy(cuda_ctx, false);
 

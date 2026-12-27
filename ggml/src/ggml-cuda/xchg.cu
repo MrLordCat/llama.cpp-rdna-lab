@@ -773,7 +773,7 @@ void ggml_cuda_xchg_end(ggml_backend_cuda_context & ctx) {
                 if (ch.running[side]) {
                     xchg_submit(ctx.stream());  // the end of a graph with large sums
                 } else {
-                    (void) cudaStreamQuery(ctx.stream());
+                    ggml_cuda_submit(ctx.stream());
                 }
                 ch.running[side] = false;
                 continue;

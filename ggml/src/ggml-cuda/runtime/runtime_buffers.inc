@@ -228,6 +228,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaFreeHost(h2d_ring));
         h2d_ring = nullptr;
     }
+    ggml_cuda_host_io_free(*this);
     for (auto & slot : async_host_stage_slots) {
         if (slot.pending && slot.destination_done != nullptr) {
             ggml_cuda_set_device(slot.destination_device);
@@ -307,6 +308,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         if (cublas_handles[i] != nullptr) {
             CUBLAS_CHECK(cublasDestroy(cublas_handles[i]));
         }
+    }
+    if (share != nullptr && share->owner == this) {
+        share->owner = nullptr;
     }
 }
 
@@ -666,6 +670,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_settle(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -674,6 +679,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_settle(ctx->device);
     if (ggml_cuda_q3k_padded_storage_tensor_physical(tensor)) {
         ggml_cuda_q3k_copy_host_to_padded_storage(tensor, data, offset, size, cudaStreamPerThread);
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -688,6 +694,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_settle(ctx->device);
     if (ggml_cuda_q3k_padded_storage_tensor_physical(tensor)) {
         ggml_cuda_q3k_copy_padded_storage_to_host(tensor, data, offset, size, cudaStreamPerThread);
         return;
@@ -702,6 +709,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_settle(ctx->device);
     if (ggml_cuda_q3k_padded_storage_tensor_physical(tensor)) {
         for (size_t i = 0; i < n_copies; ++i) {
             const size_t raw_offset = offset + i * stride_tensor;
@@ -722,6 +730,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_settle(ctx->device);
     if (ggml_cuda_q3k_padded_storage_tensor_physical(tensor)) {
         for (size_t i = 0; i < n_copies; ++i) {
             const size_t raw_offset = offset + i * stride_tensor;
@@ -744,6 +753,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_cuda_settle(src_ctx->device);
+        if (dst_ctx->device != src_ctx->device) {
+            ggml_cuda_settle(dst_ctx->device);
+        }
         if (src_ctx->device == dst_ctx->device) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         } else {
@@ -794,6 +807,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_settle(ctx->device);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }

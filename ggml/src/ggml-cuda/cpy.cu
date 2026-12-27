@@ -398,6 +398,48 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+template <typename T>
+static __global__ void copy_words(T * dst, const T * src, const int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+bool ggml_cuda_copy_by_kernel(cudaStream_t stream, void * dst, const void * src, size_t size) {
+#if defined(GGML_USE_HIP)
+    static const bool on = [] {
+        const char * env = getenv("GGML_CUDA_COPY_KERNEL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const char * a = (const char *) src;
+    const char * b = (const char *) dst;
+    if (!on || size == 0 || size > 1024*1024 || (a != b && a < b + size && b < a + size)) {
+        return false;
+    }
+    const uintptr_t bits   = (uintptr_t) a | (uintptr_t) b | size;
+    const auto      launch = [&](auto word) {
+        using T = decltype(word);
+        const int n = (int) (size / sizeof(T));
+        copy_words<T><<<std::min((n + 255) / 256, 1024), 256, 0, stream>>>((T *) dst, (const T *) src, n);
+    };
+    if (bits % 16 == 0) {
+        launch(uint4{});
+    } else if (bits % 4 == 0) {
+        launch(uint32_t{});
+    } else {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED(stream);
+    GGML_UNUSED(dst);
+    GGML_UNUSED(src);
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
@@ -440,7 +482,7 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             CUDA_CHECK(mudnnMemcpyAsync(ctx, src1, src0));
         } else
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
-        {
+        if (!ggml_cuda_copy_by_kernel(main_stream, src1_ddc, src0_ddc, ggml_nbytes(src0))) {
             CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
         }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {

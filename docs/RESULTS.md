@@ -48,6 +48,8 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
   prompts Q4 writes 94 t/s instead of 82, with MTP 108; Q6 70 instead of 66.
 - **Qwen4 writes 8-19% faster since [R199](research/experiments/R199_decode_kernels.md)**: fewer and cheaper kernels per token. Before, from top to bottom: 103, 128, 83 and
   90 t/s. After short prompts two cards write 123 t/s, with MTP 168, one card 102 and 125. Measured again for this table: the four Q4 rows on two cards and in the x8 slot, not Q6.
+- **All ROCm models write faster since [R200](research/experiments/R200_no_idle_device.md)**: the cards no longer stand idle between two graphs. After short prompts Qwen4 Q4 writes 128 t/s on two
+  cards, with MTP 185, one card 105 and 134; Qwen3.8 and NemoChonk with MTP +4%. The table above is not measured again yet.
 - **Q6 on two cards only just fits.** Other programs may hold up to 127 MiB on the first card. With more the plan puts two expert layers in RAM,
   and it reads about 3870 and writes 86.
 - **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 on two cards got the same in [R192](research/experiments/R192_qwen38_both_cards.md); before it 1779 / 35, with MTP 1629 / 70.

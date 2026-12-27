@@ -736,6 +736,7 @@ void llama_model_qwen4exp::graph::build_graph_mtp() {
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
     ggml_tensor * tok_embd   = ubatch.token ? ggml_get_rows(ctx0, tok_embd_w, inp->tokens) : inp->embd;
     cb(tok_embd, "mtp_tok_embd", il);
+    res->t_mtp_tok_embd = tok_embd;
 
     inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_h, n_tokens);
     ggml_set_input(inp->h);

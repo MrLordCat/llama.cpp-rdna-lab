@@ -112,6 +112,22 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+    // R200: steps of a model and its MTP head without idle time in between
+    if (strcmp(name, "ggml_backend_share_stream") == 0) {
+        return (void *)ggml_backend_cuda_share_stream;
+    }
+    if (strcmp(name, "ggml_backend_flush") == 0) {
+        return (void *)ggml_backend_cuda_flush;
+    }
+    if (strcmp(name, "ggml_backend_gate_begin") == 0) {
+        return (void *)ggml_backend_cuda_gate_begin;
+    }
+    if (strcmp(name, "ggml_backend_gate_patch") == 0) {
+        return (void *)ggml_backend_cuda_gate_patch;
+    }
+    if (strcmp(name, "ggml_backend_gate_open") == 0) {
+        return (void *)ggml_backend_cuda_gate_open;
+    }
     // R186: checksums of loaded weights
     if (strcmp(name, "ggml_backend_weights_host_ptr") == 0) {
         return (void *)ggml_backend_cuda_weights_host_ptr;

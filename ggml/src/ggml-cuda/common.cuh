@@ -1153,6 +1153,8 @@ const ggml_cuda_device_info & ggml_cuda_info();
 
 void ggml_cuda_set_device(int device);
 int ggml_cuda_get_device();
+// starts what has been launched on the stream so far (HIP collects launches). Not a wait
+void ggml_cuda_submit(cudaStream_t stream);
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
@@ -1268,6 +1270,11 @@ struct ggml_cuda_graph {
     cudaGraphExec_t instance = nullptr;
     size_t num_nodes = 0;
     std::vector<cudaGraphNode_t> nodes;
+#if defined(GGML_USE_HIP)
+    // R200: the kernels of `graph` in order, to be launched one by one (ggml_cuda_graph_replay)
+    std::vector<hipKernelNodeParams> launches;
+    bool launches_known = false;
+#endif
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     uint64_t uid = 0;
@@ -1521,6 +1528,19 @@ struct ggml_cuda_launcher {
     }
 };
 
+// R200: one queue of a device for two contexts that work in turn, a model and its MTP head. In two queues each step of one
+// has to wait for the other: an event costs the host 0.1 ms and more, a kernel that waits slows down the kernels beside it
+struct ggml_backend_cuda_context;
+struct ggml_cuda_stream_share {
+    cudaStream_t                stream = nullptr;
+    ggml_backend_cuda_context * owner  = nullptr;  // whose work was launched last
+    ~ggml_cuda_stream_share() {
+        if (stream != nullptr) {
+            CUDA_CHECK(cudaStreamDestroy(stream));
+        }
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1600,6 +1620,35 @@ struct ggml_backend_cuda_context {
     char * h2d_ring     = nullptr;
     size_t h2d_ring_cap = 0;
     size_t h2d_ring_off = 0;
+
+    // R200: small results and the end of the work on their way to the host (runtime_host_io.inc)
+    struct d2h_item {
+        const char * stage;
+        void *       dst;
+        size_t       size;
+    };
+    std::vector<d2h_item> d2h_items;          // launched, not delivered yet
+    char *   d2h_ring   = nullptr;            // coherent: the mark, then the results
+    size_t   d2h_off    = 0;
+    bool     d2h_failed = false;
+    uint32_t mark_seq   = 0;                  // the last mark launched
+    uint64_t mark_uses  = 0;                  // n_uses at that time
+    uint64_t n_uses     = 0;                  // how often a stream of the context was taken
+    bool     hip_behind = false;              // the host has seen the end of the work in memory, HIP was not asked
+    bool     unflushed  = false;              // HIP may still hold back launches
+    bool     replayed   = false;              // the last graph was launched kernel by kernel
+
+    // R200: the graph that is launched ahead, see ggml_backend_cuda_gate_begin
+    struct gate_stage {
+        const void * src;
+        char *       stage;
+        size_t       size;
+    };
+    bool     gated     = false;
+    uint32_t gate_seq  = 0;
+    uint32_t gate_mark = 0;                   // the end of the work before the gate
+    std::vector<gate_stage> gate_stages;      // the inputs of the graph
+    std::vector<d2h_item>   gate_items;       // the results before the gate
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
@@ -1691,6 +1740,13 @@ struct ggml_backend_cuda_context {
 
     cudaStream_t stream(int device, int stream) {
         launcher.wait();
+        n_uses++;
+        if (share != nullptr && device == this->device && stream == 0) {
+            if (share->owner != this) {
+                take_stream();
+            }
+            return share->stream;
+        }
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
@@ -1699,6 +1755,14 @@ struct ggml_backend_cuda_context {
     }
 
     cudaStream_t stream() { return stream(device, curr_stream_no); }
+
+    // R200
+    std::shared_ptr<ggml_cuda_stream_share> share;  // stream 0 of the device
+    void take_stream();                             // marks the end of the work of the other context
+    cudaStream_t stream_if_any() const {            // to wait for it, not to launch work
+        launcher.wait();
+        return share != nullptr && curr_stream_no == 0 ? share->stream : streams[device][curr_stream_no];
+    }
 
     ggml_cuda_stream_context & stream_context() { return concurrent_stream_context; }
 
