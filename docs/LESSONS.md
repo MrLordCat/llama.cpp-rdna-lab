@@ -24,8 +24,11 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - AMD Software starts again by itself after it is closed and may hold 78 MiB on a card. Look at `others_mib` in `lane.json` before blaming code.
 - **Slow prompt at normal decode speed means spilled VRAM**, not a slow kernel. Memory counters of a fast and a slow run can
   be equal to the MiB, because they do not show which heap a buffer is in.
-- **PCIe.** Lanes 8-15 of the CPU do not work: with two cards the lower slot is x4 (7.2 GB/s), the upper x8 (14.4 GB/s).
-  Accepted until the CPU or the board is replaced. Card numbers can swap after a reboot.
+- **PCIe.** Since 2026-12-27 the machine has another board (ASUS GA35DX) and both cards x8 Gen4: 13.4-13.8 GB/s each way. Older notes speak of an x4 slot with 7.2 GB/s: that was the MSI X570 ACE.
+  Two-card plans in VRAM read 2-5% faster for it. Card numbers can swap after a reboot.
+- **Windows shows the link of a card's own bridge** (gen 5 x16), not the one to the CPU. Measure it: `build_logs/r191-tp/bw.exe`.
+- **RAM speed.** At 3200 MT/s this board (1.2 V, cannot be raised) crashed with bugcheck 0x7E in a plain CPU copy test; at 3000 the same test copied 0.86 TB without an error. After a change of the
+  hardware run `ramcopy.py` (below) before any benchmark.
 - **Pinned memory.** Vulkan gets about half of the RAM; HIP about 24 GiB per process.
 - **RAM flips bits.** Four mixed DIMMs at 3933 MT/s: 2 flips in 4.09 TB of plain CPU copies, 3 in 0.64 TB of KV states read
   from the cards (R183). About one start of NemoChonk in ten computes slightly other numbers until it is restarted, probably a weight damaged

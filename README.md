@@ -80,7 +80,7 @@ RX 9070 XT 16 GB at stock settings.
   prompts (R195), those without MTP also older than [R189](docs/research/experiments/R189_nemochonk_small_ops.md) (writing 7-10% faster in short tests).
 - **Qwen4 on two ROCm cards writes faster than the table says**, by about 20%, with MTP by 50%: after the 64K prompt of the short test 126 t/s instead of 103, with
   MTP 191 instead of 128 ([R199](docs/research/experiments/R199_decode_kernels.md), [R200](docs/research/experiments/R200_no_idle_device.md),
-  [R201](docs/research/experiments/R201_output_halves.md)). The sessions are not measured again yet.
+  [R201](docs/research/experiments/R201_output_halves.md)). The sessions are not measured again yet; one of the two cards ran at PCIe 4.0 x4 then, both have x8 now.
   In short tests with MTP Qwen3.8 writes about 16% faster and NemoChonk 12% ([R202](docs/research/experiments/R202_halves_and_three_bugs.md)).
 
 One card, Qwen4 Q6, the L3 bench (a 64K prompt on every plan) and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
