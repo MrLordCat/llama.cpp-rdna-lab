@@ -14,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <functional>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -924,6 +925,31 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
     return cells.seq_pos_max(seq_id);
+}
+
+llama_pos llama_kv_cache::seq_room_pos(llama_seq_id seq_id, uint32_t n_room, uint32_t n_keep) const {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    if (cells.get_used() + n_room <= cells.size()) {
+        return -1;
+    }
+
+    std::vector<llama_pos> pos;
+    pos.reserve(cells.get_used());
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+            pos.push_back(cells.pos_get(i));
+        }
+    }
+    if (pos.size() <= n_keep) {
+        return -1;  // other sequences hold the cells
+    }
+
+    // the newest position that goes
+    std::nth_element(pos.begin(), pos.begin() + n_keep, pos.end(), std::greater<llama_pos>());
+    return pos[n_keep] + 1;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {

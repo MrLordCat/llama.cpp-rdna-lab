@@ -102,6 +102,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
   crash; a vectored exception handler that prints registers found it.
 - **Freed VRAM stays committed** below about 2 GiB, and the runtime holds ~230 MB more than Vulkan. Keep one block and lend
   it out (the expert arena, R177) instead of freeing and allocating. Growing pinned buffers must grow geometrically.
+- **The runtime itself takes about 310 MiB of an empty card**: 183 with the first small allocation and 42 for each further hardware queue. `GPU_MAX_SUBALLOC_SIZE=0`,
+  `GPU_STAGING_BUFFER_SIZE=1` and `GPU_RESOURCE_CACHE_SIZE=0` give back 140 per card at the same speed; the last one also ends the commitment of freed VRAM.
+  `serve.ps1` sets them, a server started by hand does not (R207).
 - A layer split serializes a token: the second card adds memory, not decode speed. `-sm row` gave 1.4 t/s, peer copies do
   not exist on RDNA4 under Windows (D104, D138). Kernels that exchange halves through coherent host memory, without the runtime, do:
   a dense model went from 23 to 42 t/s (R191).
@@ -240,6 +243,7 @@ These notes replace the missing D147-D149 reports.
 - The Qwen4 target keeps graphs for three batch widths next to MTP: 3, 32 and 64 rows. A draft of another length pushes one out, and the next steps pay for a new graph (R204).
 - Rejected drafts are rolled back by replay on the device for `qwen4exp` and `qwen35` (`LLAMA_RS_REPLAY=0`: state snapshots);
   `qwen35moe` still uses snapshots.
+- The MTP draft of Qwen4 reads the tail of a prompt and what is written, never a whole prompt, so its context need not be as large as the target's: 32K tokens on ROCm (R207).
 - The MTP window: a row of the tail costs ~1 ms because the draft context decodes it. The device handoff has a limited
   number of rows; a tail of 913 aborted the server.
 - After a context checkpoint is restored, the MTP carry-over must be reset (`common/speculative.cpp`). The break for a

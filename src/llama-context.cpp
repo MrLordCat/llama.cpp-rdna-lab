@@ -5795,6 +5795,33 @@ bool llama_context_seq_rm(
     return ok;
 }
 
+bool llama_context_seq_make_room(llama_context * ctx, llama_seq_id seq_id, uint32_t n_room, uint32_t n_keep) {
+    llama_memory_t mem = llama_get_memory(ctx);
+    const llama_pos p_keep = mem ? mem->seq_room_pos(seq_id, n_room, n_keep) : -1;
+    if (p_keep < 0) {
+        return true;
+    }
+
+    // through host memory: the attention wants the cells of a sequence in one run, and this happens once in many
+    // thousand tokens (32K cells of qwen4exp: 21 MiB)
+    const int64_t t_start_us = ggml_time_us();
+    size_t size = 0;
+    if (mem->seq_rm(seq_id, 0, p_keep)) {
+        std::vector<uint8_t> data(llama_state_seq_get_size(ctx, seq_id));
+        size = data.size();
+        if (size > 0 && llama_state_seq_get_data(ctx, data.data(), size, seq_id) == size &&
+                llama_state_seq_set_data(ctx, data.data(), size, seq_id) > 0) {
+            LLAMA_LOG_INFO("%s: sequence %d keeps its cells from position %d on, %.1f MiB moved in %.1f ms\n", __func__,
+                    seq_id, p_keep, size / 1024.0 / 1024.0, (ggml_time_us() - t_start_us) / 1000.0);
+            return true;
+        }
+    }
+
+    LLAMA_LOG_WARN("%s: cannot move %.1f MiB of sequence %d, it starts again without a history\n", __func__, size / 1024.0 / 1024.0, seq_id);
+    mem->seq_rm(seq_id, -1, -1);
+    return false;
+}
+
 void llama_memory_seq_cp(
         llama_memory_t mem,
           llama_seq_id seq_id_src,

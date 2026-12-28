@@ -22,7 +22,6 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 
 | # | What | Expected | Read |
 | --- | --- | --- | --- |
-| - | **MTP for Qwen4 at 475K**, proposed to the user. About 225 MiB are missing on clean cards, 520 with a desktop of 427 MiB; the work buffers of the draft take 673 | about 1.5x at that context | [R206](docs/research/experiments/R206_tests_again.md) §7 |
 | 1 | **The first draft step and the target graph behind a gate.** The target only when it surely comes: a graph that ran for nothing spoils the recurrent state | up to -0.3 ms of a 10.8 ms round | [R200](docs/research/experiments/R200_no_idle_device.md) §7 |
 | 2 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link | [R198](docs/research/experiments/R198_expert_pool.md) §5 |
 | 3 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
@@ -49,7 +48,6 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | Muse answers a chat request with a GBNF grammar with HTTP 500 | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §6 |
 | **`llama-bench` stops on Muse Glimmer with "the two devices lost each other"**, 4 of 4 full sets, after 6-10 new contexts. The server, with one context, did not stop in 14 runs | [R206](docs/research/experiments/R206_tests_again.md) §6 |
 | An exchange between the cards that takes more than 1 s stops the server | [R191](docs/research/experiments/R191_two_cards_one_layer.md) |
-| Qwen4 with MTP at 256K moves 624 MiB to shared memory during a session, the limit of the bench is 512 | [R206](docs/research/experiments/R206_tests_again.md) §3 |
 | Q6 on one card cannot keep all experts in RAM: HIP on Windows fails near 24 GiB of pinned memory per process | [R198](docs/research/experiments/R198_expert_pool.md) |
 | The gate does not cover the halves under `LLAMA_TP=1` (Qwen3.8, Muse); they were compared by hand | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §5 |
 

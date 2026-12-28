@@ -94,7 +94,8 @@ session bench. They run the serve plan as users get it: no `defaults`, so warmup
 checkpoints and ngram-v2 stay as the plan has them. The context comes from the size of the run: 131,072 for
 `medium`; 486,400 (Qwen4) or the model's own 262,144 (Qwen3.8, NemoChonk) for `max` and `quick`. NemoChonk always
 reasons, so its lane adds room for that to every answer. `agent-q4-mtp-rocm`, `agent-q4-mtp-vulkan` and
-`agent-qwen38-mtp-rocm` are the same sessions on the `-Mtp` plans; their `max` is 262,144 (Qwen4) and 131,072 (Qwen3.8).
+`agent-qwen38-mtp-rocm` are the same sessions on the `-Mtp` plans; their `max` is 486,400 (Qwen4 on ROCm,
+since R207), and 262,144 (Qwen4 on Vulkan, Qwen3.8).
 Where MTP does not fit, a lane goes one context tier lower instead of close to the VRAM limit.
 
 ## Running

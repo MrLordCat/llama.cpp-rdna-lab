@@ -114,6 +114,12 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // R207: -1 when n_room more cells fit, else the first position to keep so that at most n_keep cells of the sequence stay
+    virtual llama_pos seq_room_pos(llama_seq_id seq_id, uint32_t n_room, uint32_t n_keep) const {
+        GGML_UNUSED(seq_id); GGML_UNUSED(n_room); GGML_UNUSED(n_keep);
+        return -1;
+    }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //

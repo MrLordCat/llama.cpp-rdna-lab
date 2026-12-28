@@ -96,6 +96,8 @@ static constexpr int32_t COMMON_MTP_SPARSE_CHUNK_DEFAULT  = 0;
 static constexpr bool    COMMON_MTP_DEFER_SPARSE_DEFAULT  = false;
 #endif
 
+static constexpr uint32_t COMMON_MTP_CTX_DEFAULT = 32768; // R207
+
 // D148: see common_speculative_prefill_tail (speculative.h)
 int32_t common_speculative_prefill_tail::tail_start(int32_t n_prompt, int32_t n_first) const {
     int32_t start = std::max(0, n_prompt - window);
@@ -1501,6 +1503,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            // R207: the draft context may be smaller than the one of the target
+            if (!chain_heads && batch.n_tokens > 0) {
+                const uint32_t n_ctx_dft = llama_n_ctx_seq(ctx_dft);
+                const uint32_t n_room    = (uint32_t) (batch.n_tokens + std::max(0, params.n_max) + 1);
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (first_added_pos[seq_id] >= 0 && n_room < n_ctx_dft) {
+                        llama_context_seq_make_room(ctx_dft, seq_id, n_room, std::min(n_ctx_dft/2, n_ctx_dft - n_room));
+                    }
+                }
+            }
+
             bool ok = true;
             const bool defer_sparse = device_handoff && !chain_heads &&
                     common_speculative_env_enabled(
@@ -2889,6 +2902,28 @@ common_speculative_init_result::common_speculative_init_result(
         cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, mtp_ctx_ubatch);
         LOG_INF("%s: MTP draft context n_ubatch=%u (target n_ubatch=%d, override with LLAMA_MTP_CTX_UBATCH)\n",
             __func__, cparams.n_ubatch, params.n_ubatch);
+
+        // R207: qwen4exp drafts from the tail of every prompt and from what was written, never from a whole prompt, so its
+        // context need not grow with the target's: at 475K that one held 603 MiB of KV and ~400 MiB of buffers for a few
+        // thousand tokens. When it is full its older half goes (llama_context_seq_make_room).
+        // LLAMA_MTP_CTX=N sets another size, 0 the size of the target
+        uint32_t mtp_ctx = 0;
+    #if defined(GGML_USE_HIP)
+        if (common_speculative_model_arch_is(model_tgt, "qwen4exp")) {
+            mtp_ctx = COMMON_MTP_CTX_DEFAULT;
+        }
+    #endif
+        if (const char * env = std::getenv("LLAMA_MTP_CTX")) {
+            mtp_ctx = (uint32_t) std::max(0, std::atoi(env));
+        }
+        const uint32_t n_ctx_tgt = llama_n_ctx(ctx_tgt);
+        if (mtp_ctx > 0 && cparams.n_seq_max == 1 && common_speculative_prefill_tail_rows(ctx_tgt).sparse_stride == 0) {
+            mtp_ctx = std::max(mtp_ctx, 4096u);
+            if (mtp_ctx < n_ctx_tgt) {
+                cparams.n_ctx = mtp_ctx;
+                LOG_INF("%s: MTP draft context n_ctx=%u (target n_ctx=%u, override with LLAMA_MTP_CTX)\n", __func__, mtp_ctx, n_ctx_tgt);
+            }
+        }
     }
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?

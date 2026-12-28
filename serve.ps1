@@ -135,6 +135,7 @@ $listed = Read-Devices
 # (a binary older than D168 ignores it: every card then counts as shared and keeps within its budget)
 $env:GGML_VK_FREE_OS = '1'
 try { $listedOs = Read-Devices } finally { Remove-Item env:GGML_VK_FREE_OS }
+$hipSmall = $env:LLAMA_HIP_SMALL -ne '0'   # R207: switches of the HIP runtime that leave ~140 MiB more on every card
 $gpus = @()
 foreach ($gpu in ($listed.Values | Sort-Object dev)) {
     # integrated GPUs share the RAM ("AMD Radeon(TM) Graphics", "Radeon 780M Graphics", "Intel(R) UHD Graphics")
@@ -151,12 +152,14 @@ foreach ($gpu in ($listed.Values | Sort-Object dev)) {
     # R173 section 3n: next to the same ggml buffers ROCm holds ~230 MB more than Vulkan (its pool, blocks kept by
     # the HIP resource cache, the kernel code), and its physical total reads 113 MiB below Vulkan's heap. Q6 on two
     # cards with everything in VRAM peaked at 16,183 MB there and read prompts at 1900-2000 t/s instead of ~4500.
-    if ($gpu.dev -like 'ROCm*') { $limit -= 120 }
+    # R207: about 140 of it is gone with the switches of the runtime below
+    $held = if ($hipSmall) { 0 } else { 120 }
+    if ($gpu.dev -like 'ROCm*') { $limit -= $held }
     $limitLast = [math]::Min($limit, $gpu.free + 60)
     # R194: an idle program is not a desktop. AMD Software with 78 MiB on the first card cost Q6 two expert layers (3873 / 85
     # instead of 4721 / 96). With 89 MiB held there the plan of a clean card ran at 4690 / 96 without a spill. The last card
     # and Vulkan were not tested and keep the rule above.
-    if ($gpu.dev -like 'ROCm*' -and $others -ge 64 -and $others -lt 128) { $limit = $gpu.total - 350 - 120 - $others }
+    if ($gpu.dev -like 'ROCm*' -and $others -ge 64 -and $others -lt 128) { $limit = $gpu.total - 350 - $held - $others }
     # 12-15: the card that holds the output layer spills where the other one does not. Q6 at 98K, measured peaks:
     # 15,745 on the first card read prompts at 4856 t/s, while 15,724 on the last card gave 1708-4805 t/s from run
     # to run (its logits and output buffers come on top of the counted peak). Keep the last card inside the budget.
@@ -196,6 +199,13 @@ if (-not (Test-Path $file)) {
 # --------------------------------------------------------------------------- plan
 $n = $gpus.Count
 $env_ = [ordered]@{ GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM = '1' }
+if ($hipSmall -and $gpus[0].dev -like 'ROCm*') {
+    # R207: blocks for small allocations (125 MiB per card), a smaller staging buffer per queue, and freed VRAM goes back
+    # to the card instead of into a cache of the runtime
+    $env_.GPU_MAX_SUBALLOC_SIZE = '0'
+    $env_.GPU_STAGING_BUFFER_SIZE = '1'
+    $env_.GPU_RESOURCE_CACHE_SIZE = '0'
+}
 $args_ = @()
 $kvType = 'f8_e4m3'
 $kvTypeK = ''   # the keys, where they differ from $kvType
@@ -226,15 +236,22 @@ function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [i
     if ($first -and $w + $p.emb + 3072 -le $free) { $w += $p.emb }
     if ($kRam -gt 0) { for ($i = $p.L - $kRam; $i -lt $p.L; $i++) { $w -= $p.ex[$i] } }
     $w *= $p.pad
-    $ctx = $p.rs + $ctxK * $p.idx * ($b - $a) / $p.L
+    $ctx = $p.rs + $ctxK * $p.idx * $attnC / $p.attn   # R207: only the attention layers have an indexer cache
     if (-not $kvRam) { $ctx += $ctxK * ($p.kv / $p.attn) * $attnC }
     # R176: 495 holds the QSA slice's mask and scores at 98K and chunk 1024 (288 MiB); $qsaChunk keeps them there up
     # to ~780K, past that they grow. The decode buffer gathers every pooled key (0.125 MiB per 1K) and one re-pool
     # slice: +57 MiB at 475K over 98K.
     $fixed = 65 + 495 + $qsaExtra + $(if ($kvRam) { 261 } else { 157 }) + 0.15 * [math]::Max(0, $ctxK - 96) + $ngramMiB
     if ($kRam -gt 0) { $fixed += 1.06 * $p.ex[$p.L - 1] + $kRam * $p.S }
-    if ($last -and $mtp) { $w += $p.mtpw; $fixed += 673 + $ctxK * $(if ($kvRam) { 0.27 } else { 1.27 }) }
+    if ($last -and $mtp) { $w += $p.mtpw; $fixed += Draft-Need $kvRam }
     return $w + $ctx + $fixed
+}
+
+# MiB of the MTP draft context of Qwen4 next to its block. R207: on ROCm it holds 32K tokens whatever the context, which takes
+# 215 with its buffers at 256K and 475K; before, and with $env:LLAMA_MTP_CTX = '0', it was as large as the target's
+function Draft-Need([bool]$kvRam) {
+    if ($gpus[0].dev -like 'ROCm*' -and $env:LLAMA_MTP_CTX -ne '0') { return 250 }
+    return 673 + $ctxK * $(if ($kvRam) { 0.27 } else { 1.27 })
 }
 
 $halves = $false
@@ -315,6 +332,7 @@ if ($Model -eq 'nemochonk') {
         $held = $p.fix[$i] + $p.perK[$i] * $ctxK
         if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $ctxK }
         if ($i -eq 1 -and $halves) { $held -= $p.halfOut }   # R203: the first card holds that half
+        if ($hipSmall) { $held -= 140 }                      # R207
         $a = [int][math]::Floor(($room - $held) / 50) * 50
         # below that the prompt buffers (2.9 GiB and headroom), the ring (1.6) and a useful cache do not fit
         if ($a -lt 6000) { throw "$($g.dev): $a MiB left for the expert arena, the plan needs 6000; lower -Ctx or close programs that use this card" }
@@ -357,12 +375,18 @@ if ($Model -eq 'nemochonk') {
         $plan = Find-Plan $false
         if ($Mtp) {
             $planM = Find-Plan $true
+            if ($planM.rank -gt 0 -and $gpus[0].dev -like 'ROCm*' -and $env:LLAMA_OUTPUT_HALVES -ne '0') {
+                # R207: at 475K it only fits with the output matrix on both cards (R203)
+                $halves = $true
+                $planH = Find-Plan $true
+                if ($planH.rank -eq 0) { $planM = $planH } else { $halves = $false }
+            }
             if ($planM.rank -gt $plan.rank -or $planM.k -gt $plan.k) {
                 # D168, Q6 on 2x16 GB: MTP needs ~1.7 GB more on the last card. With 5 expert layers in RAM it read
                 # prompts at 1632 t/s and wrote 86 (4780 / 103 without MTP, all in VRAM); over-committing the card
                 # instead ran once at 4470 / 132, but one layer more on a card dropped a 64K prompt to 427 t/s
                 $Mtp = $false
-                $notes += "MTP is off: its block and draft buffers (~$([int]($p.mtpw + 673 + $ctxK * 1.27)) MiB) do not fit next to this model; with KV or experts moved to RAM for it, prompt reading drops ~3x"
+                $notes += "MTP is off: its block and draft buffers (~$([int]($p.mtpw + (Draft-Need $false))) MiB) do not fit next to this model; with KV or experts moved to RAM for it, prompt reading drops ~3x"
             } else {
                 $plan = $planM
             }
@@ -467,7 +491,7 @@ if ($Model -eq 'nemochonk') {
             # D164 (32 GB): the MTP block, its draft context and KV (the KV in RAM: 0.27 MiB per 1K) take VRAM from
             # the experts, and where that put layers on disk Qwen4 Q4 wrote 53.6 t/s with MTP, 62.2 without. With no
             # layer on disk MTP pays on 64 GB (D169 section 16).
-            $oneM = & $planOne ($p.mtpw + 673 + 0.27 * $ctxK)
+            $oneM = & $planOne ($p.mtpw + (Draft-Need $true))
             if ($oneM.kv -ge 0 -and $oneM.kd -eq 0) {
                 $one = $oneM
             } else {
@@ -480,7 +504,7 @@ if ($Model -eq 'nemochonk') {
             # R180: what the layers above leave of the card is one block, the expert arena (R177): prompts borrow it for
             # their buffers, answers cache experts in all of it.
             # 1040: recurrent state, decode buffers, the block cache of the KV and what the runtime holds (two plans)
-            $left = $gpus[0].free - $margin - $ctxK * $p.idx - 1040
+            $left = $gpus[0].free - $margin - $ctxK * $p.idx - $(if ($hipSmall) { 900 } else { 1040 })
             if ($kd -eq 0) {
                 # R198: all cached experts are one pool, so a layer that is in VRAM whole only wastes room on experts nobody asks
                 # for: as many layers in RAM as can be pinned
@@ -495,7 +519,7 @@ if ($Model -eq 'nemochonk') {
                     $Mtp = $false
                     $notes += 'MTP is off: too few experts of this model fit next to it on one card, it wrote 7% slower with it (R198)'
                 }
-                if ($Mtp) { $left -= $p.mtpw + 673 + 0.27 * $ctxK }
+                if ($Mtp) { $left -= $p.mtpw + (Draft-Need $true) }
             } else {
                 $left -= $dense + $kv * $p.E
                 if ($Mtp) {

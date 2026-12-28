@@ -286,6 +286,7 @@ ROCm: 2026-12-28 ([R206](research/experiments/R206_tests_again.md)), Muse Glimme
 | Qwen4-35B-A3B Q4 | ROCm | yes | 256K | 232,608 in 37.3 s | 6244 t/s | 0.36 / 3.89 s | 1.07 s | 173 / 164 t/s | 518 t/s | 3,964 | 40 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 232,608 in 55.2 s | 4215 t/s | 0.53 / 6.05 s | 1.80 s | 108 / 110 t/s | 362 t/s | 5,063 | 63 s |
 | Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456,460 in 86.3 s | 5296 t/s | 0.41 / 5.07 s | 1.56 s | 87 / 87 t/s | 396 t/s | 1,227 | 64 s |
+| Qwen4-35B-A3B Q4 | ROCm | yes | **475K** | 456,460 in 84.8 s | 5392 t/s | 0.48 / 4.84 s | 1.46 s | 151 / 142 t/s | 458 t/s | 2,491 | 48 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456,460 in 120.1 s | 3804 t/s | 0.55 / 6.47 s | 2.41 s | 66 / 65 t/s | 298 t/s | 1,486 | 89 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 101,776 in 55.4 s | 1839 t/s | 0.48 / 13.43 s | 2.71 s | 52 / 50 t/s | 284 t/s | 26 | 113 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 101,776 in 56.6 s | 1797 t/s | 0.71 / 14.19 s | 2.41 s | 97 / 85 t/s | 335 t/s | 2,838 | 84 s |
@@ -300,7 +301,7 @@ ROCm: 2026-12-28 ([R206](research/experiments/R206_tests_again.md)), Muse Glimme
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
 - MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs
-  one context tier lower: 256K for Qwen4 (at 475K the plan turns MTP off), 128K for NemoChonk.
+  one context tier lower: 256K for Qwen4 on Vulkan, 128K for NemoChonk. On ROCm Qwen4 has room for it at 475K since [R207](research/experiments/R207_mtp_at_475k.md).
 - Qwen3.8 with MTP on ROCm crashed in part of the earlier sessions. The cause, a pointer past the end of the staging buffer,
   is fixed ([R178](research/experiments/R178_agent_sessions.md), "With MTP"); the row is from a session after the fix.
 - NemoChonk and Muse Glimmer reason before every answer (`reasoning_effort` low); their answers are 2-4 times longer.
@@ -314,7 +315,8 @@ ROCm: 2026-12-28 ([R206](research/experiments/R206_tests_again.md)), Muse Glimme
   ([R185](research/experiments/R185_experts_on_the_cpu.md)), since [R195](research/experiments/R195_nemochonk_short_prompts.md) in short prompts, too. On 2026-12-23 it wrote 40 / 43 and 37 / 40 t/s.
 - Since [R183](research/experiments/R183_side_requests.md) the title request starts after 0.18 s (before: 0.79 s at 128K, 2.29 s at 475K) and the turn after the side requests
   after 0.23 and 0.45 s (0.76 and 1.88 s).
-- ROCm, Qwen4: shared memory grows by 446 MiB during the session at 475K and by 624 MiB with MTP at 256K, against a limit of 512. Speed and answers do not suffer.
+- ROCm, Qwen4: shared memory grows by 446 MiB during the session at 475K (444 with MTP), against a limit of 512. Speed and answers do not suffer.
+  With MTP at 256K it was 624 MiB until [R207](research/experiments/R207_mtp_at_475k.md) and is 0 since; the row above is from before, a run after it gave 6132 t/s and 164 t/s.
 
 Before the fixes of R178 a Qwen4 turn started after 0.54 s at 128K (worst 27 s) and after about 1.5 s at 475K, where the
 session did not finish. The older bench (`lab longctx`, 2026-12-22,

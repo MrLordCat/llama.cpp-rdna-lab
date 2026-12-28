@@ -73,6 +73,8 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    llama_pos seq_room_pos(llama_seq_id seq_id, uint32_t n_room, uint32_t n_keep) const override;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load

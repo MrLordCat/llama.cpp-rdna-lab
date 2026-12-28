@@ -23,6 +23,7 @@ RUNS_DIR = paths.ROOT / "build_logs" / "lab" / "lanes"
 MIN_FREE_RAM_MIB = 8192
 DEVICE_RE = re.compile(r"using device ((?:Vulkan|ROCm)\d) \(")
 N_CTX_RE = re.compile(r"^llama_context: n_ctx\s*=\s*(\d+)", re.M)
+DRAFT_CTX_RE = re.compile(r"MTP draft context n_ctx=(\d+)")
 
 def _now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -104,7 +105,8 @@ def _check_expectations(resolved: lanes.ResolvedLane, log_text: str) -> list[str
     if expect.get("n_ctx_from_plan"):
         plan_ctx = _argv_get(resolved.argv, "-c")
         if plan_ctx is not None:
-            found_ctx = sorted({int(v) for v in N_CTX_RE.findall(log_text)})
+            # R207: the context of the MTP drafts may be smaller, and the log says so
+            found_ctx = sorted({int(v) for v in N_CTX_RE.findall(log_text)} - {int(v) for v in DRAFT_CTX_RE.findall(log_text)})
             if found_ctx != [int(plan_ctx)]:
                 problems.append(
                     f"server log n_ctx {found_ctx} does not match the plan -c {plan_ctx}"

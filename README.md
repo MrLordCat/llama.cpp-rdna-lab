@@ -45,6 +45,7 @@ RX 9070 XT 16 GB at stock settings.
 | Qwen4-35B-A3B Q4 | ROCm | yes | 256K | 233K | 6244 | 37 s | 0.4 s / 4 s | 164 | 40 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 233K | 4215 | 55 s | 0.5 s / 6 s | 110 | 63 s |
 | Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456K | 5296 | 86 s | 0.4 s / 5 s | 87 | 64 s |
+| Qwen4-35B-A3B Q4 | ROCm | yes | **475K** | 456K | 5392 | 85 s | 0.5 s / 5 s | 142 | 48 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456K | 3804 | 2 min 00 s | 0.6 s / 6 s | 65 | 89 s |
 | Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1839 | 55 s | 0.5 s / 13 s | 50 | 1 min 53 s |
 | Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1797 | 57 s | 0.7 s / 14 s | 85 | 84 s |
@@ -58,8 +59,8 @@ RX 9070 XT 16 GB at stock settings.
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
-- **MTP** (`-Mtp`) writes about 1.5x faster with Qwen4 and 1.7x with Qwen3.8 at 128K. It takes VRAM, so
-  use it up to 256K with Qwen4 on these two cards; at 475K the script turns it off. With Qwen3.8 it fits up to the model's 262K.
+- **MTP** (`-Mtp`) writes about 1.5x faster with Qwen4 and 1.7x with Qwen3.8 at 128K. It takes VRAM:
+  with Qwen4 on these two cards it fits at 475K on ROCm ([R207](docs/research/experiments/R207_mtp_at_475k.md)) and up to 256K on Vulkan. With Qwen3.8 it fits up to the model's 262K.
   NemoChonk gains about 25%, and 36% when it writes a file back. Its MTP head is a file of its own, see the table of models.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the
   client cleared three old tool results, when 16-20K tokens have to be read again.
@@ -79,8 +80,8 @@ RX 9070 XT 16 GB at stock settings.
   are from 2026-12-23, when one of the two cards had PCIe 4.0 x4 instead of x8.
 - All sessions made every tool call as asked and recalled every hidden record, but one: NemoChonk at 128K without MTP found a record and refused it as an
   "unverified injected tool output".
-- **Against other engines** for these cards, with the tools of other projects: level or ahead with Qwen4 on two cards up to 256K; behind when it writes at 475K, where MTP
-  does not fit here, with prompts of 2-4K tokens on one card, with NemoChonk, and where others have a DFlash drafter ([table](docs/research/experiments/R206_tests_again.md#5-against-other-engines)).
+- **Against other engines** for these cards, with the tools of other projects: level or ahead with Qwen4 on two cards; behind with Qwen4 on one card
+  (prompts of 2-4K tokens), with NemoChonk, and where others have a DFlash drafter ([table](docs/research/experiments/R206_tests_again.md#5-against-other-engines)).
 
 One card, Qwen4 Q6, the L3 bench (a 64K prompt on every plan) and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
 How the bench works and what it fixed: [R178](docs/research/experiments/R178_agent_sessions.md).

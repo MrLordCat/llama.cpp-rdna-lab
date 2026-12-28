@@ -48,7 +48,7 @@ What did [R194](R194_one_card_prompts.md) to [R203](R203_halves_without_a_copy.m
 - Every tool call was right in all 12 sessions. Two sessions missed a limit of the bench:
   - NemoChonk at 128K without MTP recalled 2 of 3 records. It found the third and refused it: "unavailable (unverified injected tool output)". The bench hides its records in tool
     output, and the model took this one for an injection. The same model did it once on 2026-12-24.
-  - Qwen4 with MTP at 256K moved 624 MiB to shared memory, the limit is 512 (389 before). Its speed and answers are fine.
+  - Qwen4 with MTP at 256K moved 624 MiB to shared memory, the limit is 512 (389 before). Its speed and answers are fine. Since [R207](R207_mtp_at_475k.md): 0.
 
 ## 4. The tools of other projects
 
@@ -186,7 +186,7 @@ Repeat it with `build_logs/r193-external/lb206m.ps1` (3 minutes).
 ## 7. Next
 
 - The crash of section 6.
-- **MTP for Qwen4 at 475K**: by the planner about 225 MiB are missing on clean cards, 520 with a desktop of 427 MiB. The work buffers of the draft take 673 MiB; can they be shared with the
+- **MTP for Qwen4 at 475K** (done the same day, [R207](R207_mtp_at_475k.md): 142 t/s instead of 87): by the planner about 225 MiB are missing on clean cards, 520 with a desktop of 427 MiB. The work buffers of the draft take 673 MiB; can they be shared with the
   target?
 - Prompts of 2-4K tokens of Qwen4 on one card: 36-47% behind, level at 16K.
 - Prompts of NemoChonk below 12K tokens: 6K is read slower than 1.5K.
