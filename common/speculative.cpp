@@ -2909,7 +2909,8 @@ common_speculative_init_result::common_speculative_init_result(
         // LLAMA_MTP_CTX=N sets another size, 0 the size of the target
         uint32_t mtp_ctx = 0;
     #if defined(GGML_USE_HIP)
-        if (common_speculative_model_arch_is(model_tgt, "qwen4exp")) {
+        // R210: so does nemochonk, whose draft context took 1.8 GiB at 475K
+        if (common_speculative_model_arch_is(model_tgt, "qwen4exp") || common_speculative_model_arch_is(model_tgt, "nemochonk")) {
             mtp_ctx = COMMON_MTP_CTX_DEFAULT;
         }
     #endif

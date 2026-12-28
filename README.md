@@ -4,8 +4,8 @@
 > The repository is not abandoned. I will continue to maintain it when necessary and may still make smaller fixes or improvements, but larger optimization and research work will resume when resources allow.
 
 A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) for **AMD Radeon RX 9000
-(RDNA4) 16 GB cards** on Vulkan and ROCm. It runs Qwen4-35B-A3B and Qwen3.8-27B on one or
-two cards, NemoChonk Nano 95B-A7B and Muse Glimmer 1.5 30B on two, with long prompts (whole
+(RDNA4) 16 GB cards** on Vulkan and ROCm. It runs Qwen4-35B-A3B, NemoChonk Nano 95B-A7B and Qwen3.8-27B
+on one or two cards, Muse Glimmer 1.5 30B on two, with long prompts (whole
 repositories, agent tool output). Two scripts build it and start it with settings picked for your machine.
 
 ## What is different
@@ -19,8 +19,8 @@ repositories, agent tool output). Two scripts build it and start it with setting
 - **8-bit KV cache on Vulkan** (`f8_e4m3`), half the size of f16. Upstream aborts with it
   on Vulkan ([#32315](https://github.com/ggml-org/llama.cpp/issues/32315)).
 - **Bigger than VRAM, still fast.** KV cache and MoE experts can live in RAM or be read
-  from the NVMe drive. Qwen4 Q6 with a 98K context runs on **one** 16 GB card, and NemoChonk
-  Nano, 50 GB of weights, on two with a 256K context.
+  from the NVMe drive. Qwen4 Q6 and NemoChonk Nano, 50 GB of weights, run on **one** 16 GB card
+  with a 475K context (ROCm, 64 GB of RAM, [R210](docs/research/experiments/R210_one_card_475k.md)).
 - **Sized to your machine.** On Windows the fork sees what the desktop and other apps
   hold on each card and warns before Windows silently moves memory to shared RAM.
   `serve.ps1` / `serve.sh` pick where the weights, KV and experts go.
@@ -134,7 +134,7 @@ The result is `build-vulkan/bin/llama-server`. If PowerShell refuses to run scri
 | `q4` | Qwen4-35B-A3B UD-Q4_K_M, faster, less RAM | `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B` | 33 GB |
 | `qwen38` | Qwen3.8-27B, one card | `hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-IQ4_XS*" --local-dir models` | 13 GB |
 | `qwen38` | Qwen3.8-27B, two cards | `hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_M*" --local-dir models` | 15 GB |
-| `nemochonk` | NemoChonk Nano 95B-A7B UD-Q4_K_XL: `serve.ps1` only, ROCm build, two 16 GB cards, 64 GB RAM | `hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "UD-Q4_K_XL/*" --local-dir models/NemoChonk-Nano-95B-A7B` | 50 GB |
+| `nemochonk` | NemoChonk Nano 95B-A7B UD-Q4_K_XL: `serve.ps1` only, ROCm build, one or two 16 GB cards, 64 GB RAM | `hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "UD-Q4_K_XL/*" --local-dir models/NemoChonk-Nano-95B-A7B` | 50 GB |
 | `muse` | Muse Glimmer 1.5 30B UD-Q6_K_XL: `serve.ps1` only, ROCm build, two 16 GB cards | `hf download unsloth/Muse-Glimmer-1.5-30B-GGUF --include "*UD-Q6_K_XL*" --local-dir models/Muse-Glimmer-1.5-30B/UD-Q6_K_XL` | 24 GB |
 
 For `nemochonk -Mtp` also: `hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "mtp-*Q8_0.gguf" --local-dir models/NemoChonk-Nano-95B-A7B` (3.4 GB).
@@ -190,7 +190,7 @@ Tips:
 - Long contexts on one card: `q4` with `-Ctx 163840` or `-Ctx 204800` keeps 11 and 10 expert
   layers in VRAM. A 94K and a 189K prompt read at 2611 and 2394 t/s and write at 68 and 65 t/s,
   answers correct ([V174](docs/research/experiments/V174_one_card_oom_external_report.md) §10.2).
-- One card with `q6`: the first start writes a padded copy of the disk-resident experts
+- One card with `q6` on Vulkan: the first start writes a padded copy of the disk-resident experts
   (~10 GB, `.vkpad`) next to the model.
 - To run your own command, start from the one the script prints. Every switch is listed in
   [docs/research/ENV_VARS.md](docs/research/ENV_VARS.md). Do not add `--no-mmap`.

@@ -210,16 +210,21 @@ LMOE_DEV int lmoe_dot(const lmoe_w4 & w, const int * x) {
 // CLOCK policy this one shares. What is new: a missing expert gets its slot at once but not its weights. It is computed
 // on the CPU now, and a copy into the slot runs in the background. Two tables say which slots hold what the map promises:
 // want[s] is the ticket of the slot's owner, filled[s], written by the copies, that of the last expert that reached it.
+// R210: with last_g (the call that used each expert last) a missing expert only gets a slot when it was used later than the
+// expert it would replace. The CPU computes the others and nothing is copied. On one card NemoChonk misses 70 experts per token,
+// and most of them are not asked for again soon: a third of the copies gives the same hits, and the copies had taken
+// the bandwidth of the RAM from the threads that compute.
 static __global__ void ggml_lmoe_begin_kernel(const char * x, const size_t x_stride, const char * ids, const size_t ids_nb0,
         const size_t ids_nb1, const char * w, const size_t w_nb0, const size_t w_nb1, const int n_used, const int n_tok,
         ggml_lmoe_block * x_out, float * w_out, int32_t * loc, uint32_t * seq, int32_t * meta, uint32_t * want_g, const uint32_t * filled_g,
-        const int n_exp, const int cap, const int S, ggml_lmoe_box * box, const uint64_t job, const float inv_limit, const float limit) {
+        int32_t * last_g, const int n_exp, const int cap, const int S, ggml_lmoe_box * box, const uint64_t job, const float inv_limit, const float limit) {
     extern __shared__ int32_t lds[];
     const int n_in = n_used * n_tok;
 
-    // lds: map[n_exp] owner[cap] ref[cap] use[cap] want[cap] filled[cap] midx[cap] ids[n_in] n_miss
+    // lds: map[n_exp] owner[cap] ref[cap] use[cap] want[cap] filled[cap] midx[cap] ids[n_in] last[n_in] n_miss call
     const int n_state = meta ? n_exp + 3 * cap : 0;
     int32_t * ids_l   = lds + (meta ? n_state + 3 * cap : 0);
+    int32_t * last_l  = ids_l + n_in;
     for (int k = threadIdx.x; k < n_state; k += blockDim.x) {
         lds[k] = meta[k];
     }
@@ -237,6 +242,8 @@ static __global__ void ggml_lmoe_begin_kernel(const char * x, const size_t x_str
         w_out[i] = *(const float *) (w + t * w_nb1 + k * w_nb0);
         if (!meta) {
             loc[i] = e;
+        } else if (last_g) {
+            last_l[i] = last_g[e];
         }
     }
     __syncthreads();
@@ -259,7 +266,7 @@ static __global__ void ggml_lmoe_begin_kernel(const char * x, const size_t x_str
             }
         }
     }
-    int32_t * n_miss_l = ids_l + n_in;
+    int32_t * n_miss_l = last_l + n_in;
     if (meta && threadIdx.x == 0) {
         int32_t * map    = lds;
         int32_t * owner  = map + n_exp;
@@ -285,8 +292,8 @@ static __global__ void ggml_lmoe_begin_kernel(const char * x, const size_t x_str
         uint32_t ticket = want_g[cap];
         for (int i = 0; i < n_in; i++) {
             const int e = ids_l[i];
-            int s = map[e];
-            if (s < 0) {
+            int s = map[e];  // -1: not cached, below: as well, and it is number -2 - s of this request
+            if (s == -1) {
                 for (;;) {
                     if (use[hand] != call) {
                         if (ref[hand] == 0) {
@@ -296,37 +303,55 @@ static __global__ void ggml_lmoe_begin_kernel(const char * x, const size_t x_str
                     }
                     hand = hand + 1 == S ? 0 : hand + 1;
                 }
-                s = hand;
-                hand = hand + 1 == S ? 0 : hand + 1;
-                if (owner[s] >= 0) {
-                    map[owner[s]] = -1;
+                // the hand stays at a slot that is not given away. A cache that was emptied counts its calls anew
+                if (!last_g || owner[hand] < 0 || (last_l[i] < call && last_l[i] > use[hand])) {
+                    s = hand;
+                    hand = hand + 1 == S ? 0 : hand + 1;
+                    if (owner[s] >= 0) {
+                        map[owner[s]] = -1;
+                    }
+                    owner[s] = e;
+                    map[e]   = s;
+                    want[s]  = (int32_t) ++ticket;
                 }
-                owner[s] = e;
-                map[e]   = s;
-                want[s]  = (int32_t) ++ticket;
             }
-            if (want[s] == filled[s]) {
+            if (s >= 0 && want[s] == filled[s]) {
                 loc[i] = s;
             } else {
-                if (use[s] != call) {
-                    midx[s] = n_miss;
-                    box->miss_e[n_miss] = e;
-                    box->miss_s[n_miss] = s;
-                    box->miss_w[n_miss] = (uint32_t) want[s];
-                    n_miss++;
+                int m = s >= 0 ? (use[s] == call ? midx[s] : -1) : -2 - s;
+                if (m < 0) {
+                    m = n_miss++;
+                    if (s >= 0) {
+                        midx[s] = m;
+                    } else {
+                        map[e] = -2 - m;
+                    }
+                    box->miss_e[m] = e;
+                    box->miss_s[m] = s;
+                    box->miss_w[m] = s >= 0 ? (uint32_t) want[s] : 0;
                 }
-                box->pair_m[n_pair] = midx[s];
+                box->pair_m[n_pair] = m;
                 box->pair_t[n_pair] = i / n_used;
                 loc[i] = -1 - n_pair;
                 n_pair++;
             }
-            ref[s] = 1;
-            use[s] = call;
+            if (s >= 0) {
+                ref[s] = 1;
+                use[s] = call;
+            }
+        }
+        if (last_g) {
+            for (int i = 0; i < n_in; i++) {
+                if (map[ids_l[i]] < 0) {
+                    map[ids_l[i]] = -1;
+                }
+            }
         }
         hdr[0] = hand;
         hdr[2] = n_miss;
         want_g[cap]   = ticket;
         n_miss_l[0]   = n_miss;
+        n_miss_l[1]   = call;
         if (n_miss > 0) {
             box->n_miss    = n_miss;
             box->n_pair    = n_pair;
@@ -352,6 +377,9 @@ static __global__ void ggml_lmoe_begin_kernel(const char * x, const size_t x_str
     }
     for (int k = threadIdx.x; k < cap; k += blockDim.x) {
         want_g[k] = (uint32_t) lds[n_state + k];
+    }
+    for (int i = threadIdx.x; last_g && i < n_in; i += blockDim.x) {
+        last_g[ids_l[i]] = n_miss_l[1];
     }
 }
 
@@ -794,7 +822,7 @@ void ggml_lmoe_scratch::assign(char * vram, ggml_lmoe_box * pinned, uint64_t tic
 }
 
 static size_t lmoe_lds_bytes(const ggml_lmoe_weights & w, int n_in) {
-    return ((w.meta ? (size_t) w.n_exp + 6 * (size_t) w.cap : 0) + n_in + 1) * sizeof(int32_t);
+    return ((w.meta ? (size_t) w.n_exp + 6 * (size_t) w.cap : 0) + 2 * (size_t) n_in + 2) * sizeof(int32_t);
 }
 
 bool ggml_lmoe_call_ok(const ggml_lmoe_weights & w, const ggml_lmoe_call & c) {
@@ -807,7 +835,7 @@ void ggml_lmoe_launch(const ggml_lmoe_scratch & s, const ggml_lmoe_weights & w, 
     const int n_in = c.n_used * c.n_tok;
     ggml_lmoe_box * box = w.meta ? s.box : nullptr;
     ggml_lmoe_begin_kernel<<<1, 256, lmoe_lds_bytes(w, n_in), stream>>>(c.x, c.x_stride, c.ids, c.ids_nb0, c.ids_nb1, c.w, c.w_nb0,
-            c.w_nb1, c.n_used, c.n_tok, s.x, s.w, s.loc, s.seq, w.meta, w.want, w.filled, w.n_exp, w.cap, w.slots, box, w.job, c.inv_limit, c.limit);
+            c.w_nb1, c.n_used, c.n_tok, s.x, s.w, s.loc, s.seq, w.meta, w.want, w.filled, w.last, w.n_exp, w.cap, w.slots, box, w.job, c.inv_limit, c.limit);
     LMOE_CHECK(hipGetLastError());
     ggml_lmoe_up_kernel<<<dim3(GGML_LMOE_NB_FF / LMOE_UP_WARPS, n_in), dim3(32, LMOE_UP_WARPS), 0, stream>>>(
             w.up, w.stride_up, s.loc, s.x, s.h, c.n_used, c.inv_limit, c.limit);

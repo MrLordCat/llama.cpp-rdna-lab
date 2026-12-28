@@ -29,7 +29,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - **Windows shows the link of a card's own bridge** (gen 5 x16), not the one to the CPU. Measure it: `build_logs/r191-tp/bw.exe`.
 - **RAM speed.** At 3200 MT/s this board (1.2 V, cannot be raised) crashed with bugcheck 0x7E in a plain CPU copy test; at 3000 the same test copied 0.86 TB without an error. After a change of the
   hardware run `ramcopy.py` (below) before any benchmark.
-- **Pinned memory.** Vulkan gets about half of the RAM; HIP about 24 GiB per process.
+- **Pinned memory.** Vulkan gets about half of the RAM; HIP about 24 GiB per process when it sees both cards, because each block is mapped on both. With one card visible
+  (`HIP_VISIBLE_DEVICES`) 31 GiB of 64 went well, and old blocks copied at 13.7 GB/s instead of 12.1 (R210).
 - **RAM flips bits.** Four mixed DIMMs at 3933 MT/s: 2 flips in 4.09 TB of plain CPU copies, 3 in 0.64 TB of KV states read
   from the cards (R183). About one start of NemoChonk in ten computes slightly other numbers until it is restarted, probably a weight damaged
   while loading (R185): repeat a mismatch in a new process before you look for a bug. Since R186 ROCm builds check the weights after
@@ -77,6 +78,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   helps the change (R204).
 - **Price a large change on a test bench first, with everything it touches:** the kernels it speeds up, prompts, memory at the context that is really used, and a whole session. Both cards on every layer of Qwen4 write 20% faster and
   win nothing in a session (R205).
+- **A tool that prints "the last run" lies when the run did not start.** Two arms equal to the last digit, or a missing line of peak memory, mean old numbers. Print the run's
+  own folder and its context, and nothing after an error (R210).
 - **Measure prompts of odd lengths.** Sweeps with 1024, 2048 and 4096 tokens missed that 2,100 to 4,000 took up to a third longer: round lengths took another path (R208).
 
 ## ROCm on Windows
@@ -200,6 +203,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   NemoChonk in a simulation). The lever is the time of a draft step (R188).
 - Send the input of a missing expert to the CPU, not the expert to the card: 3 KB instead of 3.2 MB, about 0.1 ms with 6 threads. Both sides
   need the same arithmetic to the bit, or the text depends on the cache (R185).
+- A missing expert is not worth a cache slot by itself. Copy it only if it was used later than the expert it replaces: a third of the copies, the same hits. On one card the copies
+  had taken the bandwidth of the RAM from the CPU threads, NemoChonk +20%; on two cards, with half the misses, it changes nothing (R210).
 - In a short prompt most experts serve a few tokens only. Sort the missing ones by tokens, let the link take the frequent and the CPU the rare ones, from both
   ends at once: 1000 tokens in 0.9 s instead of 3.0 (R195).
 - The answer uses other experts than the prompt: 3.2-3.7 of 8 shared with the last prompt tokens, 4.8-5.1 with the end of

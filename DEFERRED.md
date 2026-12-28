@@ -15,7 +15,7 @@ dropped the undervolt; at stock the Qwen3.8 ROCm texts are stable, R173 §3u).
 
 ## Next on ROCm (2026-12-27)
 
-The last finished work is [R207](docs/research/experiments/R207_mtp_at_475k.md) (MTP for Qwen4 at 475K), [R208](docs/research/experiments/R208_prompt_lengths.md) and [R209](docs/research/experiments/R209_nemochonk_4k_to_8k.md) (prompts of 2-8K tokens); [R204](docs/research/experiments/R204_short_ngram_drafts.md) (shorter ngram drafts) and [R205](docs/research/experiments/R205_qwen4_both_cards_measured.md) (both cards on every layer of Qwen4) were rejected. The user's focus is writing speed of the current models; no benchmark above
+The last finished work is [R210](docs/research/experiments/R210_one_card_475k.md) (one card with 475K of context), [R207](docs/research/experiments/R207_mtp_at_475k.md) (MTP for Qwen4 at 475K), [R208](docs/research/experiments/R208_prompt_lengths.md) and [R209](docs/research/experiments/R209_nemochonk_4k_to_8k.md) (prompts of 2-8K tokens); [R204](docs/research/experiments/R204_short_ngram_drafts.md) (shorter ngram drafts) and [R205](docs/research/experiments/R205_qwen4_both_cards_measured.md) (both cards on every layer of Qwen4) were rejected. The user's focus is writing speed of the current models; no benchmark above
 L3 with one run until the speed goals are reached. Gains are estimates unless a note measured them.
 
 ### Writing speed, in this order
@@ -47,7 +47,6 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | Muse answers a chat request with a GBNF grammar with HTTP 500 | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §6 |
 | **`llama-bench` stops on Muse Glimmer with "the two devices lost each other"**, 4 of 4 full sets, after 6-10 new contexts. The server, with one context, did not stop in 14 runs | [R206](docs/research/experiments/R206_tests_again.md) §6 |
 | An exchange between the cards that takes more than 1 s stops the server | [R191](docs/research/experiments/R191_two_cards_one_layer.md) |
-| Q6 on one card cannot keep all experts in RAM: HIP on Windows fails near 24 GiB of pinned memory per process | [R198](docs/research/experiments/R198_expert_pool.md) |
 | The gate does not cover the halves under `LLAMA_TP=1` (Qwen3.8, Muse); they were compared by hand | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §5 |
 
 ### Measurements that wait

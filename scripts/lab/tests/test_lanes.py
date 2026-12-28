@@ -69,6 +69,7 @@ EXPECTED_LANES = {
     "readme-q6-1card",
     "readme-q6-1card-rocm",
     "readme-q6-mtp-1card",
+    "readme-q6-mtp-1card-rocm",
     "readme-q6-rocm",
     "readme-qwen38",
     "readme-qwen38-1card",
@@ -387,6 +388,14 @@ class LaneConfigTests(unittest.TestCase):
         cfg = lanes.load_lane("readme-q4-1card")
         resolved = lanes.resolve_lane(cfg, lanes.Overrides(devices="Vulkan1"), self.fixture)
         self.assertEqual(argv.get(argv.parse(resolved.argv), "-dev"), "Vulkan1")
+
+    def test_plan_that_hides_a_card_keeps_its_device_name(self):
+        plan = json.loads(json.dumps(self.fixture))
+        plan["env"]["HIP_VISIBLE_DEVICES"] = "1"
+        plan["args"][plan["args"].index("-dev") + 1] = "ROCm0"
+        resolved = lanes.resolve_lane(lanes.load_lane("readme-q4-1card-rocm"), lanes.Overrides(devices="ROCm1"), plan)
+        self.assertEqual(argv.get(argv.parse(resolved.argv), "-dev"), "ROCm0")
+        self.assertEqual(resolved.env_extra["HIP_VISIBLE_DEVICES"], "1")
 
     def test_unknown_lane_and_plan_file(self):
         with self.assertRaises(lanes.LaneError):

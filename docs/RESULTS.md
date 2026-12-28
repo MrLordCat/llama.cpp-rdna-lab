@@ -106,6 +106,21 @@ published numbers of others: [R206](research/experiments/R206_tests_again.md); h
 | 2 | NemoChonk Nano 95B-A7B, 12K tokens | 2034 / 76, MTP | - | - | 100, MTP |
 | 2 | Muse Glimmer 1.5 30B Q6_K_XL, 11K tokens | 2166 / 45 | - | 2200 / 45 | 49 |
 
+### One card, 475K of context (ROCm, 2026-12-28)
+
+One RX 9070 XT, 8-bit KV, the plans of `serve.ps1 <model> -Ctx 486400 -Devices ROCm1`, 64 GB of RAM. Tokens per second, one run each
+([R210](research/experiments/R210_one_card_475k.md)).
+
+| Model | Writing after short prompts | Prompt that fills the context | Reading it | Writing after it |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4 | 99 | - | - | - |
+| Qwen4-35B-A3B Q4, MTP | 131 | 457K | 3392 (135 s) | 97-103 |
+| Qwen4-35B-A3B Q6 | 80 | - | - | - |
+| Qwen4-35B-A3B Q6, MTP | 90 | 457K | 3037 (150 s) | 76-80 |
+| **NemoChonk Nano 95B-A7B** Q4_K_XL | 55 | 429K | 1337 (321 s) | 45-46 |
+
+Qwen3.8 fits on one card up to about 48K of context, Muse Glimmer Q6 does not. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
+
 ### Long context, older measurements (2026-12-22)
 
 | Model | Machine | Context | Prompt | Reading | Writing |

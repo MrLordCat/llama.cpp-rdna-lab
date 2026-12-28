@@ -82,7 +82,10 @@ $presets = @{
     nemochonk = @{ name = 'NemoChonk-Nano-95B-A7B UD-Q4_K_XL'; moe = $true; ts = @(17, 24)
             ram = '17|18|19|20|22|23|24|25|27'; disk = '7|8|9|10|12|13|14|15|28|29|30|32|33|34'
             fix = @(6968, 6735); perK = @(2.11, 3.37); halfOut = 408   # R202: half of the output matrix
-            # R184: -Mtp. The MTP block is layer 40, its experts stay in its own file (the head of the model card)
+            # R210: one card. All experts outside VRAM, 17 layers in RAM (27 GiB) and 11 in the file cache
+            soloRam = '3|4|5|7|8|9|10|12|13|14|15|17|18|19|20|22|23'; soloDisk = '24|25|27|28|29|30|32|33|34|36|37'; soloFix = 5000
+            # R184: -Mtp. The MTP block is layer 40, its experts stay in its own file (the head of the model card). mtpPerK: of the draft
+            # context, which holds 32K tokens at most since R210
             mtpTs = @(17, 25); mtpDisk = '40'; mtpFix = @(0, 165); mtpPerK = @(0.9, 3.8)
             head = 'models/NemoChonk-Nano-95B-A7B/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf'
             hfHead = 'hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "mtp-*Q8_0.gguf" --local-dir models/NemoChonk-Nano-95B-A7B'
@@ -206,6 +209,10 @@ if ($hipSmall -and $gpus[0].dev -like 'ROCm*') {
     $env_.GPU_STAGING_BUFFER_SIZE = '1'
     $env_.GPU_RESOURCE_CACHE_SIZE = '0'
 }
+# R210: HIP maps pinned memory on every card the process sees, and with two cards it fails near 24 GiB per process. With one card visible
+# 31 GiB went well (half of 64 GB is what Windows lends a GPU), so a one-card plan hides the other card (HIP_VISIBLE_DEVICES, below)
+$hipPin = [math]::Min(0.44 * $ramMiB - 140, 23000)
+if ($n -eq 1 -and $ramMiB -ge 60000) { $hipPin = 0.47 * $ramMiB - 140 }
 $args_ = @()
 $kvType = 'f8_e4m3'
 $kvTypeK = ''   # the keys, where they differ from $kvType
@@ -309,28 +316,35 @@ if ($Model -eq 'nemochonk') {
     # from the mapped file. What is left of each card is one block (the expert arena): the prompt borrows it for its
     # buffers, decode caches experts in all of it. Two RX 9070 XT (x4 + x8), 64 GB: prompts 2000-2450 t/s from 30K to
     # 195K tokens, decode 48-50 t/s, 42 after a 195K prompt.
-    if ($n -ne 2 -or $gpus[0].dev -notlike 'ROCm*') { throw 'the nemochonk plan is for two 16 GB cards on the ROCm build' }
-    if ($ramMiB -lt 60000) { throw "the nemochonk plan pins 15 GB of RAM and needs as much again as file cache: 64 GB, this machine has $([int]($ramMiB / 1024)) GB" }
+    if ($n -gt 2 -or $gpus[0].dev -notlike 'ROCm*') { throw 'the nemochonk plan is for one or two 16 GB cards on the ROCm build' }
+    if ($ramMiB -lt 60000) { throw "the nemochonk plan pins 15 GB of RAM (28 with one card) and needs as much again as file cache: 64 GB, this machine has $([int]($ramMiB / 1024)) GB" }
+    # R210: everything but the experts takes 4.4 GiB, so one card holds the model with an arena of 8 to 10 GB: 475K of context with the f8
+    # KV in VRAM, prompts at 1870 t/s, writing at 55 (two cards 78). -Mtp gains 19% on two cards at 475K, on one only where text repeats
+    $solo = $n -eq 1
     if ($Mtp -and -not (Test-Path $p.head)) {
         $Mtp = $false
         $notes += "MTP is off: $($p.head) is missing; $($p.hfHead)"
     }
     if ($Ctx -le 0) { $Ctx = if ($Mtp) { 131072 } else { 262144 } }
     $ctxK = $Ctx / 1024.0
-    if ($Mtp -and $Ctx -gt 131072) {
-        $notes += 'MTP: past 128K of context this model writes no faster with it, except when it repeats text (R184)'
-    }
     if (-not $Devices) { $gpus = @($gpus | Sort-Object dev) }   # the RAM layers belong on the card with the wider link
-    $ts = if ($Mtp) { $p.mtpTs } else { $p.ts }
+    $ts = if ($solo) { @(1) } elseif ($Mtp) { $p.mtpTs } else { $p.ts }
     $batch = 8192; $ubatch = 8192
     $arena = @()
-    foreach ($i in 0, 1) {
+    $draftK = if ($env:LLAMA_MTP_CTX -eq '0') { $ctxK } else { [math]::Min($ctxK, 32) }
+    foreach ($i in 0..($n - 1)) {
         $g = $gpus[$i]
         # the WDDM budget of a 16 GB card is 15421 MiB; past it the driver moves buffers to RAM and prompts run 2-10x
         # slower. The plan aims 41 MiB under it
         $room = [math]::Min(15380, $g.total - 700) - $(if ($g.others -ge 64) { [int](1.25 * $g.others) } else { 0 })
-        $held = $p.fix[$i] + $p.perK[$i] * $ctxK
-        if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $ctxK }
+        if ($solo) {
+            $held = $p.soloFix + ($p.perK[0] + $p.perK[1]) * $ctxK
+            # 150: what the graphs of drafts of other lengths add during a session
+            if ($Mtp) { $held += $p.mtpFix[1] + ($p.mtpPerK[0] + $p.mtpPerK[1]) * $draftK + 150 }
+        } else {
+            $held = $p.fix[$i] + $p.perK[$i] * $ctxK
+            if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $draftK }
+        }
         if ($i -eq 1 -and $halves) { $held -= $p.halfOut }   # R203: the first card holds that half
         if ($hipSmall) { $held -= 140 }                      # R207
         $a = [int][math]::Floor(($room - $held) / 50) * 50
@@ -340,18 +354,18 @@ if ($Model -eq 'nemochonk') {
             # R202, R203: each card holds half of the output matrix and computes its half of the logits, with MTP 81 -> 88 t/s.
             # $env:LLAMA_OUTPUT_HALVES = '0' turns it off
             $less = [int][math]::Floor(($room - $held - $p.halfOut) / 50) * 50
-            $halves = $env:LLAMA_OUTPUT_HALVES -ne '0' -and $less -ge 6000
+            $halves = -not $solo -and $env:LLAMA_OUTPUT_HALVES -ne '0' -and $less -ge 6000
             $env_.LLAMA_OUTPUT_HALVES = "$([int]$halves)"
             if ($halves) { $a = $less }
         }
         $arena += "$($g.dev)=$a"
-        $cardLines += "{0}: {1} layers, expert arena {2:N0} MiB" -f $g.dev, $ts[$i], $a
+        $cardLines += "{0}: {1} layers, expert arena {2:N0} MiB" -f $g.dev, $(if ($solo) { 'all' } else { $ts[$i] }), $a
     }
-    $env_.LLAMA_VK_EXPERTS_HOST = "blk[.]($($p.ram))[.]ffn_(up|down)_exps"
-    $env_.LLAMA_VK_EXPERTS_DISK = "blk[.]($($p.disk)$(if ($Mtp) { "|$($p.mtpDisk)" }))[.]ffn_(up|down)_exps"
+    $env_.LLAMA_VK_EXPERTS_HOST = "blk[.]($(if ($solo) { $p.soloRam } else { $p.ram }))[.]ffn_(up|down)_exps"
+    $env_.LLAMA_VK_EXPERTS_DISK = "blk[.]($(if ($solo) { $p.soloDisk } else { $p.disk })$(if ($Mtp) { "|$($p.mtpDisk)" }))[.]ffn_(up|down)_exps"
     $env_.GGML_CUDA_EXPERT_ARENA = $arena -join ','
     $env_.GGML_CUDA_EXPERT_PREFETCH_DEPTH = '2'
-    $tier = 'experts: 5 layers in VRAM, 9 in RAM, 14 on disk'
+    $tier = if ($solo) { 'experts: 0 layers in VRAM, 17 in RAM, 11 on disk' } else { 'experts: 5 layers in VRAM, 9 in RAM, 14 on disk' }
     $notes += 'the first prompt after a start reads the disk layers from the drive (~20 s once); later ones find them in the file cache'
 } elseif ($p.moe) {
     if ($Ctx -le 0) { $Ctx = 98304 }
@@ -476,8 +490,7 @@ if ($Model -eq 'nemochonk') {
             # pool mask is gone, 323 before) and, with layers on disk, the pinned disk ring (2 x 224 MiB) and the
             # decode staging (64 of 256 experts of the largest layer, ~0.31 E). On 32 GB that moves one RAM layer
             # to disk.
-            # R198: HIP on Windows fails near 24 GiB of pinned memory per process, whatever the RAM (Q6 with all experts in RAM, 24.6 GiB)
-            $pinCap = if ($gpus[0].dev -like 'ROCm*') { [math]::Min(0.44 * $ramMiB - 140, 23000) - $hostKv } else { 0.44 * $ramMiB - $hostKv - 70 }
+            $pinCap = if ($gpus[0].dev -like 'ROCm*') { $hipPin - $hostKv } else { 0.44 * $ramMiB - $hostKv - 70 }
             $kr = [math]::Max(0, [math]::Min($p.L - $kv, [math]::Floor($pinCap / $p.E)))
             if ($p.L - $kv - $kr -gt 0) {
                 $pinCap -= 448 + [math]::Ceiling(0.31 * $p.E)
@@ -503,19 +516,23 @@ if ($Model -eq 'nemochonk') {
         if ($gpus[0].dev -like 'ROCm*' -and $kv -lt $p.L) {
             # R180: what the layers above leave of the card is one block, the expert arena (R177): prompts borrow it for
             # their buffers, answers cache experts in all of it.
-            # 1040: recurrent state, decode buffers, the block cache of the KV and what the runtime holds (two plans)
-            $left = $gpus[0].free - $margin - $ctxK * $p.idx - $(if ($hipSmall) { 900 } else { 1040 })
+            # 1040: recurrent state, decode buffers, the block cache of the KV and what the runtime holds (two plans).
+            # R210: 300 less, all plans ended 500 to 700 MiB below the WDDM budget
+            $left = $gpus[0].free - $margin - $ctxK * $p.idx - $(if ($hipSmall) { 600 } else { 740 })
             if ($kd -eq 0) {
                 # R198: all cached experts are one pool, so a layer that is in VRAM whole only wastes room on experts nobody asks
                 # for: as many layers in RAM as can be pinned
-                $room = [math]::Min(0.44 * $ramMiB - 140, 23000) - $hostKv
+                $room = $hipPin - $hostKv
                 $inRam = 0; $sum = 0
                 foreach ($e in $p.ex) { if ($sum + $e -gt $room) { break }; $sum += $e; $inRam++ }
                 $kr = [math]::Max($kr, $inRam); $kv = $p.L - $kr
                 $left -= $p.one + ($p.ex | Select-Object -Last $kv | Measure-Object -Sum).Sum
                 # Q4, six texts: 94 t/s without MTP, 108 with it. Q6 with 6 layers outside the pool: 70 and 65, a step with
                 # drafts misses too many of its 69 experts per layer
-                if ($Mtp -and $kv -gt 0) {
+                # R210: what counts is how much of the experts outside VRAM the pool holds next to MTP: 30% there, 37% for Q6 at 475K now,
+                # where MTP writes 13% faster (Q4, 49%: 33%)
+                $pool = ($left - $p.mtpw - (Draft-Need $true)) / ($p.ex | Select-Object -First $kr | Measure-Object -Sum).Sum
+                if ($Mtp -and $pool -lt 0.33) {
                     $Mtp = $false
                     $notes += 'MTP is off: too few experts of this model fit next to it on one card, it wrote 7% slower with it (R198)'
                 }
@@ -663,8 +680,14 @@ if ($Model -eq 'nemochonk') {
 
 if (-not $kvTypeK) { $kvTypeK = $kvType }
 $kvLabel = if ($kvTypeK -eq $kvType) { $kvType } else { "$kvTypeK/$kvType" }
+$devArg = ($gpus | ForEach-Object { $_.dev }) -join ','
+if ($n -eq 1 -and $devArg -like 'ROCm*' -and -not $env:HIP_VISIBLE_DEVICES) {
+    $env_.HIP_VISIBLE_DEVICES = $devArg -replace '\D', ''
+    if ($env_.Contains('GGML_CUDA_EXPERT_ARENA')) { $env_.GGML_CUDA_EXPERT_ARENA = $env_.GGML_CUDA_EXPERT_ARENA.Replace("$devArg=", 'ROCm0=') }
+    $devArg = 'ROCm0'   # the only one the server sees
+}
 $args_ += @('-m', $file, '-c', "$Ctx", '-fa', 'on', '-ctk', $kvTypeK, '-ctv', $kvType, '-ngl', '999',
-            '-dev', (($gpus | ForEach-Object { $_.dev }) -join ','), '-sm', 'layer', '-ts', ($ts -join ','),
+            '-dev', $devArg, '-sm', 'layer', '-ts', ($ts -join ','),
             '-b', "$batch", '-ub', "$ubatch", '-t', "$Threads", '-np', '1', '-fit', 'off', '--jinja',
             '--host', $Listen, '--port', "$Port")
 if ($env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS_DISK')) {

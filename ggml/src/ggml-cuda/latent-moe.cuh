@@ -33,6 +33,7 @@ struct ggml_lmoe_weights {
     int32_t *    meta  = nullptr;  // state of the cache, as ggml_cuda_expert_cache::meta
     uint32_t *   want   = nullptr;  // want[cap], last ticket
     uint32_t *   filled = nullptr;  // filled[cap]
+    int32_t *    last   = nullptr;  // last[n_exp], R210: the call that used each expert last; nullptr: every missing expert gets a slot
     int          n_exp = 0;
     int          cap   = 0;
     int          slots = 0;

@@ -412,7 +412,8 @@ def resolve_lane(
         if ctx_value <= 0:
             raise LaneError(f"--ctx must be positive: {ctx_ov!r}")
         pairs = argv.set_value(pairs, "-c", str(ctx_value))
-    if devices_ov is not _MISSING:
+    # a one-card ROCm plan hides the other card, and the server then knows its card as ROCm0 whatever --devices said (R210)
+    if devices_ov is not _MISSING and "HIP_VISIBLE_DEVICES" not in plan_env:
         pairs = argv.set_value(pairs, "-dev", str(devices_ov))
 
     sets_ov = _override(cli_overrides, ("sets", "set"))

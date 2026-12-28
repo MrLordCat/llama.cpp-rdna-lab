@@ -7,6 +7,7 @@
 // does not depend on what the cache holds.
 // GGML_CUDA_EXPERT_CPU=0: experts are fetched before the step computes, as before.
 // GGML_CUDA_EXPERT_CPU_THREADS (default 6). GGML_CUDA_EXPERT_CPU_STATS=N: a line every N requests.
+// GGML_CUDA_EXPERT_CPU_ADMIT=0: every missing expert is copied into the cache, as before R210 (ggml_lmoe_begin_kernel).
 
 #if defined(GGML_USE_HIP)
 
@@ -28,10 +29,13 @@ struct ggml_cuda_lmoe_job {
     static constexpr int FILLED = 1024;
     std::vector<uint32_t>            filled;          // loader thread
     uint32_t *                       filled_dev = nullptr;
+    int32_t *                        last_dev   = nullptr;  // R210: by expert, behind filled_dev; the card only
 
     ggml_cuda_lmoe_job(int n_exp, cudaStream_t s) : queued(n_exp, 0), want(n_exp), touched(n_exp, 0), filled(FILLED, 0), stream(s) {
-        CUDA_CHECK(cudaMalloc((void **) &filled_dev, FILLED * sizeof(uint32_t)));
-        CUDA_CHECK(cudaMemsetAsync(filled_dev, 0, FILLED * sizeof(uint32_t), stream));
+        const size_t size = ((size_t) FILLED + n_exp) * sizeof(uint32_t);
+        CUDA_CHECK(cudaMalloc((void **) &filled_dev, size));
+        CUDA_CHECK(cudaMemsetAsync(filled_dev, 0, size, stream));
+        last_dev = (int32_t *) (filled_dev + FILLED);
     }
     ~ggml_cuda_lmoe_job() { CUDA_CHECK(cudaFree(filled_dev)); }
     uint32_t * want_dev() const { return (uint32_t *) (up->hdr() + 4 + 3 * GGML_CUDA_EXPERT_CACHE_MAX_IN); }
@@ -328,7 +332,7 @@ struct ggml_cuda_lmoe_loader {
                 return;  // the caches were settled in the meantime
             }
             for (int i = 0; i < n; i++) {
-                if (job->queued[s[i]] == ticket[i]) {
+                if (s[i] < 0 || job->queued[s[i]] == ticket[i]) {
                     continue;
                 }
                 if (queue.size() >= MAX_QUEUE) {
@@ -506,7 +510,9 @@ struct ggml_cuda_lmoe_pool {
             const int e = miss_e[m];
             ex[m] = { job->src[0] + (size_t) e * GGML_LMOE_EXPERT, job->src[1] + (size_t) e * GGML_LMOE_EXPERT, 0, 0 };
             up_done[m].store(0, std::memory_order_relaxed);
-            job->want[miss_s[m]].store(miss_w[m], std::memory_order_relaxed);
+            if (miss_s[m] >= 0) {
+                job->want[miss_s[m]].store(miss_w[m], std::memory_order_relaxed);
+            }
             if (!job->touched[e]) {
                 ggml_cuda_lmoe_touch(*job, { e });
             }

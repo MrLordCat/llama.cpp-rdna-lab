@@ -65,7 +65,7 @@ struct ggml_lmoe_box {
     uint32_t done;      // written by the CPU, on a line of its own
     uint32_t pad1[15];
     int32_t  miss_e[GGML_LMOE_MAX_IN];
-    int32_t  miss_s[GGML_LMOE_MAX_IN];   // the cache slot that waits for the expert
+    int32_t  miss_s[GGML_LMOE_MAX_IN];   // the cache slot that waits for the expert, -1: none
     uint32_t miss_w[GGML_LMOE_MAX_IN];   // ticket of the slot, see ggml_cuda_lmoe_begin_kernel
     int32_t  pair_m[GGML_LMOE_MAX_IN];   // index into miss_e
     int32_t  pair_t[GGML_LMOE_MAX_IN];

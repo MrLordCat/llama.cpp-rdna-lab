@@ -5613,6 +5613,8 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         lw.meta        = lead->meta;
         lw.want        = lead->lmoe_job->want_dev();
         lw.filled      = lead->lmoe_job->filled_dev;
+        static const bool admit = ggml_cuda_expert_cpu_env("GGML_CUDA_EXPERT_CPU_ADMIT", 1) != 0;
+        lw.last        = admit ? lead->lmoe_job->last_dev : nullptr;
         lw.n_exp       = lead->n_exp;
         lw.cap         = lead->slots;
         lw.slots       = lead->in_use();
