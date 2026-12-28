@@ -5977,24 +5977,29 @@ constexpr int32_t GGML_CUDA_EXPERT_ABSENT = -2;
 
 static ggml_cuda_expert_selection ggml_cuda_expert_selections[GGML_CUDA_MAX_DEVICES];
 
-// R196: waiting for the routing pays while it leaves out enough. The other way, all experts that are not cached, copied ahead
-// of the routing next to the compute part (ggml_cuda_expert_resident_plan), is faster once the routed ones are four fifths of
-// them: from 1,500 tokens on with the 256 experts of Qwen4. Each graph that waits is counted, and the next ones of its size and
-// above do what is faster.
+// R196: waiting for the routing pays while it leaves out enough. The other way copies all experts that are not cached ahead of
+// the routing, next to the compute part (ggml_cuda_expert_resident_plan).
+// R208: that costs the link time of the experts left out, and waiting costs the compute time of the batch, during which the
+// link idles. A token of Qwen4 computes for 0.13 ms, 1.6 MiB on an x8 link. What is left out falls with about the root of the
+// tokens (300 to 3,500 measured), so every graph that waits tells the size where the two ways are equal: left * sqrt(n / size)
+// = 1.6 MiB * size. The rule before, four fifths of the missing experts routed, came true at 3,500 tokens instead of 1,800,
+// and a prompt between them took up to a third longer unless its length was a multiple of 256.
 struct ggml_cuda_expert_select_stats {
     int64_t n_tok = 0;
-    int64_t fetch = 0;  // experts copied
-    int64_t whole = 0;  // experts that were not cached
-    int64_t wide  = INT64_MAX;  // batches from this size on do not wait
+    size_t  left  = 0;  // bytes of the experts that were neither cached nor routed
+    int64_t wide  = 1800;  // batches from this size on do not wait
 };
+constexpr double GGML_CUDA_EXPERT_SELECT_BYTES = 1.6 * 1024 * 1024;  // of the link for the compute time of a token
 static ggml_cuda_expert_select_stats ggml_cuda_expert_select_stat[GGML_CUDA_MAX_DEVICES];
 
 static void ggml_cuda_expert_select_count(int device) {
     ggml_cuda_expert_select_stats & st = ggml_cuda_expert_select_stat[device];
-    if (st.whole > 0 && st.n_tok >= 256 && st.fetch * 5 >= st.whole * 4) {
-        st.wide = std::min(st.wide, st.n_tok);
+    if (st.n_tok >= 128) {
+        const int64_t size = (int64_t) std::pow(st.left / GGML_CUDA_EXPERT_SELECT_BYTES * std::sqrt((double) st.n_tok), 2.0 / 3.0);
+        st.wide = (3 * st.wide + size) / 4;
     }
-    st.fetch = st.whole = 0;
+    st.n_tok = 0;
+    st.left  = 0;
 }
 
 static int64_t ggml_cuda_expert_select_tokens() {
@@ -6110,8 +6115,17 @@ static ggml_cuda_expert_selection * ggml_cuda_expert_select(ggml_backend_cuda_co
         sel.use    = n_fetch * 10 <= n * 9;
         ggml_cuda_expert_select_stats & st = ggml_cuda_expert_select_stat[ctx.device];
         st.n_tok  = ids->ne[1];
-        st.fetch += n_fetch;
-        st.whole += std::count(got.begin() + n, got.end(), -1);
+        size_t bytes = 0;  // of an expert, all its tensors
+        for (int j = i; j < cgraph->n_nodes; j++) {
+            const ggml_tensor * nx = cgraph->nodes[j];
+            if (nx->op == GGML_OP_MUL_MAT_ID) {
+                if (nx->src[2] != ids) {
+                    break;
+                }
+                bytes += nx->src[0]->nb[2];
+            }
+        }
+        st.left += bytes * (size_t) (std::count(got.begin() + n, got.end(), -1) - n_fetch);
         sel.cgraph = cgraph;
         sel.ids    = ids;
         sel.state  = state;

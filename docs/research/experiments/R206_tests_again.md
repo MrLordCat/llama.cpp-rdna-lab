@@ -188,6 +188,6 @@ Repeat it with `build_logs/r193-external/lb206m.ps1` (3 minutes).
 - The crash of section 6.
 - **MTP for Qwen4 at 475K** (done the same day, [R207](R207_mtp_at_475k.md): 142 t/s instead of 87): by the planner about 225 MiB are missing on clean cards, 520 with a desktop of 427 MiB. The work buffers of the draft take 673 MiB; can they be shared with the
   target?
-- Prompts of 2-4K tokens of Qwen4 on one card: 36-47% behind, level at 16K.
+- Prompts of 2-4K tokens of Qwen4 on one card: 36-47% behind, level at 16K. Since [R208](R208_prompt_lengths.md) 4K is read at 4,103 t/s with MTP instead of 3,007, 22% behind.
 - Prompts of NemoChonk below 12K tokens: 6K is read slower than 1.5K.
 - A drafter for the dense models would close the largest distance. DFlash is closed by decision of the user.

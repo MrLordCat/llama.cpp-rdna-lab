@@ -23,7 +23,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | # | What | Expected | Read |
 | --- | --- | --- | --- |
 | 1 | **The first draft step and the target graph behind a gate.** The target only when it surely comes: a graph that ran for nothing spoils the recurrent state | up to -0.3 ms of a 10.8 ms round | [R200](docs/research/experiments/R200_no_idle_device.md) §7 |
-| 2 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link | [R198](docs/research/experiments/R198_expert_pool.md) §5 |
+| 2 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link. Prompts: a third less time at 2K tokens, half at 300-1,000 (estimates) | [R198](docs/research/experiments/R198_expert_pool.md) §5, [R208](docs/research/experiments/R208_prompt_lengths.md) §7 |
 | 3 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
 | 4 | The first layer of Qwen4 still runs its experts the old way | not estimated | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
 | 5 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
@@ -32,7 +32,8 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 
 | What | Read |
 | --- | --- |
-| Qwen4 on one card: prompts of 2-4K tokens are read 36-47% slower than by Strata and mofumofu, level at 16K | [R206](docs/research/experiments/R206_tests_again.md) §5 |
+| Qwen4 on one card: a prompt of 4K is read 22% slower than by Strata (43% before R208), of 2K 47% slower than by mofumofu, level at 16K. The transfer of the experts sets the time; item 2 above would shorten it | [R208](docs/research/experiments/R208_prompt_lengths.md) §7 |
+| Qwen4 on one card: a short prompt takes the space of a full batch from the expert pool, about 875 experts. By calculation 0.07 of 0.83 s at 2K tokens | [R208](docs/research/experiments/R208_prompt_lengths.md) §7 |
 | NemoChonk: prompts of 6K tokens are read slower (1457 t/s) than those of 1.5K (1576) | [R206](docs/research/experiments/R206_tests_again.md) §4d |
 | Qwen3.8: the feed-forward block of a prompt as one group kernel, without the detour of its results through VRAM | [R197](docs/research/experiments/R197_dense_prompt_kernels.md) §7 |
 | NemoChonk: about 170 ms per request outside the graphs, a third of the time for prompts under 300 tokens | [R195](docs/research/experiments/R195_nemochonk_short_prompts.md) §7 |

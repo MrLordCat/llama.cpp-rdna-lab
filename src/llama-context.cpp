@@ -2590,7 +2590,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // are multi-token but still decode-shaped and should not use the ubatch-sized PP buffers.
     if (sched_tg || sched_is_tg) {
         const int64_t t_start_us = trace_timing ? ggml_time_us() : 0;
-        const bool want_tg = ubatch.n_seq_tokens <= sched_tg_max_seq_tokens;
+        const bool want_tg = ubatch.n_seq_tokens <= sched_tg_max_seq_tokens && !(sched_pp_tail && ubatch.n_seq_tokens > 3);
 
         if (!want_tg && sched_is_tg && !sched_tg) {
             sched_need_reserve = true;
@@ -3213,6 +3213,13 @@ int llama_context::decode(const llama_batch & batch_inp) {
     output_swaps.clear();
 
     const uint32_t n_ubatch_arena = expert_arena_ubatch(n_tokens_all);
+
+#if defined(GGML_USE_HIP)
+    // R208: the last ubatch of a prompt can be as short as a verify of drafts. On the decode scheduler it needs a graph of a
+    // width no decode uses: 55 ms for 8-64 tokens of Qwen4 on two cards instead of 22, and it took the place of a parked graph.
+    // Up to 3 tokens such a graph is there. Next to an expert arena the decode scheduler is the way to the cached experts
+    sched_pp_tail = n_tokens_all > sched_tg_max_seq_tokens && !sched_drop_inactive_pp && expert_arena_set_decode == nullptr;
+#endif
 
     const bool uses_tg_scheduler =
         (sched_tg || sched_is_tg) && (n_tokens_all <= sched_tg_max_seq_tokens || n_ubatch_arena > 0);

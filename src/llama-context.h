@@ -426,6 +426,7 @@ private:
     bool sched_is_tg = false;        // which scheduler is currently active in sched
     uint32_t sched_tg_max_seq_tokens = 1;
     bool sched_drop_inactive_pp = false;
+    bool sched_pp_tail = false;      // R208: the ubatches of this decode() stay on the PP scheduler, short ones too
     bool sched_cache_nextn_tg_enabled = false;
     bool sched_tg_nextn_cache_masked = false;
 

@@ -1207,6 +1207,18 @@ static ggml_tensor * qwen4exp_rotate(ggml_context * ctx, ggml_tensor * cur, ggml
     return ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
 }
 
+// R208: rows of the next slice when n_left are left. On ROCm a slice under 128 rows does not copy a KV in RAM to the card but
+// reads it over PCIe row by row (ggml_cuda_host_stage_min_tokens), 2 ms a row for Qwen4 on one card. So the last two slices
+// share their rows.
+static int64_t qwen4exp_qsa_slice_tokens(int64_t chunk, int64_t n_left) {
+#if defined(GGML_USE_HIP)
+    if (n_left > chunk && n_left - chunk < 128 && chunk >= 256) {
+        return GGML_PAD(n_left/2, 16);
+    }
+#endif
+    return std::min(chunk, n_left);
+}
+
 // D159: QSA attention over slices of `chunk` query tokens. Each slice builds its own selection and runs
 // flash attention over the whole cache with it, so the compute buffer holds the mask and the scores of
 // one slice instead of the whole ubatch (at 98K context and ubatch 4096: 768 + 385 MiB -> 192 + 96 MiB).
@@ -1249,8 +1261,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_chunked(
     GGML_ASSERT(ggml_is_contiguous(q_cur));
 
     ggml_tensor * out = nullptr;
-    for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
-        const int64_t nt = std::min<int64_t>(chunk, n_tokens - t0);
+    for (int64_t t0 = 0, nt; t0 < n_tokens; t0 += nt) {
+        nt = qwen4exp_qsa_slice_tokens(chunk, n_tokens - t0);
 
         ggml_tensor * sel = build_qsa_sel_range(inp_kpool, p, t0, nt, il);
         GGML_ASSERT(sel->ne[0] == k->ne[2]);

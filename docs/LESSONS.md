@@ -77,6 +77,7 @@ Add an entry only if it is final and would be hit again. A result of one study b
   helps the change (R204).
 - **Price a large change on a test bench first, with everything it touches:** the kernels it speeds up, prompts, memory at the context that is really used, and a whole session. Both cards on every layer of Qwen4 write 20% faster and
   win nothing in a session (R205).
+- **Measure prompts of odd lengths.** Sweeps with 1024, 2048 and 4096 tokens missed that 2,100 to 4,000 took up to a third longer: round lengths took another path (R208).
 
 ## ROCm on Windows
 
