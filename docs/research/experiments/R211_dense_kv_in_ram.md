@@ -13,6 +13,9 @@
 Harness: `build_logs/r211-dense-kv/` (git-ignored): `kvlab.cpp` (the emulator), `scan.hip` (the kernels alone), `prompt.py`. Related: [R210](R210_one_card_475k.md),
 [D158](D158_kv_cache_in_host_ram.md) (the KV of Qwen4 in RAM), [D161](D161_strata_items.md) (Qwen3.8 with the KV in RAM, Vulkan).
 
+**Correction ([R213](R213_kv_in_ram_small_batches.md), the same day):** the 3.3 t/s below were half a matter of the engine. Batches under 128 tokens read the KV in place at 6 GB/s; with the copy that prompts use a token takes the time of the link,
+8.0 t/s at 62K, and MTP makes it 15-27. Long prompts lose nothing with the KV in RAM.
+
 ## 1. The problem
 
 Qwen3.8 IQ4_XS takes 12.8 GiB of a 16 GB card. 16 of its 64 layers have a KV cache: 4 heads of 256 values, with f8 2 KiB per layer and 32 KiB per token of context. 48K of context is 1.5 GiB and fits,

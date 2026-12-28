@@ -619,11 +619,20 @@ if ($Model -eq 'nemochonk') {
     # R176 section 11: as for Qwen4 (above), keep the prompt scheduler on ROCm. Dropped, every prompt rebuilt it from
     # nothing (1780 MiB on the first card at 262K, its f32 mask alone 1 GiB) and ROCm keeps the freed VRAM anyway
     if ($gpus[0].dev -like 'ROCm*') { $env_.LLAMA_TG_DROP_PP_SCHED = '0' }
+    # R213: on one 16 GB ROCm card the KV and the MTP block do not both fit in VRAM (2026-12-25: prompts at 115 t/s). With the KV in RAM they
+    # do, and a pass copies it over the link once, for one token or for thirty, so drafts cost next to nothing: 15-25 t/s behind 62K tokens
+    # (8 without MTP) and 6 behind 200K. The draft context holds 32K tokens and reads the tail of a prompt only: the same speed, 448 MiB less
+    $mtpRam = $false
     if ($Mtp -and $n -eq 1 -and $gpus[0].dev -like 'ROCm*' -and $gpus[0].free -lt 20000) {
-        # 2026-12-25, IQ4_XS on one 16 GB card: at 48K a prompt was read at 115 t/s (1224 without MTP); at 32K the server
-        # wrote 9 t/s after a 31K prompt (40 without). On Vulkan the same plan fits
-        $Mtp = $false
-        $notes += 'MTP is off: on one 16 GB ROCm card it does not fit next to this model, and prompts were read 10x slower with it'
+        # measured: 14915 MiB at 262K with every KV layer in RAM (15002 here). 2 MiB per 1K: the VRAM copy of one KV layer, and a layer that stays
+        $room = $gpus[0].limitLast - ($W + 1664 + 2 * $ctxK) - 150
+        if ($room -ge 0) {
+            $mtpRam = $true
+            $NoNgram = $true   # its buffers spilled 400 MiB here
+        } else {
+            $Mtp = $false
+            $notes += "MTP is off: next to this model and a context of $Ctx tokens it is $([int]-$room) MiB too large for the card; lower -Ctx"
+        }
     }
     $budget = (($gpus | ForEach-Object { $_.free - 400 - $rsCard - 130 }) | Measure-Object -Sum).Sum - $W
     # R192: both cards compute one half of every layer at the same time: 56 t/s instead of 34, with MTP 72-98 instead of
@@ -650,7 +659,7 @@ if ($Model -eq 'nemochonk') {
     if ($gpus[0].dev -like 'ROCm*' -and $n -ge 2 -and -not $Mtp -and -not $tp) { $env_.GGML_SCHED_PIPELINE_COPIES = '2' }
     $needF8 = $ctxK * $p.kv
     $needQ4 = $ctxK * $p.kvq4
-    if ($Mtp -and -not $tp -and $budget -lt $needQ4 + 300) {
+    if ($Mtp -and -not $tp -and -not $mtpRam -and $budget -lt $needQ4 + 300) {
         # D164: with the KV in RAM, MTP wrote 19.5 t/s at a 64K prompt on one card, plain decode 31.7
         $Mtp = $false
         $notes += 'MTP is off: with it the KV would not fit on the GPU, and MTP with the KV in RAM was slower than without; lower -Ctx to use MTP'
@@ -664,7 +673,12 @@ if ($Model -eq 'nemochonk') {
         $needF8 += $ctxK * 2 * $tail + 300
         $needQ4 += 300
     }
-    if ($tp -or $budget -ge $needF8) {
+    if ($mtpRam) {
+        $h = [math]::Max(1, $p.attn - [math]::Floor($room / (2 * $ctxK)))
+        $env_.LLAMA_VK_KV_HOST_LAYERS = "$h"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
+        $env_.LLAMA_MTP_CTX = '32768'; $env_.LLAMA_SPEC_PREFILL_SPARSE_STRIDE = '0'
+        $tier = "kv-ram ($h of $($p.attn) KV layers in RAM)"
+    } elseif ($tp -or $budget -ge $needF8) {
         $tier = 'full'
     } elseif ($budget -ge $needQ4) {
         $tier = 'full, q4_0 KV'; $kvType = 'q4_0'
@@ -674,6 +688,7 @@ if ($Model -eq 'nemochonk') {
         $env_.LLAMA_VK_KV_HOST_LAYERS = "$h"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
         $tier = "kv-ram ($h of $($p.attn) KV layers in RAM)"
         $notes += 'decode reads the RAM-resident KV over PCIe on every token; a smaller -Ctx keeps it on the GPU'
+        if ($n -eq 1 -and $gpus[0].dev -like 'ROCm*') { $notes += '-Mtp writes 2-3 times faster in this plan (R213)' }
     }
     if ($n -ge 2) { $ts = @($gpus | ForEach-Object { [math]::Max(1, $_.free - 1000) }) } else { $ts = @(1) }
 }
@@ -716,6 +731,7 @@ if ($Mtp) { $specTypes += 'draft-mtp' }
 if ($specTypes.Count -gt 0) { $args_ += @('--spec-type', ($specTypes -join ',')) }
 if ($Mtp) {
     $draftN = 2; if (-not $p.moe) { $draftN = 3 }
+    if ($Model -eq 'qwen38' -and $mtpRam) { $draftN = 8 }
     if ($Model -eq 'nemochonk') {
         # R184: the server ends a draft where the next token stops paying, so this is only the upper limit
         $draftN = 6

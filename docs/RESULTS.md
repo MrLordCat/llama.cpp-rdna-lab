@@ -118,8 +118,10 @@ One RX 9070 XT, 8-bit KV, the plans of `serve.ps1 <model> -Ctx 486400 -Devices R
 | Qwen4-35B-A3B Q6 | 80 | - | - | - |
 | Qwen4-35B-A3B Q6, MTP | 90 | 457K | 3037 (150 s) | 76-80 |
 | **NemoChonk Nano 95B-A7B** Q4_K_XL | 55 | 429K | 1337 (321 s) | 45-46 |
+| Qwen3.8-27B IQ4_XS, MTP, 262K (its largest context) | - | 200K | 711 (280 s) | 6 |
+| the same with 128K of context | - | 62K, half of it | 1126 (56 s) | 15-27 |
 
-Qwen3.8 fits on one card up to about 48K of context, Muse Glimmer Q6 does not. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
+Qwen3.8 keeps its whole KV in RAM there and reads all of it for every pass ([R213](research/experiments/R213_kv_in_ram_small_batches.md)); up to 48K of context it stays in VRAM. Muse Glimmer Q6 does not fit on one card. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
 
 ### Long context, older measurements (2026-12-22)
 

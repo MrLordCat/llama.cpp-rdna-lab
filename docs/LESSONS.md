@@ -206,6 +206,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - Coarse copies of vectors that are summed by the thousand (the tail of an attention) need estimates without bias, not the smallest error: random errors cancel, systematic ones stay. A principal-component
   basis halved the error of the scores and doubled the KLD (R211).
 - A kernel reads single 512-byte cells out of pinned RAM at the full speed of the link, 13 GB/s; the f8 attention over a KV in RAM gets 6 (R211).
+- Measure small batches too when data lies in RAM. 1,024 tokens behind 102K took 1.4 s and 32 took 5.9: a limit made for another model sent them to a kernel that read the KV twelve times, and a captured graph had no prefetch (R213).
+- A verdict on MTP holds for the cost of a pass at that time. "Slower with the KV in RAM" (D164) turned into 2-3 times faster when a pass of 4 tokens stopped costing twice a pass of one (R213).
 - Before blaming the RAM for a slow loop on the processor, run it with all its data in the cache. The exact cells of R212 took 9.7 of 10.5 ms there: it was the arithmetic, and 5.5 ms were possible. An f8 conversion through denormal floats alone cost 1 ms of 6.6.
 - A missing expert is not worth a cache slot by itself. Copy it only if it was used later than the expert it replaces: a third of the copies, the same hits. On one card the copies
   had taken the bandwidth of the RAM from the CPU threads, NemoChonk +20%; on two cards, with half the misses, it changes nothing (R210).

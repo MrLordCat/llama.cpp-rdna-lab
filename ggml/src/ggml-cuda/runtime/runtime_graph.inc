@@ -9,6 +9,9 @@ static bool ggml_cuda_graph_trace_diff_enabled() {
     return enabled;
 }
 
+static int64_t ggml_cuda_host_stage_min_tokens();
+static bool    ggml_cuda_host_stage_fa_whole(const ggml_tensor * node, int64_t min_tokens);
+
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
@@ -23,6 +26,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_xchg_is_apart(node)) {
             return false;  // R191: launches on two streams
+        }
+
+        // R213: the KV of this node comes from RAM as a whole. A direct run copies it ahead on a second stream into one
+        // stage; captured, every layer would copy in line and into another scratch of that size. The launches a capture
+        // saves are milliseconds, the copies are hundreds.
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1]->buffer != nullptr &&
+                ggml_backend_buft_is_cuda_host_direct(node->src[1]->buffer->buft) && ggml_cuda_host_stage_min_tokens() > 0 &&
+                ggml_cuda_host_stage_fa_whole(node, ggml_cuda_host_stage_min_tokens())) {
+            return false;
         }
 
         if (node->src[0] && node->src[0]->buffer && ggml_backend_buft_is_cuda_split(node->src[0]->buffer->buft)) {
@@ -4543,12 +4555,27 @@ static int64_t ggml_cuda_host_stage_tokens(const ggml_tensor * node) {
     }
 }
 
+// R213: flash attention that reads the whole K and V copies them to VRAM for every batch size. In place the kernel reads
+// them once per 16 query columns, at 6 instead of 13 GB/s: 32 tokens behind 102K of Qwen3.8 took 5.9 s, with the copy 0.25.
+// The sparse attention of Qwen4 reads the selected cells only and keeps the limit.
+static bool ggml_cuda_host_stage_fa_whole(const ggml_tensor * node, int64_t min_tokens) {
+    if (ggml_cuda_host_stage_tokens(node) >= min_tokens) {
+        return true;
+    }
+    static const bool any_size = getenv("GGML_CUDA_HOST_STAGE_MIN_TOKENS") == nullptr;
+    return any_size && node->src[1] != nullptr && ggml_cuda_tensor_is_host_direct(node->src[1]) &&
+           !ggml_cuda_fattn_qsa_sparse_supported(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, node);
+}
+
 // Whether the node copies its host tensors to VRAM as a whole. R177: also a batch below min_tokens whose routed experts
 // neither fit the cache step nor are few enough for the gather. Such a node used to read the experts in place over PCIe
 // (RAM) or to read each tensor in sequence (disk): 31 tokens of NemoChonk, 11 of 512 experts each, took 6 s.
 static bool ggml_cuda_host_stage_whole(const ggml_tensor * node, int64_t min_tokens) {
     if (min_tokens <= 0) {
         return false;
+    }
+    if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+        return ggml_cuda_host_stage_fa_whole(node, min_tokens);
     }
     if (ggml_cuda_host_stage_tokens(node) >= min_tokens) {
         return true;
@@ -7211,7 +7238,7 @@ static void ggml_cuda_kv_prefetch_plan(ggml_backend_cuda_context & ctx, const gg
             host_writers.push_back(i);
             continue;
         }
-        if (node->op != GGML_OP_FLASH_ATTN_EXT || ggml_cuda_host_stage_tokens(node) < min_tokens) {
+        if (node->op != GGML_OP_FLASH_ATTN_EXT || !ggml_cuda_host_stage_fa_whole(node, min_tokens)) {
             continue;
         }
         const ggml_tensor * kv[2] = { node->src[1], node->src[2] };
