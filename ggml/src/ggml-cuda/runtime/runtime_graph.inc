@@ -5958,7 +5958,7 @@ static void ggml_cuda_prefetch_disk_pipeline(ggml_backend_cuda_context & ctx, gg
 
 // R179: a short batch does not need every expert. A turn of 300-2000 new tokens routes to 50-87% of the experts of a
 // layer (NemoChonk, 512 each) and part of them is in the expert caches, yet the ring copied every tensor whole, so any
-// turn above the decode path cost the same 4 s. For batches up to GGML_CUDA_EXPERT_SELECT tokens (default 4096, 0 = off)
+// turn above the decode path cost the same 4 s. For batches up to GGML_CUDA_EXPERT_SELECT tokens (0 = off)
 // the layer waits for its routing: the missing experts go into the ring slot over PCIe, the cached ones inside VRAM. The
 // slot keeps the layout of the whole tensor, so the node and the warm-up of the caches compute the same as before.
 struct ggml_cuda_expert_selection {
@@ -6002,23 +6002,27 @@ static void ggml_cuda_expert_select_count(int device) {
     st.left  = 0;
 }
 
-static int64_t ggml_cuda_expert_select_tokens() {
+// R209: where the CPU computes the rare experts of a prompt (R195) that way is faster up to 8192 tokens: NemoChonk 4,200 in 2.34 s
+// instead of 3.64, 6,000 in 3.23 instead of 3.88, 8,000 the same
+static int64_t ggml_cuda_expert_select_tokens(bool cpu) {
     static const int64_t n = [] {
         const char * v = getenv("GGML_CUDA_EXPERT_SELECT");
-        return v ? (int64_t) atoll(v) : (int64_t) 4096;
+        return v ? (int64_t) atoll(v) : (int64_t) -1;
     }();
-    return n;
+    return n >= 0 ? n : cpu ? 8192 : 4096;
 }
 
 static int64_t ggml_cuda_prefetch_wrap_tokens();
 
 // a full ubatch of a longer prompt is left out: its copies run ahead of the routing, next to a compute part that is long.
-// The backend does not know the ubatch size: full = a round number of tokens, none larger streamed on this device so far
+// The backend does not know the ubatch size: full = a power of two, none larger streamed on this device so far. R209: next to the
+// CPU only from 8192 on, below it is slower even for the ubatches of a long prompt; the first prompt of 1,024 tokens took 3.9 s
 static bool ggml_cuda_expert_select_batch(int device, int64_t n_tok) {
     static int64_t largest[GGML_CUDA_MAX_DEVICES] = {};
     largest[device] = std::max(largest[device], n_tok);
-    const bool full = n_tok >= ggml_cuda_prefetch_wrap_tokens() && n_tok % 256 == 0 && n_tok == largest[device];
-    return n_tok <= ggml_cuda_expert_select_tokens() && !full;
+    const bool cpu  = ggml_cuda_lmoe_used(device);
+    const bool full = n_tok >= (cpu ? 8192 : ggml_cuda_prefetch_wrap_tokens()) && (n_tok & (n_tok - 1)) == 0 && n_tok == largest[device];
+    return n_tok <= ggml_cuda_expert_select_tokens(cpu) && !full;
 }
 
 // R196: and it waits for its routing

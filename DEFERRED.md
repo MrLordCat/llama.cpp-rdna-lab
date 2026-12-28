@@ -15,7 +15,7 @@ dropped the undervolt; at stock the Qwen3.8 ROCm texts are stable, R173 §3u).
 
 ## Next on ROCm (2026-12-27)
 
-The last finished work is [R203](docs/research/experiments/R203_halves_without_a_copy.md); [R204](docs/research/experiments/R204_short_ngram_drafts.md) (shorter ngram drafts) and [R205](docs/research/experiments/R205_qwen4_both_cards_measured.md) (both cards on every layer of Qwen4) were rejected. The user's focus is writing speed of the current models; no benchmark above
+The last finished work is [R207](docs/research/experiments/R207_mtp_at_475k.md) (MTP for Qwen4 at 475K), [R208](docs/research/experiments/R208_prompt_lengths.md) and [R209](docs/research/experiments/R209_nemochonk_4k_to_8k.md) (prompts of 2-8K tokens); [R204](docs/research/experiments/R204_short_ngram_drafts.md) (shorter ngram drafts) and [R205](docs/research/experiments/R205_qwen4_both_cards_measured.md) (both cards on every layer of Qwen4) were rejected. The user's focus is writing speed of the current models; no benchmark above
 L3 with one run until the speed goals are reached. Gains are estimates unless a note measured them.
 
 ### Writing speed, in this order
@@ -34,11 +34,9 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | --- | --- |
 | Qwen4 on one card: a prompt of 4K is read 22% slower than by Strata (43% before R208), of 2K 47% slower than by mofumofu, level at 16K. The transfer of the experts sets the time; item 2 above would shorten it | [R208](docs/research/experiments/R208_prompt_lengths.md) §7 |
 | Qwen4 on one card: a short prompt takes the space of a full batch from the expert pool, about 875 experts. By calculation 0.07 of 0.83 s at 2K tokens | [R208](docs/research/experiments/R208_prompt_lengths.md) §7 |
-| NemoChonk: prompts of 6K tokens are read slower (1457 t/s) than those of 1.5K (1576) | [R206](docs/research/experiments/R206_tests_again.md) §4d |
 | Qwen3.8: the feed-forward block of a prompt as one group kernel, without the detour of its results through VRAM | [R197](docs/research/experiments/R197_dense_prompt_kernels.md) §7 |
 | NemoChonk: about 170 ms per request outside the graphs, a third of the time for prompts under 300 tokens | [R195](docs/research/experiments/R195_nemochonk_short_prompts.md) §7 |
 | NemoChonk: the early transfer of experts, 9% at 8192 tokens and 14% at 6000 on the board since 2026-12-27. Off, because 8 of about 280 long prompts gave other probabilities. A bug fixed in R203 may be the cause; with it fixed 0 of 125 differ, but the same test finds nothing without the fix either. Closes with a run that shows the error first | [R203](docs/research/experiments/R203_halves_without_a_copy.md) §5, [R196](docs/research/experiments/R196_one_card_long_prompts.md) §6 |
-| NemoChonk reads 1024 tokens in 3.9 s with the settings of the README lane and in 0.9 s with the `serve` plan | [R197](docs/research/experiments/R197_dense_prompt_kernels.md) §7 |
 | Muse at 475K reads the last 1,000-1,800 tokens of a long answer again in the next request | [R190](docs/research/experiments/R190_muse_glimmer.md) §7 |
 | Qwen4 writes slowly under a JSON schema (58 t/s when it was measured): the grammar rejects many first choices | [R183](docs/research/experiments/R183_side_requests.md) |
 
