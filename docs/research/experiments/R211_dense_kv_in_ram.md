@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| State | open. The mechanism is found and measured in an emulator, not in the engine yet |
+| State | open, continued in [R212](R212_groups_and_the_processor.md): a third of the VRAM, and the exact cells on the processor. Measured in an emulator, not in the engine yet |
 | Best result | a 2-bit copy of the KV in VRAM + the exact f8 cells that matter out of RAM: KLD 0.00063 at 205K tokens (noise 0.00040, q4_0 KV 0.00178), 13 MB per token over the link instead of 6.7 GB |
 | Expected | Qwen3.8 on one card: about 26 t/s at 100K and 20 at 262K (estimates, section 5), 3.3 at 62K today |
 | Open question | about 200-400 MiB of VRAM for 262K, and how fast long prompts are read when each batch needs the exact KV |
@@ -74,6 +74,9 @@ The first and the third question (128 tokens), KLD:
 | **copy 2 + 2, probability > 0.0001** | 0.00044 | **0.00063** |
 | copy 2 + 1, probability > 0.0001 | 0.00060 | 0.00097 |
 | the whole KV, q4_0 | 0.00161 | 0.00178 |
+
+The cache of the last column is not small: the cells of 32 tokens are about 410 MB at 102K and 470 at 205K. Without one 34.8 of the 62.8 MB are new against the token before. [R212](R212_groups_and_the_processor.md)
+lets the processor compute these cells, without a cache.
 
 At 205K a query needs 621 exact cells, 71 MB per token, 13 MB with the cache, where the whole KV is 6,712 MB. The need grows far slower than the context: at 102K it was 536 cells (all four questions).
 The hidden record was found at both depths by the reference; the texts under the schemes were not generated freely, only compared token by token (98.4-99.2% the same first choice, 99.2% for the full KV).

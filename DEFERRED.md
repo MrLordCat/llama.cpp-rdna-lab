@@ -22,7 +22,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 
 | # | What | Expected | Read |
 | --- | --- | --- | --- |
-| 0 | **Qwen3.8 on one card past 48K: a 2-bit copy of the KV in VRAM, the exact cells that matter out of RAM.** Quality and kernels measured on their own, not in the engine yet | about 26 t/s at 100K and 20 at 262K, 3.3 at 62K today | [R211](docs/research/experiments/R211_dense_kv_in_ram.md) |
+| 0 | **Qwen3.8 on one card past 48K: the KV in RAM, groups of similar cells at 2 bits in VRAM, the cells that matter computed exactly on the processor.** Quality and kernels measured on their own, not in the engine yet | about 28 t/s at 100K and 23 at 262K, 3.3 at 62K today | [R212](docs/research/experiments/R212_groups_and_the_processor.md), [R211](docs/research/experiments/R211_dense_kv_in_ram.md) |
 | 1 | **The first draft step and the target graph behind a gate.** The target only when it surely comes: a graph that ran for nothing spoils the recurrent state | up to -0.3 ms of a 10.8 ms round | [R200](docs/research/experiments/R200_no_idle_device.md) §7 |
 | 2 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link. Prompts: a third less time at 2K tokens, half at 300-1,000 (estimates) | [R198](docs/research/experiments/R198_expert_pool.md) §5, [R208](docs/research/experiments/R208_prompt_lengths.md) §7 |
 | 3 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
