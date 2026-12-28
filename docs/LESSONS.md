@@ -209,6 +209,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - Measure small batches too when data lies in RAM. 1,024 tokens behind 102K took 1.4 s and 32 took 5.9: a limit made for another model sent them to a kernel that read the KV twelve times, and a captured graph had no prefetch (R213).
 - A verdict on MTP holds for the cost of a pass at that time. "Slower with the KV in RAM" (D164) turned into 2-3 times faster when a pass of 4 tokens stopped costing twice a pass of one (R213).
 - Before blaming the RAM for a slow loop on the processor, run it with all its data in the cache. The exact cells of R212 took 9.7 of 10.5 ms there: it was the arithmetic, and 5.5 ms were possible. An f8 conversion through denormal floats alone cost 1 ms of 6.6.
+- Let one lane on the card wait for the processor, not every group. 96 groups that polled one flag over the link slowed the processor's reads from RAM to 60%; a pass of four tokens went from 23.2 to 16.2 ms with one (R214).
+- Give every emulator run a control that must show only noise. The exact scheme at 0.07 instead of 0.0003 showed that answers over 64 tokens lost cells; the schemes under test alone looked plausible (R214).
 - A missing expert is not worth a cache slot by itself. Copy it only if it was used later than the expert it replaces: a third of the copies, the same hits. On one card the copies
   had taken the bandwidth of the RAM from the CPU threads, NemoChonk +20%; on two cards, with half the misses, it changes nothing (R210).
 - In a short prompt most experts serve a few tokens only. Sort the missing ones by tokens, let the link take the frequent and the CPU the rare ones, from both
