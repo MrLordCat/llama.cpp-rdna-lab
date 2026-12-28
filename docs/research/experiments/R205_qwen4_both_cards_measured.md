@@ -4,11 +4,11 @@
 
 | | |
 | --- | --- |
-| State | measured, not built. No code of the engine changed |
+| State | closed 2026-12-28 by decision of the user: measured, not built. No code of the engine changed |
 | Result | a round with MTP would take about 1.8 ms less (10.8 -> 9.0 ms, +20% in writing), a token without MTP 1.3 ms less (7.2 -> 5.9, +22%) |
 | Price | long prompts about 20% slower. It does not fit at 475K, and Q6 fits nowhere |
 | Sum | a recorded agent session at 128K: +1% time with MTP, -4% without (calculated) |
-| Next step | the user decides. Advice: do not build it |
+| Next step | none |
 
 Harness (git-ignored): `build_logs/r205-qwen4-both/` (`both_test.cpp`, `helper_test.cpp`, `plans_tp.py`, `session2.py`). Related: [R191](R191_two_cards_one_layer.md), [R192](R192_qwen38_both_cards.md), [R199](R199_decode_kernels.md) §6.
 

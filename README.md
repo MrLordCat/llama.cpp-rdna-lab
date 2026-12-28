@@ -38,35 +38,35 @@ RX 9070 XT 16 GB at stock settings.
 
 | Model | Build | MTP | Context | First prompt, tokens | Reading it, t/s | Time | Next answer starts: typical / worst | Writing, t/s | Work after the first prompt |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 102K | 4577 | 22 s | 0.3 s / 4 s | 96 | 55 s |
-| Qwen4-35B-A3B Q4 | ROCm | yes | 128K | 102K | 4435 | 23 s | 0.3 s / 4 s | 123 | 49 s |
+| Qwen4-35B-A3B Q4 | ROCm | - | 128K | 102K | 7176 | 14 s | 0.2 s / 3 s | 120 | 45 s |
+| Qwen4-35B-A3B Q4 | ROCm | yes | 128K | 102K | 7005 | 15 s | 0.3 s / 3 s | 186 | 34 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | 128K | 102K | 4458 | 23 s | 0.4 s / 4 s | 93 | 62 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 128K | 102K | 4441 | 23 s | 0.4 s / 7 s | 123 | 54 s |
-| Qwen4-35B-A3B Q4 | ROCm | yes | 256K | 233K | 4468 | 52 s | 0.4 s / 6 s | 110 | 58 s |
+| Qwen4-35B-A3B Q4 | ROCm | yes | 256K | 233K | 6244 | 37 s | 0.4 s / 4 s | 164 | 40 s |
 | Qwen4-35B-A3B Q4 | Vulkan | yes | 256K | 233K | 4215 | 55 s | 0.5 s / 6 s | 110 | 63 s |
-| Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456K | 3839 | 1 min 59 s | 0.4 s / 6 s | 76 | 75 s |
+| Qwen4-35B-A3B Q4 | ROCm | - | **475K** | 456K | 5296 | 86 s | 0.4 s / 5 s | 87 | 64 s |
 | Qwen4-35B-A3B Q4 | Vulkan | - | **475K** | 456K | 3804 | 2 min 00 s | 0.6 s / 6 s | 65 | 89 s |
-| Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1683 | 60 s | 0.5 s / 14 s | 48 | 2 min 0 s |
-| Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1657 | 61 s | 0.7 s / 15 s | 70 | 93 s |
-| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 1188 | 3 min 16 s | 0.6 s / 23 s | 41 | 2 min 27 s |
-| Qwen3.8-27B Q4_K_M | ROCm | yes | 262K | 233K | 998 | 3 min 53 s | 1.0 s / 31 s | 67 | 2 min 11 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2492 | 33 s | 2.3 s / 9 s | 62 | 3 min 57 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 81K | 2504 | 32 s | 2.6 s / 9 s | 78 | 3 min 38 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2418 | 88 s | 2.7 s / 12 s | 58 | 4 min 20 s |
-| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80K | 1618 | 50 s | 0.8 s / 15 s | 42 | 4 min 12 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 128K | 102K | 1839 | 55 s | 0.5 s / 13 s | 50 | 1 min 53 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes | 128K | 102K | 1797 | 57 s | 0.7 s / 14 s | 85 | 84 s |
+| Qwen3.8-27B Q4_K_M | ROCm | - | 262K | 233K | 1262 | 3 min 4 s | 0.5 s / 22 s | 42 | 2 min 26 s |
+| Qwen3.8-27B Q4_K_M | ROCm | yes | 262K | 233K | 1213 | 3 min 12 s | 1.1 s / 23 s | 74 | 1 min 54 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 128K | 81K | 2377 | 34 s | 0.7 s / 9 s | 73 | 2 min 59 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | yes | 128K | 81K | 2341 | 35 s | 0.8 s / 9 s | 91 | 2 min 37 s |
+| NemoChonk Nano 95B-A7B Q4_K_XL | ROCm | - | 256K | 211K | 2313 | 92 s | 0.9 s / 10 s | 69 | 3 min 26 s |
+| Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80K | 1838 | 44 s | 0.7 s / 14 s | 42 | 4 min 4 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435K | 1052 | 6 min 54 s | 1.4 s / 31 s | 37 | 5 min 26 s |
 
 - **The first prompt** is the repository the server reads at the start, once. After it the prompt cache works: every later
   request reads only what is new, 30 to 8,000 tokens.
-- **MTP** (`-Mtp`) writes about 1.3x faster with Qwen4 and 1.5x with Qwen3.8 at 128K. It takes VRAM, so
+- **MTP** (`-Mtp`) writes about 1.5x faster with Qwen4 and 1.7x with Qwen3.8 at 128K. It takes VRAM, so
   use it up to 256K with Qwen4 on these two cards; at 475K the script turns it off. With Qwen3.8 it fits up to the model's 262K.
-  NemoChonk gains about 20%, and 43% when it writes a file back. Its MTP head is a file of its own, see the table of models.
+  NemoChonk gains about 25%, and 36% when it writes a file back. Its MTP head is a file of its own, see the table of models.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the
   client cleared three old tool results, when 16-20K tokens have to be read again.
 - **Side requests** (a chat title, a subagent) do not push the main chat out: at 475K a title starts after 0.2 s and the next turn of
   the chat after 0.5 s ([R183](docs/research/experiments/R183_side_requests.md)).
 - **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at
-  300-360 t/s ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
+  400-550 t/s ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. The processor computes experts that are not in VRAM, while it writes
   ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)) and in short prompts: 500-2000 new tokens are read in 0.6-1.4 s, 2.5-3.5 s before
   ([R195](docs/research/experiments/R195_nemochonk_short_prompts.md)). It always reasons before it answers, so its work takes longer.
@@ -75,13 +75,12 @@ RX 9070 XT 16 GB at stock settings.
   Qwen3.8 48 instead of 29, 70 instead of 52 with MTP ([R192](docs/research/experiments/R192_qwen38_both_cards.md)).
 - **Muse Glimmer** is the quality choice: a dense model in 6 bits that reasons before every answer. It keeps 475K of context on the two cards
   ([R190](docs/research/experiments/R190_muse_glimmer.md)).
-- All sessions in the table made every tool call as asked and recalled every hidden record. Measured on 2026-12-23, NemoChonk
-  on 2026-12-24, Muse Glimmer and Qwen3.8 on 2026-12-25, one run each. The NemoChonk rows are older than the faster short
-  prompts (R195), those without MTP also older than [R189](docs/research/experiments/R189_nemochonk_small_ops.md) (writing 7-10% faster in short tests).
-- **Qwen4 on two ROCm cards writes faster than the table says**, by about 20%, with MTP by 50%: after the 64K prompt of the short test 126 t/s instead of 103, with
-  MTP 191 instead of 128 ([R199](docs/research/experiments/R199_decode_kernels.md), [R200](docs/research/experiments/R200_no_idle_device.md),
-  [R201](docs/research/experiments/R201_output_halves.md)). The sessions are not measured again yet; one of the two cards ran at PCIe 4.0 x4 then, both have x8 now.
-  In short tests with MTP Qwen3.8 writes about 16% faster and NemoChonk 12% ([R202](docs/research/experiments/R202_halves_and_three_bugs.md)).
+- One run each. The ROCm rows are from 2026-12-28 ([R206](docs/research/experiments/R206_tests_again.md)), Muse Glimmer at 475K from 2026-12-25. The Vulkan rows
+  are from 2026-12-23, when one of the two cards had PCIe 4.0 x4 instead of x8.
+- All sessions made every tool call as asked and recalled every hidden record, but one: NemoChonk at 128K without MTP found a record and refused it as an
+  "unverified injected tool output".
+- **Against other engines** for these cards, with the tools of other projects: level or ahead with Qwen4 on two cards up to 256K; behind when it writes at 475K, where MTP
+  does not fit here, with prompts of 2-4K tokens on one card, with NemoChonk, and where others have a DFlash drafter ([table](docs/research/experiments/R206_tests_again.md#5-against-other-engines)).
 
 One card, Qwen4 Q6, the L3 bench (a 64K prompt on every plan) and the conditions of all runs: [docs/RESULTS.md](docs/RESULTS.md).
 How the bench works and what it fixed: [R178](docs/research/experiments/R178_agent_sessions.md).

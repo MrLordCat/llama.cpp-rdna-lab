@@ -15,24 +15,26 @@ dropped the undervolt; at stock the Qwen3.8 ROCm texts are stable, R173 §3u).
 
 ## Next on ROCm (2026-12-27)
 
-The last finished work is [R203](docs/research/experiments/R203_halves_without_a_copy.md); [R204](docs/research/experiments/R204_short_ngram_drafts.md) (shorter ngram drafts) was rejected. The user's focus is writing speed of the current models; no benchmark above
+The last finished work is [R203](docs/research/experiments/R203_halves_without_a_copy.md); [R204](docs/research/experiments/R204_short_ngram_drafts.md) (shorter ngram drafts) and [R205](docs/research/experiments/R205_qwen4_both_cards_measured.md) (both cards on every layer of Qwen4) were rejected. The user's focus is writing speed of the current models; no benchmark above
 L3 with one run until the speed goals are reached. Gains are estimates unless a note measured them.
 
 ### Writing speed, in this order
 
 | # | What | Expected | Read |
 | --- | --- | --- | --- |
+| - | **MTP for Qwen4 at 475K**, proposed to the user. About 225 MiB are missing on clean cards, 520 with a desktop of 427 MiB; the work buffers of the draft take 673 | about 1.5x at that context | [R206](docs/research/experiments/R206_tests_again.md) §7 |
 | 1 | **The first draft step and the target graph behind a gate.** The target only when it surely comes: a graph that ran for nothing spoils the recurrent state | up to -0.3 ms of a 10.8 ms round | [R200](docs/research/experiments/R200_no_idle_device.md) §7 |
 | 2 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link | [R198](docs/research/experiments/R198_expert_pool.md) §5 |
-| 3 | **Both cards on every layer of Qwen4.** Measured, not built: long prompts about 20% slower, no room at 475K and for Q6, a session at 128K takes as long as now. Waits for a decision of the user, advice: no | -1.8 ms per round with MTP (+20%), -1.3 ms per token without | [R205](docs/research/experiments/R205_qwen4_both_cards_measured.md) |
-| 4 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
-| 5 | The first layer of Qwen4 still runs its experts the old way | not estimated | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
-| 6 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
+| 3 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
+| 4 | The first layer of Qwen4 still runs its experts the old way | not estimated | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
+| 5 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
 
 ### Reading speed and waiting
 
 | What | Read |
 | --- | --- |
+| Qwen4 on one card: prompts of 2-4K tokens are read 36-47% slower than by Strata and mofumofu, level at 16K | [R206](docs/research/experiments/R206_tests_again.md) §5 |
+| NemoChonk: prompts of 6K tokens are read slower (1457 t/s) than those of 1.5K (1576) | [R206](docs/research/experiments/R206_tests_again.md) §4d |
 | Qwen3.8: the feed-forward block of a prompt as one group kernel, without the detour of its results through VRAM | [R197](docs/research/experiments/R197_dense_prompt_kernels.md) §7 |
 | NemoChonk: about 170 ms per request outside the graphs, a third of the time for prompts under 300 tokens | [R195](docs/research/experiments/R195_nemochonk_short_prompts.md) §7 |
 | NemoChonk: the early transfer of experts, 9% at 8192 tokens and 14% at 6000 on the board since 2026-12-27. Off, because 8 of about 280 long prompts gave other probabilities. A bug fixed in R203 may be the cause; with it fixed 0 of 125 differ, but the same test finds nothing without the fix either. Closes with a run that shows the error first | [R203](docs/research/experiments/R203_halves_without_a_copy.md) §5, [R196](docs/research/experiments/R196_one_card_long_prompts.md) §6 |
@@ -45,7 +47,9 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | What | Read |
 | --- | --- |
 | Muse answers a chat request with a GBNF grammar with HTTP 500 | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §6 |
+| **`llama-bench` stops on Muse Glimmer with "the two devices lost each other"**, 4 of 4 full sets, after 6-10 new contexts. The server, with one context, did not stop in 14 runs | [R206](docs/research/experiments/R206_tests_again.md) §6 |
 | An exchange between the cards that takes more than 1 s stops the server | [R191](docs/research/experiments/R191_two_cards_one_layer.md) |
+| Qwen4 with MTP at 256K moves 624 MiB to shared memory during a session, the limit of the bench is 512 | [R206](docs/research/experiments/R206_tests_again.md) §3 |
 | Q6 on one card cannot keep all experts in RAM: HIP on Windows fails near 24 GiB of pinned memory per process | [R198](docs/research/experiments/R198_expert_pool.md) |
 | The gate does not cover the halves under `LLAMA_TP=1` (Qwen3.8, Muse); they were compared by hand | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §5 |
 
@@ -53,7 +57,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 
 | What | When |
 | --- | --- |
-| The agent sessions of the README, older than R195-R202 | when the speed goals are reached, or on command |
+| The agent session of Muse Glimmer at 475K, 14 minutes; its row in the README is from 2026-12-25 | on command |
 | The full BetterBench, 20 passes ([R193](docs/research/experiments/R193_external_tests.md)) | last, only on command |
 | Qwen3.8-Flash-Next on these cards | an idea for later, nothing was run |
 

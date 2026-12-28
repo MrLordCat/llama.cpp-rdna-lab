@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| State | measured with five tools; only the full BetterBench is left |
+| State | measured with five tools; only the full BetterBench is left. **Measured again on 2026-12-28: [R206](R206_tests_again.md)** |
 | Best result | Qwen4 Q4 on two cards: 5,640 t/s reading 16K, 133-139 writing with MTP. The tests found one crash of ours, fixed in `2e21a9d88` |
 | Open question | why NemoChonk and Qwen4 on one card are slow at short prompts |
 | Next step | full BetterBench, 20 passes, after the user agrees |
@@ -150,6 +150,7 @@ The method of RDNA Boosts: no cache, 2 runs, no drafts. Reading / writing in t/s
 | 1, x8 | Qwen3.8 IQ4_XS | 1,211 / 36.7 | 1,208 / 36.2 | 1,191 / 35.8 | 1,153 / 35.3 | 1,078 / 34.2 | - |
 | 2 | Qwen3.8 Q4_K_M | 2,036 / 59.0 | 2,206 / 58.5 | 2,233 / 58.2 | 2,211 / 57.0 | 2,095 / 55.6 | 1,874 / 52.8 |
 
+- The Qwen4 rows are counted with the tokenizer of gpt2, to which the tool falls back (found in [R206](R206_tests_again.md)): their token counts are approximate.
 - The depth of 124,000 tokens was refused: the plans have 98,304 tokens of context. Both two-card runs are marked `failed` for this reason only.
 - RDNA Boosts on two 32 GB cards, Qwen3.8 in **Q8_0** with 16-bit KV: 1,370 / 32.5 at 0 and 1,313 / 29.2 at 64K. One card, Q4_K_XL: 1,090 / 29.8 at 0,
   1,010 / 27.1 at 32K. Other files and other KV, so no factor is given.
