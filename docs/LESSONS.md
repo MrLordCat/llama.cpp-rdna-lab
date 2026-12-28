@@ -75,6 +75,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - Leave out the best task and look again. A gain of 2% on eight tasks was one task with 12% (R204).
 - **Tasks that a change cannot touch are the control.** If answers with equal drafts get slower too, either the machine was slow in that run or the change has a side effect; two runs tell which. Do not average a slow run in, not even when it
   helps the change (R204).
+- **Price a large change on a test bench first, with everything it touches:** the kernels it speeds up, prompts, memory at the context that is really used, and a whole session. Both cards on every layer of Qwen4 write 20% faster and
+  win nothing in a session (R205).
 
 ## ROCm on Windows
 
