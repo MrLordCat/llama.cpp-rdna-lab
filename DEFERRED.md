@@ -8,28 +8,27 @@ Rules: add an entry when you defer something instead of leaving it in a note's "
 the entry when the work lands or is rejected, and say so in the note it points to. Keep the date of
 the last check.
 
-Last reviewed: 2026-12-27, when the open items of R183-R202 were collected in the first section. On 2026-12-20 the user asked for every item to be done: §3 and §4 are empty now,
+Last reviewed: 2026-12-28. On 2026-12-27 the open items of R183-R202 were collected in the first section. On 2026-12-20 the user asked for every item to be done: §3 and §4 are empty now,
 DFlash2 was rejected (it needs extra VRAM) and the BLAS backend removed. What is left needs the second machine
 (§1), a Linux ROCm build (§2) or a Linux box (§5). Earlier the same day the undervolt row was removed (the user
 dropped the undervolt; at stock the Qwen3.8 ROCm texts are stable, R173 §3u).
 
 ## Next on ROCm (2026-12-27)
 
-Work is paused after [R202](docs/research/experiments/R202_halves_and_three_bugs.md). The user's focus is writing speed of the current models; no benchmark above
+The last finished work is [R203](docs/research/experiments/R203_halves_without_a_copy.md). The user's focus is writing speed of the current models; no benchmark above
 L3 with one run until the speed goals are reached. Gains are estimates unless a note measured them.
 
 ### Writing speed, in this order
 
 | # | What | Expected | Read |
 | --- | --- | --- | --- |
-| 1 | **Halves of the output matrix without a copy** - the second card keeps only its half, the rare batches of more than 8 tokens join the two parts of the logits. Frees 408 MiB on the second card with NemoChonk, 260 with Qwen4 Q4. The first card needs its half all the same, and at 475K and with Q6 it is full, so a layer has to move to the second card there. Check first whether the layers can be split that way | halves for Qwen4 at 475K and for Q6, where writing gained 8-14% on Q4; more cached experts for NemoChonk | [R201](docs/research/experiments/R201_output_halves.md) §4, [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §6 |
-| 2 | **The first draft step and the target graph behind a gate.** The target only when it surely comes: a graph that ran for nothing spoils the recurrent state | up to -0.3 ms of a 10.8 ms round | [R200](docs/research/experiments/R200_no_idle_device.md) §7 |
-| 3 | **A shorter first ngram draft for Qwen3.8 with MTP.** In L3 341 of 517 proposed tokens did not fit | not estimated | [R201](docs/research/experiments/R201_output_halves.md) §7 |
-| 4 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link | [R198](docs/research/experiments/R198_expert_pool.md) §5 |
-| 5 | **Both cards on every layer of Qwen4**, only the large matrices split. A large job | -2 to -2.5 ms per round | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
-| 6 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
-| 7 | The first layer of Qwen4 still runs its experts the old way | not estimated | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
-| 8 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
+| 1 | **The first draft step and the target graph behind a gate.** The target only when it surely comes: a graph that ran for nothing spoils the recurrent state | up to -0.3 ms of a 10.8 ms round | [R200](docs/research/experiments/R200_no_idle_device.md) §7 |
+| 2 | **A shorter first ngram draft for Qwen3.8 with MTP.** In L3 341 of 517 proposed tokens did not fit | not estimated | [R201](docs/research/experiments/R201_output_halves.md) §7 |
+| 3 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link | [R198](docs/research/experiments/R198_expert_pool.md) §5 |
+| 4 | **Both cards on every layer of Qwen4**, only the large matrices split. A large job | -2 to -2.5 ms per round | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
+| 5 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
+| 6 | The first layer of Qwen4 still runs its experts the old way | not estimated | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
+| 7 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
 
 ### Reading speed and waiting
 
@@ -37,7 +36,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | --- | --- |
 | Qwen3.8: the feed-forward block of a prompt as one group kernel, without the detour of its results through VRAM | [R197](docs/research/experiments/R197_dense_prompt_kernels.md) §7 |
 | NemoChonk: about 170 ms per request outside the graphs, a third of the time for prompts under 300 tokens | [R195](docs/research/experiments/R195_nemochonk_short_prompts.md) §7 |
-| NemoChonk: the early transfer of experts, 7% at 8192 tokens. Off, because 8 of about 280 long prompts gave other probabilities; the cause is open | [R196](docs/research/experiments/R196_one_card_long_prompts.md) §6 |
+| NemoChonk: the early transfer of experts, 9% at 8192 tokens and 14% at 6000 on the board since 2026-12-27. Off, because 8 of about 280 long prompts gave other probabilities. A bug fixed in R203 may be the cause; with it fixed 0 of 125 differ, but the same test finds nothing without the fix either. Closes with a run that shows the error first | [R203](docs/research/experiments/R203_halves_without_a_copy.md) §5, [R196](docs/research/experiments/R196_one_card_long_prompts.md) §6 |
 | NemoChonk reads 1024 tokens in 3.9 s with the settings of the README lane and in 0.9 s with the `serve` plan | [R197](docs/research/experiments/R197_dense_prompt_kernels.md) §7 |
 | Muse at 475K reads the last 1,000-1,800 tokens of a long answer again in the next request | [R190](docs/research/experiments/R190_muse_glimmer.md) §7 |
 | Qwen4 writes slowly under a JSON schema (58 t/s when it was measured): the grammar rejects many first choices | [R183](docs/research/experiments/R183_side_requests.md) |

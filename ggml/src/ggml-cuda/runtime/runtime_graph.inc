@@ -5584,8 +5584,15 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
             auto job = std::make_shared<ggml_cuda_lmoe_job>(lead->n_exp, ctx.stream());
             job->up   = caches[0];
             job->down = caches[1];
+            // R203: not in the hole, where the tensors of this prompt are. Its rows get their zeros when they come back (ggml_cuda_expert_arena_sync)
+            const int hole0 = lead->arena != nullptr ? std::min(ggml_cuda_expert_arenas[ctx.device].hole0, lead->in_use()) : 0;
+            const int hole1 = lead->arena != nullptr ? std::min(ggml_cuda_expert_arenas[ctx.device].hole1, lead->in_use()) : 0;
             for (int k = 0; k < 2; k++) {
-                ggml_lmoe_zero_pad(caches[k]->w, caches[k]->stride, caches[k]->pad, 0, caches[k]->in_use(), ctx.stream());
+                for (const auto & [s0, s1] : { std::pair<int, int>(0, hole0), std::pair<int, int>(hole1, lead->in_use()) }) {
+                    if (s1 > s0) {
+                        ggml_lmoe_zero_pad(caches[k]->w, caches[k]->stride, caches[k]->pad, s0, s1, ctx.stream());
+                    }
+                }
                 job->pinned[k] = caches[k]->file == nullptr;
                 job->src[k]    = (const uint8_t *) caches[k]->key;
                 if (!job->pinned[k]) {
@@ -9063,7 +9070,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    graph_enabled = !cuda_ctx->cuda_graphs_runtime_disabled && graph->is_enabled();
+    // R203: the scratch of a prompt graph lies in the expert arena and goes back to the caches after the prompt, so its address must not
+    // stay in a captured graph: the replay wrote 4 KiB of logits into a cached expert
+    graph_enabled = !cuda_ctx->cuda_graphs_runtime_disabled && graph->is_enabled() && !cuda_ctx->prompt_graph;
     warmup_before = graph->warmup_complete;
     instance_before = graph->instance != nullptr;
     if (graph_enabled) {

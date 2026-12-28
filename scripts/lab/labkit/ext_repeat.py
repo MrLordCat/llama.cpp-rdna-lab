@@ -2,12 +2,13 @@
 
 Everything is asked twice or more with other work in between, and every token and every digit of the probabilities has to be the same:
 
+- first: the first prompt after a start, asked four times more with a turn behind it, then a longer one the same way (R203)
 - short: prompts of seven lengths, repeated between random prompts
 - parked: a conversation that goes on from its slot, and again from the prompt cache after another prompt took the slot
 - kinds: a schema, a grammar, a tool call, probabilities and several samplers, one after another, two rounds
 - a pause: an answer after 1.5 s without work
 
-The first two parts run without drafts: the head of MTP sees another history when a prompt comes from the cache, drafts another number of
+All parts but the kinds run without drafts: the head of MTP sees another history when a prompt comes from the cache, drafts another number of
 tokens, and a batch of another width rounds differently.
 
 The long equal texts of the speed checks do not see such errors: R200 passed them while it wrote old bytes into parked prompts.
@@ -28,6 +29,7 @@ from typing import Any
 TEXT = Path(__file__).resolve().parents[3] / "docs" / "RESULTS.md"
 SHORT = (4, 8, 14, 20, 30, 60, 150)
 PARKED = (6, 12, 25, 50, 120, 300, 900)
+FIRST = (498, 1689)  # tokens
 
 NO_DRAFTS = {"speculative.n_max": 100000, "speculative.n_min": 100000}  # no draft is ever long enough
 STORY = "Write a short story about a lighthouse keeper and a storm."
@@ -89,6 +91,28 @@ class Check:
         if diff:
             self.bad += 1
             print(f"  {name}: {diff}", flush=True)
+
+
+def first(c: Check, words: list[str], asks: int = 5) -> None:
+    """Has to run before anything else. Prompts of the same shape again and again also show what a captured graph keeps."""
+    def tokens(text: str) -> list[int]:
+        return c.post("/tokenize", {"content": text})["tokens"]
+
+    more = tokens(" And then " + " ".join(words[3000:3012]))
+    for n in FIRST:
+        base = tokens(" ".join(words[585:585 + 2 * n]))[:n]
+        got = []
+        for i in range(asks):
+            start = c.complete(base, 4, cache_prompt=True, n_probs=8)
+            if i % 2:
+                c.complete(tokens(f"Between {i}: " + " ".join(words[2000 + 50 * i:2040 + 50 * i])), 4, cache_prompt=True)
+            r = c.complete(base + start["tokens"] + more, 6, cache_prompt=True, n_probs=8)
+            got.append((digest(start), r["timings"].get("cache_n"), digest(r)))
+            c.complete(tokens(f"Other {i}: " + " ".join(words[1000 + 9 * i:1030 + 9 * i])), 2, cache_prompt=True)
+            if i > 0:
+                c.result(f"prompt of {len(base)} tokens, time {i + 1}", got[0][0], got[i][0])
+                if got[0][1] == got[i][1]:
+                    c.result(f"the turn after a prompt of {len(base)} tokens, time {i + 1}", got[0][2], got[i][2])
 
 
 def short(c: Check, words: list[str], repeats: int) -> None:
@@ -158,8 +182,8 @@ def main() -> int:
     a = p.parse_args()
     words = TEXT.read_text(encoding="utf-8").split()
     c = Check(a.url)
-    for name, part in (("short prompts", lambda: short(c, words, a.repeats)), ("parked prompts", lambda: parked(c, words, a.rounds)),
-                       ("kinds of requests", lambda: kinds(c, a.tokens))):
+    for name, part in (("first prompts", lambda: first(c, words)), ("short prompts", lambda: short(c, words, a.repeats)),
+                       ("parked prompts", lambda: parked(c, words, a.rounds)), ("kinds of requests", lambda: kinds(c, a.tokens))):
         bad, seen, t0 = c.bad, c.seen, time.monotonic()
         try:
             part()

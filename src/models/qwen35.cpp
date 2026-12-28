@@ -54,7 +54,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     // output
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
     if (hparams.n_tp > 1) {
-        const bool whole = ml.load_mtp && hparams.nextn_predict_layers > 0;
+        const bool whole = ml.load_mtp && hparams.nextn_predict_layers > 0 && !llama_output_halves_tp();
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, whole ? n_vocab : n_vocab/2 }, 0);
 
         // the first half of the output

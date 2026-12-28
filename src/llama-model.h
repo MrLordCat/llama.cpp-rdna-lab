@@ -577,7 +577,8 @@ struct llama_model {
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_s        = nullptr;
-    // R201: a copy of the first half of the rows of `output` on the device of the first layer, see build_output_halves
+    // R201, R203: the first half of the rows of the output matrix on the device of the first layer; `output` is then the second
+    // half, see build_output_halves
     struct ggml_tensor * output_first    = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 

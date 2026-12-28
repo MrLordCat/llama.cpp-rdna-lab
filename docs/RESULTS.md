@@ -73,6 +73,8 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
   holds both steps: 114 and 152 before them.
 - **Qwen3.8 with MTP and NemoChonk write 6-12% faster since [R202](research/experiments/R202_halves_and_three_bugs.md)**, which does the same for them. After short prompts Qwen3.8 with MTP writes 108 t/s instead
   of 96, NemoChonk 75 instead of 71, with MTP 88 instead of 81. After the 64K prompt NemoChonk went from 63 to 68 and with MTP from 64 to 71 on the board before, together with R199 and R200. Muse gains 1% in writing.
+- **Qwen4 Q4 at 475K writes 10% faster since [R203](research/experiments/R203_halves_without_a_copy.md)**: 135 t/s instead of 123 after short prompts. No card holds a part of the output matrix twice any more, so the halves fit
+  there too. The other rows of the table keep their speed.
 - **Q6 on two cards only just fits.** Other programs may hold up to 127 MiB on the first card; with more the plan put two expert layers in RAM, and it read about 3870 and wrote 86
   (on the board before).
 - **What moved since the last table:** Muse Glimmer read 1973 and wrote 22 before both cards worked on every layer ([R191](research/experiments/R191_two_cards_one_layer.md)). Qwen3.8 on two cards got the same in [R192](research/experiments/R192_qwen38_both_cards.md); before it 1779 / 35, with MTP 1629 / 70.

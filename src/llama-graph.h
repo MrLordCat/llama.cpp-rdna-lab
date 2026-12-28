@@ -1157,7 +1157,8 @@ struct llm_graph_context {
     // D165 H5: top-k of the logits for the reduced readback
     void build_logits_topk() const;
 
-    // R201: the logits of a few rows from two devices, res->t_half. false: the graph has to build them as usual
+    // R201, R203: the logits from the two devices that hold one half of the output matrix each, res->t_half. false: the model has
+    // no such halves, or there is no output; the graph goes on as usual
     bool build_output_halves(const llama_model & model, ggml_tensor * cur) const;
 
     // R202: the same for a graph with one chain per device (llama-tp.h): whether it ends this way, the product of device i

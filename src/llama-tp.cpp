@@ -58,8 +58,8 @@ void llama_output_halves_split(llama_model_loader & ml, const std::vector<llama_
         return;
     }
     const int64_t half = w->tensor->ne[1]/2;
-    ml.split_weight(name, {{ "blk.0.nextn.shared_head_head.weight", 1, 0, half }, { name, -1, 0, 0 }});
-    LLAMA_LOG_INFO("%s: both devices compute the logits of small batches\n", __func__);
+    ml.split_weight(name, {{ "blk.0.nextn.shared_head_head.weight", 1, 0, half }, { name, 1, half, half }});
+    LLAMA_LOG_INFO("%s: each device holds one half of the output matrix and computes its half of the logits\n", __func__);
 }
 
 bool llama_output_halves_tp() {
@@ -164,7 +164,7 @@ void llama_tp_split(llama_model_loader & ml, llama_hparams & hparams) {
             cut(name, other, dim);
         } else if (name == "output.weight") {
             const std::string half = format("blk.%u.nextn.shared_head_head.weight", n - 1);
-            if (n_nextn > 0 && ml.load_mtp) {
+            if (n_nextn > 0 && ml.load_mtp && !llama_output_halves_tp()) {
                 ml.split_weight(name, {{ half, 1, 0, t->ne[1]/2 }, { name, -1, 0, 0 }});
             } else {
                 cut(half, name, 1);

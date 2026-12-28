@@ -153,6 +153,11 @@ Add an entry only if it is final and would be hit again. A result of one study b
   `lab ext repeat <lane>` (R202).
 - A card is idle when everything launched has ended, not when the results are there: work behind a gate may still need the host (R202).
 - A captured HIP graph may hold a kernel of rocBLAS. Its arguments are in `extra`, not in `kernelParams`, and its grid counts threads (R202).
+- **An address that is only lent must not stay in a captured graph.** The scratch of a prompt graph goes back to the expert cache after the prompt; the replay wrote 4 KiB of logits into a cached expert (R203).
+- What a layer does once, at its first use, runs in the middle of somebody's first request. It wrote zeros into the tensors of that prompt. Ask the very first prompt after a start again later and compare (R203).
+- **To find the first wrong value,** let `GGML_CUDA_NODE_HASH` hash every launch of two equal requests. If the output of a node differs and its inputs did not when they arrived, hash the inputs again right before that node:
+  somebody may have written over them in between (R203).
+- A test that finds no error proves something only if it finds the error without the fix (R203).
 - To compare an answer with itself, turn drafts off. After a prompt from the cache the draft head has seen other tokens, proposes another number of drafts, and another batch width rounds differently (R202).
 - A KLD over 1,000 tokens can move by 20% through rounding alone. Decide on 8,000 against the f32 reference (R199).
 - **Price small operations before you merge them:** launch them a second time into a scratch buffer. Text and expert misses stay the same, the slowdown is

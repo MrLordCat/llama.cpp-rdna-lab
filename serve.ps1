@@ -220,7 +220,8 @@ $qsaExtra = 0   # R176: QSA slice buffers past the 98K size, set by the two-card
 function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [int]$kRam, [bool]$mtp, [int]$free) {
     $w = 0.0; $attnC = 0
     for ($i = $a; $i -lt $b; $i++) { $w += $p.lw[$i]; if ($i % 4 -eq 3) { $attnC++ } }
-    if ($last) { $w += $p.out }
+    # R203: with $halves each card holds one half of the output matrix
+    if ($last) { $w += $(if ($halves) { $p.out / 2 } else { $p.out }) } elseif ($halves) { $w += $p.out / 2 }
     # llama-model.cpp keeps the input layer on the CPU unless the first card keeps 3 GiB free next to its weights
     if ($first -and $w + $p.emb + 3072 -le $free) { $w += $p.emb }
     if ($kRam -gt 0) { for ($i = $p.L - $kRam; $i -lt $p.L; $i++) { $w -= $p.ex[$i] } }
@@ -235,6 +236,8 @@ function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [i
     if ($last -and $mtp) { $w += $p.mtpw; $fixed += 673 + $ctxK * $(if ($kvRam) { 0.27 } else { 1.27 }) }
     return $w + $ctx + $fixed
 }
+
+$halves = $false
 
 # the layer split (and with no -Devices the card order) that leaves the most room on the tighter card
 # kvFirst: only the first card's attention KV goes to RAM
@@ -311,12 +314,13 @@ if ($Model -eq 'nemochonk') {
         $room = [math]::Min(15380, $g.total - 700) - $(if ($g.others -ge 64) { [int](1.25 * $g.others) } else { 0 })
         $held = $p.fix[$i] + $p.perK[$i] * $ctxK
         if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $ctxK }
+        if ($i -eq 1 -and $halves) { $held -= $p.halfOut }   # R203: the first card holds that half
         $a = [int][math]::Floor(($room - $held) / 50) * 50
         # below that the prompt buffers (2.9 GiB and headroom), the ring (1.6) and a useful cache do not fit
         if ($a -lt 6000) { throw "$($g.dev): $a MiB left for the expert arena, the plan needs 6000; lower -Ctx or close programs that use this card" }
         if ($i -eq 0) {
-            # R202: each card computes its half of the logits; the copy of half of the output matrix costs fewer cached
-            # experts than it gives: with MTP 81 -> 88 t/s. $env:LLAMA_OUTPUT_HALVES = '0' turns it off
+            # R202, R203: each card holds half of the output matrix and computes its half of the logits, with MTP 81 -> 88 t/s.
+            # $env:LLAMA_OUTPUT_HALVES = '0' turns it off
             $less = [int][math]::Floor(($room - $held - $p.halfOut) / 50) * 50
             $halves = $env:LLAMA_OUTPUT_HALVES -ne '0' -and $less -ge 6000
             $env_.LLAMA_OUTPUT_HALVES = "$([int]$halves)"
@@ -377,6 +381,14 @@ if ($Model -eq 'nemochonk') {
                 $plan = Find-Plan $Mtp
             }
         }
+        # R201, R203: each card holds half of the output matrix and computes its half of the logits: Qwen4 Q4 writes 139 t/s instead
+        # of 128, with MTP 212 instead of 185, same texts. It costs no VRAM, but moves 260 MiB to the first card, and near the limit
+        # that takes another split of the layers. Only with everything in VRAM. $env:LLAMA_OUTPUT_HALVES = '0' turns it off
+        if ($gpus[0].dev -like 'ROCm*' -and $env:LLAMA_OUTPUT_HALVES -ne '0' -and $plan.rank -eq 0) {
+            $halves = $true
+            $planH = Find-Plan $Mtp
+            if ($planH.rank -eq 0) { $plan = $planH } else { $halves = $false }
+        }
         # R176 section 10: with ngram-v2 the target parks up to 3 decode graphs of other verify widths (D148/D169), each
         # with its own compute buffer (~116 MiB per card at 475K), sized by its first graph and grown with the KV, and
         # ROCm keeps freed VRAM in its resource cache. At 475K they spilled the first card by 700-800 MiB and agent
@@ -397,16 +409,10 @@ if ($Model -eq 'nemochonk') {
             $tier = "experts ($($plan.k) layers in RAM)"
         } elseif ($plan.kvRam) { $tier = 'kv-ram' } elseif ($plan.kvFirst) { $tier = 'kv-ram (first card)' } else { $tier = 'full' }
         if ($plan.rank -eq 3) { $notes += "even with $($plan.k) expert layers in RAM a card is $([int](-$s.spare)) MiB short: expect it to run slowly; lower -Ctx" }
-        # R201: the first card gets a copy of half of the output matrix and each card computes its half of the logits:
-        # Qwen4 Q4 writes 139 t/s instead of 128, 216 instead of 187 with MTP, same texts. Only where that half fits
-        # next to the plan. $env:LLAMA_OUTPUT_HALVES = '0' turns it off
-        $halfMiB = [int]($p.out / 2 + 10)
-        $halves = $tier -eq 'full' -and $gpus[0].dev -like 'ROCm*' -and $env:LLAMA_OUTPUT_HALVES -ne '0' -and
-            $gpus[0].limit - $s.need[0] -ge $halfMiB
         if ($gpus[0].dev -like 'ROCm*') { $env_.LLAMA_OUTPUT_HALVES = "$([int]$halves)" }
-        if ($halves) { $s.need[0] += $halfMiB }
-        $cardLines += "{0}: layers 0-{1}{2}, peak ~{3:N0} MiB of {4:N0}" -f $gpus[0].dev, ($s.n0 - 1), $(if ($halves) { ' + half of the output matrix' } else { '' }), $s.need[0], $gpus[0].limit
-        $cardLines += "{0}: layers {1}-{2} + output{3}, peak ~{4:N0} MiB of {5:N0}" -f $gpus[1].dev, $s.n0, ($p.L - 1), $(if ($Mtp) { ' + MTP' } else { '' }), $s.need[1], $gpus[1].limitLast
+        $outLabel = if ($halves) { ' + half of the output', ' + half of the output' } else { '', ' + output' }
+        $cardLines += "{0}: layers 0-{1}{2}, peak ~{3:N0} MiB of {4:N0}" -f $gpus[0].dev, ($s.n0 - 1), $outLabel[0], $s.need[0], $gpus[0].limit
+        $cardLines += "{0}: layers {1}-{2}{3}{4}, peak ~{5:N0} MiB of {6:N0}" -f $gpus[1].dev, $s.n0, ($p.L - 1), $outLabel[1], $(if ($Mtp) { ' + MTP' } else { '' }), $s.need[1], $gpus[1].limitLast
     } else {
         # one card: last k layers of experts in VRAM, then RAM up to the pinned cap, the rest on disk
         $tier = 'experts'
@@ -587,6 +593,8 @@ if ($Model -eq 'nemochonk') {
         if (-not $Devices -and $gpus[0].limitLast -gt $gpus[1].limitLast) { $gpus = @($gpus[1], $gpus[0]) }
         $need = @(($W / 2 + $p.tpFix + $p.tpK * $ctxK), 0)
         $need[1] = if ($Mtp) { $W / 2 + $p.tpFixMtp + $p.tpKMtp * $ctxK } else { $need[0] }
+        # R203: next to MTP the second card had the whole output matrix, now only its half (995 MiB with Q4_K_M, 834 with IQ4_XS)
+        if ($Mtp -and $env:LLAMA_OUTPUT_HALVES -ne '0') { $need[1] -= $(if ($file -like '*IQ4_XS*') { 417 } else { 497 }) }
         # 150: at 262K with MTP and a batch of 2048 the second card spilled at 15,263 MiB, below its limit
         $room = [math]::Min($gpus[0].limitLast - $need[0], $gpus[1].limitLast - $need[1]) - 150
         $tp = $room -ge 0

@@ -3754,11 +3754,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
     }
 
     // R183: output_reorder() swaps the rows once, so they must be on the host by then
-    if (logits_full.tensor && !output_swaps.empty()) {
-        ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), logits_full.tensor), logits_full.tensor,
-                logits.data, 0, n_outputs*n_vocab*sizeof(float));
-        logits_full.tensor = nullptr;
-        logits_full.ready  = true;
+    if (!output_swaps.empty() && (logits_full.tensor || logits_full.half[0])) {
+        const auto get = [&](ggml_tensor * t, size_t dst, size_t offs, size_t size) {
+            ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), t), t, (char *) logits.data + dst, offs, size);
+        };
+        if (logits_full.tensor) {
+            get(logits_full.tensor, 0, 0, n_outputs*n_vocab*sizeof(float));
+        } else {
+            const size_t n = n_vocab/2*sizeof(float);
+            for (size_t i = 0; i < 2*(size_t) n_outputs; ++i) {
+                get(logits_full.half[i % 2], i*n, i/2*n, n);
+            }
+        }
+        logits_full = {};
+        logits_full.ready = true;
     }
 
     // wait for the computation to finish (automatically done when obtaining the model output)
@@ -3946,6 +3955,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 void llama_context::output_reorder() {
     const uint64_t n_vocab = model.vocab.n_tokens();
     const uint64_t n_embd  = model.hparams.n_embd;
+
+    if (!output_swaps.empty()) {
+        merge_topk_halves();
+    }
 
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;

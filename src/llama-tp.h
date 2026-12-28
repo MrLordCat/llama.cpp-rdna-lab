@@ -30,12 +30,13 @@ struct ggml_tensor;
 // LLAMA_TP=1 and two devices that can exchange. Otherwise the layers are split between the devices as usual
 bool llama_tp_usable(const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer);
 
-// R201: LLAMA_OUTPUT_HALVES=1 and two devices with whole layers each: a copy of the first half of the output matrix goes to the
-// first device (nextn.shared_head_head of layer 0), so that both compute the logits of a few rows, see
-// llm_graph_context::build_output_halves
+// R201, R203: LLAMA_OUTPUT_HALVES=1 and two devices with whole layers each: the first half of the output matrix goes to the first
+// device (nextn.shared_head_head of layer 0), the second half stays on the last one, and both compute their part of the logits,
+// see llm_graph_context::build_output_halves
 void llama_output_halves_split(llama_model_loader & ml, const std::vector<llama_device> & devices, const llama_model_params & params, uint32_t n_layer);
 
-// R202: with LLAMA_TP the first device has that half anyway, so there the default is on. LLAMA_OUTPUT_HALVES=0 turns it off
+// R202: with LLAMA_TP the default is on. LLAMA_OUTPUT_HALVES=0 turns it off: next to an MTP block the last device then keeps the
+// whole matrix
 bool llama_output_halves_tp();
 
 // cuts the weights of a dense transformer and doubles its layers in hparams, before the tensors are created.
