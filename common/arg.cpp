@@ -2510,6 +2510,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--loop"}, "N",
+        "Qwen4 (qwen4exp) recurrent depth: passes through the core layers (1 = plain model, 2 = recommended, 3 = deepest).\n"
+        "needs the loop tensors: a model with the loop inside, or --loop-file",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 8) {
+                throw std::invalid_argument("--loop must be between 1 and 8");
+            }
+            string_parse_kv_override(string_format("qwen4exp.loop.count=int:%d", value).c_str(), params.kv_overrides);
+        }
+    ).set_env("LLAMA_ARG_LOOP"));
+    add_opt(common_arg(
+        {"--loop-file"}, "FNAME",
+        "Qwen4 loop tensors as a separate GGUF (looped-qwen4-loop.gguf), loaded next to the model; same as --shard FNAME",
+        [](common_params & params, const std::string & value) {
+            params.model.shards.push_back(value);
+        }
+    ).set_env("LLAMA_ARG_LOOP_FILE"));
+    add_opt(common_arg(
+        {"--loop-cd"}, "W",
+        "Qwen4 loop: LoopCD strength, extrapolates between the last two passes (default from the loop file:\n0.20 at --loop 2, 0.15 at --loop 3; 0 = off)",
+        [](common_params & params, const std::string & value) {
+            string_parse_kv_override(string_format("qwen4exp.loop.cd_omega=float:%s", value.c_str()).c_str(), params.kv_overrides);
+        }
+    ).set_env("LLAMA_ARG_LOOP_CD"));
+    add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},
         string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),

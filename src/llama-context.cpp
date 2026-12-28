@@ -3807,6 +3807,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             n_qsa += model.hparams.dsv4_compress_ratios[il] > 0 ? 1u : 0u;
         }
         res += 24u*(llama_memory_hybrid_idx_context::KPOOL_NEW_SLICES_MAX - 1)*n_qsa;
+        // Looped-Qwen4: core layers run multiple passes (72 cache slots at 3 passes)
+        // but n_tensors() only counts physical weights, so the graph pool was too small
+        // (ggml_new_object failed during sched_reserve). Double the node budget.
+        res *= 2;
     }
     if (model.arch == LLM_ARCH_NEMOCHONK) {
         // R177: the attention layers run in slices, about 20 nodes each

@@ -2029,6 +2029,33 @@ struct llama_model_qwen4exp : public llama_model_base {
         const llama_model & model;
     };
 
+    // optional recurrent depth (Looped-Qwen4 v2.2): core [loop_start, loop_end) runs loop_passes times,
+    // later passes get their own cache slots after the physical trunk layers and share the physical weights
+    void load_phys_tensors(llama_model_loader & ml);
+    int  layer_phys(int il) const { return il < n_phys ? il : (int) loop_start + (il - n_phys) % (int) (loop_end - loop_start); }
+
+    struct loop_mixer {
+        int il = -1;
+        ggml_tensor * norm  = nullptr;
+        ggml_tensor * mix_a = nullptr;
+        ggml_tensor * mix_b = nullptr;
+        ggml_tensor * gamma = nullptr;
+        ggml_tensor * opd   = nullptr;
+    };
+
+    int      n_phys        = 0; // trunk layers in the file (without MTP block)
+    uint32_t loop_start    = 0;
+    uint32_t loop_end      = 0;
+    uint32_t loop_passes   = 1;
+    float    loop_cd_omega = 0.0f;
+    ggml_tensor * loop_norm_s  = nullptr;
+    ggml_tensor * loop_norm_a  = nullptr;
+    ggml_tensor * loop_entry_a = nullptr;
+    ggml_tensor * loop_entry_b = nullptr;
+    ggml_tensor * loop_gs      = nullptr;
+    ggml_tensor * loop_gm      = nullptr;
+    std::vector<loop_mixer> loop_mixers;
+
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 

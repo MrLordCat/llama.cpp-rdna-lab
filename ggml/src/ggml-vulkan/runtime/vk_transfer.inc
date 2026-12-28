@@ -478,6 +478,11 @@ static void * ggml_vk_host_malloc(vk_device& device, size_t size, bool share_wit
     }
     if (share_with_devices && !no_import && device->external_memory_host) {
         const size_t padded = (size + GGML_VK_HOST_MALLOC_ALIGN - 1) / GGML_VK_HOST_MALLOC_ALIGN * GGML_VK_HOST_MALLOC_ALIGN;
+        if (no_vram && padded > device->max_buffer_size) {
+            // one pinned import cannot exceed the device buffer limit; let the caller
+            // fall back to plain RAM instead of failing inside Vulkan
+            throw vk::OutOfHostMemoryError("pinned host buffer exceeds device buffer size limit");
+        }
         void * ptr = ggml_vk_os_pinned_alloc(padded);
         vk_buffer buf = ptr ? ggml_vk_import_host(device, ptr, padded) : vk_buffer{};
         if (buf) {
