@@ -107,6 +107,7 @@ The groups are not needed for prompts, and up to about 60K tokens MTP over the f
 | 262K | 0.64 | about 5 (estimate) | 23 |
 
 **A way to keep the answer exact there too:** the groups write a draft of 30-50 tokens, and one pass over the full KV checks it. Their first choice agrees in about 98.5-99% of the tokens, so most of a draft should stand. By calculation that is about
-12 t/s at 262K and 19 at 100K, with the same text as the full KV. This needs R212 in the engine, but turns its error into a matter of speed.
+12 t/s at 262K and 19 at 100K, with the same text as the full KV. This needs R212 in the engine, but turns its error into a matter of speed. [R214](R214_drafts_by_groups.md) measured the errors and
+adds MTP on top of the groups: 17-25 t/s at 262K by calculation.
 
 Several tokens at a time cost the processor about as much each as one alone: 5.7 ms for one, 20.6 for four, 38 for eight (3,000 cells per KV head, half of them shared with the token before).

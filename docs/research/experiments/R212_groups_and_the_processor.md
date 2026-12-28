@@ -8,7 +8,7 @@
 | Best result | 262K tokens of f8 KV with 0.5 GiB of VRAM (and up to 0.25 for the newest cells) instead of 8 (R211: 2 GiB). Attention 15.6 ms per token (R211: 22.4). KLD at 205K 0.00088 (noise 0.00040, q4_0 KV 0.00178) |
 | Expected | Qwen3.8 on one card: about 23 t/s at 262K and 28 at 100K without MTP (estimates, section 6) |
 | Open question | whether it is worth its error: since [R213](R213_kv_in_ram_small_batches.md) MTP over the full KV writes 15-27 t/s behind 62K tokens and 6 behind 200K |
-| Next step | the groups as a drafter that the full KV checks, R213 section 6. Prompts need no scheme (R213 section 2) |
+| Next step | the groups as a drafter that the full KV checks: [R214](R214_drafts_by_groups.md). Prompts need no scheme (R213 section 2) |
 
 Harness: `build_logs/r211-dense-kv/` (git-ignored): `kvlab.cpp` with `clusters.inc` (the emulator), `loop.hip` and `loop_cpu.cpp` (card and processor together), `loop_only.cpp` (the processor alone),
 `cpuslice.cpp` (weights on the processor). Related: [R211](R211_dense_kv_in_ram.md), [R185](R185_experts_on_the_cpu.md).
