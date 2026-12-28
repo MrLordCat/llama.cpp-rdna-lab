@@ -110,7 +110,7 @@ For these runs two conditions with `ggml_cuda_lmoe_used` in `runtime_graph.inc` 
   | Muse | 0 of 16 | 0 of 35 | 0 of 14 | 0 of 8 |
 
 - 17 kinds of requests on Qwen4 and Qwen3.8 with MTP, two chats in one batch, and samplers in the graph (`rare.py`), with halves on and off.
-- L3, one run, reading / writing: Qwen3.8 with MTP 2120 / **96.9** with halves, 2120 / 89.0 without. NemoChonk with MTP 2327 / 69.9. All answers right.
+- L3, one run, reading / writing: Qwen3.8 with MTP 2120 / **96.9** with halves, 2120 / 89.0 without (a pair the day before: writing 94.4 and 87.4). NemoChonk with MTP 2327 / 69.9. All answers right.
 - `lab-unit`, `python-compile`, `diff-check`, the CPU and the Vulkan build pass.
 
 ## 7. Open

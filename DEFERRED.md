@@ -15,7 +15,7 @@ dropped the undervolt; at stock the Qwen3.8 ROCm texts are stable, R173 §3u).
 
 ## Next on ROCm (2026-12-27)
 
-The last finished work is [R203](docs/research/experiments/R203_halves_without_a_copy.md). The user's focus is writing speed of the current models; no benchmark above
+The last finished work is [R203](docs/research/experiments/R203_halves_without_a_copy.md); [R204](docs/research/experiments/R204_short_ngram_drafts.md) (shorter ngram drafts) was rejected. The user's focus is writing speed of the current models; no benchmark above
 L3 with one run until the speed goals are reached. Gains are estimates unless a note measured them.
 
 ### Writing speed, in this order
@@ -23,12 +23,11 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | # | What | Expected | Read |
 | --- | --- | --- | --- |
 | 1 | **The first draft step and the target graph behind a gate.** The target only when it surely comes: a graph that ran for nothing spoils the recurrent state | up to -0.3 ms of a 10.8 ms round | [R200](docs/research/experiments/R200_no_idle_device.md) §7 |
-| 2 | **A shorter first ngram draft for Qwen3.8 with MTP.** In L3 341 of 517 proposed tokens did not fit | not estimated | [R201](docs/research/experiments/R201_output_halves.md) §7 |
-| 3 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link | [R198](docs/research/experiments/R198_expert_pool.md) §5 |
-| 4 | **Both cards on every layer of Qwen4**, only the large matrices split. A large job | -2 to -2.5 ms per round | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
-| 5 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
-| 6 | The first layer of Qwen4 still runs its experts the old way | not estimated | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
-| 7 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
+| 2 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link | [R198](docs/research/experiments/R198_expert_pool.md) §5 |
+| 3 | **Both cards on every layer of Qwen4**, only the large matrices split. A large job | -2 to -2.5 ms per round | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
+| 4 | One kernel for the convolution before the linear attention of NemoChonk, now 6 launches per layer | about 2% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
+| 5 | The first layer of Qwen4 still runs its experts the old way | not estimated | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
+| 6 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
 
 ### Reading speed and waiting
 

@@ -86,4 +86,4 @@ A round went from 12.3 to **10.8 ms**, a token without MTP from 7.89 to 7.31 ms.
 ## 7. Noticed on the way
 
 Qwen3.8 with MTP wrote 86 t/s in L3, 92 on 2026-12-25. The answer is another one since [R197](R197_dense_prompt_kernels.md): it quotes lines of the prompt, and `ngram-v2` proposed 281 more tokens
-that did not fit. The number of accepted drafts is the same (176). Whether a shorter first draft pays there is not tested.
+that did not fit. The number of accepted drafts is the same (176). A shorter draft does not pay: [R204](R204_short_ngram_drafts.md).

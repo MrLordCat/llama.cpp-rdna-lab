@@ -71,6 +71,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
   ties GPU events to host time. Without `_SYNC`, `GGML_TRACE_MMVQ_TIMING` shows only the launch.
 - `bench2`: success is the line `bench2: DONE`, not the exit code; 98K lanes need `--task-hard-timeout 180`; never
   `--no-start`; `--spec-type` adds up when it is given twice.
+- **Count the ceiling before you tune a rule.** Replay the recorded answers with perfect foresight. Ngram drafts of the best length would give quotes 9%; 40 rules in a simulator found 2-3% and two in the server nothing that lasted (R204).
+- Leave out the best task and look again. A gain of 2% on eight tasks was one task with 12% (R204).
+- **Tasks that a change cannot touch are the control.** If answers with equal drafts get slower too, either the machine was slow in that run or the change has a side effect; two runs tell which. Do not average a slow run in, not even when it
+  helps the change (R204).
 
 ## ROCm on Windows
 
@@ -231,6 +235,7 @@ These notes replace the missing D147-D149 reports.
 - After a change of the k-pool layout run with `LLAMA_KPOOL_VERIFY=1`.
 - Duplicate expert ids of a row collapse in the `MUL_MAT_ID` prepass; buffers sized for `n_tokens * n_used` then have an
   unwritten tail. Reading it as row numbers crashed HIP.
+- The Qwen4 target keeps graphs for three batch widths next to MTP: 3, 32 and 64 rows. A draft of another length pushes one out, and the next steps pay for a new graph (R204).
 - Rejected drafts are rolled back by replay on the device for `qwen4exp` and `qwen35` (`LLAMA_RS_REPLAY=0`: state snapshots);
   `qwen35moe` still uses snapshots.
 - The MTP window: a row of the tail costs ~1 ms because the draft context decodes it. The device handoff has a limited
