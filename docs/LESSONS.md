@@ -203,6 +203,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
   NemoChonk in a simulation). The lever is the time of a draft step (R188).
 - Send the input of a missing expert to the CPU, not the expert to the card: 3 KB instead of 3.2 MB, about 0.1 ms with 6 threads. Both sides
   need the same arithmetic to the bit, or the text depends on the cache (R185).
+- Coarse copies of vectors that are summed by the thousand (the tail of an attention) need estimates without bias, not the smallest error: random errors cancel, systematic ones stay. A principal-component
+  basis halved the error of the scores and doubled the KLD (R211).
+- A kernel reads single 512-byte cells out of pinned RAM at the full speed of the link, 13 GB/s; the f8 attention over a KV in RAM gets 6 (R211).
 - A missing expert is not worth a cache slot by itself. Copy it only if it was used later than the expert it replaces: a third of the copies, the same hits. On one card the copies
   had taken the bandwidth of the RAM from the CPU threads, NemoChonk +20%; on two cards, with half the misses, it changes nothing (R210).
 - In a short prompt most experts serve a few tokens only. Sort the missing ones by tokens, let the link take the frequent and the CPU the rare ones, from both
