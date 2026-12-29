@@ -62,16 +62,21 @@ struct ggml_cuda_fattn_piece {
     bool            last    = false;
 };
 
-constexpr int GGML_CUDA_FATTN_PIECE_PARTS = 2;
+// the parts that the kernel cuts a piece into
+int ggml_cuda_flash_attn_ext_f8_piece_parts(const ggml_tensor * dst);
 
 struct ggml_cuda_fattn_piece_scratch {
-    float   * part;       // [nrows(dst)][PARTS][256]
-    float2  * part_meta;  // [nrows(dst)][PARTS]
+    float   * part;       // [nrows(dst)][parts][256]
+    float2  * part_meta;  // [nrows(dst)][parts]
     float2  * sum_meta;   // [nrows(dst)]
 };
 
 bool ggml_cuda_flash_attn_ext_f8_piece_ok(int device, const ggml_tensor * dst);
 void ggml_cuda_flash_attn_ext_f8_piece(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_fattn_piece & piece, const ggml_cuda_fattn_piece_scratch & tmp);
+
+// adds parts { ln of what a weight of 1 stands for, sum of the weights } to the output; first: they replace it, last: divides
+void ggml_cuda_fattn_add_parts(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * part, const float2 * part_meta, int n_part,
+        float2 * sum_meta, bool first, bool last);
 
 // out[i]: the part of the range in[i] = { first cell, cells } from the cell `from` on, counted from there
 void ggml_cuda_fattn_ranges_from(ggml_backend_cuda_context & ctx, const int32_t * in, int32_t * out, int n, int from);

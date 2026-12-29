@@ -8,7 +8,7 @@
 | Best result | file edits behind 250K tokens **57 t/s instead of 50**, new code 36 instead of 33, the same texts. A check of a draft takes 505 instead of 602 ms, bit for bit the same logits |
 | Cost | up to 6.9 GiB of RAM at 262K, about 24 GiB in all. No VRAM |
 | Open question | what else makes a check shorter: up to 60K tokens the card is the limit again (section 4) |
-| Next step | reading prompts, section 7 |
+| Next step | reading prompts: done in [R222](R222_prompt_attention.md), 400 -> 253 s |
 
 Before: [R220](R220_kv_in_pieces.md). There a check of a draft had become the time of the link and nothing else, and section 6 had measured that 19% of an f8 KV is redundant.
 

@@ -5,6 +5,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-wmma-f16.cuh"
+#include "fattn-prompt.cuh"
 #include "fp8.cuh"
 
 #ifdef GGML_USE_WMMA_FATTN
@@ -1345,6 +1346,25 @@ void ggml_cuda_flash_attn_ext_wmma_f16(ggml_backend_cuda_context & ctx, ggml_ten
         ggml_cuda_flash_attn_ext_use_rdna4_f8_native_v(ctx.device, dst)) {
         // D099 native FP8 always uses the fp32-accumulator 16-column body.
         constexpr int cols_per_block = 16;
+#if defined(GGML_USE_HIP)
+        const int n_part = ggml_cuda_flash_attn_ext_range_mask_ok(ctx.device, dst) &&
+            ggml_cuda_flash_attn_ext_use_rdna4_f8_native_kq(ctx.device, dst) ? ggml_cuda_fattn_prompt_parts(dst) : 0;
+        if (n_part > 0) {
+            const ggml_cuda_fattn_cells cells = { (const char *) dst->src[1]->data, (const char *) dst->src[2]->data, (int) dst->src[1]->ne[1],
+                                                  (const int32_t *) dst->src[3]->data };
+            if (n_part == 1) {
+                ggml_cuda_fattn_prompt(ctx, dst, cells, (float *) dst->data, 1, nullptr, nullptr);
+                return;
+            }
+            const int64_t n_rows = ggml_nrows(dst);
+            ggml_cuda_pool_alloc<float>  part     (ctx.pool(), n_rows * n_part * Q->ne[0]);
+            ggml_cuda_pool_alloc<float2> part_meta(ctx.pool(), n_rows * n_part);
+            ggml_cuda_pool_alloc<float2> sum_meta (ctx.pool(), n_rows);
+            ggml_cuda_fattn_prompt(ctx, dst, cells, nullptr, n_part, part.ptr, part_meta.ptr);
+            ggml_cuda_fattn_add_parts(ctx, dst, part.ptr, part_meta.ptr, n_part, sum_meta.ptr, true, true);
+            return;
+        }
+#endif
         // The full native FP8 body uses eight waves to halve each lane's VKQ
         // fragment count. Keeping this as a separate native-only instantiation
         // avoids pulling the four-wave-only q8 variants into the 256-thread
@@ -1569,6 +1589,19 @@ static __global__ void flash_attn_add_piece(
     }
 }
 
+void ggml_cuda_fattn_add_parts(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * part, const float2 * part_meta, int n_part,
+        float2 * sum_meta, bool first, bool last) {
+    const auto kernel = dst->ne[0] == 256 ? flash_attn_add_piece<256> : flash_attn_add_piece<128>;
+    GGML_ASSERT(dst->ne[0] == 256 || dst->ne[0] == 128);
+    kernel<<<dim3(ggml_nrows(dst), 1, 1), dim3(dst->ne[0], 1, 1), 0, ctx.stream()>>>(part, part_meta, n_part, (float *) dst->data, sum_meta, first, last);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+int ggml_cuda_flash_attn_ext_f8_piece_parts(const ggml_tensor * dst) {
+    const int n_part = ggml_cuda_fattn_prompt_parts(dst);
+    return n_part > 0 ? n_part : 2;
+}
+
 bool ggml_cuda_flash_attn_ext_f8_piece_ok(int device, const ggml_tensor * dst) {
     const ggml_tensor * m = dst->src[3];
     return dst->src[0]->ne[0] == 256 && dst->src[0]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
@@ -1577,8 +1610,14 @@ bool ggml_cuda_flash_attn_ext_f8_piece_ok(int device, const ggml_tensor * dst) {
 }
 
 void ggml_cuda_flash_attn_ext_f8_piece(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_fattn_piece & piece, const ggml_cuda_fattn_piece_scratch & tmp) {
-    constexpr int D = 256, ncols = 16, nwarps = 8, n_part = GGML_CUDA_FATTN_PIECE_PARTS;
-    static_assert(n_part > 1, "a single part comes divided from the kernel");
+    constexpr int D = 256, ncols = 16, nwarps = 8;
+    const int n_part = ggml_cuda_flash_attn_ext_f8_piece_parts(dst);
+    if (ggml_cuda_fattn_prompt_parts(dst) > 0) {
+        ggml_cuda_fattn_prompt(ctx, dst, { piece.k, piece.v, piece.n_cells, piece.ranges }, nullptr, n_part, tmp.part, tmp.part_meta);
+        ggml_cuda_fattn_add_parts(ctx, dst, tmp.part, tmp.part_meta, n_part, tmp.sum_meta, piece.first, piece.last);
+        return;
+    }
+    GGML_ASSERT(n_part > 1);  // a single part comes divided from the kernel
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -1599,9 +1638,7 @@ void ggml_cuda_flash_attn_ext_f8_piece(ggml_backend_cuda_context & ctx, ggml_ten
         V->nb[1], V->nb[2], V->nb[3],
         Q->ne[1], 1, 1, 2*sizeof(int32_t), 0, 0);
     CUDA_CHECK(cudaGetLastError());
-    flash_attn_add_piece<D><<<dim3(ggml_nrows(dst), 1, 1), dim3(D, 1, 1), 0, stream>>>(
-        tmp.part, tmp.part_meta, n_part, (float *) dst->data, tmp.sum_meta, piece.first, piece.last);
-    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_fattn_add_parts(ctx, dst, tmp.part, tmp.part_meta, n_part, tmp.sum_meta, piece.first, piece.last);
 }
 
 static __global__ void fattn_ranges_from_kernel(const int32_t * __restrict__ in, int32_t * __restrict__ out, const int n, const int from) {

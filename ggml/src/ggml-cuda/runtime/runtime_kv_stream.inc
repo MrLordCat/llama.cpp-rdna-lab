@@ -219,8 +219,9 @@ static bool ggml_cuda_kv_stream_attention(ggml_backend_cuda_context & ctx, ggml_
     const size_t        n_tail = (size_t) (k->ne[1] - s.n_cells) * k->nb[1];
     static const bool   check  = getenv("GGML_CUDA_KV_PACK_CHECK") != nullptr && atoi(getenv("GGML_CUDA_KV_PACK_CHECK")) != 0;
 
-    ggml_cuda_pool_alloc<float>   part     (ctx.pool(), n_rows * GGML_CUDA_FATTN_PIECE_PARTS * 256);
-    ggml_cuda_pool_alloc<float2>  part_meta(ctx.pool(), n_rows * GGML_CUDA_FATTN_PIECE_PARTS);
+    const int n_part = ggml_cuda_flash_attn_ext_f8_piece_parts(node);
+    ggml_cuda_pool_alloc<float>   part     (ctx.pool(), n_rows * n_part * 256);
+    ggml_cuda_pool_alloc<float2>  part_meta(ctx.pool(), n_rows * n_part);
     ggml_cuda_pool_alloc<float2>  sum_meta (ctx.pool(), n_rows);
     ggml_cuda_pool_alloc<int32_t> ranges   (ctx.pool(), n_tok * 2);
     ggml_cuda_pool_alloc<char>    tail     (ctx.pool(), 2 * n_tail);

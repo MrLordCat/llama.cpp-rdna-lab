@@ -155,6 +155,11 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - **A fusion that fits only one of two graph shapes must give the exact bits of the nodes.** With and without rollback snapshots the graphs differ, and so did the text (R199).
 - **Look at the registers of a kernel before its arithmetic.** An unrolled loop loads all its rows at once; 224-256 registers let 6 waves run per SIMD, 94-200 made the same kernel 1.3x
   faster (`#pragma unroll 1`). `-S` prints the count (R199).
+- **A kernel with f8 or i8 tiles that goes through shared memory runs at a sixth to a third of the card** (53-106 of 300 TFLOPS). One warp that owns its tokens and keeps the result in
+  registers reached 148 at the first try (R222). The result of one 16 x 16 x 16 product has the layout of the second operand of the next, and the order of the summed or the free dimension
+  inside a tile may be chosen so that a lane loads neighbours and turns the bytes around itself.
+- Measure the limit first: a kernel with the bare tiles, and the real one with all reads folded onto a few KB (`c & 16`). The first says whether the work is worth it, the second when to stop (R222).
+- Loads moved ahead of the work to hide the latency cost registers. With 6 waves per SIMD the others hide it already, and the spills made it 1.3x slower (R222).
 - Matrix rows for one to eight tokens: give a lane 64 columns next to each other and keep their activations in registers for all rows. That reaches 85-97% of the memory speed (R199).
 - The HIP header sends `__shfl_xor_sync` through the LDS hardware. `permlane16` / `permlanex16` do the same in the ALU, bit for bit (R199).
 - With one workgroup only, a register array with a computed index is slow: it goes through memory (R199).

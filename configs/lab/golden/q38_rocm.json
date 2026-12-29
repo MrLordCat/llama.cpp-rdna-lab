@@ -4,11 +4,11 @@
   "model_file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
   "model_path": "models/Qwen3.8-27B-UD-Q4_K_M.gguf",
   "model_bytes": 16564259744,
-  "binary_combined_sha256": "1b300f3a91233a256b0cf86c56076e067dc0e8356b96fd641fbae2071e53232c",
-  "commit": "39dfd635a-dirty",
+  "binary_combined_sha256": "f9f1bc953c310d4316e3ec2daf7504445433c063b11f1fa63d9769fb44508301",
+  "commit": "bc57aec03-dirty",
   "dirty": true,
-  "date": "2026-12-26",
-  "note": "R197: the f16 kernels add up in another order and also take single matrices (instead of hipBLAS, and q8_0 from 257 tokens on). With GGML_CUDA_DENSE_PROMPT=0, GGML_CUDA_HC_PROMPT=0 and GGML_CUDA_MOE_PROMPT=0 the golden from before R196 matches 4/4 for both models",
+  "date": "2026-12-29",
+  "note": "R222: own attention kernel for batches of 12 tokens and more (fattn-prompt.cu), other rounding",
   "server_argv": [
     "build-rocm102/bin/llama-server.exe",
     "-c",
@@ -74,6 +74,11 @@
       "date": "2026-12-26",
       "commit": "1de7d01a8-dirty",
       "note": "R196: prompt batches of the hyper-connections, the experts, the shared expert and the gated outputs use f16 activations instead of 8 bits. With GGML_CUDA_DENSE_PROMPT=0, GGML_CUDA_HC_PROMPT=0 and GGML_CUDA_MOE_PROMPT=0 the golden before matches 4/4 for both models"
+    },
+    {
+      "date": "2026-12-26",
+      "commit": "39dfd635a-dirty",
+      "note": "R197: the f16 kernels add up in another order and also take single matrices (instead of hipBLAS, and q8_0 from 257 tokens on). With GGML_CUDA_DENSE_PROMPT=0, GGML_CUDA_HC_PROMPT=0 and GGML_CUDA_MOE_PROMPT=0 the golden from before R196 matches 4/4 for both models"
     }
   ]
 }
