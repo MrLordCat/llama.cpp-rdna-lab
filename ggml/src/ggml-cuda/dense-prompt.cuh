@@ -7,15 +7,22 @@
 
 bool ggml_dense_prompt_type_ok(ggml_type type);
 
+enum ggml_dense_prompt_out {
+    GGML_DENSE_PROMPT_OUT_F32,
+    GGML_DENSE_PROMPT_OUT_SILU,   // f16: silu(w * x), n_row a multiple of 8
+    GGML_DENSE_PROMPT_OUT_TIMES,  // f16: out * (w * x) in place, n_row a multiple of 8
+};
+
 // out = w * x, or out = add + gate[token] * (w * x). w: [n_col, n_row]; x: f32 with a stride in bytes, or contiguous f16
 struct ggml_dense_prompt_mul {
     ggml_type     type     = GGML_TYPE_COUNT;
     const void *  w        = nullptr;
     const void *  x        = nullptr;
     size_t        x_stride = 0;        // f32 rows; 0: f16
-    float *       out      = nullptr;  // [n_row, n_tok]
+    void *        out      = nullptr;  // [n_row, n_tok]
     const float * add      = nullptr;  // [n_row, n_tok], may be out
-    const float * gate     = nullptr;  // [n_tok]
+    const float * gate     = nullptr;  // [n_tok], none: 1
+    ggml_dense_prompt_out out_kind = GGML_DENSE_PROMPT_OUT_F32;  // the others need an f32 x and no add
     int           n_col    = 0;        // a multiple of 256
     int           n_row    = 0;
     int           n_tok    = 0;

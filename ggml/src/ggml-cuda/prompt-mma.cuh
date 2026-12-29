@@ -245,13 +245,71 @@ template <> struct pm_q<GGML_TYPE_Q8_0> {
     }
 };
 
+// The grids of IQ3 have four values n per word and the signs apart: a value with its sign set becomes 128 - n, the others 128 + n.
+// v: 128 + n from the table; s: a sign per byte in the low four bits
+PM_FORCE uint32_t pm_signed4(uint32_t v, uint32_t s) {
+    const uint32_t one = ((s & 0x0f) * 0x00204081u) & 0x01010101u;
+    return (v ^ ((one << 8) - one)) + one;
+}
+
+PM_FORCE uint32_t pm_word(const uint4 & v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
+
+template <> struct pm_q<GGML_TYPE_IQ3_S> {
+    static constexpr int size = sizeof(block_iq3_s);
+    static constexpr int n_g  = 2;
+    static constexpr int run  = 64;
+    struct head {
+        float d;
+        __device__ __forceinline__ void load(const char * b, int) { d = (float) pm_load<_Float16>(b) * PM_W; }
+    };
+    struct group { uint4 q; uint2 s; uint32_t h, c; };  // 64 weights: codes, signs, the ninth bits of the codes, two scales
+
+    PM_FORCE group bits(const char * b, int g, int side) {
+        const int i = g * 2 + side;
+        return { pm_load<uint4>(b + 2 + i * 16), pm_load<uint2>(b + 74 + i * 8), pm_load<uint16_t>(b + 66 + i * 2), pm_load<uint8_t>(b + 106 + i) };
+    }
+    PM_FORCE pm_h8 decode(const head & h, const group & b, int k, int, const pm_h2 * lut) {
+        const int      r = k % 8;
+        const uint32_t q = pm_word(b.q, r / 2) >> (r % 2 * 16), s = (r / 4 == 0 ? b.s.x : b.s.y) >> (r % 4 * 8), t = b.h >> (r * 2);
+        const uint32_t v0 = __builtin_bit_cast(uint32_t, lut[(q & 0xff) | ((t << 8) & 0x100)]);
+        const uint32_t v1 = __builtin_bit_cast(uint32_t, lut[((q >> 8) & 0xff) | ((t << 7) & 0x100)]);
+        return pm_bytes(pm_signed4(v0, s), pm_signed4(v1, s >> 4), -128.0f, h.d * (float) (1 + 2 * ((b.c >> (r / 4 * 4)) & 0x0f)), 0.0f);
+    }
+};
+
+template <> struct pm_q<GGML_TYPE_IQ3_XXS> {
+    static constexpr int size = sizeof(block_iq3_xxs);
+    static constexpr int n_g  = 2;
+    static constexpr int run  = 64;
+    using head = pm_q<GGML_TYPE_IQ3_S>::head;
+    struct group { uint4 q; uint2 s; };  // 64 weights: codes, and for 32 of them 4 x 7 signs with a scale
+
+    PM_FORCE group bits(const char * b, int g, int side) {
+        const int i = g * 2 + side;
+        return { pm_load<uint4>(b + 2 + i * 16), pm_load<uint2>(b + 66 + i * 8) };
+    }
+    PM_FORCE pm_h8 decode(const head & h, const group & b, int k, int, const pm_h2 * lut) {
+        const int      r = k % 8;
+        const uint32_t q = pm_word(b.q, r / 2) >> (r % 2 * 16), a = r / 4 == 0 ? b.s.x : b.s.y, t = (a >> (r % 4 * 7)) & 0x7f;
+        const uint32_t s = t | (__builtin_popcount(t) << 7);  // the number of signs in eight weights is even
+        const uint32_t v0 = __builtin_bit_cast(uint32_t, lut[q & 0xff]), v1 = __builtin_bit_cast(uint32_t, lut[(q >> 8) & 0xff]);
+        return pm_bytes(pm_signed4(v0, s), pm_signed4(v1, s >> 4), -128.0f, h.d * (0.25f + 0.5f * (float) (a >> 28)), 0.0f);
+    }
+};
+
+template <ggml_type type> constexpr int pm_lut_words = type == GGML_TYPE_IQ3_S ? 512 : type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_XXS ? 256 : 0;
+
+// by 256 threads
 template <ggml_type type> PM_FORCE void pm_lut(pm_h2 * lut) {
-    if constexpr (type == GGML_TYPE_IQ4_XS) {
-        const int i = threadIdx.x;
-        pm_h2 v;
-        v.x = (_Float16) kvalues_iq4nl[i % 16];
-        v.y = (_Float16) kvalues_iq4nl[i / 16];
-        lut[i] = v;
+    for (int i = threadIdx.x; i < pm_lut_words<type>; i += 256) {
+        if constexpr (type == GGML_TYPE_IQ4_XS) {
+            pm_h2 v;
+            v.x = (_Float16) kvalues_iq4nl[i % 16];
+            v.y = (_Float16) kvalues_iq4nl[i / 16];
+            lut[i] = v;
+        } else {
+            lut[i] = __builtin_bit_cast(pm_h2, (type == GGML_TYPE_IQ3_S ? iq3s_grid[i] : iq3xxs_grid[i % 256]) | 0x80808080u);
+        }
     }
 }
 

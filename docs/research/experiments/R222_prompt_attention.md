@@ -8,7 +8,7 @@
 | Best result | Qwen3.8 on one card reads 250K tokens in **253 s instead of 400** (988 t/s instead of 625). The attention itself takes 17.6 instead of 49.4 ms per layer |
 | Cost | none. No more VRAM, the error against exact arithmetic is a little smaller than before |
 | Open question | how much of the other 640 ms of a batch, the weights, can go the same way (section 6) |
-| Next step | a kernel for the IQ4_XS and IQ3 weights, section 6 |
+| Next step | done in [R223](R223_prompt_weights.md): 9% more, not the third that section 6 hoped for |
 
 Before: [R221](R221_packed_kv.md) section 7, [R213](R213_kv_in_ram_small_batches.md). Harness (git-ignored): `build_logs/r222-deep-prompt/`.
 

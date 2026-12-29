@@ -1821,7 +1821,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     } else if (!split && use_mul_mat_vec_q) {
         log_mul_mat_route("mul_mat_vec_q_direct");
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
-    } else if (!split && !bad_padding_clear && (!use_mul_mat_q || (src0->type == GGML_TYPE_Q8_0 && ggml_nrows(src1) > 256)) &&
+    } else if (!split && !bad_padding_clear && (!use_mul_mat_q || (src0->type == GGML_TYPE_Q8_0 && (ggml_nrows(src1) > 256 || src0->ne[1] <= 64))) &&
             ggml_cuda_mul_mat_prompt(ctx, src0, src1, dst)) {
         // q8_0 from 257 tokens on: as fast as the kernels with 8-bit activations, KLD of Qwen4 0.0094 instead of 0.0132
         log_mul_mat_route("dense_prompt");

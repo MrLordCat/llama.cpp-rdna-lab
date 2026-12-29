@@ -5,7 +5,7 @@
 
 #include <algorithm>
 
-#define DP_TYPES(X) X(GGML_TYPE_Q4_K) X(GGML_TYPE_Q5_K) X(GGML_TYPE_Q6_K) X(GGML_TYPE_IQ4_XS) X(GGML_TYPE_Q8_0)
+#define DP_TYPES(X) X(GGML_TYPE_Q4_K) X(GGML_TYPE_Q5_K) X(GGML_TYPE_Q6_K) X(GGML_TYPE_IQ4_XS) X(GGML_TYPE_IQ3_S) X(GGML_TYPE_IQ3_XXS) X(GGML_TYPE_Q8_0)
 
 bool ggml_dense_prompt_type_ok(ggml_type type) {
     switch (type) {
@@ -76,7 +76,24 @@ constexpr int DP_R  = DP_NR * 16 * 8;   // rows of a block
 // per block from the VRAM.
 constexpr int DP_CHUNK = 4600 * 1024;  // of the 8 MiB
 
-template <ggml_type type, bool f32, bool add>
+enum dp_out { DP_OUT, DP_ADD, DP_SILU, DP_TIMES };
+
+// y: the rows r ... r + 7 of a token, rows behind the last one are dropped
+template <bool add>
+PM_FORCE void dp_store(float * out, const float * rest, int r, int n_row, pm_f8 y) {
+    if (r + 8 <= n_row) {
+        if constexpr (add) {
+            y += pm_load<pm_f8>(rest + r);
+        }
+        pm_store(out + r, y);
+    } else {
+        for (int k = 0; k < 8 && r + k < n_row; k++) {
+            out[r + k] = add ? rest[r + k] + y[k] : y[k];
+        }
+    }
+}
+
+template <ggml_type type, bool f32, dp_out mode>
 static __global__ void __launch_bounds__(256) dp_mul_kernel(const ggml_dense_prompt_mul c, const int n_chunk) {
     using Q = pm_q<type>;
     constexpr int NT = DP_NT, NR = DP_NR;
@@ -121,23 +138,93 @@ static __global__ void __launch_bounds__(256) dp_mul_kernel(const ggml_dense_pro
         const int tok = j * 16 + row;
         if (tok < n) {
             const size_t to = (size_t) (t0 + tok) * c.n_row;
-            const float  g  = (add ? c.gate[t0 + tok] : 1.0f) * (1.0f / PM_W);
+            const float  g  = (mode == DP_ADD && c.gate != nullptr ? c.gate[t0 + tok] : 1.0f) * (1.0f / PM_W);
 #pragma unroll
             for (int i = 0; i < NR; i++) {
                 const int r = r0 + i * 16 + side * 8;
                 pm_f8 y = acc[0][i][j] * g;
-                if (r + 8 <= c.n_row) {
-                    if constexpr (add) {
-                        y += pm_load<pm_f8>(c.add + to + r);
+                if constexpr (mode == DP_SILU || mode == DP_TIMES) {
+                    _Float16 * h = (_Float16 *) c.out + to + r;
+                    if (r < c.n_row) {
+                        if constexpr (mode == DP_TIMES) {
+                            y *= __builtin_convertvector(pm_load<pm_h8>(h), pm_f8);
+                        } else {
+#pragma unroll
+                            for (int k = 0; k < 8; k++) {
+                                y[k] = y[k] / (1.0f + expf(-y[k]));
+                            }
+                        }
+                        pm_store(h, pm_half8(y));
                     }
-                    pm_store(c.out + to + r, y);
                 } else {
-                    for (int k = 0; k < 8 && r + k < c.n_row; k++) {
-                        c.out[to + r + k] = add ? c.add[to + r + k] + y[k] : y[k];
+                    dp_store<mode == DP_ADD>((float *) c.out + to, c.add + to, r, c.n_row, y);
+                }
+            }
+        }
+    }
+}
+
+constexpr int DP_NARROW = 64;  // rows
+constexpr int DP_PARTS  = 4;
+
+// A matrix of a few rows, as the rates of a GDN with 48: in blocks of 256 rows eight warps would do all the work and the rest
+// of the card nothing. blockIdx.x: 32 tokens. Four warps share the columns of 16 tokens and add their sums up.
+template <ggml_type type>
+static __global__ void __launch_bounds__(256) dp_narrow_kernel(const ggml_dense_prompt_mul c) {
+    using Q = pm_q<type>;
+    constexpr int NR = DP_NARROW / 16;
+    extern __shared__ char smem[];
+    pm_f8 * sums = (pm_f8 *) smem;  // [part][16 tokens][16 rows][lane]
+    pm_h2 * lut  = (pm_h2 *) (sums + DP_PARTS * 2 * NR * 32);
+    pm_lut<type>(lut);
+    pm_sync_shared();
+
+    const int lane = threadIdx.x % 32, row = lane % 16, side = lane / 16, warp = threadIdx.x / 32;
+    const int part = warp % DP_PARTS, tile = warp / DP_PARTS, nr = (c.n_row + 15) / 16, n_kb = c.n_col / PM_K;
+    const int tok  = blockIdx.x * 32 + tile * 16 + row;
+    const char * x = (const char *) c.x + (size_t) min(tok, c.n_tok - 1) * c.x_stride;
+    const size_t nb_row = (size_t) n_kb * Q::size;
+
+    pm_f8 acc[NR] = {};
+    for (int kb = n_kb * part / DP_PARTS; kb < n_kb * (part + 1) / DP_PARTS; kb++) {
+        pm_h8 a[16];
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            a[k] = pm_half8(pm_load<pm_f8>(x + (size_t) (kb * PM_K + pm_col<Q::run>(k, side)) * sizeof(float)));
+        }
+#pragma unroll
+        for (int i = 0; i < NR; i++) {
+            if (i < nr) {
+                const char * w = (const char *) c.w + min(i * 16 + row, c.n_row - 1) * nb_row + kb * Q::size;
+                typename Q::head h;
+                h.load(w, side);
+#pragma unroll
+                for (int g = 0; g < Q::n_g; g++) {
+                    const typename Q::group b = Q::bits(w, g, side);
+#pragma unroll
+                    for (int k = g * (16 / Q::n_g); k < (g + 1) * (16 / Q::n_g); k++) {
+                        pm_mma(acc[i], Q::decode(h, b, k, side, lut), a[k]);
                     }
                 }
             }
         }
+    }
+#pragma unroll
+    for (int i = 0; i < NR; i++) {
+        sums[((part * 2 + tile) * NR + i) * 32 + lane] = acc[i];
+    }
+    pm_sync_shared();
+    if (part != 0 || tok >= c.n_tok) {
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < NR; i++) {
+        pm_f8 y = acc[i];
+#pragma unroll
+        for (int p = 1; p < DP_PARTS; p++) {
+            y += sums[((p * 2 + tile) * NR + i) * 32 + lane];
+        }
+        dp_store<false>((float *) c.out + (size_t) tok * c.n_row, nullptr, i * 16 + side * 8, c.n_row, y * (1.0f / PM_W));
     }
 }
 
@@ -247,23 +334,33 @@ static __global__ void __launch_bounds__(256) dp_l2_kernel(const ggml_dense_prom
     pm_store(c.out + tok * (c.n_head * 128) + i * 8, x * (c.scale * dp_head_rms_inv(x, c.eps)));
 }
 
-template <ggml_type type> constexpr size_t DP_SMEM = DP_X * sizeof(pm_h8) + (type == GGML_TYPE_IQ4_XS ? 256 * sizeof(pm_h2) : 0);
+template <ggml_type type> constexpr size_t DP_SMEM = DP_X * sizeof(pm_h8) + pm_lut_words<type> * sizeof(pm_h2);
+static_assert(DP_PARTS * 2 * (DP_NARROW / 16) * 32 * sizeof(pm_f8) <= DP_X * sizeof(pm_h8));
 
 template <ggml_type type>
 static void dp_mul_launch(const ggml_dense_prompt_mul & c, cudaStream_t stream) {
     const int grid = ((c.n_row + DP_R - 1) / DP_R) * ((c.n_tok + DP_T - 1) / DP_T);
     const int n_chunk = std::max<int>(1, DP_CHUNK / (DP_R * (c.n_col / PM_K) * pm_q<type>::size));
-    if (c.add != nullptr) {
-        dp_mul_kernel<type, false, true><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
-    } else if (c.x_stride == 0) {
-        dp_mul_kernel<type, false, false><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+    const bool f32 = c.x_stride != 0;
+    if (c.out_kind == GGML_DENSE_PROMPT_OUT_SILU) {
+        dp_mul_kernel<type, true, DP_SILU><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+    } else if (c.out_kind == GGML_DENSE_PROMPT_OUT_TIMES) {
+        dp_mul_kernel<type, true, DP_TIMES><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+    } else if (c.add != nullptr && f32) {
+        dp_mul_kernel<type, true, DP_ADD><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+    } else if (c.add != nullptr) {
+        dp_mul_kernel<type, false, DP_ADD><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+    } else if (!f32) {
+        dp_mul_kernel<type, false, DP_OUT><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+    } else if (c.n_row <= DP_NARROW) {
+        dp_narrow_kernel<type><<<(c.n_tok + 31) / 32, 256, DP_SMEM<type>, stream>>>(c);
     } else {
-        dp_mul_kernel<type, true, false><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+        dp_mul_kernel<type, true, DP_OUT><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
     }
 }
 
 void ggml_dense_prompt_mul_launch(const ggml_dense_prompt_mul & c, cudaStream_t stream) {
-    GGML_ASSERT(c.n_col % PM_K == 0 && (c.add == nullptr || c.x_stride == 0));
+    GGML_ASSERT(c.n_col % PM_K == 0 && (c.out_kind == GGML_DENSE_PROMPT_OUT_F32 || (c.x_stride != 0 && c.add == nullptr && c.n_row % 8 == 0)));
     switch (c.type) {
 #define X(T) case T: dp_mul_launch<T>(c, stream); break;
         DP_TYPES(X)

@@ -2223,6 +2223,131 @@ static int ggml_cuda_try_dense_prompt_shexp(ggml_backend_cuda_context * ctx, ggm
     return 7;
 }
 
+// R223: a single product with w would take the f16 kernel too (ggml_cuda_mul_mat)
+static bool ggml_cuda_dense_prompt_route(const ggml_backend_cuda_context * ctx, const ggml_tensor * w, int64_t n_col, int64_t n_row, int64_t n_tok) {
+    return n_col % 256 == 0 && ggml_dense_prompt_type_ok(w->type) && ggml_cuda_dense_prompt_weight(w, ctx->device, n_col, n_row) &&
+           (!ggml_cuda_should_use_mmq(w->type, ggml_cuda_info().devices[ctx->device].cc, n_tok, 0) || (w->type == GGML_TYPE_Q8_0 && n_tok > 256));
+}
+
+// add = rest + mm, with nothing else that reads mm; nullptr: not so
+static const ggml_tensor * ggml_cuda_dense_prompt_rest(ggml_cgraph * cg, int i, int j, const ggml_tensor * mm, int64_t n_row, int64_t n_tok) {
+    const ggml_tensor * add = j < cg->n_nodes ? cg->nodes[j] : nullptr;
+    if (add == nullptr || add->op != GGML_OP_ADD || !ggml_cuda_dense_prompt_f32(add, n_row, n_tok)) {
+        return nullptr;
+    }
+    const int k = ggml_cuda_hc_seg_reads(add->src[0], mm, n_row * n_tok) ? 0 : 1;
+    const ggml_tensor * rest = add->src[1 - k];
+    const bool ok = ggml_cuda_hc_seg_reads(add->src[k], mm, n_row * n_tok) && ggml_cuda_dense_prompt_f32(rest, n_row, n_tok) && rest->data != mm->data &&
+        (add->data == rest->data || ggml_cuda_dense_prompt_apart(add->data, ggml_nbytes(add), rest->data, ggml_nbytes(rest))) && ggml_cuda_dense_prompt_closed(cg, i, j);
+    return ok ? rest : nullptr;
+}
+
+// R223: MUL_MAT(gate), MUL_MAT(up) -> SWIGLU -> MUL_MAT(down) [-> ADD]. What is between the matrices stays f16 and is written twice
+// instead of three times as f32
+static int ggml_cuda_try_dense_prompt_ffn(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static constexpr ggml_op chain[4] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT };
+    const ggml_tensor * n[4];
+    int j = i;
+    for (int k = 0; k < 4; k++) {
+        j = k == 0 ? i : ggml_cuda_hc_seg_next(cg, j + 1);
+        if (j >= cg->n_nodes || cg->nodes[j]->op != chain[k]) {
+            return 0;
+        }
+        n[k] = cg->nodes[j];
+    }
+    const ggml_tensor * glu = n[2], * down = n[3], * gate = glu->src[0], * up = glu->src[1], * x = n[0]->src[1];
+    if (up == nullptr || !((gate == n[0] && up == n[1]) || (gate == n[1] && up == n[0])) || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+            n[1]->src[1] != x || down->src[1] != glu) {
+        return 0;
+    }
+    const int64_t n_embd = x->ne[0], n_ff = gate->ne[0], n_out = down->ne[0], n_tok = ggml_nelements(x) / n_embd;
+    if (n_ff % 256 != 0 || !ggml_cuda_dense_prompt_route(ctx, gate->src[0], n_embd, n_ff, n_tok) || !ggml_cuda_dense_prompt_route(ctx, up->src[0], n_embd, n_ff, n_tok) ||
+            !ggml_cuda_dense_prompt_route(ctx, down->src[0], n_ff, n_out, n_tok) || !ggml_cuda_dense_prompt_f32(x, n_embd, n_tok) || !ggml_cuda_dense_prompt_f32(gate, n_ff, n_tok) ||
+            !ggml_cuda_dense_prompt_f32(up, n_ff, n_tok) || !ggml_cuda_dense_prompt_f32(glu, n_ff, n_tok) || !ggml_cuda_dense_prompt_f32(down, n_out, n_tok)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { gate, up, down }) {
+        if (ggml_get_op_params_i32(t, 0) != GGML_PREC_DEFAULT) {
+            return 0;
+        }
+    }
+    const int           j_add = ggml_cuda_hc_seg_next(cg, j + 1);
+    const ggml_tensor * rest  = ggml_cuda_dense_prompt_rest(cg, i, j_add, down, n_out, n_tok);
+    const ggml_tensor * out   = rest != nullptr ? cg->nodes[j_add] : down;
+    if (rest == nullptr && !ggml_cuda_dense_prompt_closed(cg, i, j)) {
+        return 0;
+    }
+    // one half of an output of the first three nodes that the inputs and the result do not touch
+    const size_t need = (size_t) (n_ff * n_tok) * sizeof(ggml_fp16_t);
+    char * h = nullptr;
+    for (int k = 0; k < 6 && h == nullptr; k++) {
+        char * p = (char *) n[k / 2]->data + k % 2 * need;
+        if (ggml_cuda_dense_prompt_apart(p, need, x->data, ggml_nbytes(x)) && ggml_cuda_dense_prompt_apart(p, need, out->data, ggml_nbytes(out)) &&
+                (rest == nullptr || ggml_cuda_dense_prompt_apart(p, need, rest->data, ggml_nbytes(rest)))) {
+            h = p;
+        }
+    }
+    if (h == nullptr) {
+        ggml_cuda_fusion_trace("DENSE_PROMPT_FFN refused (scratch)");
+        return 0;
+    }
+    ggml_dense_prompt_mul m;
+    m.type     = gate->src[0]->type;
+    m.w        = gate->src[0]->data;
+    m.x        = x->data;
+    m.x_stride = n_embd * sizeof(float);
+    m.out      = h;
+    m.out_kind = GGML_DENSE_PROMPT_OUT_SILU;
+    m.n_col    = (int) n_embd;
+    m.n_row    = (int) n_ff;
+    m.n_tok    = (int) n_tok;
+    ggml_dense_prompt_mul_launch(m, ctx->stream());
+    m.type     = up->src[0]->type;
+    m.w        = up->src[0]->data;
+    m.out_kind = GGML_DENSE_PROMPT_OUT_TIMES;
+    ggml_dense_prompt_mul_launch(m, ctx->stream());
+    m.type     = down->src[0]->type;
+    m.w        = down->src[0]->data;
+    m.x        = h;
+    m.x_stride = 0;
+    m.out      = out->data;
+    m.out_kind = GGML_DENSE_PROMPT_OUT_F32;
+    m.add      = rest != nullptr ? (const float *) rest->data : nullptr;
+    m.n_col    = (int) n_ff;
+    m.n_row    = (int) n_out;
+    ggml_dense_prompt_mul_launch(m, ctx->stream());
+    ggml_cuda_fusion_trace(rest != nullptr ? "DENSE_PROMPT_FFN" : "DENSE_PROMPT_FFN (no sum)");
+    return (rest != nullptr ? j_add : j) - i;
+}
+
+// R223: MUL_MAT -> ADD, the same bits as the two nodes
+static int ggml_cuda_try_dense_prompt_add(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    const ggml_tensor * mm = cg->nodes[i], * x = mm->src[1];
+    const int64_t n_col = mm->src[0]->ne[0], n_row = mm->ne[0], n_tok = ggml_nelements(mm) / n_row;
+    const int     j     = ggml_cuda_hc_seg_next(cg, i + 1);
+    if (j >= cg->n_nodes || cg->nodes[j]->op != GGML_OP_ADD || ggml_get_op_params_i32(mm, 0) != GGML_PREC_DEFAULT || !ggml_cuda_dense_prompt_f32(mm, n_row, n_tok) ||
+            !ggml_cuda_dense_prompt_f32(x, n_col, n_tok) || !ggml_cuda_dense_prompt_route(ctx, mm->src[0], n_col, n_row, n_tok)) {
+        return 0;
+    }
+    const ggml_tensor * add = cg->nodes[j], * rest = ggml_cuda_dense_prompt_rest(cg, i, j, mm, n_row, n_tok);
+    if (rest == nullptr || !ggml_cuda_dense_prompt_apart(add->data, ggml_nbytes(add), x->data, ggml_nbytes(x))) {
+        return 0;
+    }
+    ggml_dense_prompt_mul m;
+    m.type     = mm->src[0]->type;
+    m.w        = mm->src[0]->data;
+    m.x        = x->data;
+    m.x_stride = n_col * sizeof(float);
+    m.out      = add->data;
+    m.add      = (const float *) rest->data;
+    m.n_col    = (int) n_col;
+    m.n_row    = (int) n_row;
+    m.n_tok    = (int) n_tok;
+    ggml_dense_prompt_mul_launch(m, ctx->stream());
+    ggml_cuda_fusion_trace("DENSE_PROMPT_ADD");
+    return j - i;
+}
+
 // the gated output of a GDN or an attention layer: [RMS_NORM(x) -> MUL(w) ->] CONT(z) -> SIGMOID -> MUL -> MUL_MAT(out)
 static int ggml_cuda_try_dense_prompt_gated(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
     static constexpr ggml_op chain[6] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL_MAT };
@@ -2349,7 +2474,17 @@ static int ggml_cuda_try_dense_prompt(ggml_backend_cuda_context * ctx, ggml_cgra
         return 0;
     }
     if (n->op == GGML_OP_MUL_MAT) {
-        return ggml_nelements(n) / n->ne[0] <= 32 || ggml_cuda_fusion_skipped("DENSE_PROMPT_SHEXP") ? 0 : ggml_cuda_try_dense_prompt_shexp(ctx, cg, i);
+        if (ggml_nelements(n) / n->ne[0] <= 32) {
+            return 0;
+        }
+        int k = ggml_cuda_fusion_skipped("DENSE_PROMPT_SHEXP") ? 0 : ggml_cuda_try_dense_prompt_shexp(ctx, cg, i);
+        if (k == 0 && !ggml_cuda_fusion_skipped("DENSE_PROMPT_FFN")) {
+            k = ggml_cuda_try_dense_prompt_ffn(ctx, cg, i);
+        }
+        if (k == 0 && !ggml_cuda_fusion_skipped("DENSE_PROMPT_ADD")) {
+            k = ggml_cuda_try_dense_prompt_add(ctx, cg, i);
+        }
+        return k;
     }
     if (const int k = ggml_cuda_fusion_skipped("DENSE_PROMPT_GATED") ? 0 : ggml_cuda_try_dense_prompt_gated(ctx, cg, i); k > 0) {
         return k;

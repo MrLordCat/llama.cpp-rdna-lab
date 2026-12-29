@@ -159,6 +159,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
   registers reached 148 at the first try (R222). The result of one 16 x 16 x 16 product has the layout of the second operand of the next, and the order of the summed or the free dimension
   inside a tile may be chosen so that a lane loads neighbours and turns the bytes around itself.
 - Measure the limit first: a kernel with the bare tiles, and the real one with all reads folded onto a few KB (`c & 16`). The first says whether the work is worth it, the second when to stop (R222).
+- **The limit depends on the type of the numbers and on what stands beside the matrix instruction.** f16: 160-190 TFLOPS alone, 136-149 with four or two other vector instructions. i8 and f8: 270-310
+  alone, about 200 with four. R222 held an f16 kernel against the 300 of f8 and promised twice too much (R223).
+- **Emulate a rounding in the engine before writing its kernel**: round to the grid and back in f32, then KLD. That showed the price of i8 for the weights before any kernel was written (R223). With few pieces of text one passage
+  can carry nearly the whole mean KLD; the running mean before it, or the median, tells variants apart, and there the shares of the matrices add up to the sum.
 - Loads moved ahead of the work to hide the latency cost registers. With 6 waves per SIMD the others hide it already, and the spills made it 1.3x slower (R222).
 - Matrix rows for one to eight tokens: give a lane 64 columns next to each other and keep their activations in registers for all rows. That reaches 85-97% of the memory speed (R199).
 - The HIP header sends `__shfl_xor_sync` through the LDS hardware. `permlane16` / `permlanex16` do the same in the ALU, bit for bit (R199).

@@ -4,11 +4,11 @@
   "model_file": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
   "model_path": "models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
   "model_bytes": 35184587040,
-  "binary_combined_sha256": "206a7d3a47e8bc8f3ad430bdfea69a3daf1f14f1b97e231562377a10a23d09fc",
-  "commit": "024b230d5-dirty",
+  "binary_combined_sha256": "1ebb104dada7d5acd25f36e1de40e3cf9292b4c3c3404c1e55df44bd8660ae54",
+  "commit": "bf62e9aa3-dirty",
   "dirty": true,
-  "date": "2026-12-27",
-  "note": "R199: the experts (MOE_DECODE), the gate of the hyper-connections (HC_SPLIT) and the gates of the delta net in batches (GDN_ROWS_GATES) add the same integers' floats in another order. With GGML_CUDA_FUSION_SKIP of these three the golden before matches",
+  "date": "2026-12-29",
+  "note": "R223: ssm_beta_alpha (64 rows, q8_0) in f16 from 33 tokens on and summed in four parts; KLD against upstream at -ub 512 0.0215 (before 0.0225), -ub 200 0.0211 (0.0227)",
   "server_argv": [
     "build-rocm102/bin/llama-server.exe",
     "-c",
@@ -50,17 +50,17 @@
     },
     "en_math": {
       "text_sha256": "45a9b446e2bf719c668166662f212aaba9e8c9145ba51f30083000480be48324",
-      "logprob_sha256": "16184be2cb82a9bf5ed5cf753dee487d026bef778bf2d28b21473b99dfdf9323",
+      "logprob_sha256": "6434aa98bb09ee8559aec2b331c4bb58e63ec3744ec719b58347d3a87e334b54",
       "n_tokens": 128
     },
     "py_hints": {
       "text_sha256": "db6862d7692793f38027204884a96fd1c5890741663a9e302a4b9dbbc494cbd7",
-      "logprob_sha256": "ec4001b00b7fe9ee5352babf4051dd78512b4967339a82f97730aa9b3a971aa7",
+      "logprob_sha256": "4ef70701e9f92be94b30ec48eb4b17ba4261a08a46e0ca01d7601b11bdbb4407",
       "n_tokens": 128
     },
     "ru_edit": {
       "text_sha256": "a28ef007eb4a1f279093e4de937eb1319fa7dafef5d3b4f14219025f8cd23043",
-      "logprob_sha256": "406ae08bbecdce9d97c6cdbe4f30faddd8a6ac1b62b1a05d34e609b732c59610",
+      "logprob_sha256": "35ad013d582c9012ecca574a4c231d67b519a8f4ec1664fa7f982ee6719f3229",
       "n_tokens": 128
     }
   },
@@ -79,6 +79,11 @@
       "date": "2026-12-26",
       "commit": "39dfd635a-dirty",
       "note": "R197: the f16 kernels add up in another order and also take single matrices (instead of hipBLAS, and q8_0 from 257 tokens on). With GGML_CUDA_DENSE_PROMPT=0, GGML_CUDA_HC_PROMPT=0 and GGML_CUDA_MOE_PROMPT=0 the golden from before R196 matches 4/4 for both models"
+    },
+    {
+      "date": "2026-12-27",
+      "commit": "024b230d5-dirty",
+      "note": "R199: the experts (MOE_DECODE), the gate of the hyper-connections (HC_SPLIT) and the gates of the delta net in batches (GDN_ROWS_GATES) add the same integers' floats in another order. With GGML_CUDA_FUSION_SKIP of these three the golden before matches"
     }
   ]
 }
