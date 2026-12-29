@@ -190,8 +190,8 @@ Tips:
 - Long contexts on one card: `q4` with `-Ctx 163840` or `-Ctx 204800` keeps 11 and 10 expert
   layers in VRAM. A 94K and a 189K prompt read at 2611 and 2394 t/s and write at 68 and 65 t/s,
   answers correct ([V174](docs/research/experiments/V174_one_card_oom_external_report.md) §10.2).
-- Qwen3.8 past 48K on one card, ROCm: `qwen38 -Mtp -Ctx 262144`. The KV lies in RAM, the answers are exact, and it writes 15-27 t/s
-  behind 62K tokens and 6 behind 200K ([R213](docs/research/experiments/R213_kv_in_ram_small_batches.md)).
+- Qwen3.8 past 48K on one card, ROCm: `qwen38 -Mtp -Ctx 262144`. The KV lies in RAM, the full KV checks every token, and it writes
+  24-38 t/s behind 62K tokens and 17-23 behind 250K ([R216](docs/research/experiments/R216_drafts_by_groups_in_the_server.md)). It takes 17 GiB of RAM at 262K.
 - One card with `q6` on Vulkan: the first start writes a padded copy of the disk-resident experts
   (~10 GB, `.vkpad`) next to the model.
 - To run your own command, start from the one the script prints. Every switch is listed in

@@ -6,8 +6,8 @@
 | --- | --- |
 | State | step 2 of [R214](R214_drafts_by_groups.md) works in the engine, off by default. 2026-12-29: gate rocm 12/12 (493 s), the CPU and Vulkan builds pass |
 | Best result | a pass on groups behind 205K tokens takes 48.5 ms for 4 tokens and 31.9 for one, nearly the same as behind 102K (46.6 and 31.5). The choices are those of the emulator |
-| Open question | the speed with MTP and with the checks by the full KV, which is what a user sees. Nothing here makes the server faster yet |
-| Next step | R216: step 3, the drafts in the server (section 5) |
+| Open question | none here. The speed that a user sees is in [R216](R216_drafts_by_groups_in_the_server.md): 20 t/s behind 250K tokens |
+| Next step | done in R216: all three points of section 5 |
 
 ## 1. What is in the engine
 

@@ -75,13 +75,25 @@ struct ggml_kvg_cpu_stats {
     double  cells = 0;  // exact cells
 };
 
-// box: polled by a thread of its own from now on
-ggml_kvg_cpu * ggml_kvg_cpu_new(int n_layers, int n_blocks, ggml_kvg_box * box, int n_threads);
+// k[l], v[l]: cell 0 of layer l, rows of GGML_KVG_ROW bytes. out[layer * n_blocks + block] is for the card. box: polled by a
+// thread of its own from now on. n_threads for requests, n_makers for groups
+ggml_kvg_cpu * ggml_kvg_cpu_new(int n_layers, int n_blocks, const uint8_t * const * k, const uint8_t * const * v, ggml_kvg_block * out,
+        ggml_kvg_box * box, int n_threads, int n_makers);
 void           ggml_kvg_cpu_free(ggml_kvg_cpu * c);
 
-// Splits block b of every layer into groups and keeps its cells by group. k[l], v[l]: cell 0 of layer l, rows of GGML_KVG_ROW
-// bytes. out[l] is for the card. No request may be open. false: no memory for the cells
-bool ggml_kvg_cpu_build(ggml_kvg_cpu * c, int b, const uint8_t * const * k, const uint8_t * const * v, ggml_kvg_block * out);
+// The cells of the blocks before n are final: their groups are made in the background, in order. Returns how many blocks are
+// made. wait: not before those n are, with the threads of the requests, or before there is no memory left
+int ggml_kvg_cpu_make(ggml_kvg_cpu * c, int n, bool wait);
+
+// drafts wait for groups: the threads of the requests make what is wanted by now
+void ggml_kvg_cpu_hurry(ggml_kvg_cpu * c);
+
+// How many of the blocks [from, to), with final cells, take a k-means (0.35 s each). The groups of the last blocks are remembered: the
+// cells of a chat that comes back from the prompt cache are only sorted again, 20 times faster
+int ggml_kvg_cpu_unknown(ggml_kvg_cpu * c, int from, int to);
+
+// The cells of the blocks from n on are not what they were. No request may be open
+void ggml_kvg_cpu_drop(ggml_kvg_cpu * c, int n);
 
 // a graph with requests is about to be launched
 void ggml_kvg_cpu_wake(ggml_kvg_cpu * c);

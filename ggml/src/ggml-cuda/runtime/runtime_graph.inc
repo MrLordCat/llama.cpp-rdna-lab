@@ -7177,6 +7177,7 @@ struct ggml_cuda_kv_prefetch {
     cudaEvent_t  ready     = nullptr;
     cudaEvent_t  freed     = nullptr;
     bool         freed_rec = false;
+    uint64_t     uses      = 0;  // R216: how often the stage was overwritten or replaced
     // plan of the graph being evaluated
     std::vector<ggml_cuda_kv_prefetch_layer>  layers;
     std::vector<ggml_cuda_kv_prefetch_writer> writers;
@@ -7184,6 +7185,41 @@ struct ggml_cuda_kv_prefetch {
 };
 
 static ggml_cuda_kv_prefetch ggml_cuda_kv_prefetches[GGML_CUDA_MAX_DEVICES];
+
+#if defined(GGML_USE_HIP)
+// R216: the stage for something else, at least `size` bytes, for work on the stream of ctx between graphs that prefetch. What is
+// there is lost when *uses changes. nullptr: no VRAM
+static char * ggml_cuda_kv_stage_borrow(ggml_backend_cuda_context & ctx, size_t size, uint64_t * uses) {
+    ggml_cuda_kv_prefetch & pf = ggml_cuda_kv_prefetches[ctx.device];
+    if (pf.size < size) {
+        if (pf.stream != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(pf.stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        if (pf.stage != nullptr) {
+            CUDA_CHECK(cudaFree(pf.stage));
+        }
+        const size_t before = pf.size;
+        pf.stage     = nullptr;
+        pf.size      = 0;
+        pf.freed_rec = false;
+        pf.uses++;
+        for (const size_t sz : { (size_t) GGML_PAD(size, 1 << 20), before }) {
+            if (sz > 0 && cudaMalloc((void **) &pf.stage, sz) == cudaSuccess) {
+                pf.size = sz;
+                break;
+            }
+            (void) cudaGetLastError();
+            pf.stage = nullptr;
+        }
+        if (pf.size < size) {
+            return nullptr;
+        }
+    }
+    *uses = pf.uses;
+    return pf.stage;
+}
+#endif
 
 // bytes from the start of a host KV view to the end of its parent (the layer's whole cache)
 static size_t ggml_cuda_host_view_room(const ggml_tensor * t) {
@@ -7198,6 +7234,7 @@ static size_t ggml_cuda_host_view_room(const ggml_tensor * t) {
 
 static void ggml_cuda_kv_prefetch_issue(ggml_cuda_kv_prefetch & pf) {
     const ggml_cuda_kv_prefetch_layer & l = pf.layers[pf.cur];
+    pf.uses++;
     if (pf.freed_rec) {
         CUDA_CHECK(cudaStreamWaitEvent(pf.stream, pf.freed, 0));
     }
@@ -7313,6 +7350,7 @@ static void ggml_cuda_kv_prefetch_plan(ggml_backend_cuda_context & ctx, const gg
         }
         pf.size      = 0;
         pf.freed_rec = false;
+        pf.uses++;
         const size_t sz = GGML_PAD(need, 1 << 20);
         if (cudaMalloc((void **) &pf.stage, sz) != cudaSuccess) {
             (void) cudaGetLastError();

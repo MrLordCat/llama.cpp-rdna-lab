@@ -161,9 +161,9 @@ public:
     // every write into the tensors goes through this first
     llama_kv_park & get_parked() { return parked; }
 
-    // R215: K and V of all layers, and the cells before a batch of n_tokens that is already applied. false: the used cells are not one run
-    // from cell 0 that ends with the batch
-    bool groups_view(const llama_ubatch & ubatch, std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v, uint32_t & n_past) const;
+    // R215: K and V of all layers, and the cells before a batch that is already applied (nullptr: all cells). false: the used cells are not
+    // one run from cell 0 that ends with the batch
+    bool groups_view(const llama_ubatch * ubatch, std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v, uint32_t & n_past) const;
 
     //
     // llama_kv_cache specific API

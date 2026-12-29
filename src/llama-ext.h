@@ -102,6 +102,10 @@ LLAMA_API void llama_set_nextn_tg_cache(struct llama_context * ctx, bool enabled
 LLAMA_API bool llama_set_kv_groups(struct llama_context * ctx, bool enabled);
 // whether the last batch did
 LLAMA_API bool llama_get_kv_groups_active(const struct llama_context * ctx);
+// R216: have the groups made in the background while prompts of n_min tokens or more are read, n_min < 0: no more. Then a small
+// batch never waits for groups: it takes the full KV when llama_kv_groups_ready(n_tokens) was false, n_tokens ahead
+LLAMA_API void llama_prepare_kv_groups(struct llama_context * ctx, int32_t n_min);
+LLAMA_API bool llama_kv_groups_ready(struct llama_context * ctx, uint32_t n_tokens);
 
 // Select which appended NextN block the DECODER_MTP graph runs.
 LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);

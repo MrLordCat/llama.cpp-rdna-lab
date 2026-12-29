@@ -25,6 +25,10 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 
 common_params common_base_params_to_speculative(const common_params & params);
 
+// R216: tokens per draft that the target writes itself on groups of KV cells, with MTP inside (LLAMA_SPEC_KV_GROUPS=N, 0: off).
+// The full KV checks such a draft like any other
+int32_t common_speculative_kv_groups_n(const common_params_speculative * spec);
+
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
 
 void common_speculative_free(common_speculative * spec);
@@ -95,6 +99,9 @@ bool common_speculative_need_embd_nextn(common_speculative * spec);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
+
+// R216: how many cells from n_past on the last draft left in the draft context that are what process() would write
+int32_t common_speculative_draft_n_exact(const common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);

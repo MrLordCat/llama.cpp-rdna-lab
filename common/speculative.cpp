@@ -280,6 +280,8 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    virtual int32_t draft_n_exact() const { return 0; }
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -1053,6 +1055,43 @@ struct common_mtp_draft_cost {
     bool more(float chance) const { return 0.6f*chance >= step + token; }
 };
 
+// R216: how long a draft on groups of KV cells should be. A check takes about as long for 64 tokens as for 8, but all that comes
+// after the first wrong token is lost. The times are those of Qwen3.8 on one RX 9070 XT at PCIe 4.0 x8, fixed, so that the same
+// request gives the same drafts; twice or half of them cost a few percent of the speed. The share of wrong tokens is that of the
+// last drafts of the answer
+struct common_kv_groups_length {
+    double wrong = 0.0;  // the older the less
+    double right = 0.0;
+
+    double share_wrong() const { return (wrong + 1.0) / (wrong + right + 75.0); }  // R214: one in 45 to 100
+
+    int32_t best(int32_t n_max, llama_pos n_past) const {
+        const double e = share_wrong();
+        const double ms_token = 19.0;                        // to draft a token
+        const double ms_check = 45.0 + 2.6 * n_past / 1000;  // everything else: the state, the check over the link, sampling
+        int32_t n_best = 0;
+        double  r_best = 0.0;
+        for (const int32_t n : { 8, 16, 24, 32, 48, 64, 96, 128 }) {
+            if (n > n_max) {
+                break;
+            }
+            // the right tokens before the first wrong one, and the one that the check brings itself
+            const double r = (1.0 - std::pow(1.0 - e, n)) * (1.0 - e) / e + 1.0;
+            const double v = r / (n * ms_token + ms_check);
+            if (v > r_best) {
+                r_best = v;
+                n_best = n;
+            }
+        }
+        return n_best;
+    }
+
+    void add(int32_t n_draft, int32_t n_accepted) {
+        wrong = 0.9 * wrong + (n_accepted < n_draft ? 1.0 : 0.0);
+        right = 0.9 * right + n_accepted;
+    }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
     common_mtp_draft_cost cost;
@@ -1105,6 +1144,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // LLAMA_MTP_DRAFT_TRACE=FILE (one slot): per draft the confidences of its tokens and how many were accepted
     FILE * trace = std::getenv("LLAMA_MTP_DRAFT_TRACE") ? std::fopen(std::getenv("LLAMA_MTP_DRAFT_TRACE"), "w") : nullptr;
     std::vector<float> trace_p;
+
+    // R216, see draft_on_groups
+    int32_t              groups_n   = 0;      // tokens per draft at most, 0: off
+    common_kv_groups_length groups_len;
+    int32_t              groups_drafted = 0;  // tokens of the draft that is being checked, 0: it was not on groups
+    int64_t              groups_t_done  = 0;
+    int32_t              groups_min = 24576;  // cells before the draft; LLAMA_SPEC_KV_GROUPS_MIN
+    bool                 groups_fixed = false;  // LLAMA_SPEC_KV_GROUPS_FIXED=1: always groups_n tokens
+    bool                 groups_log = false;  // LLAMA_SPEC_KV_GROUPS_LOG=1
+    int32_t              n_exact    = 0;      // see common_speculative_draft_n_exact
+    llama_batch          groups_batch = {};
+    std::vector<uint8_t> groups_state;
 
     bool flush_deferred_sparse() {
         if (!deferred_sparse_prefill) {
@@ -1232,6 +1283,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_pos.assign(n_seq, {});
         verify_device_rows.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
+
+        groups_n = n_seq == 1 && device_handoff ? common_speculative_kv_groups_n(&params) : 0;
+        if (groups_n > 0) {
+            const char * env = std::getenv("LLAMA_SPEC_KV_GROUPS_MIN");
+            groups_min   = env ? std::atoi(env) : groups_min;
+            groups_log   = common_speculative_env_enabled("LLAMA_SPEC_KV_GROUPS_LOG", false);
+            groups_fixed = common_speculative_env_enabled("LLAMA_SPEC_KV_GROUPS_FIXED", false);
+            groups_batch = llama_batch_init(4, 0, 1);
+            llama_prepare_kv_groups(ctx_tgt, groups_min);
+            SPC_INF("drafts of up to %d tokens on groups of KV cells behind %d tokens or more\n", groups_n, groups_min);
+        }
     }
 
     int decode_hidden_batch(llama_context * ctx_dst, llama_context * ctx_src, uint32_t first_row) {
@@ -1270,6 +1332,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             batch.token = nullptr;
         }
         llama_batch_free(batch);
+        if (groups_n > 0) {
+            llama_batch_free(groups_batch);
+        }
+    }
+
+    int32_t draft_n_exact() const override {
+        return n_exact;
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1280,6 +1349,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         auto * ctx_dft = this->params.ctx_dft;
 
+        groups_len = {};
         flush_deferred_sparse();
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
@@ -1604,7 +1674,134 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // R216: the target writes the draft on groups of KV cells (R215), with drafts of the MTP block inside. Its own pass over the
+    // full KV then checks all of it at once. Behind a long prompt with the KV in RAM that pass takes as long for 30 tokens as for one.
+    // false: not possible here, nothing has changed
+    bool draft_on_groups(common_speculative_draft_params & dp) {
+        auto * ctx_tgt = params.ctx_tgt;
+        const int32_t n_most = std::min(groups_n, dp.n_max);
+        const int32_t n_want = groups_fixed ? n_most : groups_len.best(n_most, dp.n_past);
+        if (n_want < 8 || dp.n_past < groups_min || !llama_kv_groups_ready(ctx_tgt, n_want + 4) || !llama_set_kv_groups(ctx_tgt, true)) {
+            return false;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        const llama_seq_id seq_id = 0;
+        const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+
+        // the recurrent state does not roll back that far
+        groups_state.resize(llama_state_seq_get_size_ext(ctx_tgt, seq_id, flags));
+        if (llama_state_seq_get_data_ext(ctx_tgt, groups_state.data(), groups_state.size(), seq_id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC) == 0 &&
+            llama_state_seq_get_data_ext(ctx_tgt, groups_state.data(), groups_state.size(), seq_id, flags) == 0) {
+            llama_set_kv_groups(ctx_tgt, false);
+            return false;
+        }
+        const int64_t t1 = ggml_time_us();
+
+        const llama_vocab * vocab   = llama_model_get_vocab(llama_get_model(ctx_tgt));
+        const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+        const int32_t       n_max   = params.n_max;
+        params.n_max = std::min(n_max, 3);  // batches of up to 4 tokens run on groups
+
+        llama_tokens & out = *dp.result;
+        llama_tokens   small;
+        common_speculative_draft_params_vec inner(1);
+        llama_token id_last = dp.id_last;
+        llama_pos   n_past  = dp.n_past;
+        int32_t     n_pass  = 0;
+        bool        go      = true;
+        while (go && (int32_t) out.size() < n_want) {
+            small.clear();
+            inner[0].drafting = true;
+            inner[0].n_max    = params.n_max;
+            inner[0].n_past   = n_past;
+            inner[0].id_last  = id_last;
+            inner[0].prompt   = dp.prompt;
+            inner[0].result   = &small;
+            draft_mtp(inner);
+
+            common_batch_clear(groups_batch);
+            common_batch_add(groups_batch, id_last, n_past, { seq_id }, true);
+            for (size_t i = 0; i < small.size(); i++) {
+                common_batch_add(groups_batch, small[i], n_past + 1 + (llama_pos) i, { seq_id }, true);
+            }
+            if (llama_decode(ctx_tgt, groups_batch) != 0 || !process(groups_batch)) {
+                SPC_ERR("%s", "a draft on groups of KV cells failed\n");
+                break;
+            }
+            n_pass++;
+            go = llama_get_kv_groups_active(ctx_tgt);
+
+            size_t      n_acc = 0;
+            llama_token next  = LLAMA_TOKEN_NULL;
+            for (;; n_acc++) {
+                const llama_token * ids  = nullptr;  // nullptr: the sampler of the server reads all of them
+                const float *       vals = nullptr;
+                const int32_t       k    = llama_get_logits_topk_ith(ctx_tgt, (int32_t) n_acc, &ids, &vals);
+                if (k <= 0) {
+                    vals = llama_get_logits_ith(ctx_tgt, (int32_t) n_acc);
+                }
+                const int64_t best = std::max_element(vals, vals + (k > 0 ? k : n_vocab)) - vals;
+                next = k > 0 ? ids[best] : (llama_token) best;
+                if (n_acc == small.size() || next != small[n_acc]) {
+                    break;
+                }
+            }
+            accept(seq_id, (uint16_t) n_acc, false);
+            if (n_acc < small.size() && !llama_context_seq_rm(ctx_tgt, seq_id, n_past + 1 + (llama_pos) n_acc, -1)) {
+                SPC_ERR("%s", "a draft on groups of KV cells could not roll back\n");
+                break;
+            }
+            small.resize(n_acc);
+            small.push_back(next);
+            for (const llama_token id : small) {
+                out.push_back(id);
+                if (llama_vocab_is_eog(vocab, id)) {
+                    go = false;
+                    break;
+                }
+            }
+            id_last = next;
+            n_past += (llama_pos) small.size();
+        }
+        params.n_max = n_max;
+        if ((int32_t) out.size() > n_want) {
+            out.resize(n_want);
+        }
+        const int64_t t2 = ggml_time_us();
+
+        llama_set_kv_groups(ctx_tgt, false);
+        if (llama_state_seq_set_data_ext(ctx_tgt, groups_state.data(), groups_state.size(), seq_id, flags) == 0 ||
+                !llama_context_seq_rm(ctx_tgt, seq_id, dp.n_past, -1)) {
+            GGML_ABORT("the state before a draft on groups of KV cells could not be restored");
+        }
+        // the cell of id_last came from the exact row before it. The check brings the rows of the others
+        llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, dp.n_past + 1, -1);
+        pending_pos[seq_id]   = -1;
+        verify_h_rows[seq_id] = 0;
+        n_exact = 1;
+
+        const int64_t t3 = ggml_time_us();
+        groups_drafted = (int32_t) out.size();
+        groups_t_done  = t3;
+
+        if (groups_log) {
+            SPC_INF("draft on groups: %d tokens in %d passes, %.1f ms (%.1f per pass), state out %.1f ms, back %.1f ms\n", (int) out.size(), n_pass,
+                    (t2 - t1) / 1000.0, (t2 - t1) / 1000.0 / std::max(1, n_pass), (t1 - t0) / 1000.0, (t3 - t2) / 1000.0);
+        }
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
+        n_exact        = 0;
+        groups_drafted = 0;
+        if (groups_n > 0 && dparams[0].drafting && draft_on_groups(dparams[0])) {
+            return;
+        }
+        draft_mtp(dparams);
+    }
+
+    void draft_mtp(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         common_batch_clear(batch);
@@ -1804,6 +2001,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (groups_drafted > 0) {
+            groups_len.add(groups_drafted, n_accepted);
+            if (groups_log) {
+                SPC_INF("draft on groups: %d of %d right, checked in %.1f ms; one in %.0f wrong so far\n",
+                        (int) n_accepted, groups_drafted, (ggml_time_us() - groups_t_done) / 1000.0, 1.0 / groups_len.share_wrong());
+            }
+            groups_drafted = 0;
         }
 
         if (trace && !trace_p.empty()) {
@@ -2775,7 +2981,24 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
         }
     }
 
-    return n_max;
+    return std::max(n_max, common_speculative_kv_groups_n(spec));
+}
+
+int32_t common_speculative_kv_groups_n(const common_params_speculative * spec) {
+    static const int32_t n = [] {
+        const char * env = std::getenv("LLAMA_SPEC_KV_GROUPS");
+        return env ? std::max(0, std::min(255, std::atoi(env))) : 0;
+    }();
+    const bool mtp = std::find(spec->types.begin(), spec->types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != spec->types.end();
+    return mtp ? n : 0;
+}
+
+int32_t common_speculative_draft_n_exact(const common_speculative * spec) {
+    int32_t n = 0;
+    for (const auto & impl : spec->impls) {
+        n = std::max(n, impl->draft_n_exact());
+    }
+    return n;
 }
 
 common_params common_base_params_to_speculative(const common_params & params) {

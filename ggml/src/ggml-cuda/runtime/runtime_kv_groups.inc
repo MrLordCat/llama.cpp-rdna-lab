@@ -1,32 +1,40 @@
 // R215: attention over groups of KV cells for drafts, see kv-groups.h. Off until llama_context asks for it before a small batch
 // (ggml_backend_kv_groups_begin); then the flash attention nodes of the next graph that read one of the given layers run here,
 // without the copy of the whole KV over the link. Every other graph runs as before.
+// R216: ggml_backend_kv_groups_feed has the groups made while a prompt is read. In VRAM they and the newest cells use the stage
+// of the KV prefetch, which only a batch over the full KV needs; such a batch overwrites them, and the next draft brings them back.
 // GGML_CUDA_KV_GROUPS_TAU (default 0.0002): the threshold, see ggml_kvg_call::tau.
-// GGML_CUDA_KV_GROUPS_THREADS (default 7). GGML_CUDA_KV_GROUPS_STATS=N: a line every N batches.
+// GGML_CUDA_KV_GROUPS_THREADS (default 7), GGML_CUDA_KV_GROUPS_MAKERS (default 2): threads for drafts, and for groups in the background.
+// GGML_CUDA_KV_GROUPS_STATS=N: a line every N batches.
 
 #if defined(GGML_USE_HIP)
 
 #include "kv-groups.cuh"
 
-static bool ggml_cuda_tensor_is_host_direct(const ggml_tensor * t);  // runtime_graph.inc
+static bool   ggml_cuda_tensor_is_host_direct(const ggml_tensor * t);                                    // runtime_graph.inc
+static char * ggml_cuda_kv_stage_borrow(ggml_backend_cuda_context & ctx, size_t size, uint64_t * uses);  // runtime_graph.inc
 
 struct ggml_cuda_kvg {  // of a backend context
     std::vector<const char *> k, v;  // cell 0 of each layer, in RAM
     int                  cap_blocks = 0;
-    int                  n_blocks   = 0;  // built and in VRAM
+    int                  n_vram     = 0;  // blocks in VRAM
     int                  use_blocks = 0;  // of the next graph
-    int                  ring_first = 0;  // the ring holds the cells [ring_first, ring_end)
-    int                  ring_end   = 0;
+    int                  ring_end   = 0;  // the ring holds the cells from use_blocks * GGML_KVG_BLOCK to here
     bool                 active     = false;
+    bool                 fed        = false;  // the groups are made in the background
+    bool                 failed     = false;  // no VRAM
     uint64_t             epoch      = 0;  // of the constants in a captured graph
-    char *               vram       = nullptr;
+    char *               vram       = nullptr;  // the KV stage
+    uint64_t             vram_uses  = 0;
     size_t               vram_size  = 0;
-    ggml_kvg_block *     blocks     = nullptr;  // [layer][block]
+    ggml_kvg_block *     blocks     = nullptr;  // [layer][block], in VRAM
+    ggml_kvg_block *     host       = nullptr;  // the same in pinned RAM
     char *               ring       = nullptr;  // [layer][K, V][cell][KV head][dim]
     ggml_kvg_scratch     s;
     ggml_kvg_box *       box        = nullptr;
-    ggml_kvg_block *     stage      = nullptr;  // pinned, [layer]
     ggml_kvg_cpu *       cpu        = nullptr;
+    cudaEvent_t          mark       = nullptr;
+    int                  mark_cells = 0;  // that are final when the event has happened
     int64_t              n_batches  = 0;
 
     static constexpr size_t RING_BYTES = (size_t) GGML_KVG_RING * GGML_KVG_ROW;
@@ -49,21 +57,26 @@ static void ggml_cuda_kvg_free(ggml_backend_cuda_context * ctx) {
     if (g->cpu != nullptr) {
         ggml_kvg_cpu_free(g->cpu);
     }
-    if (g->vram != nullptr) {
-        CUDA_CHECK(cudaFree(g->vram));
-    }
     if (g->box != nullptr) {
         CUDA_CHECK(cudaFreeHost(g->box));
     }
-    if (g->stage != nullptr) {
-        CUDA_CHECK(cudaFreeHost(g->stage));
+    if (g->host != nullptr) {
+        CUDA_CHECK(cudaFreeHost(g->host));
+    }
+    if (g->mark != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(g->mark));
     }
     delete g;
     ctx->kvg = nullptr;
 }
 
 static ggml_cuda_kvg * ggml_cuda_kvg_new(ggml_backend_cuda_context & ctx, int n_layers, ggml_tensor * const * k, ggml_tensor * const * v) {
-    auto g = std::make_unique<ggml_cuda_kvg>();
+    for (int l = 0; l < n_layers; l++) {
+        if (!ggml_cuda_kvg_shape_ok(k[l], v[l])) {
+            return nullptr;
+        }
+    }
+    auto * g = ctx.kvg = new ggml_cuda_kvg;
     for (int l = 0; l < n_layers; l++) {
         g->k.push_back((const char *) k[l]->data);
         g->v.push_back((const char *) v[l]->data);
@@ -72,32 +85,34 @@ static ggml_cuda_kvg * ggml_cuda_kvg_new(ggml_backend_cuda_context & ctx, int n_
     const size_t b_blocks = sizeof(ggml_kvg_block) * n_layers * g->cap_blocks;
     const size_t b_ring   = ggml_cuda_kvg::RING_BYTES * 2 * n_layers;
     g->vram_size = b_blocks + b_ring + ggml_kvg_scratch::bytes(g->cap_blocks);
-    if (cudaMalloc((void **) &g->vram, g->vram_size) != cudaSuccess) {
-        (void) hipGetLastError();
-        GGML_LOG_WARN("%s: no %.0f MiB of VRAM for groups of KV cells\n", __func__, g->vram_size / 1048576.0);
-        return nullptr;
-    }
+
     const unsigned flags = hipHostMallocMapped | hipHostMallocPortable;
     CUDA_CHECK(hipHostMalloc((void **) &g->box, sizeof(ggml_kvg_box), flags | hipHostMallocCoherent));
-    CUDA_CHECK(hipHostMalloc((void **) &g->stage, sizeof(ggml_kvg_block) * n_layers, flags));
+    CUDA_CHECK(hipHostMalloc((void **) &g->host, b_blocks, flags));
+    CUDA_CHECK(hipEventCreateWithFlags(&g->mark, hipEventDisableTiming | hipEventReleaseToSystem));
     memset((void *) g->box, 0, sizeof(ggml_kvg_box));
-    g->blocks = (ggml_kvg_block *) g->vram;
-    g->ring   = g->vram + b_blocks;
-    g->s.assign(g->ring + b_ring, g->box, g->cap_blocks);
-    const uint32_t zero = 0;
-    CUDA_CHECK(cudaMemcpy(g->s.ticket, &zero, sizeof(zero), cudaMemcpyHostToDevice));
 
     const char * e = getenv("GGML_CUDA_KV_GROUPS_THREADS");
+    const char * m = getenv("GGML_CUDA_KV_GROUPS_MAKERS");
     const int hw = std::max(2, (int) std::thread::hardware_concurrency());
-    g->cpu = ggml_kvg_cpu_new(n_layers, g->cap_blocks, g->box, e ? std::max(1, atoi(e)) : std::max(1, std::min(7, hw / 2 - 1)));
+    g->cpu = ggml_kvg_cpu_new(n_layers, g->cap_blocks, (const uint8_t * const *) g->k.data(), (const uint8_t * const *) g->v.data(), g->host, g->box,
+            e ? std::max(1, atoi(e)) : std::max(1, std::min(7, hw / 2 - 1)), m ? std::max(1, atoi(m)) : 2);
     if (g->cpu == nullptr) {
-        ctx.kvg = g.release();
         ggml_cuda_kvg_free(&ctx);
         return nullptr;
     }
-    GGML_LOG_INFO("%s: groups of KV cells for drafts: %d layers, %.0f MiB of VRAM (%.0f groups, %.0f newest cells), up to %.0f MiB of RAM\n", __func__, n_layers,
-            g->vram_size / 1048576.0, b_blocks / 1048576.0, b_ring / 1048576.0, 2.0 * GGML_KVG_ROW * GGML_KVG_BLOCK * n_layers * g->cap_blocks / 1048576.0);
-    return g.release();
+    GGML_LOG_INFO("%s: groups of KV cells for drafts: %d layers, %.0f MiB of the VRAM of the KV stage (%.0f groups, %.0f newest cells), up to %.0f MiB of RAM\n",
+            __func__, n_layers, g->vram_size / 1048576.0, b_blocks / 1048576.0, b_ring / 1048576.0,
+            (2.0 * GGML_KVG_ROW * GGML_KVG_BLOCK * n_layers * g->cap_blocks + b_blocks) / 1048576.0);
+    return g;
+}
+
+// the cells from known on have been written since
+static void ggml_cuda_kvg_forget(ggml_cuda_kvg & g, int known) {
+    ggml_kvg_cpu_drop(g.cpu, known / GGML_KVG_BLOCK);
+    g.mark_cells = std::min(g.mark_cells, known);
+    g.n_vram     = std::min(g.n_vram, known / GGML_KVG_BLOCK);
+    g.ring_end   = std::min(g.ring_end, known);
 }
 
 static void ggml_cuda_kvg_stats(ggml_cuda_kvg & g) {
@@ -113,34 +128,78 @@ static void ggml_cuda_kvg_stats(ggml_cuda_kvg & g) {
     }
 }
 
+// The cells [0, n_cells) of the layers are final once what this backend has launched so far is done: have their groups made in the
+// background. n_cells 0: nothing new. known: cells below this have not been written since the last call of this or of begin, other than
+// by graphs that ran on groups. n_need > 0: small batches up to this n_past are about to come; a short wait is allowed for that, it
+// takes less than one pass over the full KV. Returns the largest n_past that a small batch can have now
+static int ggml_backend_cuda_kv_groups_feed(ggml_backend_t backend, int n_layers, ggml_tensor * const * k, ggml_tensor * const * v, int n_cells, int known, int n_need) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    auto & ctx = *(ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_kvg * g = ctx.kvg;
+    if (g == nullptr) {
+        if (n_layers <= 0 || n_cells < GGML_KVG_BLOCK) {
+            return 0;
+        }
+        ggml_cuda_set_device(ctx.device);
+        g = ggml_cuda_kvg_new(ctx, n_layers, k, v);
+        if (g == nullptr) {
+            return 0;
+        }
+        known = 0;
+    }
+    g->fed = true;
+    ggml_cuda_kvg_forget(*g, known);
+    if (g->failed) {
+        return 0;
+    }
+    if (g->mark_cells > 0 && hipEventQuery(g->mark) == hipSuccess) {
+        ggml_kvg_cpu_make(g->cpu, g->mark_cells / GGML_KVG_BLOCK, false);
+        g->mark_cells = 0;
+    }
+    int made = ggml_kvg_cpu_make(g->cpu, 0, false);
+    if (n_need > 0) {
+        const int need = (n_need + GGML_KVG_T - GGML_KVG_RING + GGML_KVG_BLOCK - 1) / GGML_KVG_BLOCK;
+        if (need > made && need * GGML_KVG_BLOCK <= n_cells) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            g->mark_cells = 0;
+            const bool wait = need <= made + 2 || ggml_kvg_cpu_unknown(g->cpu, made, need) <= 2;
+            made = ggml_kvg_cpu_make(g->cpu, need, wait);
+            if (!wait) {
+                ggml_kvg_cpu_hurry(g->cpu);
+            }
+        }
+    }
+    if (g->mark_cells == 0 && n_cells / GGML_KVG_BLOCK > made) {
+        ggml_cuda_set_device(ctx.device);
+        CUDA_CHECK(cudaEventRecord(g->mark, ctx.stream()));
+        g->mark_cells = n_cells;
+    }
+    return made > 0 ? made * GGML_KVG_BLOCK + GGML_KVG_RING - GGML_KVG_T : 0;
+}
+
 // Before a batch of n_tok tokens in the cells [n_past, n_past + n_tok), all cells before it used and visible. k, v: the KV of
-// the layers. known: cells below this have not been written since the last call, other than by graphs that ran on groups.
-// true: the next graph takes its attention from groups. n_tok 0: no more groups until the next call.
+// the layers. known: as above. true: the next graph takes its attention from groups. n_tok 0: no more groups until the next call.
 static bool ggml_backend_cuda_kv_groups_begin(ggml_backend_t backend, int n_layers, ggml_tensor * const * k, ggml_tensor * const * v, int n_past, int n_tok, int known) {
     if (!ggml_backend_is_cuda(backend)) {
         return false;
     }
     auto & ctx = *(ggml_backend_cuda_context *) backend->context;
     ggml_cuda_kvg * g = ctx.kvg;
-    const int want = std::max(0, (n_past - GGML_KVG_NEAR) / GGML_KVG_BLOCK);
-    if (n_tok <= 0 || n_tok > GGML_KVG_T || n_layers <= 0 || want == 0) {
+    // the cells behind the groups have to fit into the ring
+    const int most  = std::max(0, (n_past - GGML_KVG_NEAR) / GGML_KVG_BLOCK);
+    const int least = std::max(1, (n_past + n_tok - GGML_KVG_RING + GGML_KVG_BLOCK - 1) / GGML_KVG_BLOCK);
+    if (n_tok <= 0 || n_tok > GGML_KVG_T || n_layers <= 0 || most == 0) {
         if (g != nullptr) {
-            // the ring and the groups of cells that were written meanwhile are of no use later
-            g->active   = false;
-            g->n_blocks = std::min(g->n_blocks, known / GGML_KVG_BLOCK);
-            g->ring_end = std::min(g->ring_end, known);
+            ggml_cuda_kvg_forget(*g, known);
+            g->active = false;
         }
         return false;
     }
     ggml_cuda_set_device(ctx.device);
     if (g == nullptr) {
-        for (int l = 0; l < n_layers; l++) {
-            if (!ggml_cuda_kvg_shape_ok(k[l], v[l])) {
-                return false;
-            }
-        }
-        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-        g = ctx.kvg = ggml_cuda_kvg_new(ctx, n_layers, k, v);
+        g = ggml_cuda_kvg_new(ctx, n_layers, k, v);
         if (g == nullptr) {
             return false;
         }
@@ -150,55 +209,75 @@ static bool ggml_backend_cuda_kv_groups_begin(ggml_backend_t backend, int n_laye
     if (((volatile ggml_kvg_box *) g->box)->late != 0) {
         GGML_ABORT("ggml_cuda: device %d waited more than 1 s for KV cells computed on the CPU", ctx.device);
     }
-
-    g->n_blocks = std::min(g->n_blocks, known / GGML_KVG_BLOCK);
-    g->ring_end = std::min(g->ring_end, known);
-    const int first = want * GGML_KVG_BLOCK;
-    if (g->ring_first > first || g->ring_end < first) {
-        g->ring_first = g->ring_end = first;
+    ggml_cuda_kvg_forget(*g, known);
+    g->active = false;
+    if (g->failed) {
+        return false;
     }
-    g->ring_first = first;
-    GGML_ASSERT(n_past + n_tok - first <= GGML_KVG_RING);
 
-    if (g->n_blocks < want || g->ring_end < n_past) {
-        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));  // the cells are in RAM, and nothing reads what is replaced
+    int use = std::min(most, ggml_kvg_cpu_make(g->cpu, 0, false));
+    if (use < least && !g->fed) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));  // the cells are in RAM
         const int64_t t0 = ggml_time_us();
-        const int     b0 = g->n_blocks;
-        for (; g->n_blocks < want; g->n_blocks++) {
-            if (!ggml_kvg_cpu_build(g->cpu, g->n_blocks, (const uint8_t * const *) g->k.data(), (const uint8_t * const *) g->v.data(), g->stage)) {
-                GGML_LOG_WARN("%s: no RAM for the cells of the groups\n", __func__);
-                g->active = false;
-                return false;
-            }
-            for (int l = 0; l < n_layers; l++) {
-                CUDA_CHECK(cudaMemcpyAsync(g->blocks + (size_t) l * g->cap_blocks + g->n_blocks, g->stage + l, sizeof(ggml_kvg_block), cudaMemcpyHostToDevice, ctx.stream()));
-            }
-            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-        }
-        const int64_t t1 = ggml_time_us();
-        for (int c = g->ring_end; c < n_past;) {
-            const int r = c % GGML_KVG_RING;
-            const int n = std::min(n_past - c, GGML_KVG_RING - r);
-            for (int l = 0; l < n_layers; l++) {
-                for (int w = 0; w < 2; w++) {
-                    CUDA_CHECK(cudaMemcpyAsync(g->ring_at(l, w) + (size_t) r * GGML_KVG_ROW, (w ? g->v : g->k)[l] + (size_t) c * GGML_KVG_ROW, (size_t) n * GGML_KVG_ROW,
-                            cudaMemcpyHostToDevice, ctx.stream()));
-                }
-            }
-            c += n;
-        }
-        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-        if (want > b0 || n_past - g->ring_end > 64) {
-            GGML_LOG_DEBUG("%s: %d blocks of %d cells in %.2f s, %d newest cells in %.1f ms\n", __func__, want - b0, GGML_KVG_BLOCK, (t1 - t0) / 1e6, n_past - g->ring_end,
-                    (ggml_time_us() - t1) / 1000.0);
-        }
+        use = std::min(most, ggml_kvg_cpu_make(g->cpu, most, true));
+        GGML_LOG_DEBUG("%s: groups of %d blocks of %d cells, waited %.2f s\n", __func__, use, GGML_KVG_BLOCK, (ggml_time_us() - t0) / 1e6);
     }
-    g->ring_end = n_past + n_tok;  // the graph brings its own cells
-    if (g->use_blocks != want) {
-        g->use_blocks = want;
+    if (use < least) {
+        return false;
+    }
+
+    // the work of this stream is in order: nothing launched before reads what is replaced here
+    uint64_t uses = 0;
+    char *   vram = ggml_cuda_kv_stage_borrow(ctx, g->vram_size, &uses);
+    if (vram == nullptr) {
+        GGML_LOG_WARN("%s: no %.0f MiB of VRAM for groups of KV cells\n", __func__, g->vram_size / 1048576.0);
+        g->failed = true;
+        return false;
+    }
+    if (vram != g->vram) {
+        g->vram   = vram;
+        g->blocks = (ggml_kvg_block *) vram;
+        g->ring   = vram + sizeof(ggml_kvg_block) * n_layers * g->cap_blocks;
+        g->s.assign(g->ring + ggml_cuda_kvg::RING_BYTES * 2 * n_layers, g->box, g->cap_blocks);
+        g->vram_uses = uses + 1;
         g->epoch++;
     }
-    g->active = true;
+    const int first = use * GGML_KVG_BLOCK;
+    if (g->vram_uses != uses) {  // a batch over the full KV has been there
+        g->vram_uses = uses;
+        g->n_vram    = 0;
+        g->ring_end  = 0;
+        CUDA_CHECK(cudaMemcpyAsync(g->s.ticket, (const void *) &g->box->post, sizeof(uint32_t), cudaMemcpyHostToDevice, ctx.stream()));
+    }
+    if (g->use_blocks != use) {
+        if (use < g->use_blocks) {
+            g->ring_end = 0;  // the ring starts earlier than before
+        }
+        g->use_blocks = use;
+        g->epoch++;
+    }
+    g->ring_end = std::max(g->ring_end, first);
+    GGML_ASSERT(n_past + n_tok - first <= GGML_KVG_RING);
+    if (g->n_vram < use) {
+        for (int l = 0; l < n_layers; l++) {
+            const size_t at = (size_t) l * g->cap_blocks + g->n_vram;
+            CUDA_CHECK(cudaMemcpyAsync(g->blocks + at, g->host + at, sizeof(ggml_kvg_block) * (use - g->n_vram), cudaMemcpyHostToDevice, ctx.stream()));
+        }
+        g->n_vram = use;
+    }
+    for (int c = g->ring_end; c < n_past;) {
+        const int r = c % GGML_KVG_RING;
+        const int n = std::min(n_past - c, GGML_KVG_RING - r);
+        for (int l = 0; l < n_layers; l++) {
+            for (int w = 0; w < 2; w++) {
+                CUDA_CHECK(cudaMemcpyAsync(g->ring_at(l, w) + (size_t) r * GGML_KVG_ROW, (w ? g->v : g->k)[l] + (size_t) c * GGML_KVG_ROW, (size_t) n * GGML_KVG_ROW,
+                        cudaMemcpyHostToDevice, ctx.stream()));
+            }
+        }
+        c += n;
+    }
+    g->ring_end = n_past + n_tok;  // the graph brings its own cells
+    g->active   = true;
     ggml_cuda_kvg_stats(*g);
     ggml_kvg_cpu_wake(g->cpu);
     return true;

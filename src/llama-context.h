@@ -17,6 +17,7 @@
 
 struct llama_model;
 class llama_batch_allocr;
+class llama_kv_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -82,6 +83,8 @@ struct llama_context {
     void    set_nextn_tg_cache(bool enabled);
     bool    set_kv_groups(bool enabled);
     bool    get_kv_groups_active() const { return kv_groups.active; }
+    void    prepare_kv_groups(int32_t n_min);
+    bool    kv_groups_ready(uint32_t n_tokens);
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
@@ -359,12 +362,16 @@ private:
     // R215: attention over groups of KV cells, for drafts only
     struct kv_groups_state {
         bool (*begin)(ggml_backend_t, int, ggml_tensor * const *, ggml_tensor * const *, int, int, int) = nullptr;
+        int  (*feed) (ggml_backend_t, int, ggml_tensor * const *, ggml_tensor * const *, int, int, int) = nullptr;
         ggml_backend_t backend = nullptr;  // the only device
+        int32_t n_min = -1;     // R216: groups are made in the background behind so many cells, < 0: no
         bool on     = false;
         bool active = false;  // the last batch ran on groups
         std::vector<ggml_tensor *> k, v;
     } kv_groups;
+    bool kv_groups_open();
     void kv_groups_begin(const llama_ubatch & ubatch);
+    llama_kv_cache * kv_groups_cache() const;
 
     bool ensure_nextn_device_output(ggml_backend_t backend, uint32_t n_rows);
     bool store_nextn_device_output(ggml_backend_t backend, const ggml_tensor * src, uint32_t first_row, uint32_t n_rows, uint32_t capacity);

@@ -2184,8 +2184,8 @@ bool llama_context::select_nextn_device_row(uint32_t row, const llama_context * 
     return true;
 }
 
-bool llama_context::set_kv_groups(bool enabled) {
-    if (kv_groups.begin == nullptr && enabled) {
+bool llama_context::kv_groups_open() {
+    if (kv_groups.begin == nullptr) {
         int n = 0;
         for (auto * backend : backend_ptrs) {
             auto * dev = ggml_backend_get_device(backend);
@@ -2194,31 +2194,65 @@ bool llama_context::set_kv_groups(bool enabled) {
                 continue;
             }
             kv_groups.begin   = (decltype(kv_groups.begin)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_groups_begin");
+            kv_groups.feed    = (decltype(kv_groups.feed))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_groups_feed");
             kv_groups.backend = backend;
             n++;
         }
-        if (n != 1) {
+        if (n != 1 || kv_groups.feed == nullptr) {
             kv_groups.begin = nullptr;
         }
     }
-    kv_groups.on = enabled && kv_groups.begin != nullptr;
+    return kv_groups.begin != nullptr;
+}
+
+llama_kv_cache * llama_context::kv_groups_cache() const {
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    return hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get());
+}
+
+bool llama_context::set_kv_groups(bool enabled) {
+    kv_groups.on = enabled && kv_groups_open();
     return kv_groups.on == enabled;
 }
 
+void llama_context::prepare_kv_groups(int32_t n_min) {
+    kv_groups.n_min = n_min >= 0 && kv_groups_open() ? n_min : -1;
+}
+
+bool llama_context::kv_groups_ready(uint32_t n_tokens) {
+    auto * kv = kv_groups.n_min >= 0 ? kv_groups_cache() : nullptr;
+    uint32_t n = 0;
+    if (kv == nullptr || !kv->groups_view(nullptr, kv_groups.k, kv_groups.v, n)) {
+        return false;
+    }
+    const int have = kv_groups.feed(kv_groups.backend, (int) kv_groups.k.size(), kv_groups.k.data(), kv_groups.v.data(), (int) n,
+            (int) std::min<uint32_t>(kv->get_parked().written_take(), INT32_MAX), (int) (n + n_tokens));
+    return (int64_t) n + n_tokens <= have;
+}
+
 void llama_context::kv_groups_begin(const llama_ubatch & ubatch) {
-    if (!kv_groups.on && !kv_groups.active) {
+    if (!kv_groups.on && !kv_groups.active && kv_groups.n_min < 0) {
         return;
     }
-    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
-    auto * kv     = hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get());
+    auto * kv = kv_groups_cache();
     if (kv == nullptr) {
         return;
     }
     uint32_t n_past = 0;
-    const bool ok = kv_groups.on && kv->groups_view(ubatch, kv_groups.k, kv_groups.v, n_past);
-    // what was written without groups in between is told with the next call; this batch itself is part of it
-    kv_groups.active = kv_groups.begin(kv_groups.backend, (int) kv_groups.k.size(), kv_groups.k.data(), kv_groups.v.data(), (int) n_past,
-            ok ? (int) ubatch.n_tokens : 0, (int) std::min<uint32_t>(kv->get_parked().written_take(), INT32_MAX));
+    const bool ok = kv->groups_view(&ubatch, kv_groups.k, kv_groups.v, n_past);
+    if (!kv_groups.on && !kv_groups.active && ok && n_past < (uint32_t) kv_groups.n_min / 2) {
+        return;  // may stay a short one
+    }
+    // what was written in between is told with the next call; this batch itself is part of it
+    int known = (int) std::min<uint32_t>(kv->get_parked().written_take(), INT32_MAX);
+    if (kv_groups.on || kv_groups.active) {
+        kv_groups.active = kv_groups.begin(kv_groups.backend, (int) kv_groups.k.size(), kv_groups.k.data(), kv_groups.v.data(), (int) n_past,
+                ok && kv_groups.on ? (int) ubatch.n_tokens : 0, known);
+        known = INT32_MAX;
+    }
+    if (!kv_groups.on && kv_groups.n_min >= 0) {
+        kv_groups.feed(kv_groups.backend, (int) kv_groups.k.size(), kv_groups.k.data(), kv_groups.v.data(), ok ? (int) n_past : 0, known, 0);
+    }
 }
 
 void llama_context::set_nextn_tg_cache(bool enabled) {
@@ -5642,6 +5676,14 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 bool llama_get_kv_groups_active(const llama_context * ctx) {
     return ctx->get_kv_groups_active();
+}
+
+void llama_prepare_kv_groups(llama_context * ctx, int32_t n_min) {
+    ctx->prepare_kv_groups(n_min);
+}
+
+bool llama_kv_groups_ready(llama_context * ctx, uint32_t n_tokens) {
+    return ctx->kv_groups_ready(n_tokens);
 }
 
 bool llama_set_kv_groups(llama_context * ctx, bool enabled) {

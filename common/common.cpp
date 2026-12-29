@@ -7,6 +7,7 @@
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"
+#include "speculative.h"
 #include "unicode.h"
 #include "../src/llama-ext.h"
 
@@ -1594,6 +1595,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
             cparams.n_rs_seq_replay = (uint32_t) params.speculative.ngram_v2.n_max;
         } else if (has_v2 && !off && params.n_parallel > 1) {
             LOG_INF("%s: ngram v2 keeps the host checkpoint: the device rollback needs a single slot (-np 1)\n", __func__);
+        }
+        // R216: the check of a draft written on groups of KV cells is as wide
+        if (params.n_parallel <= 1) {
+            cparams.n_rs_seq_replay = std::max(cparams.n_rs_seq_replay, (uint32_t) common_speculative_kv_groups_n(&params.speculative));
         }
     }
     cparams.n_outputs_max     = params.n_outputs_max;

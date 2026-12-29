@@ -623,12 +623,21 @@ if ($Model -eq 'nemochonk') {
     # do, and a pass copies it over the link once, for one token or for thirty, so drafts cost next to nothing: 15-25 t/s behind 62K tokens
     # (8 without MTP) and 6 behind 200K. The draft context holds 32K tokens and reads the tail of a prompt only: the same speed, 448 MiB less
     $mtpRam = $false
+    $kvGroups = 0
     if ($Mtp -and $n -eq 1 -and $gpus[0].dev -like 'ROCm*' -and $gpus[0].free -lt 20000) {
         # measured: 14915 MiB at 262K with every KV layer in RAM (15002 here). 2 MiB per 1K: the VRAM copy of one KV layer, and a layer that stays
         $room = $gpus[0].limitLast - ($W + 1664 + 2 * $ctxK) - 150
         if ($room -ge 0) {
             $mtpRam = $true
             $NoNgram = $true   # its buffers spilled 400 MiB here
+            # R216: the model writes drafts of up to 64 tokens on groups of KV cells, the full KV checks them. They use the VRAM copy of one KV layer
+            # (but at least 212 MiB + 1.07 per 1K), a wider rollback and wider graphs (measured at 262K: 15119 MiB with 32, 15424 and a spill with
+            # 64), and the KV a second time in RAM
+            foreach ($g in 64, 32) {
+                $held = $W + 1664 + [math]::Max(2 * $ctxK, 1.07 * $ctxK + 212) + $(if ($g -eq 64) { 420 } else { 110 })
+                if (-not $kvGroups -and $env:LLAMA_SPEC_KV_GROUPS -ne '0' -and $Ctx -ge 65536 -and $gpus[0].limitLast - $held -ge 150 -and
+                    $ramMiB -ge 64 * $ctxK + 20000) { $kvGroups = $g }
+            }
         } else {
             $Mtp = $false
             $notes += "MTP is off: next to this model and a context of $Ctx tokens it is $([int]-$room) MiB too large for the card; lower -Ctx"
@@ -674,7 +683,8 @@ if ($Model -eq 'nemochonk') {
         $needQ4 += 300
     }
     if ($mtpRam) {
-        $h = [math]::Max(1, $p.attn - [math]::Floor($room / (2 * $ctxK)))
+        $h = if ($kvGroups) { $p.attn } else { [math]::Max(1, $p.attn - [math]::Floor($room / (2 * $ctxK))) }
+        if ($kvGroups) { $env_.LLAMA_SPEC_KV_GROUPS = "$kvGroups" }
         $env_.LLAMA_VK_KV_HOST_LAYERS = "$h"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
         $env_.LLAMA_MTP_CTX = '32768'; $env_.LLAMA_SPEC_PREFILL_SPARSE_STRIDE = '0'
         $tier = "kv-ram ($h of $($p.attn) KV layers in RAM)"

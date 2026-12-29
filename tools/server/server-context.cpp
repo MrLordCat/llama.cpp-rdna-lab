@@ -794,7 +794,7 @@ struct server_slot {
                         }
                     }
 
-                    llama_context_seq_rm(ctx_dft, id, spec_ckpt.pos_max + 1, -1);
+                    llama_context_seq_rm(ctx_dft, id, spec_ckpt.pos_max + 1 + common_speculative_draft_n_exact(spec), -1);
                 }
 
                 if (!spec_draft.empty() && ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {

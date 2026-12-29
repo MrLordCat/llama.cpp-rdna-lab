@@ -118,10 +118,10 @@ One RX 9070 XT, 8-bit KV, the plans of `serve.ps1 <model> -Ctx 486400 -Devices R
 | Qwen4-35B-A3B Q6 | 80 | - | - | - |
 | Qwen4-35B-A3B Q6, MTP | 90 | 457K | 3037 (150 s) | 76-80 |
 | **NemoChonk Nano 95B-A7B** Q4_K_XL | 55 | 429K | 1337 (321 s) | 45-46 |
-| Qwen3.8-27B IQ4_XS, MTP, 262K (its largest context) | - | 200K | 711 (280 s) | 6 |
-| the same with 128K of context | - | 62K, half of it | 1126 (56 s) | 15-27 |
+| **Qwen3.8-27B IQ4_XS**, MTP, 262K (its largest context) | - | 250K | 625 (400 s) | 17-23, 20 on average |
+| the same with 128K of context | - | 62K, half of it | 1126 (56 s) | 24-38 |
 
-Qwen3.8 keeps its whole KV in RAM there and reads all of it for every pass ([R213](research/experiments/R213_kv_in_ram_small_batches.md)); up to 48K of context it stays in VRAM. Muse Glimmer Q6 does not fit on one card. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
+Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 32 tokens on groups of KV cells, and one pass over the full KV checks them ([R216](research/experiments/R216_drafts_by_groups_in_the_server.md), 2026-12-29; before that 5-6 t/s behind 200K and more, [R213](research/experiments/R213_kv_in_ram_small_batches.md)). Up to 48K of context the KV stays in VRAM. Muse Glimmer Q6 does not fit on one card. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
 
 ### Long context, older measurements (2026-12-22)
 
@@ -372,8 +372,8 @@ Qwen4 Q4 and Qwen3.8 rows again after §3x):
   capture drained the pipeline before the prompt tail.
 - **Windows VRAM.** On Windows the HIP runtime holds ~230 MB per card more than Vulkan. Qwen4 Q6 on two
   cards therefore does not fit whole on ROCm: its plan keeps the first card's KV in RAM, and a 64K prompt
-  reads 9% slower. Qwen3.8 with MTP on one card does not fit at all: the server warns that 0 MiB are left,
-  and prompts read at ~110 t/s. Without MTP it fits.
+  reads 9% slower. Qwen3.8 with MTP on one card did not fit at all: the server warned that 0 MiB were left,
+  and prompts read at ~110 t/s (it fits since R213, with the KV in RAM). Without MTP it fits.
 - §3x (below, Quality) changed ROCm's Qwen4 texts and Qwen3.8's at 64K and with MTP. On the new Qwen4 8K
   text the ngram drafter tries one 63-token draft and loses it: 101 t/s, against 106 on the old text with
   the same kernels.

@@ -2139,13 +2139,14 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
 }
 
-bool llama_kv_cache::groups_view(const llama_ubatch & ubatch, std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v, uint32_t & n_past) const {
+bool llama_kv_cache::groups_view(const llama_ubatch * ubatch, std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v, uint32_t & n_past) const {
     if (n_stream != 1 || v_trans || swa_type != LLAMA_SWA_TYPE_NONE) {
         return false;
     }
     const auto &   cells = v_cells[0];
     const uint32_t n     = cells.used_max_p1();
-    if (cells.get_used() != n || n < ubatch.n_tokens || cells.pos_get(n - ubatch.n_tokens) != ubatch.pos[0]) {
+    const uint32_t n_new = ubatch ? ubatch->n_tokens : 0;
+    if (cells.get_used() != n || n < n_new || (n_new > 0 && cells.pos_get(n - n_new) != ubatch->pos[0])) {
         return false;
     }
     k.clear();
@@ -2157,7 +2158,7 @@ bool llama_kv_cache::groups_view(const llama_ubatch & ubatch, std::vector<ggml_t
         k.push_back(layer.k);
         v.push_back(layer.v);
     }
-    n_past = n - ubatch.n_tokens;
+    n_past = n - n_new;
     return !k.empty();
 }
 
