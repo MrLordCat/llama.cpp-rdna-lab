@@ -315,7 +315,7 @@ These notes replace the missing D147-D149 reports.
 
 - `build-rocm102` is shared: look for new strings in `ggml-hip.dll`, `llama.dll`, `llama-common.dll`. The Vulkan build is static.
 - ROCm needs the Visual Studio Build Tools 2022 (`rc.exe`). In any shell that starts a server the SDK `bin` comes first, or
-  the process ends with 0xC0000135 and `serve.ps1` reports that the binary lists no discrete GPU. `scripts/lab/env.ps1` sets it up.
+  the process ends with 0xC0000135. `serve.ps1` then says so and takes the Vulkan build, or stops if there is none. `scripts/lab/env.ps1` sets it up.
 - `third_party/rocwmma` is used by `build-rocm102` although the SDK has its own.
 - PowerShell 5.1 writes `git diff > file` as UTF-16. In PowerShell a function named `R` is hidden by the alias `r`.
 

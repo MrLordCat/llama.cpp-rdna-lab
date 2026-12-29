@@ -17,9 +17,9 @@
   .\serve.ps1 q6            # Qwen4-35B-A3B Q6, 98K context
   .\serve.ps1 q4 -Mtp       # Qwen4 Q4 with MTP (ngram-v2 drafts are on by default; -NoNgram turns them off)
   .\serve.ps1 qwen38 -DryRun
-  .\serve.ps1 qwen38 -Cards 1 -Ctx 262144      # one card: the one with the most room, on the ROCm build if there is one
+  .\serve.ps1 qwen38 -Cards 1 -Ctx 262144      # one card: the one with the most room
   .\serve.ps1 q4 -Mtp -Cards 1 -Ctx 475136
-  .\serve.ps1 q6 -Devices Vulkan1 -Ctx 65536   # a card by its name
+  .\serve.ps1 q6 -Devices Vulkan1 -Ctx 65536   # a card by its name. Without one the ROCm build is taken if there is one, else Vulkan
   .\serve.ps1 nemochonk     # NemoChonk Nano 95B-A7B, 256K context: two 16 GB cards, 64 GB RAM, the ROCm build
   .\serve.ps1 muse          # Muse Glimmer 1.5 30B Q6, 256K context (up to 475K): two 16 GB cards, the ROCm build
   .\serve.ps1 q4 -Mtp -Loop 3   # Looped-Qwen4 (R217): the middle layers run 3 times. Off by default: it writes at 60% of the speed
@@ -108,24 +108,23 @@ function Find-RocmBuild {
     Get-ChildItem -Directory -Filter 'build-rocm*' | Sort-Object Name -Descending |
         ForEach-Object { Join-Path $_.FullName 'bin/llama-server.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
-if (-not $Bin -and ($Model -in 'nemochonk', 'muse' -or $Devices -like 'ROCm*')) {
-    # nemochonk needs the expert arena of the ROCm build; muse was measured on ROCm only
-    $Bin = Find-RocmBuild
-    if (-not $Bin) {
-        throw "$(if ($Devices -like 'ROCm*') { "-Devices $($Devices -join ',')" } else { "the $Model plan" }) needs a ROCm build (build-rocm*/bin/llama-server.exe), or pass -Bin <path>"
-    }
+function Find-OtherBuild {
+    foreach ($c in @('build-vulkan/bin/llama-server.exe', 'build/bin/llama-server.exe')) { if (Test-Path $c) { return $c } }
+    Get-ChildItem -Directory -Filter 'build*' | Where-Object { $_.Name -notlike 'build-rocm*' } | Sort-Object { $_.Name -notmatch 'vulkan' }, Name |
+        ForEach-Object { Join-Path $_.FullName 'bin/llama-server.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
+# nemochonk needs the expert arena of the ROCm build; muse was measured on ROCm only
+$rocmOnly = $Model -in 'nemochonk', 'muse'
 if (-not $Bin) {
-    foreach ($c in @('build-vulkan/bin/llama-server.exe', 'build/bin/llama-server.exe')) { if (Test-Path $c) { $Bin = $c; break } }
-    if (-not $Bin) {
-        # Vulkan builds first: the plans are for Vulkan (build-rocm* sorts before build-vulkan-*)
-        $found = Get-ChildItem -Directory -Filter 'build*' | Sort-Object { $_.Name -notmatch 'vulkan' }, Name |
-            ForEach-Object { Join-Path $_.FullName 'bin/llama-server.exe' } |
-            Where-Object { Test-Path $_ } | Select-Object -First 1
-        if ($found) { $Bin = $found }
+    # ROCm first (2026-12-29): with a 64K prompt it reads 1.4-2.3 times as fast as Vulkan and writes 1.2-2 times as fast (docs/RESULTS.md), and
+    # only there Qwen3.8 has a plan for contexts past the VRAM of one card (R216). A card named Vulkan0 asks for the other build
+    if (-not ($Devices -like 'Vulkan*')) { $Bin = Find-RocmBuild }
+    if (-not $Bin -and ($rocmOnly -or $Devices -like 'ROCm*')) {
+        throw "$(if ($rocmOnly) { "the $Model plan" } else { "-Devices $($Devices -join ',')" }) needs a ROCm build (build-rocm*/bin/llama-server.exe), or pass -Bin <path>"
     }
+    if (-not $Bin) { $Bin = Find-OtherBuild }
 }
-if (-not $Bin -or -not (Test-Path $Bin)) { throw 'llama-server not found: run .\build.ps1 first, or pass -Bin <path>' }
+if (-not $Bin -or -not (Test-Path $Bin)) { throw 'llama-server not found: build it first (README.md, Quick start), or pass -Bin <path>' }
 $Bin = (Resolve-Path $Bin).Path
 
 # --------------------------------------------------------------------------- GPUs and RAM
@@ -204,21 +203,19 @@ function Select-Cards {
     return $gpus
 }
 $gpus = @(Select-Cards)
-# One card: Qwen4 reads twice as fast on ROCm as on Vulkan and writes 1.2-1.3 times as fast (docs/RESULTS.md, 64K prompt), and only there
-# Qwen3.8 has a plan for contexts past its VRAM (R216). Up to 48K Qwen3.8 with MTP fits on Vulkan only
-if ($autoBin -and -not $Devices -and $gpus.Count -eq 1 -and $gpus[0].dev -notlike 'ROCm*' -and ($p.moe -or $Ctx -ge 65536)) {
-    $rocm = Find-RocmBuild
-    if ($rocm) {
-        $binBefore = $Bin; $gpusBefore = $gpus
-        $Bin = (Resolve-Path $rocm).Path
+if ($autoBin -and -not $Devices -and -not $rocmOnly -and $gpus.Count -eq 0) {
+    # a ROCm build in a window without its SDK, or on a card that ROCm does not know
+    $other = Find-OtherBuild
+    if ($other -and (Resolve-Path $other).Path -ne $Bin) {
+        $binBefore = $Bin
+        $Bin = (Resolve-Path $other).Path
         $gpus = @(Select-Cards)
-        if ($gpus.Count -eq 0) {
-            $notes += "$rocm lists no card, so this is the Vulkan plan. Is the bin folder of the ROCm SDK on PATH (docs/build.md)?"
-            $Bin = $binBefore; $gpus = $gpusBefore
-        }
-    } elseif ($Model -eq 'qwen38') {
-        $notes += 'with a ROCm build (docs/build.md) this model writes many times faster at this context on one card (R216)'
+        if ($gpus.Count) { $notes += "$binBefore lists no card, so this is the plan for the slower build. Is the bin folder of the ROCm SDK on PATH (docs/build.md)?" }
+        else { $Bin = $binBefore }
     }
+}
+if ($autoBin -and $gpus.Count -eq 1 -and $gpus[0].dev -like 'Vulkan*' -and $Model -eq 'qwen38' -and $Ctx -ge 65536 -and -not (Find-RocmBuild)) {
+    $notes += 'with a ROCm build (docs/build.md) this model writes many times faster at this context on one card (R216)'
 }
 if ($gpus.Count -eq 0) {
     if ($Devices -and $seen) { throw "no card named $($Devices -join ','): $Bin lists $($seen -join ', ')" }
@@ -666,7 +663,22 @@ if ($Model -eq 'nemochonk') {
 } else {
     # dense Qwen3.8: f8 KV on the GPUs, else q4_0 KV, else KV layers in RAM
     $W = [int]((Get-Item $file).Length / 1MB * 0.937)
-    if ($Ctx -le 0) { if ($n -ge 2) { $Ctx = 98304 } else { $Ctx = 49152 } }
+    $soloRocm = $n -eq 1 -and $gpus[0].dev -like 'ROCm*' -and $gpus[0].free -lt 20000
+    # R216: the longest drafts on groups of KV cells that fit next to a context of $k K, 0: none
+    function Groups-At([double]$k) {
+        if ($env:LLAMA_SPEC_KV_GROUPS -eq '0' -or $k -lt 64 -or $ramMiB -lt 64 * $k + 20000) { return 0 }
+        foreach ($g in 48, 32) {
+            $held = $W + 1664 + [math]::Max(2 * $k, 1.07 * $k + 212) + @{ 48 = 255; 32 = 160 }[$g]
+            if ($gpus[0].limitLast - $held -ge 100 -and $gpus[0].limitLast - ($W + 1664 + 2 * $k) - 150 -ge 0) { return $g }
+        }
+        return 0
+    }
+    if ($Ctx -le 0) {
+        # 2026-12-29, one ROCm card, behind 32K tokens: 64K with MTP on groups writes 49 t/s, 48K in VRAM without MTP 37, 48K with MTP 36. All
+        # three read at 1560-1600
+        $noMtp = $PSBoundParameters.ContainsKey('Mtp') -and -not $Mtp
+        $Ctx = if ($n -ge 2) { 98304 } elseif ($soloRocm -and -not $noMtp -and (Groups-At 64)) { 65536 } else { 49152 }
+    }
     if ($Ctx -gt $p.ctxMax -and -not $ModelPath) {
         $notes += "this model was trained for $($p.ctxMax) tokens and the server uses no more: planned for that instead of $Ctx"
         $Ctx = $p.ctxMax
@@ -683,20 +695,10 @@ if ($Model -eq 'nemochonk') {
     # (8 without MTP) and 6 behind 200K. The draft context holds 32K tokens and reads the tail of a prompt only: the same speed, 448 MiB less
     $mtpRam = $false
     $kvGroups = 0
-    $soloRocm = $n -eq 1 -and $gpus[0].dev -like 'ROCm*' -and $gpus[0].free -lt 20000
     # Without MTP every token reads the whole KV in RAM once, so past the VRAM it is the plan and not an option
     $autoMtp = $soloRocm -and $Ctx -ge 65536 -and -not $PSBoundParameters.ContainsKey('Mtp')
     if ($autoMtp) { $Mtp = $true }
     $mtpAsked = [bool]$Mtp
-    # R216: the longest drafts on groups of KV cells that fit next to a context of $k K, 0: none
-    function Groups-At([double]$k) {
-        if ($env:LLAMA_SPEC_KV_GROUPS -eq '0' -or $k -lt 64 -or $ramMiB -lt 64 * $k + 20000) { return 0 }
-        foreach ($g in 48, 32) {
-            $held = $W + 1664 + [math]::Max(2 * $k, 1.07 * $k + 212) + @{ 48 = 255; 32 = 160 }[$g]
-            if ($gpus[0].limitLast - $held -ge 100 -and $gpus[0].limitLast - ($W + 1664 + 2 * $k) - 150 -ge 0) { return $g }
-        }
-        return 0
-    }
     if ($Mtp -and $soloRocm) {
         # measured: 14915 MiB at 262K with every KV layer in RAM (15002 here). 2 MiB per 1K: the VRAM copy of one KV layer, and a layer that stays
         $room = $gpus[0].limitLast - ($W + 1664 + 2 * $ctxK) - 150

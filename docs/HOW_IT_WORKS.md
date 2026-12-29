@@ -151,7 +151,7 @@ Qwen3.8 96 against 58 and 63 against 31. On ROCm it fits next to 475K of context
 
 The serve scripts turn it off where it does not pay: Qwen4 Q6 on two cards (no room), and one card with
 experts on disk or too few of them in VRAM. On one ROCm card Qwen4 writes faster with it, 111 against 92 t/s. Qwen3.8 there
-needs it from 64K of context on, and `serve.ps1` turns it on by itself.
+needs it from 64K of context on, the default there, and `serve.ps1` turns it on by itself.
 [MTP.md](../MTP.md), [D161](research/experiments/D161_strata_items.md),
 [D164](research/experiments/D164_fp8_cleanup_mtp_one_card.md)
 

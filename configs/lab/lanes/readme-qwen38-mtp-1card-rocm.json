@@ -7,7 +7,7 @@
       "preset": "qwen38",
       "mtp": true,
       "no_ngram": false,
-      "ctx": null,
+      "ctx": 49152,
       "devices": null
     }
   },

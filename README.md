@@ -127,7 +127,7 @@ checks before they are committed. [All checks](docs/RESULTS.md#quality-all-check
 | **ROCm 10.2** | The fastest one. Needed for `nemochonk`, `muse` and Qwen3.8 with a large context on one card | Windows 11, RX 9070 XT |
 | **Vulkan** | Easier to build. Qwen4 and Qwen3.8 | Windows and Linux |
 
-You can have both: `serve.ps1` finds them by their folders, `build-vulkan` and `build-rocm*`.
+You can have both: `serve.ps1` finds them by their folders and takes `build-rocm*` before `build-vulkan`. `-Devices Vulkan1,Vulkan0` asks for the Vulkan build.
 
 ### 2. Build it
 
@@ -178,11 +178,11 @@ Keep Qwen4 and NemoChonk on an NVMe drive: parts of them are read from disk whil
 **Two cards:**
 
 ```powershell
-.\serve.ps1 q4 -Mtp                                        # Vulkan, 98K of context
-.\serve.ps1 q4 -Mtp -Devices ROCm1,ROCm0 -Ctx 475136       # ROCm
-.\serve.ps1 qwen38 -Mtp -Devices ROCm1,ROCm0 -Ctx 262144
-.\serve.ps1 nemochonk                                      # ROCm by itself, 256K; -Mtp: 128K
-.\serve.ps1 muse                                           # ROCm by itself, 256K; up to -Ctx 475136
+.\serve.ps1 q4 -Mtp -Ctx 475136
+.\serve.ps1 q6                                 # 98K of context; without MTP, which does not fit
+.\serve.ps1 qwen38 -Mtp -Ctx 262144
+.\serve.ps1 nemochonk                          # 256K; with -Mtp 128K
+.\serve.ps1 muse                               # 256K; up to -Ctx 475136
 ```
 
 **Linux**, Vulkan, `q4`, `q6` and `qwen38`:
@@ -197,9 +197,9 @@ port 8080, `serve.ps1` takes the next free one and says so. Ctrl+C stops the ser
 
 | Option | |
 | --- | --- |
-| `-Ctx N` | the context in tokens. A smaller one leaves more room on the cards |
+| `-Ctx N` | the context in tokens. Without it 98K for Qwen4 and Qwen3.8 (64K on one card, 48K there with Vulkan), 256K for NemoChonk and Muse Glimmer. A smaller one leaves more room on the cards |
 | `-Mtp` | drafts by the model's own head. The script turns it off and says why where it does not fit or does not pay |
-| `-Cards 1`, `-Devices ROCm1` | one card, or cards by name. A ROCm name selects the ROCm build |
+| `-Cards 1`, `-Devices Vulkan1` | one card, or cards by name. The name also selects the build |
 | `-NoNgram` | no drafts from text that the conversation already holds. They are on by default, except where experts lie in RAM and MTP is off |
 | `-DryRun` | only print the plan and the command |
 | `-Loop 3` | [Looped-Qwen4](https://github.com/internet-projects/looped-qwen4) by Jason Titus, ported by Theo59er: Qwen4 runs its middle layers three times. For planning and bug fixing, at 63% of the writing speed ([R217](docs/research/experiments/R217_looped_qwen4.md)) |

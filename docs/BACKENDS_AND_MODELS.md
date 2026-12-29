@@ -27,10 +27,13 @@ NVIDIA hardware. See [Supported Backends](SUPPORTED_BACKENDS.md).
 | Muse Glimmer 1.5 30B (`muse-glimmer`) | `muse` = UD-Q6_K_XL: ROCm, two 16 GB cards, up to 475K context ([R190](research/experiments/R190_muse_glimmer.md)) | No MTP head exists; ngram-v2 drafts work. Images are not ported. Vulkan has no plan and was not measured |
 | Ternary Bonsai 27B (`Ternary-Bonsai-27B-PQ2_0.gguf`) | BitNet loader | CPU and HIP kernels; Vulkan does not implement the fork's `PQ2_0` kernels |
 
+`serve.ps1` takes the ROCm build if there is one, for one card and for two, and the Vulkan build
+otherwise or when the cards are named (`-Devices Vulkan1,Vulkan0`). `serve.sh` is for Vulkan.
+
 The scripts enable ngram-v2 drafts by default, except for plans with experts
 in RAM and no MTP. MTP is optional: for example, `.\serve.ps1 q4 -Mtp` or
 `./serve.sh q4 --mtp`. Only Qwen3.8 on one ROCm card gets it by itself, from 64K of
-context on. The scripts turn MTP off and say so where it does not fit or does not pay:
+context on, which is the default there. The scripts turn MTP off and say so where it does not fit or does not pay:
 Qwen4 Q6 on two cards, and one card with experts on disk. See the
 [detailed results](RESULTS.md#current-tables) for the measured trade-offs.
 

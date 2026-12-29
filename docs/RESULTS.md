@@ -87,6 +87,16 @@ Tokens per second, reading / writing: one long prompt, then 256 tokens of answer
 - **Qwen3.8 with MTP on one ROCm card does not fit with its KV in VRAM.** At 48K of context the 8K prompt was read at 115 t/s. At 32K it was fine (1159 / 54), but
   after a 31K prompt it wrote at 9 t/s. From 64K of context on it runs with the KV in RAM and MTP ([R216](research/experiments/R216_drafts_by_groups_in_the_server.md)): see
   [one card, 475K](#one-card-475k-of-context-rocm-2026-12-28).
+- **Qwen3.8 on one card without `-Ctx`** takes 64K on ROCm since 2026-12-29. One question about a text of 32,810 tokens each, reading / writing, all answers right:
+
+  | Plan | t/s | VRAM, MiB |
+  | --- | ---: | ---: |
+  | **ROCm, 64K, MTP with the KV in RAM (the default)** | 1564 / 49 | 14,970 |
+  | ROCm, 48K, no MTP | 1603 / 37 | 15,675 |
+  | ROCm, 48K, MTP with 10 of 16 KV layers in RAM | 1589 / 36 | 15,090 |
+  | Vulkan, 48K, MTP | 873 / 62 | 15,056 |
+
+  Up to 48K Vulkan still writes faster, because there MTP and the KV fit into VRAM together: `.\serve.ps1 qwen38 -Mtp -Devices Vulkan1`.
 - **NemoChonk** writes faster in longer answers and after short prompts. The first long prompt after a start read at 1870 until
   [R186](research/experiments/R186_weights_check.md); the check of the weights now reads the whole file first, so the experts come from the file cache (2479). Upstream on this machine read a 46K prompt at 537 t/s and wrote 16.5-19.5.
 - **Copied text is much faster.** `ngram-v2` drafts, on by default, propose text the conversation already holds. Eight
