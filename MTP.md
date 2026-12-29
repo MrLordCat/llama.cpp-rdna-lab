@@ -1,10 +1,11 @@
 # MTP / Multi-Token Prediction Notes
 
-**Актуально на 2026-12-15.** Страница начиналась как план от 2026-05-17; старые этапы ниже сохранены для истории.
+**Актуально на 2026-12-29.** Страница начиналась как план от 2026-05-17; старые этапы ниже сохранены для истории.
 NextN MTP работает с Qwen3.8 и Qwen4 на Vulkan и ROCm; запуск Qwen4 Q4: `.\serve.ps1 q4 -Mtp` или `./serve.sh q4 --mtp`.
-На двух картах в замерах 8K/64K ускорение записи Qwen4 Q4 около 1.2–1.3x, Qwen3.8 — около 1.7–2.1x (замеры 12-15 в [RESULTS](docs/RESULTS.md#current-tables));
+На двух картах (ROCm, агентские сессии 2026-12-28) MTP ускоряет запись Qwen4 Q4 примерно в 1.5 раза, Qwen3.8 — в 1.7, NemoChonk — в 1.25 ([README](README.md#results));
 по умолчанию рядом с MTP включён драфтер `ngram-v2` (D169), `--spec-type ngram-mod` выбирает прежний.
-Скрипты оставляют MTP выключенным для Qwen4 Q6 на двух картах и для Qwen4 на одной карте. Нужен GGUF с NextN tensors.
+Скрипты выключают MTP и пишут об этом там, где он не помещается или не окупается: Qwen4 Q6 на двух картах, одна карта с экспертами на диске. На одной карте с ROCm Qwen4 пишет с ним быстрее
+([R198](docs/research/experiments/R198_expert_pool.md)), а Qwen3.8 с контекстом от 64K включает его сам ([R216](docs/research/experiments/R216_drafts_by_groups_in_the_server.md)). Нужен GGUF с NextN tensors; у NemoChonk голова MTP лежит в отдельном файле.
 Результаты и условия: [README](README.md#results), [RESULTS](docs/RESULTS.md#current-tables), [D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md), [D165](docs/research/experiments/D165_decode_research_plan.md); D148 упоминается в [D152](docs/research/experiments/D152_upstream_sync_ple_mtp_hnorm.md).
 
 ## Что такое MTP

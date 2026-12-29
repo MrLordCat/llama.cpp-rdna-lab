@@ -13,7 +13,7 @@ Platform note:
   Q4_K_M tables are ROCm 10.2 (2026-12-02, D145) and Vulkan (2026-12-03, D146);
   the older sections were re-run 2026-09-23 on `7c49e6212` (`build-rocm72`,
   `build-vulkan-gcc16`); the L1-L3 Windows-vs-Linux bracket is in
-  [Windows vs Linux L1-L3](#windows-vs-linux-l1-l3-2026-09-23).
+  [Windows vs Linux L1-L3](#windows-vs-linux-l1-l3-2026-09-23-vulkan-2026-09-26-rocm).
 - **Linux** rows were measured on Linux with ROCm 10 (2026-09-09, W20-W26);
   they used GPU peer-to-peer (P2P), which ROCm on Windows does not provide, so
   Windows ROCm numbers are a non-P2P baseline.
@@ -65,7 +65,7 @@ Measured on D145 (`6cc04bf3e`, `build-rocm102`), Windows 11, Ryzen 7 7700,
 `Qwen3.8-27B-UD-Q4_K_M.gguf`, `ROCm1,ROCm0 -sm layer -ts 1,1`,
 FP8 K/V (`f8_e4m3`), FlashAttention, `b8192/ub1024`, one slot and cold
 prompts. Sampling was seed 42, temperature 0.2 and top-p 0.9. The
-[runtime profile](README.md#reproducing-the-rocm-results) applies to both modes.
+[runtime profile](docs/RESULTS.md#reproducing-the-rocm-results) applies to both modes.
 
 | Lane | Context | Prompt / output tokens | Mode | Prompt TPS | Decode TPS | Aggregate TPS | Acceptance |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |

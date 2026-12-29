@@ -2,7 +2,7 @@
 
 Results for `models/Qwen3.8-27B-UD-IQ4_XS.gguf` (Unsloth UD, 13.37 GB). It is
 about 2 GB smaller than `UD-Q4_K_M` and runs at the same speed or slightly
-faster. The main tables in [README.md](../README.md#windows-results-2026-12-03-vulkan-2026-12-02-rocm)
+faster. The main tables in [RESULTS.md](RESULTS.md#qwen38-27b-control-model-windows-2026-12-0203)
 and [PERFORMANCE.md](../PERFORMANCE.md) therefore also hold for this model.
 Unlike Q4_K_M, IQ4_XS also fits on a single 16 GB card.
 

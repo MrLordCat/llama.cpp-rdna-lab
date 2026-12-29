@@ -1,7 +1,8 @@
 # How the fork works
 
 What this fork changes against upstream llama.cpp, in the order it matters for
-running Qwen4-35B-A3B and Qwen3.8-27B on 16 GB RDNA4 cards. Each item says what
+running Qwen4-35B-A3B, NemoChonk Nano 95B-A7B, Qwen3.8-27B and Muse Glimmer 1.5 30B
+on 16 GB RDNA4 cards. Each item says what
 it does, what it buys, how to switch it, and where the measurements are.
 Upstream moves fast; the comparisons are dated.
 
@@ -14,7 +15,8 @@ issue [#34375](https://github.com/ggml-org/llama.cpp/issues/34375), 2026-12-11).
 The fork gathers only the selected cells in the prompt FlashAttention on Vulkan
 and ROCm, and keeps the indexer cache K-only in q8_0 (255 MiB at 98K instead of
 960). A 64K prompt is read as fast as an 8K one: on two RX 9070 XT, Qwen4 Q6,
-4742-4853 t/s at 64K vs 4757-4935 t/s at 8K (2026-12-14).
+4742-4853 t/s at 64K vs 4757-4935 t/s at 8K on Vulkan (2026-12-14). On ROCm Qwen4 Q4
+reads a 64K prompt at 7846 t/s (2026-12-27) and 456K tokens at 5300-5400.
 
 - Against upstream on the same machine (Qwen4 Q4, Vulkan, upstream `59b716523`,
   2026-12-04): prompt +14% at 8K, +35% at 64K, +64% at 64K with MTP.
@@ -54,7 +56,9 @@ Upstream streams PLE rows from disk too (lazy mmap and row prefetch).
 - Switch: `LLAMA_PLE_STREAM=1` / `=0` forces streaming / RAM.
 - Details: [D156](research/experiments/D156_ple_table_from_disk.md).
 
-## More than fits in VRAM: KV and experts in RAM or on disk (Vulkan)
+## More than fits in VRAM: KV and experts in RAM or on disk
+
+The switches below work on both backends, although their names say `VK`.
 
 - **Attention KV in RAM** (`LLAMA_VK_KV_HOST_LAYERS=N`, `LLAMA_VK_KV_HOST_DIRECT=1`):
   the KV of the last N attention layers lives in pinned RAM; the GPU reads it
@@ -71,9 +75,43 @@ Upstream streams PLE rows from disk too (lazy mmap and row prefetch).
   the file cache. Q3_K/Q6_K tensors get a padded copy next to the model once
   (`<model>.vkpad`). [D160](research/experiments/D160_prompt_cache_disk_and_single_gpu.md)
 
-Together these run Qwen4 Q6 at 98K on one 16 GB card (1805 / 59 t/s at an 8K prompt,
+Together these run Qwen4 Q6 at 98K on one 16 GB card on Vulkan (1805 / 59 t/s at an 8K prompt,
 1990 / 59 at 64K, 2026-12-14) and keep two cards working when a desktop or other
 apps hold 1.5-2 GB of one of them.
+
+ROCm goes further:
+
+- **One pool for the experts** (`GGML_CUDA_EXPERT_ARENA`, set by `serve.ps1`): what is left of the
+  card is one block. Prompts borrow it for their buffers, answers keep the experts of all
+  layers there that are used most ([R180](research/experiments/R180_one_card_expert_arena.md),
+  [R198](research/experiments/R198_expert_pool.md)). That is how one card runs Qwen4 Q4, Q6 and
+  NemoChonk with 475K of context ([R210](research/experiments/R210_one_card_475k.md)).
+- **Missing experts on the processor** (NemoChonk): an expert that is not in VRAM is computed where
+  it lies instead of being copied ([R185](research/experiments/R185_experts_on_the_cpu.md)).
+
+## A dense model with its KV in RAM (ROCm, one card)
+
+Qwen3.8 reads its whole KV for every token, and behind 250K tokens one pass over a KV in RAM takes half a
+second, for one token or for 49. So the model writes a draft of up to 48 tokens with an approximate attention
+over groups of KV cells in VRAM, and one pass over the full KV checks all of it. Only checked tokens reach the
+text. `serve.ps1 qwen38 -Cards 1 -Ctx 262144` turns this on:
+
+- **Drafts on groups** (`LLAMA_SPEC_KV_GROUPS`, 0 = off): 20 instead of 5 t/s behind 250K tokens
+  ([R216](research/experiments/R216_drafts_by_groups_in_the_server.md)); passes of a draft made shorter in
+  [R224](research/experiments/R224_draft_passes.md), 23-32 t/s now. Where the text repeats an earlier one, that is the draft
+  ([R218](research/experiments/R218_copies_next_to_groups.md)).
+- **The KV on the link**: in pieces while the card computes ([R220](research/experiments/R220_kv_in_pieces.md)), and packed
+  without loss to 0.83 of its bytes for 6.9 GiB more RAM (`GGML_CUDA_KV_PACK=0` = off, [R221](research/experiments/R221_packed_kv.md)).
+- **Prompts**: an attention kernel of our own (`GGML_ROCM_FATTN_PROMPT=0` = off, [R222](research/experiments/R222_prompt_attention.md)) and the
+  weights in f16 ([R223](research/experiments/R223_prompt_weights.md)): 250K tokens at 1067 t/s, 625 before both.
+
+## Two cards on one layer (ROCm, dense models)
+
+A dense model reads all its weights for every token. With the usual split by layers one card waits while the other works.
+`LLAMA_TP=1`, set by `serve.ps1` for Muse Glimmer and Qwen3.8, lets each card compute one half of every layer: Muse Glimmer writes
+42 t/s instead of 23 ([R191](research/experiments/R191_two_cards_one_layer.md)), Qwen3.8 48 instead of 29
+([R192](research/experiments/R192_qwen38_both_cards.md)). Qwen4 keeps the split by layers, but both cards compute its logits
+([R201](research/experiments/R201_output_halves.md)).
 
 ## Sized to the machine
 
@@ -106,12 +144,14 @@ apps hold 1.5-2 GB of one of them.
 `--spec-type draft-mtp --spec-draft-n-max 2` uses the model's own MTP head to
 draft tokens (Qwen4: n=2, Qwen3.8: n=3). Upstream runs Qwen4 MTP as well. The
 fork keeps the prompt speed with MTP on (upstream lost 12-18% in the 2026-12-04
-comparison) and runs it on Vulkan next to KV and experts in RAM. Two cards, 2026-12-14:
-Qwen4 Q4 writes 144 / 140 t/s with MTP against 110 / 105 (8K / 64K prompt), Qwen3.8
-54 / 63 against 32-35 / 31. On one card the serve scripts leave it off for Qwen4
-(on the 32 GB machine its MoE layer took VRAM from the experts and it wrote slower;
-on the 64 GB machine it now writes about as fast at 8K and faster at 64K) and for
-Qwen3.8 when the KV has to go to RAM; Qwen3.8 keeps it with f8 or q4_0 KV on the card.
+comparison) and runs it next to KV and experts in RAM. Two cards, a 64K prompt, writing with and
+without it: Qwen4 Q4 190 against 127 t/s on ROCm (2026-12-27) and 140 against 105 on Vulkan (2026-12-14),
+Qwen3.8 96 against 58 and 63 against 31. On ROCm it fits next to 475K of context
+([R207](research/experiments/R207_mtp_at_475k.md)).
+
+The serve scripts turn it off where it does not pay: Qwen4 Q6 on two cards (no room), and one card with
+experts on disk or too few of them in VRAM. On one ROCm card Qwen4 writes faster with it, 111 against 92 t/s. Qwen3.8 there
+needs it from 64K of context on, and `serve.ps1` turns it on by itself.
 [MTP.md](../MTP.md), [D161](research/experiments/D161_strata_items.md),
 [D164](research/experiments/D164_fp8_cleanup_mtp_one_card.md)
 
@@ -130,6 +170,8 @@ keepalive for two-card decode (on its own queue since
 [D168](research/experiments/D168_two_card_planner.md)), and on ROCm a warp-per-row MMVQ kernel and a
 sparse FlashAttention WMMA kernel. Dense models with one chat on ROCm send the kernel two numbers per token
 instead of an attention mask, which took up to 1.5 GB per card at 475K
-([R190](research/experiments/R190_muse_glimmer.md)). Older fork-only fixes and profiles:
+([R190](research/experiments/R190_muse_glimmer.md)). The cards do not stand idle between two graphs
+([R200](research/experiments/R200_no_idle_device.md)). ROCm loads the weights in several threads, and `llama-perplexity`
+uses both cards ([R219](research/experiments/R219_faster_perplexity.md)). Older fork-only fixes and profiles:
 [FORK_DETAILS.md](../FORK_DETAILS.md). All switches:
 [research/ENV_VARS.md](research/ENV_VARS.md).
