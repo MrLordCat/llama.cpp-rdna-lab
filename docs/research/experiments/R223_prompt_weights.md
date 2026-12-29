@@ -7,7 +7,7 @@
 | State | adopted, on by default for prompt batches where the f16 kernels already ran |
 | Best result | Qwen3.8 on one card reads 63K tokens at **1,468 instead of 1,347 t/s** and 250K at **1,067 instead of 988** (234 s). A batch of 1,024 tokens takes 577 instead of 637 ms |
 | Cost | none in accuracy (KLD against the f16 run 0.0003) and no more VRAM |
-| Open question | is 8 bits for `ffn_gate` and `ffn_up` worth a third more noise than the f8 KV has (section 2)? |
+| Open question | none. 8 bits for `ffn_gate` and `ffn_up` would add a third to the noise of the f8 KV (section 2); the user decided against it, 2026-12-29 |
 | Next step | none for the weights in f16, the kernel is at its limit; section 6 |
 
 Before: [R222](R222_prompt_attention.md) section 6, [R197](R197_dense_prompt_kernels.md). Harness (git-ignored): `build_logs/r223-prompt-weights/`.
@@ -35,7 +35,7 @@ The f16 kernel of R197 needs about three others to decode IQ4_XS and reaches 112
 | some tokens meet all rows before the next ones come | 112-118 |
 | (wrong results: all activations from the nearest cache) | 135 |
 
-## 2. Eight bits, rejected for now
+## 2. Eight bits, rejected
 
 An emulation in the engine (`emu.patch`) rounds the activations and the weights the way an i8 kernel would. KLD x 1000 against the same model in f16, mean of the first two of three pieces of
 8,192 tokens (the third has a passage that blows any error up and hides the differences):

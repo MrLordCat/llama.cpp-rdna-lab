@@ -165,6 +165,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
   can carry nearly the whole mean KLD; the running mean before it, or the median, tells variants apart, and there the shares of the matrices add up to the sum.
 - Loads moved ahead of the work to hide the latency cost registers. With 6 waves per SIMD the others hide it already, and the spills made it 1.3x slower (R222).
 - Matrix rows for one to eight tokens: give a lane 64 columns next to each other and keep their activations in registers for all rows. That reaches 85-97% of the memory speed (R199).
+- **Look at the kernels of the rare weight types too.** A "4-bit" file is a mix: 16% of UD-IQ4_XS lies under four bits, and those of the IQ types reached 240-390 of 550-610 GB/s. Loads of 16 bytes instead of 2 and 4, and
+  their grid in shared memory instead of VRAM, made them 1.5-2.4x faster. The kernels of IQ4_XS, Q4_K and Q5_K are at the memory limit (R224).
+- On the processor, data out of the cache costs by the piece, not by the byte. Cells in i8 were no faster than f8 while their scales lay apart; scales, K and V in one piece gave a third. Prefetch instructions did nothing in
+  the engine, plain loads did (R224).
 - The HIP header sends `__shfl_xor_sync` through the LDS hardware. `permlane16` / `permlanex16` do the same in the ALU, bit for bit (R199).
 - With one workgroup only, a register array with a computed index is slow: it goes through memory (R199).
 - **Do not use `hipStreamQuery` to send launches off.** The worker thread of HIP then waits for the end of all work before it encodes the next: 0.15-0.25 ms of idle card. Record an event

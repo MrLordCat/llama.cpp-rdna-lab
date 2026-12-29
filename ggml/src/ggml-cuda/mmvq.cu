@@ -2,6 +2,7 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-grid.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -1635,6 +1636,31 @@ static void mul_mat_vec_q_switch_ncols_dst(
             ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
         return;
     }
+
+#if defined(GGML_USE_HIP)
+    // R224: weights under four bits times 1 to 4 tokens
+    if constexpr (mvg_part<type>::size > 0) {
+        static const bool enabled = [] {
+            const char * env = std::getenv("GGML_ROCM_MMVQ_GRID");
+            return env == nullptr || std::atoi(env) != 0;
+        }();
+        if (enabled && table_id == MMVQ_PARAMETERS_RDNA4 && warp_size == 32 && ncols_dst <= 4 && !has_ids && nchannels_dst == 1 && nsamples_dst == 1 &&
+                stride_row_x == ncols_x / QK_K && !q3k_padded_storage && fusion.epi_dst == nullptr && fusion.gate_bias == nullptr &&
+                (fusion.gate == nullptr || fusion.glu_op == GGML_GLU_OP_SWIGLU || fusion.glu_op == GGML_GLU_OP_GEGLU)) {
+            const auto launch = [&](auto t) {
+                ggml_cuda_mmvq_grid_launch<type, decltype(t)::value>(vx, fusion.gate, fusion.glu_op, fusion.x_bias, (const block_q8_1 *) vy, dst,
+                        ncols_x, nrows_x, stride_col_y, stride_col_dst, stream);
+            };
+            switch (ncols_dst) {
+                case 1: launch(std::integral_constant<int, 1>{}); break;
+                case 2: launch(std::integral_constant<int, 2>{}); break;
+                case 3: launch(std::integral_constant<int, 3>{}); break;
+                case 4: launch(std::integral_constant<int, 4>{}); break;
+            }
+            return;
+        }
+    }
+#endif
 
     switch (ncols_dst) {
         case 1: {

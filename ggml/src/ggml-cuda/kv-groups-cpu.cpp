@@ -43,7 +43,7 @@ ggml_kvg_signs ggml_kvg_signs_get() {
 static constexpr int D  = GGML_KVG_D;
 static constexpr int H  = GGML_KVG_H;
 static constexpr int G  = GGML_KVG_G;
-static constexpr int CH = 8;                       // pieces of a list
+static constexpr int CH = 7;                       // pieces of the groups of a KV head
 static constexpr int TH = GGML_KVG_T * GGML_KVG_H;  // lists of a request
 
 static int64_t kvg_now_us() {
@@ -167,11 +167,19 @@ KVG_INLINE __m256 kvg_exp(__m256 x) {
     return _mm256_mul_ps(p, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23)));
 }
 
-KVG_INLINE __m256 kvg_sum6(const __m256 * t) {
-    const __m256 h0 = _mm256_hadd_ps(_mm256_hadd_ps(t[0], t[1]), _mm256_hadd_ps(t[2], t[3]));
-    const __m256 h1 = _mm256_hadd_ps(_mm256_hadd_ps(t[4], t[5]), _mm256_setzero_ps());
-    return _mm256_set_m128(_mm_add_ps(_mm256_castps256_ps128(h1), _mm256_extractf128_ps(h1, 1)),
-                           _mm_add_ps(_mm256_castps256_ps128(h0), _mm256_extractf128_ps(h0, 1)));
+KVG_INLINE __m256 kvg_sum6(const __m256i * t) {
+    const __m256i h0 = _mm256_hadd_epi32(_mm256_hadd_epi32(t[0], t[1]), _mm256_hadd_epi32(t[2], t[3]));
+    const __m256i h1 = _mm256_hadd_epi32(_mm256_hadd_epi32(t[4], t[5]), _mm256_setzero_si256());
+    return _mm256_cvtepi32_ps(_mm256_set_m128i(_mm_add_epi32(_mm256_castsi256_si128(h1), _mm256_extracti128_si256(h1, 1)),
+                                               _mm_add_epi32(_mm256_castsi256_si128(h0), _mm256_extracti128_si256(h0, 1))));
+}
+
+KVG_INLINE __m256 kvg_abs(__m256 x) { return _mm256_and_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff))); }
+
+KVG_INLINE float kvg_max(__m256 x) {
+    alignas(32) float f[8];
+    _mm256_store_ps(f, x);
+    return *std::max_element(f, f + 8);
 }
 
 KVG_TARGET static uint16_t kvg_f16(float x) {
@@ -179,114 +187,218 @@ KVG_TARGET static uint16_t kvg_f16(float x) {
 }
 
 // ---- the exact cells -----------------------------------------------------------------------------------------------------------
+// R224: in i8 with a scale for the K and one for the V of a group. The step is a quarter of the error that f8 itself has, and 16-bit
+// integers do twice the products of f32 per instruction. A group lies in one piece: a line with the two scales, its K, its V
 struct kvg_cells {
-    uint8_t *             data = nullptr;  // [KV head][cell by group][K, V]
+    int8_t *              data = nullptr;  // [KV head][group]
     std::vector<uint16_t> start;           // [KV head][group]: first cell, GGML_KVG_PER + 1 each
     std::vector<uint16_t> order;           // [KV head][cell by group]: which one it is in the block
 
+    static constexpr size_t HEAD       = 64;
+    static constexpr size_t HEAD_BYTES = (size_t) GGML_KVG_BLOCK * 2 * D + GGML_KVG_PER * HEAD;
+
     ~kvg_cells() { _mm_free(data); }
+
+    int8_t * group(int h, int g, int & n) const {
+        const uint16_t * st = &start[(size_t) h * (GGML_KVG_PER + 1) + g];
+        n = st[1] - st[0];
+        return data + h * HEAD_BYTES + (size_t) st[0] * 2 * D + g * HEAD;
+    }
 };
 
+// the rows order[0 .. n) of a KV head to i8, returns the scale
+KVG_TARGET static float kvg_rows_i8(const uint8_t * rows, const uint16_t * order, int n, int8_t * to) {
+    __m256 m = _mm256_set1_ps(1e-30f);
+    for (int i = 0; i < n; i++) {
+        const uint8_t * p = rows + (size_t) order[i] * GGML_KVG_ROW;
+        for (int d = 0; d < D; d += 8) {
+            m = _mm256_max_ps(m, kvg_abs(kvg_f8(p + d)));
+        }
+    }
+    const float  top = kvg_max(m);
+    const __m256 inv = _mm256_set1_ps(127.0f / top);
+    for (int i = 0; i < n; i++, to += D) {
+        const uint8_t * p = rows + (size_t) order[i] * GGML_KVG_ROW;
+        for (int d = 0; d < D; d += 16) {
+            const __m256i a = _mm256_cvtps_epi32(_mm256_mul_ps(kvg_f8(p + d), inv));
+            const __m256i b = _mm256_cvtps_epi32(_mm256_mul_ps(kvg_f8(p + d + 8), inv));
+            const __m256i w = _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xd8);
+            _mm_storeu_si128((__m128i *) (to + d), _mm_packs_epi16(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1)));
+        }
+    }
+    return top / 127.0f;
+}
+
+// start and order are known. k, v: the KV head in the block
+static void kvg_cells_fill(kvg_cells & C, int h, const uint8_t * k, const uint8_t * v) {
+    const uint16_t * order = &C.order[(size_t) h * GGML_KVG_BLOCK];
+    for (int g = 0; g < GGML_KVG_PER; g++) {
+        int n;
+        int8_t * p = C.group(h, g, n);
+        ((float *) p)[0] = kvg_rows_i8(k, order, n, p + kvg_cells::HEAD);
+        ((float *) p)[1] = kvg_rows_i8(v, order, n, p + kvg_cells::HEAD + (size_t) n * D);
+        order += n;
+    }
+}
+
+KVG_TARGET static float kvg_query_i16(const float * q, int16_t * to) {
+    __m256 m = _mm256_set1_ps(1e-30f);
+    for (int d = 0; d < D; d += 8) {
+        m = _mm256_max_ps(m, kvg_abs(_mm256_loadu_ps(q + d)));
+    }
+    const float  top = kvg_max(m);
+    const __m256 inv = _mm256_set1_ps(32767.0f / top);
+    for (int d = 0; d < D; d += 16) {
+        const __m256i a = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(q + d), inv));
+        const __m256i b = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(q + d + 8), inv));
+        _mm256_store_si256((__m256i *) (to + d), _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xd8));
+    }
+    return top / 32767.0f;
+}
+
 struct alignas(64) kvg_acc {  // of a piece
-    float  o[G * D];
-    float  z[8];
+    float  o[GGML_KVG_T][G * D];
+    float  z[GGML_KVG_T][8];
     double cells;
 };
 
-// up to 4 cells, the 6 query heads of a KV head. q[6][D], o[6][D], ref: taken off the scores
-KVG_TARGET static void kvg_four(const uint8_t * const * cell, int nc, const float * q, __m256 ref, float * o, __m256 & z) {
-    alignas(32) __m256 w[4][6];
-    for (int c = 0; c < nc; c += 2) {
-        const uint8_t * a = cell[c];
-        const uint8_t * b = cell[std::min(c + 1, nc - 1)];
-        __m256 t[12];
-        for (int u = 0; u < 12; u++) {
-            t[u] = _mm256_setzero_ps();
-        }
-        for (int d = 0; d < D; d += 8) {
-            const __m256 va = kvg_f8(a + d), vb = kvg_f8(b + d);
-#pragma unroll
-            for (int u = 0; u < 6; u++) {
-                const __m256 y = _mm256_load_ps(q + u * D + d);
-                t[u]     = _mm256_fmadd_ps(va, y, t[u]);
-                t[u + 6] = _mm256_fmadd_ps(vb, y, t[u + 6]);
-            }
-        }
-        for (int k = 0; k < 2 && c + k < nc; k++) {
-            const __m256 e = kvg_exp(_mm256_sub_ps(kvg_sum6(t + k * 6), ref));
-            z = _mm256_add_ps(z, e);
-            alignas(32) float f[8];
-            _mm256_store_ps(f, e);
-            for (int u = 0; u < 6; u++) {
-                w[c + k][u] = _mm256_set1_ps(f[u]);
-            }
-        }
-    }
-    if (nc == 4) {
-        for (int d = 0; d < D; d += 8) {
-            const __m256 v0 = kvg_f8(cell[0] + D + d), v1 = kvg_f8(cell[1] + D + d), v2 = kvg_f8(cell[2] + D + d), v3 = kvg_f8(cell[3] + D + d);
-#pragma unroll
-            for (int u = 0; u < 6; u++) {
-                __m256 y = _mm256_load_ps(o + u * D + d);
-                y = _mm256_fmadd_ps(v0, w[0][u], y);
-                y = _mm256_fmadd_ps(v1, w[1][u], y);
-                y = _mm256_fmadd_ps(v2, w[2][u], y);
-                y = _mm256_fmadd_ps(v3, w[3][u], y);
-                _mm256_store_ps(o + u * D + d, y);
-            }
-        }
+// cells of one token whose V waits to be added
+struct kvg_wait {
+    static constexpr int N = 64;
+    const int8_t *    v[N];
+    alignas(32) float w[N][8];
+    int               n = 0;
+};
+
+// o[6][D] += w * V. Two cells at a time, their V interleaved; the weights in 16 bits of the largest
+KVG_TARGET static void kvg_values(kvg_wait & s, float * o) {
+    if (s.n == 0) {
         return;
     }
-    for (int c = 0; c < nc; c++) {
-        for (int d = 0; d < D; d += 8) {
-            const __m256 v = kvg_f8(cell[c] + D + d);
-            for (int u = 0; u < 6; u++) {
-                _mm256_store_ps(o + u * D + d, _mm256_fmadd_ps(v, w[c][u], _mm256_load_ps(o + u * D + d)));
+    if (s.n % 2) {
+        s.v[s.n] = s.v[s.n - 1];
+        _mm256_store_ps(s.w[s.n++], _mm256_setzero_ps());
+    }
+    const int n = s.n;
+    s.n = 0;
+    __m256 top = _mm256_set1_ps(1e-30f);
+    for (int c = 0; c < n; c++) {
+        top = _mm256_max_ps(top, _mm256_load_ps(s.w[c]));
+    }
+    const __m256 mul = _mm256_div_ps(_mm256_set1_ps(32767.0f), top);
+    alignas(32) float unit[8];
+    _mm256_store_ps(unit, _mm256_div_ps(top, _mm256_set1_ps(32767.0f)));
+    alignas(32) int32_t w[kvg_wait::N / 2][8];
+    for (int c = 0; c < n; c += 2) {
+        const __m256i a = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(s.w[c]), mul));
+        const __m256i b = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(s.w[c + 1]), mul));
+        _mm256_store_si256((__m256i *) w[c / 2], _mm256_or_si256(a, _mm256_slli_epi32(b, 16)));
+    }
+    for (int d = 0; d < D; d += 16) {
+        __m256i a[12];
+#pragma unroll
+        for (int g = 0; g < 12; g++) {
+            a[g] = _mm256_setzero_si256();
+        }
+        for (int c = 0; c < n; c += 2) {
+            const __m256i x  = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (s.v[c] + d)));
+            const __m256i y  = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (s.v[c + 1] + d)));
+            const __m256i lo = _mm256_unpacklo_epi16(x, y), hi = _mm256_unpackhi_epi16(x, y);
+#pragma unroll
+            for (int g = 0; g < 6; g++) {
+                const __m256i u = _mm256_set1_epi32(w[c / 2][g]);
+                a[g]     = _mm256_add_epi32(a[g], _mm256_madd_epi16(lo, u));
+                a[g + 6] = _mm256_add_epi32(a[g + 6], _mm256_madd_epi16(hi, u));
             }
+        }
+#pragma unroll
+        for (int g = 0; g < 6; g++) {
+            const __m256  f = _mm256_set1_ps(unit[g]);
+            const __m256i x = _mm256_permute2x128_si256(a[g], a[g + 6], 0x20), y = _mm256_permute2x128_si256(a[g], a[g + 6], 0x31);
+            float * to = o + g * D + d;
+            _mm256_store_ps(to,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(x), f, _mm256_load_ps(to)));
+            _mm256_store_ps(to + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(y), f, _mm256_load_ps(to + 8)));
         }
     }
 }
 
-// part k of list th of a request; blocks: those of the layer
-KVG_TARGET static void kvg_piece(const std::unique_ptr<kvg_cells> * blocks, const int32_t * list, int n, int th, int k, const float * q_all,
-        const float * ref_all, kvg_acc & A) {
-    const int     h    = th % H;
-    const int     from = (int) ((int64_t) n * k / CH);
-    const int     to   = (int) ((int64_t) n * (k + 1) / CH);
-    const float * q    = q_all + th * G * D;
-    const __m256  ref  = _mm256_loadu_ps(ref_all + th * G);
-    float *       o    = A.o;
-    __m256        z    = _mm256_setzero_ps();
+struct kvg_request {
+    int                              n_tok = 0;
+    const std::unique_ptr<kvg_cells> * blocks = nullptr;  // of the layer
+    const int16_t *                  q   = nullptr;  // [token][query head][D]
+    const float *                    qs  = nullptr;  // [token][query head]: scale of q
+    const float *                    ref = nullptr;  // the same: taken off the scores
+};
 
-    const uint8_t * cell[4];
-    int nc = 0;
+// the groups [from, to) of a KV head: the lower 24 bits are block * GGML_KVG_PER + group, above them a bit per token that opens it
+KVG_TARGET static void kvg_piece(const kvg_request & r, int h, const uint32_t * list, int from, int to, kvg_acc & A) {
+    constexpr int AHEAD = 8192;  // bytes
+    kvg_wait wait[GGML_KVG_T];
+    __m256   z[GGML_KVG_T], ref[GGML_KVG_T], qs[GGML_KVG_T];
+    for (int t = 0; t < r.n_tok; t++) {
+        z[t]   = _mm256_setzero_ps();
+        ref[t] = _mm256_loadu_ps(r.ref + (t * H + h) * G);
+        qs[t]  = _mm256_loadu_ps(r.qs + (t * H + h) * G);
+    }
+    int next = from, ahead = 0;
     for (int j = from; j < to; j++) {
-        if (j + 3 < to) {
-            const int         x  = list[j + 3];
-            const kvg_cells & b  = *blocks[x / GGML_KVG_PER];
-            const uint16_t *  st = &b.start[(size_t) h * (GGML_KVG_PER + 1) + x % GGML_KVG_PER];
-            const uint8_t *   p  = b.data + ((size_t) h * GGML_KVG_BLOCK + st[0]) * 2 * D;
-            for (const uint8_t * e = p + (size_t) (st[1] - st[0]) * 2 * D; p < e; p += 64) {
-                _mm_prefetch((const char *) p, _MM_HINT_T0);
+        while (next < to && ahead < AHEAD) {
+            const uint32_t x = list[next++] & 0xffffff;
+            int n;
+            const char * p = (const char *) r.blocks[x / GGML_KVG_PER]->group(h, x % GGML_KVG_PER, n);
+            const int bytes = n * 2 * D + (int) kvg_cells::HEAD;
+            for (int i = 0; i < bytes; i += 64) {
+                _mm_prefetch(p + i, _MM_HINT_T0);
             }
+            ahead += bytes;
         }
-        const int         x    = list[j];
-        const kvg_cells & b    = *blocks[x / GGML_KVG_PER];
-        const uint16_t *  st   = &b.start[(size_t) h * (GGML_KVG_PER + 1) + x % GGML_KVG_PER];
-        const uint8_t *   base = b.data + (size_t) h * GGML_KVG_BLOCK * 2 * D;
-        A.cells += st[1] - st[0];
-        for (int c = st[0]; c < st[1]; c++) {
-            cell[nc++] = base + (size_t) c * 2 * D;
-            if (nc == 4) {
-                kvg_four(cell, 4, q, ref, o, z);
-                nc = 0;
+        const uint32_t x = list[j] & 0xffffff;
+        int n;
+        const int8_t * p  = r.blocks[x / GGML_KVG_PER]->group(h, x % GGML_KVG_PER, n);
+        const __m256   ks = _mm256_set1_ps(((const float *) p)[0]);
+        const __m256   vs = _mm256_set1_ps(((const float *) p)[1]);
+        const int8_t * k  = p + kvg_cells::HEAD;
+        const int8_t * v  = k + (size_t) n * D;
+        ahead   -= n * 2 * D + (int) kvg_cells::HEAD;
+        A.cells += n * __builtin_popcount(list[j] >> 24);
+        for (int c = 0; c < n; c += 2) {
+            const int8_t * ka = k + (size_t) c * D;
+            const int8_t * kb = c + 1 < n ? ka + D : ka;
+            for (uint32_t m = list[j] >> 24; m != 0; m &= m - 1) {
+                const int       t = __builtin_ctz(m);
+                const int16_t * q = r.q + (size_t) (t * H + h) * G * D;
+                __m256i a[12];
+#pragma unroll
+                for (int g = 0; g < 12; g++) {
+                    a[g] = _mm256_setzero_si256();
+                }
+                for (int d = 0; d < D; d += 16) {
+                    const __m256i va = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (ka + d)));
+                    const __m256i vb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (kb + d)));
+#pragma unroll
+                    for (int g = 0; g < 6; g++) {
+                        const __m256i y = _mm256_load_si256((const __m256i *) (q + g * D + d));
+                        a[g]     = _mm256_add_epi32(a[g], _mm256_madd_epi16(va, y));
+                        a[g + 6] = _mm256_add_epi32(a[g + 6], _mm256_madd_epi16(vb, y));
+                    }
+                }
+                for (int i = 0; i < 2 && c + i < n; i++) {
+                    const __m256 e = kvg_exp(_mm256_sub_ps(_mm256_mul_ps(kvg_sum6(a + i * 6), _mm256_mul_ps(qs[t], ks)), ref[t]));
+                    z[t] = _mm256_add_ps(z[t], e);
+                    kvg_wait & s = wait[t];
+                    s.v[s.n] = v + (size_t) (c + i) * D;
+                    _mm256_store_ps(s.w[s.n], _mm256_mul_ps(e, vs));
+                    if (++s.n == kvg_wait::N) {
+                        kvg_values(s, A.o[t]);
+                    }
+                }
             }
         }
     }
-    if (nc > 0) {
-        kvg_four(cell, nc, q, ref, o, z);
+    for (int t = 0; t < r.n_tok; t++) {
+        kvg_values(wait[t], A.o[t]);
+        _mm256_store_ps(A.z[t], z[t]);
     }
-    _mm256_storeu_ps(A.z, z);
 }
 
 KVG_TARGET static void kvg_add(float * a, const float * b, int n) {
@@ -376,15 +488,21 @@ struct ggml_kvg_cpu {
     std::vector<std::unique_ptr<kvg_cells>> cells;  // [layer][block]
 
     // the open request
-    int                  layer = 0;
-    int32_t              count[TH] = {};
-    std::vector<float>   q;
-    alignas(32) float    ref[TH * G + 8] = {};
-    std::vector<int32_t> list;
-    std::vector<uint64_t> bits;  // a list on its way through sorted()
-    std::unique_ptr<kvg_acc[], void (*)(void *)> acc { nullptr, [](void * p) { _mm_free(p); } };  // [list][piece]
-    std::atomic<int>     pieces[TH] = {};  // of a list that are not done
-    const float *        q_aligned = nullptr;
+    kvg_request           req;
+    int                   layer = 0;
+    int16_t *             q     = nullptr;
+    float                 qs[TH * G + 8]  = {};
+    float                 ref[TH * G + 8] = {};
+    std::vector<uint32_t> list[H];  // see kvg_piece
+    std::vector<uint8_t>  who;      // [block * GGML_KVG_PER + group]: tokens that open it, zero between requests
+    std::vector<uint64_t> bits;     // the same groups, a bit each
+    kvg_acc *             acc = nullptr;  // [KV head][piece]
+    std::atomic<int>      pieces[H] = {};  // that are not done
+
+    // The groups that a layer opened in the last two passes are half of what it opens in the next one. They are read into the L3 cache
+    // while the card is on its way to that layer, 1.8 ms
+    std::vector<std::vector<uint32_t>> past;  // [layer][2][KV head]
+    std::vector<uint8_t>               past_at;  // [layer]: the older one
 
     std::mutex         st_mutex;
     ggml_kvg_cpu_stats st;
@@ -455,11 +573,7 @@ struct ggml_kvg_cpu {
         const uint16_t * order = J.from->order.data() + ((size_t) l * H + h) * B;
         memcpy(&C.order[(size_t) h * B], order, sizeof(uint16_t) * B);
         memcpy(&C.start[(size_t) h * S], J.from->start.data() + ((size_t) l * H + h) * S, sizeof(uint16_t) * S);
-        uint8_t * p = C.data + (size_t) h * B * 2 * D;
-        for (int i = 0; i < B; i++, p += 2 * D) {
-            memcpy(p,     K + (size_t) order[i] * GGML_KVG_ROW, D);
-            memcpy(p + D, V + (size_t) order[i] * GGML_KVG_ROW, D);
-        }
+        kvg_cells_fill(C, h, K, V);
         if (h == 0) {
             J.c->out[(size_t) l * J.c->n_blocks + J.b] = J.from->out[l];
         }
@@ -467,34 +581,60 @@ struct ggml_kvg_cpu {
 
     static void piece(void * ctx, int i, int /*thread*/) {
         auto * c  = (ggml_kvg_cpu *) ctx;
-        const int th = i / CH;
+        const int h = i / CH, k = i % CH, T = c->req.n_tok;
+        const int n = (int) c->list[h].size();
         kvg_acc & a = c->acc[i];
-        memset((void *) &a, 0, sizeof(a));
-        if (c->count[th] > 0) {
-            kvg_piece(&c->cells[(size_t) c->layer * c->n_blocks], c->list.data() + (size_t) th * GGML_KVG_LIST, c->count[th], th, i % CH, c->q_aligned,
-                      c->ref, a);
-        }
-        if (c->pieces[th].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        memset(a.o, 0, sizeof(a.o[0]) * T);
+        a.cells = 0;
+        kvg_piece(c->req, h, c->list[h].data(), (int) ((int64_t) n * k / CH), (int) ((int64_t) n * (k + 1) / CH), a);
+        if (c->pieces[h].fetch_sub(1, std::memory_order_acq_rel) == 1) {
             // always in the same order, whoever is the last: the same request gives the same answer
-            kvg_acc & sum = c->acc[th * CH];
-            for (int k = 1; k < CH; k++) {
-                kvg_add(sum.o, c->acc[th * CH + k].o, G * D);
-                kvg_add(sum.z, c->acc[th * CH + k].z, 8);
-                sum.cells += c->acc[th * CH + k].cells;
+            kvg_acc & sum = c->acc[h * CH];
+            for (int t = 0; t < T; t++) {
+                for (int j = 1; j < CH; j++) {
+                    kvg_add(sum.o[t], c->acc[h * CH + j].o[t], G * D);
+                    kvg_add(sum.z[t], c->acc[h * CH + j].z[t], 8);
+                }
+                memcpy(c->box->out + (size_t) (t * H + h) * G * D, sum.o[t], sizeof(sum.o[t]));
+                memcpy(c->box->z + (t * H + h) * G, sum.z[t], sizeof(float) * G);
             }
-            memcpy(c->box->out + th * G * D, sum.o, sizeof(sum.o));
-            memcpy(c->box->z + th * G, sum.z, sizeof(float) * G);
         }
     }
 
-    // the card appends to a list in no particular order
-    static void sorted(int32_t * to, const int32_t * from, int n, std::vector<uint64_t> & bits) {
-        for (int i = 0; i < n; i++) {
-            bits[from[i] / 64] |= 1ull << (from[i] % 64);
+    // The maker may be at work on these blocks again: whatever it has written by now, a group lies inside of its block. Loads, because
+    // prefetch instructions brought nothing here
+    static void ahead(void * ctx, int i, int /*thread*/) {
+        auto * c = (ggml_kvg_cpu *) ctx;
+        const int h = i / CH, k = i % CH;
+        const auto * blocks = &c->cells[(size_t) c->layer * c->n_blocks];
+        for (int a = 0; a < 2; a++) {
+            const auto & x = c->past[((size_t) c->layer * 2 + a) * H + h];
+            for (size_t j = x.size() * k / CH; j < x.size() * (k + 1) / CH; j++) {
+                const uint32_t g = x[j] & 0xffffff;
+                int n;
+                const char * p = (const char *) blocks[g / GGML_KVG_PER]->group(h, g % GGML_KVG_PER, n);
+                for (int b = 0; b < n * 2 * D + (int) kvg_cells::HEAD; b += 64) {
+                    (void) *(const volatile char *) (p + b);
+                }
+            }
+        }
+    }
+
+    // the card appends to its lists in no particular order; here they are in the order of the groups
+    void read_lists(int h, int T) {
+        list[h].clear();
+        for (int t = 0; t < T; t++) {
+            const int32_t * x = box->list + (size_t) (t * H + h) * GGML_KVG_LIST;
+            for (int i = 0, n = std::min(box->count[t * H + h], GGML_KVG_LIST); i < n; i++) {
+                who[x[i]] |= (uint8_t) (1 << t);
+                bits[x[i] / 64] |= 1ull << (x[i] % 64);
+            }
         }
         for (size_t w = 0; w < bits.size(); w++) {
             for (uint64_t x = bits[w]; x != 0; x &= x - 1) {
-                *to++ = (int32_t) (w * 64 + __builtin_ctzll(x));
+                const uint32_t g = (uint32_t) (w * 64 + __builtin_ctzll(x));
+                list[h].push_back(g | (uint32_t) who[g] << 24);
+                who[g] = 0;
             }
             bits[w] = 0;
         }
@@ -505,21 +645,35 @@ struct ggml_kvg_cpu {
         const int T  = std::max(1, std::min(GGML_KVG_T, box->n_tok));
         const int nq = T * GGML_KVG_QH;
         layer = box->layer;
-        memcpy((float *) q_aligned, box->q, sizeof(float) * nq * D);
+        for (int i = 0; i < nq; i++) {
+            qs[i] = kvg_query_i16(box->q + (size_t) i * D, q + (size_t) i * D);
+        }
         memcpy(ref, box->ref, sizeof(float) * nq);
-        for (int th = 0; th < T * H; th++) {
-            count[th] = std::min(box->count[th], GGML_KVG_LIST);
-            sorted(list.data() + (size_t) th * GGML_KVG_LIST, box->list + (size_t) th * GGML_KVG_LIST, count[th], bits);
-            pieces[th] = CH;
+        for (int h = 0; h < H; h++) {
+            read_lists(h, T);
+            pieces[h] = CH;
         }
-        pool.run(T * H * CH, piece, this);
+        req.n_tok  = T;
+        req.blocks = &cells[(size_t) layer * n_blocks];
+        req.q      = q;
+        req.qs     = qs;
+        req.ref    = ref;
+        pool.run(H * CH, piece, this);
         __atomic_store_n(&box->done, ticket, __ATOMIC_RELEASE);
-        std::lock_guard<std::mutex> lock(st_mutex);
-        st.n++;
-        st.us    += (double) (kvg_now_us() - t0);
-        for (int th = 0; th < T * H; th++) {
-            st.cells += acc[th * CH].cells;
+        {
+            std::lock_guard<std::mutex> lock(st_mutex);
+            st.n++;
+            st.us += (double) (kvg_now_us() - t0);
+            for (int i = 0; i < H * CH; i++) {
+                st.cells += acc[i].cells;
+            }
         }
+        for (int h = 0; h < H; h++) {
+            std::swap(past[((size_t) layer * 2 + past_at[layer]) * H + h], list[h]);
+        }
+        past_at[layer] ^= 1;
+        layer = (layer + 1) % n_layers;
+        pool.run(H * CH, ahead, this);
     }
 
     void lead() {
@@ -662,13 +816,10 @@ struct ggml_kvg_cpu {
             n += cnt[j];
         }
         st[per] = (uint16_t) n;
-        uint8_t * to = C.data + (size_t) h * B * 2 * D;
         for (int i = 0; i < B; i++) {
-            C.order[(size_t) h * B + at[a[i]]] = (uint16_t) i;
-            uint8_t * p = to + (size_t) at[a[i]]++ * 2 * D;
-            memcpy(p,     K + (size_t) i * GGML_KVG_ROW, D);
-            memcpy(p + D, V + (size_t) i * GGML_KVG_ROW, D);
+            C.order[(size_t) h * B + at[a[i]]++] = (uint16_t) i;
         }
+        kvg_cells_fill(C, h, K, V);
 
         ggml_kvg_block & o = J.c->out[(size_t) l * J.c->n_blocks + J.b];
         memset(o.kc[h], 0, sizeof(o.kc[h]));
@@ -697,7 +848,7 @@ static bool kvg_make_block(ggml_kvg_cpu * c, int b, kvg_pool & pool, const kvg_r
         auto & p = c->cells[(size_t) l * c->n_blocks + b];
         if (!p) {
             auto n = std::make_unique<kvg_cells>();
-            n->data = (uint8_t *) _mm_malloc((size_t) H * GGML_KVG_BLOCK * 2 * D, 4096);
+            n->data = (int8_t *) _mm_malloc(H * kvg_cells::HEAD_BYTES, 4096);
             if (n->data == nullptr) {
                 return false;
             }
@@ -753,12 +904,13 @@ ggml_kvg_cpu * ggml_kvg_cpu_new(int n_layers, int n_blocks, const uint8_t * cons
     c->out      = out;
     c->box      = box;
     c->cells.resize((size_t) n_layers * n_blocks);
-    c->q.resize((size_t) TH * G * D + 16);
-    c->q_aligned = (const float *) (((uintptr_t) c->q.data() + 63) & ~(uintptr_t) 63);
-    c->list.resize((size_t) TH * GGML_KVG_LIST);
+    c->q = (int16_t *) _mm_malloc(sizeof(int16_t) * TH * G * D, 64);
+    c->past.resize((size_t) n_layers * 2 * H);
+    c->past_at.resize(n_layers);
     c->pool.last = kvg_now_us();
     c->pool.start(std::max(1, n_threads));
-    c->acc.reset((kvg_acc *) _mm_malloc(sizeof(kvg_acc) * TH * CH, 64));
+    c->acc = (kvg_acc *) _mm_malloc(sizeof(kvg_acc) * H * CH, 64);
+    c->who.resize((size_t) n_blocks * GGML_KVG_PER);
     c->bits.resize(((size_t) n_blocks * GGML_KVG_PER + 63) / 64);
     c->mk_pool.start(std::max(1, n_makers));
     c->leader = std::thread([c] { c->lead(); });
@@ -776,6 +928,8 @@ void ggml_kvg_cpu_free(ggml_kvg_cpu * c) {
     c->mk_cv.notify_all();
     c->leader.join();
     c->maker.join();
+    _mm_free(c->q);
+    _mm_free(c->acc);
     delete c;
 }
 

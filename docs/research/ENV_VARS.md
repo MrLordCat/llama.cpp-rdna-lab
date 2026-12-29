@@ -19,6 +19,7 @@ read once at backend init (some cached per pipeline family).
 | `GGML_ROCM_FATTN_F8_GQA_COLS=0` | off: in an answer the query heads of one K/V head no longer share a tile, and every head reads the keys and values again (D138 for heads of 256, R190 for heads of 128) |
 | `GGML_ROCM_FATTN_WMMA128=0` | off: prompt attention with heads of 128 goes back to the four-wave body (f8 values) and the MMA kernel (f16 cache) (R190) |
 | `GGML_ROCM_FATTN_PROMPT=N` | R222: the least tokens of a batch for the attention kernel of prompts and draft checks (`fattn-prompt.cu`, f8 KV, I32 mask, heads of 128 or 256). Default 12, `0` = the older WMMA bodies. A layer of Qwen3.8 behind 103K takes 17.6 instead of 49.4 ms |
+| `GGML_ROCM_MMVQ_GRID=0` | off: weights under four bits (IQ2_S, IQ2_XS, IQ3_S, IQ3_XXS, Q2_K, Q3_K) times 1 to 4 tokens go back to the older kernels. The kernel of R224 (`mmvq-grid.cuh`) takes 0.42-0.67 of their time on the IQ types |
 | `GGML_ROCM_FATTN_Q8_V_DIRECT_WMMA` | q8 V direct WMMA route (D=256/cols16/32, nwarps=4) |
 | `GGML_ROCM_FATTN_Q8_CHUNKED_WMMA` | q8 chunked WMMA route |
 | `GGML_FATTN_WMMA_FORCE_COLS_PER_BLOCK` | force cols-per-block for WMMA FA (debug/experiments) |

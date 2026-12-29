@@ -192,7 +192,7 @@ Tips:
   layers in VRAM. A 94K and a 189K prompt read at 2611 and 2394 t/s and write at 68 and 65 t/s,
   answers correct ([V174](docs/research/experiments/V174_one_card_oom_external_report.md) §10.2).
 - Qwen3.8 past 48K on one card, ROCm: `qwen38 -Mtp -Ctx 262144`. The KV lies in RAM and the full KV checks every token. It reads
-  62K tokens at 1470 and 250K at 1070 t/s ([R223](docs/research/experiments/R223_prompt_weights.md)) and writes 35-51 t/s of new text behind 62K and 21-34 behind 250K.
+  62K tokens at 1470 and 250K at 1070 t/s ([R223](docs/research/experiments/R223_prompt_weights.md)) and writes 40-47 t/s of new text behind 62K and 23-32 behind 250K ([R224](docs/research/experiments/R224_draft_passes.md)).
   Where it repeats a file with changes, 109-158 and 45-61 ([R221](docs/research/experiments/R221_packed_kv.md)). It takes 24 GiB of RAM at 262K, 17 with `GGML_CUDA_KV_PACK=0`.
 - `-Loop 3` (Qwen4) runs the middle layers three times, [Looped-Qwen4](https://github.com/internet-projects/looped-qwen4) by Jason Titus, ported
   by Theo59er. Its authors see half of the thinking tokens in planning and bug fixing, almost no gain in math and competition code. It writes at 63% of the speed (143 instead

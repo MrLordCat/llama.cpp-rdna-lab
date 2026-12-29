@@ -5,7 +5,7 @@
 // The KV of a dense model lies in RAM, and a pass over all of it costs 0.64 s at 262K cells. Here every full block of 4096
 // cells is split by k-means into groups of 8 cells on average, per layer and KV head. VRAM holds the mean K and V of each
 // group at 2 bits. A query takes most groups as one cell with the mean V; the few groups that can matter are opened: the
-// processor computes all their cells exactly, out of a copy of the KV in RAM that is sorted by group. The newest cells, up to
+// processor computes all their cells, out of a copy of the KV in RAM that is sorted by group (i8, R224). The newest cells, up to
 // one block and a half, are exact in VRAM.
 //
 // The card and the processor share a mailbox in coherent pinned memory, once per layer:
