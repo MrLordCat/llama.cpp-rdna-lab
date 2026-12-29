@@ -22,6 +22,7 @@ void llama_kv_park::init(std::vector<row_tensor> row_tensors, uint32_t n_cells, 
 void llama_kv_park::reset() {
     states.clear();
     clean.clear();
+    written = 0;
 }
 
 llama_kv_park::block_ptr llama_kv_park::block_alloc() {
@@ -163,6 +164,7 @@ bool llama_kv_park::unpark(int32_t id, llama_kv_cells & cells, uint32_t & head) 
         block_ranges(ranges, st.host[b].get(), b, std::min(BLOCK, st.n_rows - b*BLOCK));
     }
     if (!ranges.empty()) {
+        written = std::min(written, blocks.front()*BLOCK);
         copy(ranges, false);
     }
 
@@ -183,6 +185,9 @@ bool llama_kv_park::unpark(int32_t id, llama_kv_cells & cells, uint32_t & head) 
 }
 
 void llama_kv_park::touch(const uint32_t * rows, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        written = std::min(written, rows[i]);
+    }
     if (!busy() || n == 0) {
         return;
     }
@@ -208,6 +213,9 @@ void llama_kv_park::touch(const uint32_t * rows, size_t n) {
 }
 
 void llama_kv_park::touch(const int64_t * rows, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        written = std::min(written, (uint32_t) rows[i]);
+    }
     if (!busy()) {
         return;
     }
@@ -216,6 +224,7 @@ void llama_kv_park::touch(const int64_t * rows, size_t n) {
 }
 
 void llama_kv_park::touch_range(uint32_t row0, uint32_t row1) {
+    written = std::min(written, row0);
     if (!busy()) {
         return;
     }

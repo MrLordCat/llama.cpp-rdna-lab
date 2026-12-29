@@ -148,6 +148,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_expert_arena_batch") == 0) {
         return (void *)ggml_backend_cuda_expert_arena_batch;
     }
+#if defined(GGML_USE_HIP)
+    // R215: groups of KV cells for drafts
+    if (strcmp(name, "ggml_backend_kv_groups_begin") == 0) {
+        return (void *)ggml_backend_cuda_kv_groups_begin;
+    }
+#endif
     if (strcmp(name, "ggml_backend_buft_compute_max_chunk") == 0) {
         return (void *)ggml_backend_cuda_compute_max_chunk;
     }

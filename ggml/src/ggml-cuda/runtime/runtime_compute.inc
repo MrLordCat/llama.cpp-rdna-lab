@@ -2096,6 +2096,10 @@ static bool ggml_cuda_ablate_match(const ggml_tensor * node) {
     return false;
 }
 
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_kvg_attention(ggml_backend_cuda_context & ctx, ggml_tensor * node);  // runtime_kv_groups.inc
+#endif
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     if (ggml_cuda_ablate_match(dst)) {
         static std::atomic<int> ablate_logged{0};
@@ -2396,6 +2400,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_argsort(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
+#if defined(GGML_USE_HIP)
+            if (ggml_cuda_kvg_attention(ctx, dst)) {
+                break;  // R215
+            }
+#endif
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS:

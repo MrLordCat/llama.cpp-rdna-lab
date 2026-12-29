@@ -12,7 +12,8 @@ static bool ggml_cuda_graph_trace_diff_enabled() {
 static int64_t ggml_cuda_host_stage_min_tokens();
 static bool    ggml_cuda_host_stage_fa_whole(const ggml_tensor * node, int64_t min_tokens);
 
-static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+    GGML_UNUSED(cuda_ctx);
 
     bool use_cuda_graph = true;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
@@ -33,7 +34,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         // saves are milliseconds, the copies are hundreds.
         if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1]->buffer != nullptr &&
                 ggml_backend_buft_is_cuda_host_direct(node->src[1]->buffer->buft) && ggml_cuda_host_stage_min_tokens() > 0 &&
-                ggml_cuda_host_stage_fa_whole(node, ggml_cuda_host_stage_min_tokens())) {
+                ggml_cuda_host_stage_fa_whole(node, ggml_cuda_host_stage_min_tokens())
+#if defined(GGML_USE_HIP)
+                && ggml_cuda_kvg_layer(*cuda_ctx, node) < 0  // R215: takes a few cells only
+#endif
+                ) {
             return false;
         }
 
@@ -7241,6 +7246,11 @@ static void ggml_cuda_kv_prefetch_plan(ggml_backend_cuda_context & ctx, const gg
         if (node->op != GGML_OP_FLASH_ATTN_EXT || !ggml_cuda_host_stage_fa_whole(node, min_tokens)) {
             continue;
         }
+#if defined(GGML_USE_HIP)
+        if (ggml_cuda_kvg_layer(ctx, node) >= 0) {
+            continue;  // R215
+        }
+#endif
         const ggml_tensor * kv[2] = { node->src[1], node->src[2] };
         bool ok = kv[0] != nullptr && kv[1] != nullptr && ggml_cuda_tensor_is_host_direct(kv[0]) && ggml_cuda_tensor_is_host_direct(kv[1]);
         for (int j = 0; j < GGML_MAX_SRC && ok; j++) {
@@ -7440,6 +7450,11 @@ static bool ggml_cuda_kv_stage_next_same(const ggml_cgraph * cgraph, int i, cons
 
 static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_tensor * node, ggml_cuda_host_stage & st,
         const ggml_cgraph * cgraph = nullptr, int node_idx = -1, ggml_cuda_kv_stage_keep * keep = nullptr) {
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_kvg_layer(ctx, node) >= 0) {
+        return false;  // R215: reads a few cells of the KV in RAM, not all of it
+    }
+#endif
     const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
     // R173 P4: a node reading a disk-tier tensor is always staged, whatever the settings: its address is not readable
     const bool disk = ggml_cuda_node_reads_disk(node);
@@ -9123,7 +9138,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     warmup_before = graph->warmup_complete;
     instance_before = graph->instance != nullptr;
     if (graph_enabled) {
-        graph_compatible = ggml_cuda_graph_check_compability(cgraph);
+        graph_compatible = ggml_cuda_graph_check_compability(cuda_ctx, cgraph);
         if (trace_graph_host_timing) {
             t_compat_us = ggml_time_us();
         }
@@ -9144,6 +9159,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     graph->arena_active = arena.active;
                     properties_changed  = true;
                 }
+#if defined(GGML_USE_HIP)
+                // R215: the number of blocks is a constant of the captured kernels
+                if (const uint64_t e = ggml_cuda_kvg_epoch(*cuda_ctx); graph->kvg_epoch != e) {
+                    graph->kvg_epoch   = e;
+                    properties_changed = true;
+                }
+#endif
             }
 #if defined(GGML_USE_HIP) && defined(_WIN32)
             {

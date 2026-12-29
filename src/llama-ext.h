@@ -97,6 +97,12 @@ LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value
 // Retain a warmed NextN TG scheduler while windowed prompt processing uses a non-NextN PP graph.
 LLAMA_API void llama_set_nextn_tg_cache(struct llama_context * ctx, bool enabled);
 
+// R215: from now on batches of up to 4 tokens take most of the KV as means of groups of cells (ROCm, one device, the KV of a dense model
+// in RAM). Fast behind a long prompt, and an approximation: for drafts that a pass without groups checks. false: not possible
+LLAMA_API bool llama_set_kv_groups(struct llama_context * ctx, bool enabled);
+// whether the last batch did
+LLAMA_API bool llama_get_kv_groups_active(const struct llama_context * ctx);
+
 // Select which appended NextN block the DECODER_MTP graph runs.
 LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 

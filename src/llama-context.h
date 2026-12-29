@@ -80,6 +80,8 @@ struct llama_context {
     // Upstream-port: NextN embeddings (spec decoding hidden handoff)
     void    set_embeddings_nextn(bool value, bool masked);
     void    set_nextn_tg_cache(bool enabled);
+    bool    set_kv_groups(bool enabled);
+    bool    get_kv_groups_active() const { return kv_groups.active; }
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
@@ -353,6 +355,16 @@ private:
         ggml_backend_t second  = nullptr; // R201: the device that computes the other half of its logits
     } late;
     void late_open();
+
+    // R215: attention over groups of KV cells, for drafts only
+    struct kv_groups_state {
+        bool (*begin)(ggml_backend_t, int, ggml_tensor * const *, ggml_tensor * const *, int, int, int) = nullptr;
+        ggml_backend_t backend = nullptr;  // the only device
+        bool on     = false;
+        bool active = false;  // the last batch ran on groups
+        std::vector<ggml_tensor *> k, v;
+    } kv_groups;
+    void kv_groups_begin(const llama_ubatch & ubatch);
 
     bool ensure_nextn_device_output(ggml_backend_t backend, uint32_t n_rows);
     bool store_nextn_device_output(ggml_backend_t backend, const ggml_tensor * src, uint32_t first_row, uint32_t n_rows, uint32_t capacity);

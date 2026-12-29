@@ -46,6 +46,9 @@ public:
     void touch(const int64_t  * rows, size_t n);
     void touch_range(uint32_t row0, uint32_t row1);
 
+    // R215: the rows before this have not been written since the last call
+    uint32_t written_take() { const uint32_t r = written; written = UINT32_MAX; return r; }
+
     bool busy() const { return !states.empty() || !clean.empty(); }
 
     // bytes of host memory a state takes once the first n_rows rows of the cache are overwritten; id 0: the clean copies of the active sequence
@@ -82,6 +85,8 @@ private:
     size_t                  block_size = 0;
     uint32_t                n_cells    = 0;
     llama_range_copy_fn     copy;
+
+    uint32_t written = 0; // the first row written since written_take()
 
     std::map<int32_t, state> states;
     std::vector<block_ptr>   clean; // host copies that still match the rows of the active sequence

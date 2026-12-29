@@ -2184,6 +2184,43 @@ bool llama_context::select_nextn_device_row(uint32_t row, const llama_context * 
     return true;
 }
 
+bool llama_context::set_kv_groups(bool enabled) {
+    if (kv_groups.begin == nullptr && enabled) {
+        int n = 0;
+        for (auto * backend : backend_ptrs) {
+            auto * dev = ggml_backend_get_device(backend);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (reg == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            kv_groups.begin   = (decltype(kv_groups.begin)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_groups_begin");
+            kv_groups.backend = backend;
+            n++;
+        }
+        if (n != 1) {
+            kv_groups.begin = nullptr;
+        }
+    }
+    kv_groups.on = enabled && kv_groups.begin != nullptr;
+    return kv_groups.on == enabled;
+}
+
+void llama_context::kv_groups_begin(const llama_ubatch & ubatch) {
+    if (!kv_groups.on && !kv_groups.active) {
+        return;
+    }
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    auto * kv     = hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get());
+    if (kv == nullptr) {
+        return;
+    }
+    uint32_t n_past = 0;
+    const bool ok = kv_groups.on && kv->groups_view(ubatch, kv_groups.k, kv_groups.v, n_past);
+    // what was written without groups in between is told with the next call; this batch itself is part of it
+    kv_groups.active = kv_groups.begin(kv_groups.backend, (int) kv_groups.k.size(), kv_groups.k.data(), kv_groups.v.data(), (int) n_past,
+            ok ? (int) ubatch.n_tokens : 0, (int) std::min<uint32_t>(kv->get_parked().written_take(), INT32_MAX));
+}
+
 void llama_context::set_nextn_tg_cache(bool enabled) {
     sched_cache_nextn_tg_enabled = enabled;
     if (!enabled) {
@@ -2741,6 +2778,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             t_inputs_us = ggml_time_us() - t_inputs_start_us;
         }
     }
+
+    kv_groups_begin(ubatch);
 
     const int64_t t_compute_start_us = trace_timing ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -5599,6 +5638,14 @@ float * llama_get_embeddings_ith(llama_context * ctx, int32_t i) {
 // Upstream-port: NextN embeddings API
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+bool llama_get_kv_groups_active(const llama_context * ctx) {
+    return ctx->get_kv_groups_active();
+}
+
+bool llama_set_kv_groups(llama_context * ctx, bool enabled) {
+    return ctx->set_kv_groups(enabled);
 }
 
 void llama_set_nextn_tg_cache(llama_context * ctx, bool enabled) {

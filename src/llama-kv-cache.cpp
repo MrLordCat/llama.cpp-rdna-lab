@@ -2139,6 +2139,28 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
 }
 
+bool llama_kv_cache::groups_view(const llama_ubatch & ubatch, std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v, uint32_t & n_past) const {
+    if (n_stream != 1 || v_trans || swa_type != LLAMA_SWA_TYPE_NONE) {
+        return false;
+    }
+    const auto &   cells = v_cells[0];
+    const uint32_t n     = cells.used_max_p1();
+    if (cells.get_used() != n || n < ubatch.n_tokens || cells.pos_get(n - ubatch.n_tokens) != ubatch.pos[0]) {
+        return false;
+    }
+    k.clear();
+    v.clear();
+    for (const auto & layer : layers) {
+        if (layer.k == nullptr || layer.v == nullptr || layer.k_scale != nullptr) {
+            return false;
+        }
+        k.push_back(layer.k);
+        v.push_back(layer.v);
+    }
+    n_past = n - ubatch.n_tokens;
+    return !k.empty();
+}
+
 bool llama_kv_cache::get_visible_ranges(int32_t * dst, uint32_t n_kv, const llama_ubatch * ubatch) const {
     if (swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi) {
         return false;

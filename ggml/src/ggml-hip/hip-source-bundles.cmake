@@ -41,14 +41,14 @@ function(ggml_hip_collect_sources out_headers out_sources out_host_sources out_p
     endif()
 
     file(GLOB _headers "../ggml-cuda/*.cuh")
-    list(APPEND _headers "../ggml-cuda/latent-moe.h")
+    list(APPEND _headers "../ggml-cuda/latent-moe.h" "../ggml-cuda/kv-groups.h")
     file(GLOB _runtime_modules "../ggml-cuda/runtime/*.inc")
     list(APPEND _headers ${_runtime_modules})
     list(APPEND _headers "../../include/ggml-cuda.h")
 
     file(GLOB _sources "../ggml-cuda/*.cu")
-    # R185: the CPU side of latent-moe.cu
-    set(_host_sources ../ggml-cuda/latent-moe-cpu.cpp)
+    # R185, R215: the CPU side of latent-moe.cu and of kv-groups.cu
+    set(_host_sources ../ggml-cuda/latent-moe-cpu.cpp ../ggml-cuda/kv-groups-cpu.cpp)
 
     if (_reduced)
         list(FILTER _sources EXCLUDE REGEX ".*/fattn\\.cu$")

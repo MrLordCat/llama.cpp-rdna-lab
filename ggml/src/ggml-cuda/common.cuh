@@ -1252,6 +1252,7 @@ struct ggml_cuda_graph {
     uint64_t                     kvpc_epoch = 0;  // R173 P2c: ggml_cuda_kv_pool_cache_epoch() at the last capture
     uint64_t                     arena_epoch  = 0;  // R177: layout and rows of the expert arena at the last capture
     int                          arena_active = 0;
+    uint64_t                     kvg_epoch    = 0;  // R215: ggml_cuda_kvg_epoch() at the last capture
     void clear_chunks() {
         for (auto & inst : chunk_instances) {
             if (inst != nullptr) {
@@ -1613,6 +1614,9 @@ struct ggml_backend_cuda_context {
 
     // R185: scratch and mailbox of the NemoChonk experts (runtime_expert_cpu.inc)
     struct ggml_cuda_lmoe * lmoe = nullptr;
+
+    // R215: groups of KV cells for drafts (runtime_kv_groups.inc)
+    struct ggml_cuda_kvg * kvg = nullptr;
 
     // R199: intermediate results of the decode fusions (runtime_decode_rows.inc)
     char * rows_scratch = nullptr;
