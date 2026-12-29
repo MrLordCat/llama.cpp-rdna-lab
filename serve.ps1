@@ -17,7 +17,9 @@
   .\serve.ps1 q6            # Qwen4-35B-A3B Q6, 98K context
   .\serve.ps1 q4 -Mtp       # Qwen4 Q4 with MTP (ngram-v2 drafts are on by default; -NoNgram turns them off)
   .\serve.ps1 qwen38 -DryRun
-  .\serve.ps1 q6 -Devices Vulkan2 -Ctx 65536
+  .\serve.ps1 qwen38 -Cards 1 -Ctx 262144      # one card: the one with the most room, on the ROCm build if there is one
+  .\serve.ps1 q4 -Mtp -Cards 1 -Ctx 475136
+  .\serve.ps1 q6 -Devices Vulkan1 -Ctx 65536   # a card by its name
   .\serve.ps1 nemochonk     # NemoChonk Nano 95B-A7B, 256K context: two 16 GB cards, 64 GB RAM, the ROCm build
   .\serve.ps1 muse          # Muse Glimmer 1.5 30B Q6, 256K context (up to 475K): two 16 GB cards, the ROCm build
   .\serve.ps1 q4 -Mtp -Loop 3   # Looped-Qwen4 (R217): the middle layers run 3 times. Off by default: it writes at 60% of the speed
@@ -29,6 +31,7 @@ param(
     [switch]$Mtp,
     [switch]$NoNgram,
     [ValidateRange(0, 3)][int]$Loop = 0,   # Qwen4: passes over blocks 12-27, 2 or 3; 0 and 1: the plain model
+    [ValidateRange(0, 2)][int]$Cards = 0,  # 1: use one card although there are two; 0: up to two
     [string[]]$Devices = @(),
     [string]$Bin = '',
     [string]$ModelPath = '',
@@ -60,7 +63,7 @@ $presets = @{
             ex = @(448) * 8 + @(464) * 24 + @(562) * 8; one = 2442; out = 519.5; mtpw = 566; emb = 333.4; pad = 1.0015
             file = 'models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'
             hf = 'hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir models/Qwen4-35B-A3B' }
-    qwen38 = @{ name = 'Qwen3.8-27B (dense)'; moe = $false; kv = 32; kvq4 = 18; rs = 150; attn = 16
+    qwen38 = @{ name = 'Qwen3.8-27B (dense)'; moe = $false; kv = 32; kvq4 = 18; rs = 150; attn = 16; ctxMax = 262144
             # R192, both cards on every layer: peak MiB of the fuller card besides half of the weights at a prompt batch of 1024,
             # MiB per 1K of context, and the same with MTP. Measured at 128K and 262K
             tpFix = 1590; tpK = 16; tpFixMtp = 2960; tpKMtp = 18.3
@@ -97,12 +100,20 @@ $presets = @{
 $p = $presets[$Model]
 
 # --------------------------------------------------------------------------- binary
-if (-not $Bin -and $Model -in 'nemochonk', 'muse') {
-    # nemochonk needs the expert arena of the ROCm build; muse was measured on ROCm only
-    $found = Get-ChildItem -Directory -Filter 'build-rocm*' | Sort-Object Name -Descending |
+$notes = @()
+$autoBin = -not $Bin
+$Devices = @($Devices -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($Cards -and $Devices -and $Devices.Count -ne $Cards) { throw "-Cards $Cards and -Devices $($Devices -join ',') contradict each other; -Devices alone is enough" }
+function Find-RocmBuild {
+    Get-ChildItem -Directory -Filter 'build-rocm*' | Sort-Object Name -Descending |
         ForEach-Object { Join-Path $_.FullName 'bin/llama-server.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $found) { throw "the $Model plan needs a ROCm build (build-rocm*/bin/llama-server.exe), or pass -Bin <path>" }
-    $Bin = $found
+}
+if (-not $Bin -and ($Model -in 'nemochonk', 'muse' -or $Devices -like 'ROCm*')) {
+    # nemochonk needs the expert arena of the ROCm build; muse was measured on ROCm only
+    $Bin = Find-RocmBuild
+    if (-not $Bin) {
+        throw "$(if ($Devices -like 'ROCm*') { "-Devices $($Devices -join ',')" } else { "the $Model plan" }) needs a ROCm build (build-rocm*/bin/llama-server.exe), or pass -Bin <path>"
+    }
 }
 if (-not $Bin) {
     foreach ($c in @('build-vulkan/bin/llama-server.exe', 'build/bin/llama-server.exe')) { if (Test-Path $c) { $Bin = $c; break } }
@@ -135,58 +146,85 @@ function Read-Devices {
     }
     return $r
 }
-$listed = Read-Devices
-# what the other processes hold on each card (a desktop): GGML_VK_FREE_OS=1 drops the WDDM budget cap from "free"
-# (a binary older than D168 ignores it: every card then counts as shared and keeps within its budget)
-$env:GGML_VK_FREE_OS = '1'
-try { $listedOs = Read-Devices } finally { Remove-Item env:GGML_VK_FREE_OS }
 $hipSmall = $env:LLAMA_HIP_SMALL -ne '0'   # R207: switches of the HIP runtime that leave ~140 MiB more on every card
-$gpus = @()
-foreach ($gpu in ($listed.Values | Sort-Object dev)) {
-    # integrated GPUs share the RAM ("AMD Radeon(TM) Graphics", "Radeon 780M Graphics", "Intel(R) UHD Graphics")
-    if ($gpu.name -match 'Graphics\s*$' -and $gpu.name -notmatch '\bRX\b') { continue }
-    $os = $listedOs[$gpu.dev]
-    # R173 section 3n: a ROCm build lists the WDDM budget as the total (15419 of 16191 MiB) and its own runtime as
-    # taken; under GGML_VK_FREE_OS=1 it lists the physical VRAM and the other processes, as Vulkan does
-    if ($os -and $os.total -gt $gpu.total) { $gpu.total = $os.total }
-    $others = if ($os) { [math]::Max(0, $gpu.total - $os.free) } else { $gpu.total - $gpu.free }
-    # D168: a card of its own took 326 MiB past the WDDM budget at full speed; on the card that also held a desktop
-    # (143-269 MiB, dwm of a virtual display), 128 MiB past it cut prompt reading 4x; with an active RDP desktop
-    # (1268 MiB) 175 MiB under the budget still spilled. 200 MiB: driver memory outside the ggml buffers.
-    $limit = if ($others -lt 64) { $gpu.total - 350 } else { $gpu.free - 150 - [int]($others / 4) }
-    # R173 section 3n: next to the same ggml buffers ROCm holds ~230 MB more than Vulkan (its pool, blocks kept by
-    # the HIP resource cache, the kernel code), and its physical total reads 113 MiB below Vulkan's heap. Q6 on two
-    # cards with everything in VRAM peaked at 16,183 MB there and read prompts at 1900-2000 t/s instead of ~4500.
-    # R207: about 140 of it is gone with the switches of the runtime below
-    $held = if ($hipSmall) { 0 } else { 120 }
-    if ($gpu.dev -like 'ROCm*') { $limit -= $held }
-    $limitLast = [math]::Min($limit, $gpu.free + 60)
-    # R194: an idle program is not a desktop. AMD Software with 78 MiB on the first card cost Q6 two expert layers (3873 / 85
-    # instead of 4721 / 96). With 89 MiB held there the plan of a clean card ran at 4690 / 96 without a spill. The last card
-    # and Vulkan were not tested and keep the rule above.
-    if ($gpu.dev -like 'ROCm*' -and $others -ge 64 -and $others -lt 128) { $limit = $gpu.total - 350 - $held - $others }
-    # 12-15: the card that holds the output layer spills where the other one does not. Q6 at 98K, measured peaks:
-    # 15,745 on the first card read prompts at 4856 t/s, while 15,724 on the last card gave 1708-4805 t/s from run
-    # to run (its logits and output buffers come on top of the counted peak). Keep the last card inside the budget.
-    $gpu | Add-Member others $others
-    $gpu | Add-Member limit $limit
-    $gpu | Add-Member limitLast $limitLast
-    $gpus += $gpu
+$seen = @()                                # the names that $Bin lists
+
+# the cards of $Bin that the plan uses
+function Select-Cards {
+    $listed = Read-Devices
+    $script:seen = @($listed.Keys | Sort-Object)
+    # what the other processes hold on each card (a desktop): GGML_VK_FREE_OS=1 drops the WDDM budget cap from "free"
+    # (a binary older than D168 ignores it: every card then counts as shared and keeps within its budget)
+    $env:GGML_VK_FREE_OS = '1'
+    try { $listedOs = Read-Devices } finally { Remove-Item env:GGML_VK_FREE_OS }
+    $gpus = @()
+    foreach ($gpu in ($listed.Values | Sort-Object dev)) {
+        # integrated GPUs share the RAM ("AMD Radeon(TM) Graphics", "Radeon 780M Graphics", "Intel(R) UHD Graphics")
+        if ($gpu.name -match 'Graphics\s*$' -and $gpu.name -notmatch '\bRX\b') { continue }
+        $os = $listedOs[$gpu.dev]
+        # R173 section 3n: a ROCm build lists the WDDM budget as the total (15419 of 16191 MiB) and its own runtime as
+        # taken; under GGML_VK_FREE_OS=1 it lists the physical VRAM and the other processes, as Vulkan does
+        if ($os -and $os.total -gt $gpu.total) { $gpu.total = $os.total }
+        $others = if ($os) { [math]::Max(0, $gpu.total - $os.free) } else { $gpu.total - $gpu.free }
+        # D168: a card of its own took 326 MiB past the WDDM budget at full speed; on the card that also held a desktop
+        # (143-269 MiB, dwm of a virtual display), 128 MiB past it cut prompt reading 4x; with an active RDP desktop
+        # (1268 MiB) 175 MiB under the budget still spilled. 200 MiB: driver memory outside the ggml buffers.
+        $limit = if ($others -lt 64) { $gpu.total - 350 } else { $gpu.free - 150 - [int]($others / 4) }
+        # R173 section 3n: next to the same ggml buffers ROCm holds ~230 MB more than Vulkan (its pool, blocks kept by
+        # the HIP resource cache, the kernel code), and its physical total reads 113 MiB below Vulkan's heap. Q6 on two
+        # cards with everything in VRAM peaked at 16,183 MB there and read prompts at 1900-2000 t/s instead of ~4500.
+        # R207: about 140 of it is gone with the switches of the runtime below
+        $held = if ($hipSmall) { 0 } else { 120 }
+        if ($gpu.dev -like 'ROCm*') { $limit -= $held }
+        $limitLast = [math]::Min($limit, $gpu.free + 60)
+        # R194: an idle program is not a desktop. AMD Software with 78 MiB on the first card cost Q6 two expert layers (3873 / 85
+        # instead of 4721 / 96). With 89 MiB held there the plan of a clean card ran at 4690 / 96 without a spill. The last card
+        # and Vulkan were not tested and keep the rule above.
+        if ($gpu.dev -like 'ROCm*' -and $others -ge 64 -and $others -lt 128) { $limit = $gpu.total - 350 - $held - $others }
+        # 12-15: the card that holds the output layer spills where the other one does not. Q6 at 98K, measured peaks:
+        # 15,745 on the first card read prompts at 4856 t/s, while 15,724 on the last card gave 1708-4805 t/s from run
+        # to run (its logits and output buffers come on top of the counted peak). Keep the last card inside the budget.
+        $gpu | Add-Member others $others
+        $gpu | Add-Member limit $limit
+        $gpu | Add-Member limitLast $limitLast
+        $gpus += $gpu
+    }
+    if ($Devices) {
+        $gpus = @($Devices | ForEach-Object { $d = $_; $gpus | Where-Object { $_.dev -eq $d } })
+    } else {
+        # the two cards with the most room; a two-card Qwen4 plan then tries both orders. Equal cards keep the
+        # listed order, and a tie in Find-Split then leaves the lighter part on the lower-numbered card: that is
+        # where a desktop usually sits, and D168 measured the same split 4x slower with the output layer there.
+        # R173: ROCm numbers the same two cards the other way round. At equal limits ROCm1,ROCm0 read a 64K prompt
+        # 1.4% faster and decoded 1.0% faster than ROCm0,ROCm1 (Qwen4 Q4, two adjacent pairs in both orders), the
+        # order AGENTS.md uses for ROCm, so on ROCm the tie goes to the higher number.
+        $tie = @{ Expression = { $n = [int]($_.dev -replace '\D', ''); if ($_.dev -like 'ROCm*') { -$n } else { $n } } }
+        $gpus = @($gpus | Sort-Object @{ Expression = 'limit'; Descending = $true }, $tie | Select-Object -First $(if ($Cards) { $Cards } else { 2 }))
+    }
+    return $gpus
 }
-if ($Devices) {
-    $want = @($Devices -split ',' | Where-Object { $_ })
-    $gpus = @($want | ForEach-Object { $d = $_; $gpus | Where-Object { $_.dev -eq $d } })
-} else {
-    # the two cards with the most room; a two-card Qwen4 plan then tries both orders. Equal cards keep the
-    # listed order, and a tie in Find-Split then leaves the lighter part on the lower-numbered card: that is
-    # where a desktop usually sits, and D168 measured the same split 4x slower with the output layer there.
-    # R173: ROCm numbers the same two cards the other way round. At equal limits ROCm1,ROCm0 read a 64K prompt
-    # 1.4% faster and decoded 1.0% faster than ROCm0,ROCm1 (Qwen4 Q4, two adjacent pairs in both orders), the
-    # order AGENTS.md uses for ROCm, so on ROCm the tie goes to the higher number.
-    $tie = @{ Expression = { $n = [int]($_.dev -replace '\D', ''); if ($_.dev -like 'ROCm*') { -$n } else { $n } } }
-    $gpus = @($gpus | Sort-Object @{ Expression = 'limit'; Descending = $true }, $tie | Select-Object -First 2)
+$gpus = @(Select-Cards)
+# One card: Qwen4 reads twice as fast on ROCm as on Vulkan and writes 1.2-1.3 times as fast (docs/RESULTS.md, 64K prompt), and only there
+# Qwen3.8 has a plan for contexts past its VRAM (R216). Up to 48K Qwen3.8 with MTP fits on Vulkan only
+if ($autoBin -and -not $Devices -and $gpus.Count -eq 1 -and $gpus[0].dev -notlike 'ROCm*' -and ($p.moe -or $Ctx -ge 65536)) {
+    $rocm = Find-RocmBuild
+    if ($rocm) {
+        $binBefore = $Bin; $gpusBefore = $gpus
+        $Bin = (Resolve-Path $rocm).Path
+        $gpus = @(Select-Cards)
+        if ($gpus.Count -eq 0) {
+            $notes += "$rocm lists no card, so this is the Vulkan plan. Is the bin folder of the ROCm SDK on PATH (docs/build.md)?"
+            $Bin = $binBefore; $gpus = $gpusBefore
+        }
+    } elseif ($Model -eq 'qwen38') {
+        $notes += 'with a ROCm build (docs/build.md) this model writes many times faster at this context on one card (R216)'
+    }
 }
-if ($gpus.Count -eq 0) { throw 'no discrete GPU found (llama-server --list-devices)' }
+if ($gpus.Count -eq 0) {
+    if ($Devices -and $seen) { throw "no card named $($Devices -join ','): $Bin lists $($seen -join ', ')" }
+    throw "$Bin lists no discrete GPU$(if ($Bin -like '*rocm*') { '. Is the bin folder of the ROCm SDK on PATH (docs/build.md)?' })"
+}
+if ($Devices -and $gpus.Count -ne $Devices.Count) { throw "no such card among $($Devices -join ','): $Bin lists $($seen -join ', ')" }
 $ramMiB = [int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
 if ($Threads -le 0) { $Threads = [int](Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum }
 
@@ -221,7 +259,6 @@ $kvTypeK = ''   # the keys, where they differ from $kvType
 $batch = 8192; $ubatch = 1024
 $tier = 'full'
 $ts = @()
-$notes = @()
 # D169: ngram-v2 (on unless -NoNgram) verifies drafts of up to 63 tokens. On Qwen4 its replay rollback keeps the
 # recurrent inputs of 64 pending tokens and the decode scheduler is reserved for 64 rows: L3 peaks +102 / +55 MiB
 # per card without MTP, +108 / +136 with it. Planned as 140 MiB per card.
@@ -630,6 +667,10 @@ if ($Model -eq 'nemochonk') {
     # dense Qwen3.8: f8 KV on the GPUs, else q4_0 KV, else KV layers in RAM
     $W = [int]((Get-Item $file).Length / 1MB * 0.937)
     if ($Ctx -le 0) { if ($n -ge 2) { $Ctx = 98304 } else { $Ctx = 49152 } }
+    if ($Ctx -gt $p.ctxMax -and -not $ModelPath) {
+        $notes += "this model was trained for $($p.ctxMax) tokens and the server uses no more: planned for that instead of $Ctx"
+        $Ctx = $p.ctxMax
+    }
     $ctxK = $Ctx / 1024.0
     # D171: with ngram-v2 the dense model rolls its drafts back by replay too, and the recurrent buffer holds the
     # inputs of 64 pending tokens: 367 MiB over both cards against 150 (and 163 against 598 under MTP alone)
@@ -642,25 +683,45 @@ if ($Model -eq 'nemochonk') {
     # (8 without MTP) and 6 behind 200K. The draft context holds 32K tokens and reads the tail of a prompt only: the same speed, 448 MiB less
     $mtpRam = $false
     $kvGroups = 0
-    if ($Mtp -and $n -eq 1 -and $gpus[0].dev -like 'ROCm*' -and $gpus[0].free -lt 20000) {
+    $soloRocm = $n -eq 1 -and $gpus[0].dev -like 'ROCm*' -and $gpus[0].free -lt 20000
+    # Without MTP every token reads the whole KV in RAM once, so past the VRAM it is the plan and not an option
+    $autoMtp = $soloRocm -and $Ctx -ge 65536 -and -not $PSBoundParameters.ContainsKey('Mtp')
+    if ($autoMtp) { $Mtp = $true }
+    $mtpAsked = [bool]$Mtp
+    # R216: the longest drafts on groups of KV cells that fit next to a context of $k K, 0: none
+    function Groups-At([double]$k) {
+        if ($env:LLAMA_SPEC_KV_GROUPS -eq '0' -or $k -lt 64 -or $ramMiB -lt 64 * $k + 20000) { return 0 }
+        foreach ($g in 48, 32) {
+            $held = $W + 1664 + [math]::Max(2 * $k, 1.07 * $k + 212) + @{ 48 = 255; 32 = 160 }[$g]
+            if ($gpus[0].limitLast - $held -ge 100 -and $gpus[0].limitLast - ($W + 1664 + 2 * $k) - 150 -ge 0) { return $g }
+        }
+        return 0
+    }
+    if ($Mtp -and $soloRocm) {
         # measured: 14915 MiB at 262K with every KV layer in RAM (15002 here). 2 MiB per 1K: the VRAM copy of one KV layer, and a layer that stays
         $room = $gpus[0].limitLast - ($W + 1664 + 2 * $ctxK) - 150
         if ($room -ge 0) {
             $mtpRam = $true
+            if ($autoMtp) { $notes += 'MTP is on: with a context of this size on one card the model writes several times faster with it; -Mtp:$false turns it off' }
             # R216: the model writes drafts of up to 48 tokens on groups of KV cells, the full KV checks them. They use the VRAM copy of one KV layer
             # (but at least 212 MiB + 1.07 per 1K), a wider rollback and wider graphs, and the KV a second time in RAM. R218: one spare graph of the
             # target instead of three is as fast. Peaks behind 250K tokens: 15255 MiB with 48, 15163 with 32. 64 spills at 262K, and where it fits it is
             # no faster than 48
-            foreach ($g in 48, 32) {
-                $held = $W + 1664 + [math]::Max(2 * $ctxK, 1.07 * $ctxK + 212) + @{ 48 = 255; 32 = 160 }[$g]
-                if (-not $kvGroups -and $env:LLAMA_SPEC_KV_GROUPS -ne '0' -and $Ctx -ge 65536 -and $gpus[0].limitLast - $held -ge 100 -and
-                    $ramMiB -ge 64 * $ctxK + 20000) { $kvGroups = $g }
-            }
+            $kvGroups = Groups-At $ctxK
             # R218: next to groups ngram-v2 drafts long copies only, no longer than the groups. Its own buffers for 64 tokens spilled 400 MiB here
             if (-not $kvGroups) { $NoNgram = $true }
         } else {
             $Mtp = $false
-            $notes += "MTP is off: next to this model and a context of $Ctx tokens it is $([int]-$room) MiB too large for the card; lower -Ctx"
+            $notes += "MTP is off: next to this model and a context of $Ctx tokens it is $([int]-$room) MiB too large for the card"
+        }
+        if (-not $kvGroups -and $Ctx -ge 65536 -and $env:LLAMA_SPEC_KV_GROUPS -ne '0') {
+            # what would do instead: the next smaller context with the fast plan, in steps of 8K
+            $k = [math]::Floor(($ctxK - 1) / 8) * 8
+            while ($k -ge 64 -and -not (Groups-At $k)) { $k -= 8 }
+            $why = if ($ramMiB -lt 64 * $ctxK + 20000) { "needs $([math]::Ceiling((64 * $ctxK + 20000) / 1024)) GB of RAM at this context" }
+                   elseif ($gpus[0].others -ge 64) { "does not fit next to the $($gpus[0].others) MiB that other programs hold on this card" }
+                   else { 'does not fit on this card at this context' }
+            $notes += "this plan writes a few tokens per second behind a long prompt. The fast one (R216) $why$(if ($k -ge 64) { "; it fits with -Ctx $([int]($k * 1024))" })"
         }
     }
     $budget = (($gpus | ForEach-Object { $_.free - 400 - $rsCard - 130 }) | Measure-Object -Sum).Sum - $W
@@ -718,9 +779,27 @@ if ($Model -eq 'nemochonk') {
         $env_.LLAMA_VK_KV_HOST_LAYERS = "$h"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
         $tier = "kv-ram ($h of $($p.attn) KV layers in RAM)"
         $notes += 'decode reads the RAM-resident KV over PCIe on every token; a smaller -Ctx keeps it on the GPU'
-        if ($n -eq 1 -and $gpus[0].dev -like 'ROCm*') { $notes += '-Mtp writes 2-3 times faster in this plan (R213)' }
+        if ($n -eq 1 -and $gpus[0].dev -like 'ROCm*' -and -not $mtpAsked) { $notes += '-Mtp writes several times faster in this plan (R216)' }
     }
     if ($n -ge 2) { $ts = @($gpus | ForEach-Object { [math]::Max(1, $_.free - 1000) }) } else { $ts = @(1) }
+}
+
+# Windows lets this server take 127.0.0.1:8080 while another program listens on all addresses of port 8080: both run without an error, and
+# whether a client reaches the one or the other depends on whether it says 127.0.0.1 or localhost
+if (-not $Json) {
+    $taken = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { $_.Port } | Sort-Object -Unique)
+    if ($Port -in $taken) {
+        $asked = $Port
+        $owner = @(Get-NetTCPConnection -LocalPort $asked -State Listen -ErrorAction SilentlyContinue |
+            ForEach-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName } | Where-Object { $_ } | Select-Object -Unique) -join ', '
+        $owner = if ($owner) { $owner } else { 'another program' }
+        if ($PSBoundParameters.ContainsKey('Port')) {
+            $notes += "port $asked is also used by ${owner}: clients may reach that program instead of this server"
+        } else {
+            while ($Port -in $taken) { $Port++ }
+            $notes += "port $asked is used by ${owner}, so this server takes $Port; -Port picks another one"
+        }
+    }
 }
 
 if (-not $kvTypeK) { $kvTypeK = $kvType }
@@ -803,6 +882,19 @@ Write-Host ("& '{0}' {1}" -f $Bin, (($args_ | ForEach-Object { if ($_ -match '[\
 Write-Host ''
 if ($DryRun) { exit 0 }
 
-foreach ($k in $env_.Keys) { Set-Item -Path "env:$k" -Value $env_[$k] }
+# The variables are for this server only. Left in the window they changed the next start there: Qwen4 after Qwen3.8 took its drafts and wrote
+# 92 instead of 109 t/s, and a plan for two cards saw one
+$before = @{}
+foreach ($k in $env_.Keys) {
+    $before[$k] = [Environment]::GetEnvironmentVariable($k)
+    Set-Item -Path "env:$k" -Value $env_[$k]
+}
 Write-Host "starting; open http://$($Listen):$Port when it says 'server is listening'" -ForegroundColor Green
-& $Bin @args_
+try {
+    & $Bin @args_
+} finally {
+    # Ctrl+C comes here, too
+    foreach ($k in $env_.Keys) {
+        if ($null -eq $before[$k]) { Remove-Item -Path "env:$k" -ErrorAction SilentlyContinue } else { Set-Item -Path "env:$k" -Value $before[$k] }
+    }
+}

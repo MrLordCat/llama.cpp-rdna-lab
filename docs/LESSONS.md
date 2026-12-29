@@ -54,7 +54,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - Do not poll `\GPU Engine(*)` counters during a run: decode halves. `\GPU Adapter Memory` and `\GPU Process Memory` are safe.
 - `serve.ps1 -Json`, `-DryRun` and `lab ... --dry-run` list the devices, which is GPU discovery: only while no server runs.
 - Remove `AMD_LOG_LEVEL` and other `AMD_`/`HIP_`/`GGML_`/`LLAMA_` variables from the shell first. A left-over log level cost
-  11-18% of prompt speed.
+  11-18% of prompt speed. `serve.ps1` left its own there until 2026-12-29: Qwen4 started after Qwen3.8 in the same window wrote 92 instead of 109 t/s.
+- The lanes start with `--no-warmup` and a long prompt, a person starts with a warm-up and "hello". On one card at 475K that alone took 959 MiB more VRAM
+  since R213, and no lane saw it. After a change of plans or of memory start `serve.ps1` as a person does, ask something short first and read the VRAM of the process.
 - Timing code inside a kernel (`clock64`) is not neutral and hits two variants differently (up to -32%). Keep it behind a
   compile-time flag and repeat the comparison without it.
 - Compare neighbours within one session: heat and background move absolute numbers by 3-10% over a series. A run after six
@@ -313,7 +315,7 @@ These notes replace the missing D147-D149 reports.
 
 - `build-rocm102` is shared: look for new strings in `ggml-hip.dll`, `llama.dll`, `llama-common.dll`. The Vulkan build is static.
 - ROCm needs the Visual Studio Build Tools 2022 (`rc.exe`). In any shell that starts a server the SDK `bin` comes first, or
-  the process ends with 0xC0000135 and `serve.ps1` reports "no discrete GPU found". `scripts/lab/env.ps1` sets it up.
+  the process ends with 0xC0000135 and `serve.ps1` reports that the binary lists no discrete GPU. `scripts/lab/env.ps1` sets it up.
 - `third_party/rocwmma` is used by `build-rocm102` although the SDK has its own.
 - PowerShell 5.1 writes `git diff > file` as UTF-16. In PowerShell a function named `R` is hidden by the alias `r`.
 

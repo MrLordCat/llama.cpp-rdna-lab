@@ -147,7 +147,8 @@ Keep Qwen4 and NemoChonk on an NVMe drive: parts of them are read from disk whil
 .\serve.ps1 q4 -Mtp             # faster writing (MTP), where it pays
 .\serve.ps1 q6 -NoNgram         # without ngram-v2 drafts (on by default)
 .\serve.ps1 q6 -Ctx 65536       # smaller context, more room on the cards
-.\serve.ps1 q6 -Devices Vulkan2 # one card (names: build-vulkan\bin\llama-server --list-devices)
+.\serve.ps1 qwen38 -Cards 1 -Ctx 262144   # one card and a large context (see the tips)
+.\serve.ps1 q6 -Devices Vulkan1 # a card by its name (build-vulkan\bin\llama-server --list-devices)
 .\serve.ps1 q6 -DryRun          # only print the plan and the command
 .\serve.ps1 q4 -Mtp -Loop 3     # Looped-Qwen4, off by default (see the tips)
 ```
@@ -167,7 +168,7 @@ reads every RAM expert over PCIe, and one rejected draft cost Q6 on one card 2 s
 The script finds the discrete cards and their free memory, the RAM and the CPU cores,
 chooses the plan, prints it with the exact command, and starts the server. Open
 <http://127.0.0.1:8080> for the chat, or point any OpenAI-compatible client or coding
-agent at `http://127.0.0.1:8080/v1`. Ctrl+C stops it.
+agent at `http://127.0.0.1:8080/v1`. Ctrl+C stops it. If another program uses port 8080, `serve.ps1` takes the next free one and says so.
 
 The ROCm build compares the loaded weights with checksums before it answers and reads damaged parts again, because RAM that flips
 a bit now and then gives slightly wrong answers without any error. The checksums are made at the first start (5-20 s) and
@@ -188,10 +189,18 @@ Tips:
 - The first request is slow (the GPU warms up); the next ones run at full speed.
 - If the server warns `only N MiB ... are free`, lower `-Ctx` or close apps: a full card
   spills into shared RAM and runs 5-15x slower.
-- Long contexts on one card: `q4` with `-Ctx 163840` or `-Ctx 204800` keeps 11 and 10 expert
-  layers in VRAM. A 94K and a 189K prompt read at 2611 and 2394 t/s and write at 68 and 65 t/s,
-  answers correct ([V174](docs/research/experiments/V174_one_card_oom_external_report.md) §10.2).
-- Qwen3.8 past 48K on one card, ROCm: `qwen38 -Mtp -Ctx 262144`. The KV lies in RAM and the full KV checks every token. It reads
+- **One 16 GB card and a large context**, ROCm build, 64 GB of RAM. `-Cards 1` uses one card of two (with one card leave it out). `serve.ps1` finds the ROCm
+  build by itself. These answered 12-45 s after the command here, the very first start takes longer ([speeds](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)):
+
+  ```powershell
+  .\serve.ps1 q4 -Mtp -Cards 1 -Ctx 475136     # q6 the same way
+  .\serve.ps1 nemochonk -Cards 1 -Ctx 475136   # takes 48 GB of RAM: close other programs
+  .\serve.ps1 qwen38 -Cards 1 -Ctx 262144      # its largest context; MTP comes on by itself
+  ```
+
+  On Vulkan `q4` with `-Ctx 163840` or `-Ctx 204800` reads a 94K and a 189K prompt at 2611 and 2394 t/s and writes at 68 and 65 t/s
+  ([V174](docs/research/experiments/V174_one_card_oom_external_report.md) §10.2).
+- Qwen3.8 at 262K on one card, ROCm: the KV lies in RAM and the full KV checks every token. It reads
   62K tokens at 1470 and 250K at 1070 t/s ([R223](docs/research/experiments/R223_prompt_weights.md)) and writes 40-47 t/s of new text behind 62K and 23-32 behind 250K ([R224](docs/research/experiments/R224_draft_passes.md)).
   Where it repeats a file with changes, 109-158 and 45-61 ([R221](docs/research/experiments/R221_packed_kv.md)). It takes 24 GiB of RAM at 262K, 17 with `GGML_CUDA_KV_PACK=0`.
 - `-Loop 3` (Qwen4) runs the middle layers three times, [Looped-Qwen4](https://github.com/internet-projects/looped-qwen4) by Jason Titus, ported
@@ -206,7 +215,8 @@ Tips:
 ([ROCm against Vulkan](docs/RESULTS.md#rocm-hip-against-vulkan)). Build as in [docs/build.md](docs/build.md), put the SDK `bin`
 on `PATH`, then pass the binary to the script: `.\serve.ps1 q4 -Bin build-rocm102\bin\llama-server.exe`
 (`./serve.sh q4 --bin <path>`). The plans are the Vulkan ones with ROCm's extra VRAM counted where it was
-measured. `.\serve.ps1 nemochonk` and `muse` need this build and find it in `build-rocm*` by themselves.
+measured. `.\serve.ps1 nemochonk` and `muse` need this build and find it in `build-rocm*` by themselves. So do Qwen4 on one card, Qwen3.8 there from 64K of context,
+and `-Devices ROCm1`.
 
 **GUI (optional):** `python -m pip install -r gui2/requirements.txt` and `python run.py`
 start a local web UI for building, launching and benchmarking ([GUI2.md](GUI2.md)).

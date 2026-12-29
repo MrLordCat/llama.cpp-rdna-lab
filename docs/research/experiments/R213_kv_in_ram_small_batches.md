@@ -43,6 +43,10 @@ layers 47 ms. What slows deep prompts down is the attention itself, 0.7 s per 1,
 
 Now attention over the whole KV always works on the copy (`ggml_cuda_host_stage_fa_whole`), and graphs with such a node are not captured. Qwen4 keeps the limit.
 
+**Corrected on 2026-12-29:** Qwen4 did not keep it in a short context, where its attention is not sparse yet. A first short request then took the stage of a whole layer, 464 MiB
+at 475K, and the warm-up about as much again: 16,121 MiB (15,633 without a warm-up) instead of 15,162 with Q4 and MTP on one card, 700 MiB past the budget of Windows. Now the mask decides
+(`ggml_cuda_fattn_is_qsa`), not the length of the context. Speed and answers of the test are the same.
+
 | Batch behind 102K | Before, ms | After, ms |
 | ---: | ---: | ---: |
 | 32 | 5,839 | 360 (first of its size), then 230-290 |

@@ -11,6 +11,9 @@
 // n_kv_max derived from the TOP_K_MASK provenance of the mask (0 = not a QSA mask).
 int64_t ggml_cuda_fattn_qsa_sparse_n_kv_max(const ggml_tensor * dst);
 
+// true if the mask is a QSA selection, also in a context so short that it keeps every cell
+bool ggml_cuda_fattn_is_qsa(const ggml_tensor * dst);
+
 // true if the sparse path handles this FLASH_ATTN_EXT node on device cc
 bool ggml_cuda_fattn_qsa_sparse_supported(int cc, const ggml_tensor * dst);
 

@@ -4697,14 +4697,15 @@ static int64_t ggml_cuda_host_stage_tokens(const ggml_tensor * node) {
 
 // R213: flash attention that reads the whole K and V copies them to VRAM for every batch size. In place the kernel reads
 // them once per 16 query columns, at 6 instead of 13 GB/s: 32 tokens behind 102K of Qwen3.8 took 5.9 s, with the copy 0.25.
-// The sparse attention of Qwen4 reads the selected cells only and keeps the limit.
+// The sparse attention of Qwen4 reads the selected cells only and keeps the limit. So does the same model in a context too short
+// for it: a few MiB there, but the stage is as large as the whole layer, and a first request of 36 tokens took 464 MiB at 475K.
 static bool ggml_cuda_host_stage_fa_whole(const ggml_tensor * node, int64_t min_tokens) {
     if (ggml_cuda_host_stage_tokens(node) >= min_tokens) {
         return true;
     }
     static const bool any_size = getenv("GGML_CUDA_HOST_STAGE_MIN_TOKENS") == nullptr;
     return any_size && node->src[1] != nullptr && ggml_cuda_tensor_is_host_direct(node->src[1]) &&
-           !ggml_cuda_fattn_qsa_sparse_supported(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, node);
+           !ggml_cuda_fattn_is_qsa(node);
 }
 
 // Whether the node copies its host tensors to VRAM as a whole. R177: also a batch below min_tokens whose routed experts

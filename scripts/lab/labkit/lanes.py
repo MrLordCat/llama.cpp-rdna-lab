@@ -266,8 +266,8 @@ def _serve_plan(
         "pwsh", "-NoProfile", "-File", str(paths.ROOT / "serve.ps1"),
         preset, "-Json", "-Bin", binary,
     ]
-    if serve.get("mtp"):
-        cmd.append("-Mtp")
+    # said in both cases: without it serve.ps1 turns MTP on by itself for Qwen3.8 with a large context on one card
+    cmd.append("-Mtp" if serve.get("mtp") else "-Mtp:$false")
     if serve.get("no_ngram"):
         cmd.append("-NoNgram")
     plan_ctx = ctx if ctx is not None else serve.get("ctx")

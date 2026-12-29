@@ -19,16 +19,8 @@ static constexpr int QSA_BC      = 32;             // cells per tile, one per la
 static constexpr int QSA_COMPACT_PER_THREAD = 8;
 
 // ---------------------------------------------------------------------------------------
-// n_kv_max from the mask provenance: mask <- view/reshape/cont/cpy <- TOP_K_MASK(keep,
-// top_k, score, blocks, extra) keeps top_k->ne[0] picks of blocks->ne[0] cells plus
-// extra->ne[0] tail cells. A too large bound only costs empty slots; a too small one
-// would drop cells, so anything else returns 0 (dense).
-int64_t ggml_cuda_fattn_qsa_sparse_n_kv_max(const ggml_tensor * dst) {
-    const int32_t hint = ggml_get_op_params_i32(dst, 4);
-    if (hint > 0) {
-        return hint;
-    }
-
+// The TOP_K_MASK node behind the mask: mask <- view/reshape/cont/cpy <- TOP_K_MASK(keep, top_k, score, blocks, extra)
+static const ggml_tensor * qsa_mask_node(const ggml_tensor * dst) {
     const ggml_tensor * m = dst->src[3];
     for (int i = 0; i < 8 && m; ++i) {
         switch (m->op) {
@@ -45,7 +37,24 @@ int64_t ggml_cuda_fattn_qsa_sparse_n_kv_max(const ggml_tensor * dst) {
                 break;
         }
     }
-    if (!m || m->op != GGML_OP_TOP_K_MASK || !m->src[1]) {
+    return m && m->op == GGML_OP_TOP_K_MASK && m->src[1] ? m : nullptr;
+}
+
+bool ggml_cuda_fattn_is_qsa(const ggml_tensor * dst) {
+    return ggml_get_op_params_i32(dst, 4) > 0 || qsa_mask_node(dst) != nullptr;
+}
+
+// n_kv_max from the mask provenance: it keeps top_k->ne[0] picks of blocks->ne[0] cells plus
+// extra->ne[0] tail cells. A too large bound only costs empty slots; a too small one
+// would drop cells, so anything else returns 0 (dense).
+int64_t ggml_cuda_fattn_qsa_sparse_n_kv_max(const ggml_tensor * dst) {
+    const int32_t hint = ggml_get_op_params_i32(dst, 4);
+    if (hint > 0) {
+        return hint;
+    }
+
+    const ggml_tensor * m = qsa_mask_node(dst);
+    if (m == nullptr) {
         return 0;
     }
 
