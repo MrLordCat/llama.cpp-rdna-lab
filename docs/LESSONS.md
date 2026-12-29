@@ -94,6 +94,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - **A card has four hardware queues, dealt to the streams in turn.** Copies on a stream that shares the queue of the graphs stop
   the graph for milliseconds, and one new stream moves all later ones: the prompt lost 15% that way. A stream for background copies is made with
   `ggml_cuda_stream_apart`, which tests it (R185).
+- **A graph that is used again makes two cards work in turns.** `process_ubatch` waits for all devices before it writes the inputs of a reused graph; a
+  graph built anew (2 ms) does not wait. Qwen3.8 without `LLAMA_TP`: 1,840 -> 2,350 t/s with two scheduler copies (R219).
+- **A mapped file is read at 3 GB/s,** one page fault per 4 KiB. `ReadFile` gives 10 per thread from the file cache (R219).
 - **Commands of a stream are ordered only if they touch the same allocation.** A copy into another buffer can overtake; wait for the
   event of the first one. Copies below 4 KiB take 0.12 ms longer (R185).
 - **A write from another context is not ordered with the graph that still reads the buffer.** The scheduler no longer waits before a
@@ -279,6 +282,7 @@ These notes replace the missing D147-D149 reports.
   `test-backend-ops` against the CPU, not by equal bits (R190).
 - With `--kl-divergence` the tool reports the base PPL about 0.2% too low; compare with the reference's own final estimate.
 - MTP verification is judged with `llama-perplexity -ub 3` against a Q6 reference.
+- Compare PPL only at the same `-ub`: Qwen4 Q4 gives 6.458 at 512 and 6.486 at 2048 on the same 40 chunks (R219).
 - An early greedy divergence is a signal, not "expected quantization": a bug that cost 37% of quality was visible at token 5.
 - Nonsense with one KV type only: compare cache bytes with the other backend. It was an index error once.
 - Upstream's `quantize_mmq_q8_1` summed unquantized activations; ours does not (`GGML_CUDA_MMQ_SUM_UNQUANTIZED=1`: old way).

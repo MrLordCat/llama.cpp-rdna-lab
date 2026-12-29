@@ -228,6 +228,30 @@ extern "C" {
     // Get additional buffer types provided by the device (returns a NULL-terminated array)
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Set the abort callback for the backend
+    // R219: what rows of logits give for a perplexity or a KL divergence, made where the logits lie. Asynchronous: the memory in the arguments
+    // is pinned and stays as it is until the backend is synchronized or an event recorded after the call is reached.
+    // ggml_backend_reg_get_proc_address(reg, "ggml_backend_score_rows"); false: not possible for this tensor
+    #define GGML_SCORE_PART 16384  // logits that one part covers
+    struct ggml_backend_score_part {
+        float   max, min;
+        int32_t imax;       // first index of the maximum
+        int32_t max_base;   // the largest 16-bit value of the base row, -1: no base
+        int32_t imax_base;
+        float   logit;      // of the target, in the part that holds it
+        double  sum_exp;    // exp(x - max)
+        double  kld_a;      // p_base * (log p_base - x), where log p_base > -16
+        double  kld_b;      // p_base there
+    };
+    struct ggml_backend_score_args {
+        int32_t          first;     // number of the first logit of a row in the vocabulary; not 0 for the second half of a split row
+        const int32_t  * targets;   // per row: a token, -1: none
+        const int32_t  * slots;     // per row: its row in base or quant, -1: none
+        const uint16_t * base;      // log-probs to compare with, or NULL
+        uint16_t       * quant;     // or NULL: the log-probs of the rows are written here, but for the first 4 values of a row
+        size_t           stride;    // values from row to row of base and quant
+        struct ggml_backend_score_part * parts;  // ceil(logits per row / GGML_SCORE_PART) per row
+    };
+    typedef bool                         (*ggml_backend_score_rows_t)(ggml_backend_t backend, const struct ggml_tensor * logits, const struct ggml_backend_score_args * args);
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
     struct ggml_backend_feature {

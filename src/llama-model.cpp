@@ -1362,10 +1362,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // prefetch at map time and no re-warm after load; the model graph prefetches only the rows it needs.
     // LLAMA_NO_MMAP_PREFETCH=1 only skips the map-time prefetch.
     const bool ple_stream = std::getenv("LLAMA_PLE_STREAM") != nullptr && atoi(std::getenv("LLAMA_PLE_STREAM")) != 0;
-    ml.init_mappings(!ple_stream && std::getenv("LLAMA_NO_MMAP_PREFETCH") == nullptr, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    const int64_t t_map = ggml_time_us();
+    bool prefetch = !ple_stream && std::getenv("LLAMA_NO_MMAP_PREFETCH") == nullptr;
+#ifdef GGML_USE_CUDA
+    // R219: the weights are read from the file itself, only the parts that stay mapped are read here, after loading (prefetch_kept)
+    prefetch = prefetch && !(use_mmap_buffer && llama_weights_upload::enabled());
+#endif
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
+    const int64_t t_buffers = ggml_time_us();
     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_buf_maps;
     ctx_buf_maps.reserve(ml.ctx_map.size());
 
@@ -1490,12 +1497,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // load tensor data
+    const int64_t t_data = ggml_time_us();
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
     }
+    if (!ml.run_uploads(params.progress_callback, params.progress_callback_user_data)) {
+        return false;
+    }
 
+    const int64_t t_release = ggml_time_us();
     if (use_mmap_buffer) {
         // A model file mapping only needs to survive for the ranges that are
         // still the actual backing memory of some tensor (CPU-side weights,
@@ -1602,7 +1614,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // R186: after the mappings have found their final form, because a damaged page of them is replaced in place
+    const int64_t t_check = ggml_time_us();
     llama_weights_check(ml.loaded);
+
+    LLAMA_LOG_INFO("%s: file mapped in %.2f s, buffers allocated in %.2f, weights loaded in %.2f, mappings released in %.2f, checked in %.2f\n",
+            __func__, (t_buffers - t_map) / 1e6, (t_data - t_buffers) / 1e6, (t_release - t_data) / 1e6, (t_check - t_release) / 1e6,
+            (ggml_time_us() - t_check) / 1e6);
 
     return true;
 }

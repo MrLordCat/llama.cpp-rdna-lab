@@ -27,6 +27,8 @@ struct llama_memory_i;
 struct llama_memory_context_i;
 
 struct llama_context {
+    void set_logits_sink(llama_logits_sink sink, void * user_data);
+
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,
@@ -441,6 +443,9 @@ private:
 
     ggml_backend_sched_ptr sched;    // PP scheduler: sized for ubatch (large compute buffer)
     ggml_backend_sched_ptr sched_tg; // TG scheduler: sized for a small decode/verify window
+
+    llama_logits_sink logits_sink      = nullptr;  // R219
+    void *            logits_sink_data = nullptr;
     ggml_backend_sched_ptr sched_tg_nextn_cache; // warmed NextN TG scheduler retained across windowed prefill
     bool sched_is_tg = false;        // which scheduler is currently active in sched
     uint32_t sched_tg_max_seq_tokens = 1;

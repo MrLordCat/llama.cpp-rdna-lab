@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -23,7 +24,9 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <regex>
+#include <thread>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -2294,6 +2297,17 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
+    // R219: ROCm only so far, as nothing else was measured
+#ifdef GGML_USE_CUDA
+    llama_weights_upload * parallel = nullptr;
+    if (use_mmap && !check_tensors && bufs.count(0)) {
+        if (auto up = llama_weights_upload::create(bufs.at(0))) {
+            parallel = up.get();
+            uploads.push_back(std::move(up));
+        }
+    }
+#endif
+
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -2314,6 +2328,15 @@ bool llama_model_loader::load_all_data(
         if (n_size == src_n_size && weight->idx < file_paths.size()) {
             loaded.push_back({ cur, file_paths[weight->idx], weight->offs, n_size, weight->piece, weight->stride });
         }
+
+#ifdef GGML_USE_CUDA
+        if (parallel && weight->idx < file_paths.size() && (weight->stride != 0 || n_size == src_n_size) &&
+                !(cur->buffer != nullptr && ggml_backend_cuda_buffer_is_disk(cur->buffer)) &&
+                parallel->add(cur, file_paths[weight->idx], weight->offs, weight->piece, weight->stride)) {
+            size_done += src_n_size - n_size;  // the rest in run_uploads
+            continue;
+        }
+#endif
 
         if (weight->stride != 0) {
             // R191: in pieces, such as a part of every row
@@ -2582,6 +2605,68 @@ bool llama_model_loader::load_all_data(
         throw std::runtime_error("found tensors with invalid data");
     }
 
+    return finish_loading(progress_callback, progress_callback_user_data);
+}
+
+bool llama_model_loader::run_uploads(llama_progress_callback progress_callback, void * progress_callback_user_data) {
+    if (uploads.empty()) {
+        return true;
+    }
+    std::mutex              mutex;
+    std::condition_variable cv;
+    size_t                  n_bytes   = 0;
+    size_t                  n_running = uploads.size();
+    bool                    stop      = false;
+    std::exception_ptr      error;
+
+    std::vector<std::thread> threads;
+    for (auto & up : uploads) {
+        threads.emplace_back([&, up = up.get()] {
+            try {
+                up->run([&](size_t n) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    n_bytes += n;
+                    return !stop;
+                });
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(mutex);
+                error = std::current_exception();
+                stop  = true;
+            }
+            std::lock_guard<std::mutex> lock(mutex);
+            n_running--;
+            cv.notify_one();
+        });
+    }
+    {
+        // the callback is called from the thread that loads the model, as ever
+        std::unique_lock<std::mutex> lock(mutex);
+        while (n_running > 0) {
+            cv.wait_for(lock, std::chrono::milliseconds(50));
+            const float share = std::min(1.0f, (float) (size_done + n_bytes) / size_data);
+            if (progress_callback && !stop && n_running > 0) {
+                lock.unlock();
+                const bool go_on = progress_callback(share, progress_callback_user_data);
+                lock.lock();
+                stop = stop || !go_on;
+            }
+        }
+    }
+    for (auto & t : threads) {
+        t.join();
+    }
+    uploads.clear();
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    if (stop) {
+        return false;
+    }
+    size_done += n_bytes;
+    return finish_loading(progress_callback, progress_callback_user_data);
+}
+
+bool llama_model_loader::finish_loading(llama_progress_callback progress_callback, void * progress_callback_user_data) {
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
         // unmap offloaded tensors and metadata

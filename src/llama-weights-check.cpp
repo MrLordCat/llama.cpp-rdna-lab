@@ -450,7 +450,6 @@ void llama_weights_check(const std::vector<llama_weights_check_item> & items) {
     if (mode == 0 || items.empty()) {
         return;
     }
-    ggml_time_init();
     const int64_t t0        = ggml_time_us();
     const int     n_threads = std::max(1, std::min(8, (int) std::thread::hardware_concurrency() / 2));
 

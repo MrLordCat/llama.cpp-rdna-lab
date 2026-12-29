@@ -7,6 +7,7 @@
 #include "llama-hparams.h"
 #include "llama-mmap.h"
 #include "llama-weights-check.h"
+#include "llama-weights-upload.h"
 
 #include "ggml-cpp.h"
 
@@ -220,6 +221,14 @@ struct llama_model_loader {
 
     // for backwards compatibility, does not support ggml-backend
     void load_data_for(struct ggml_tensor * cur) const;
+
+    // R219: ROCm weights that load_all_data only noted down are read and uploaded by run_uploads, all buffers at the same time.
+    // false: stopped by the callback
+    std::vector<std::unique_ptr<llama_weights_upload>> uploads;
+    bool run_uploads(llama_progress_callback progress_callback, void * progress_callback_user_data);
+
+    // unmaps what nothing uses any more, once everything is loaded
+    bool finish_loading(llama_progress_callback progress_callback, void * progress_callback_user_data);
 
     // Returns false if cancelled by progress_callback
     bool load_all_data(

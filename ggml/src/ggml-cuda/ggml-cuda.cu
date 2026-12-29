@@ -8,6 +8,7 @@
 #include "runtime/runtime_expert_cpu.inc"
 #include "runtime/runtime_expert_prompt.inc"
 #include "runtime/runtime_kv_groups.inc"
+#include "runtime/runtime_score.inc"
 #include "runtime/runtime_backend.inc"
 #include "runtime/runtime_graph.inc"
 #include "runtime/runtime_device_api.inc"

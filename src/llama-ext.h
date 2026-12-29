@@ -141,6 +141,14 @@ LLAMA_API bool llama_context_seq_make_room(struct llama_context * ctx, llama_seq
 // R201: two devices compute one half of the logits of small batches each. Then llama_set_logits_topk works for an MTP context too
 LLAMA_API bool llama_model_output_halves(const struct llama_model * model);
 
+// R219: gets the logits of every graph where they lie; they are not copied to the host then, and llama_get_logits* have nothing to give.
+// logits: [n, n_rows], row i belongs to token batch_index[i] of the batch; first: number of the first logit of a row in the vocabulary (a
+// row can come in two halves from two devices). The work has to be queued on the backend, the next graph may use the memory of the tensor.
+// false fails the decode. nullptr: logits as usual
+typedef bool (*llama_logits_sink)(ggml_backend_t backend, const struct ggml_tensor * logits, int32_t first, const int32_t * batch_index,
+        void * user_data);
+LLAMA_API void llama_set_logits_sink(struct llama_context * ctx, llama_logits_sink sink, void * user_data);
+
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 

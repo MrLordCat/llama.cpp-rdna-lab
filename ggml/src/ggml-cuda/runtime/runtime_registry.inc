@@ -131,6 +131,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_gate_open") == 0) {
         return (void *)ggml_backend_cuda_gate_open;
     }
+    if (strcmp(name, "ggml_backend_score_rows") == 0) {
+        return (void *)ggml_backend_cuda_score_rows;
+    }
     // R186: checksums of loaded weights
     if (strcmp(name, "ggml_backend_weights_host_ptr") == 0) {
         return (void *)ggml_backend_cuda_weights_host_ptr;

@@ -1601,6 +1601,12 @@ bool llama_context::memory_update(bool optimize) {
     return true;
 }
 
+void llama_context::set_logits_sink(llama_logits_sink sink, void * user_data) {
+    synchronize();
+    logits_sink      = sink;
+    logits_sink_data = user_data;
+}
+
 enum llama_pooling_type llama_context::pooling_type() const {
     return cparams.pooling_type;
 }
@@ -2712,7 +2718,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // ggml_backend_sched_synchronize between ubatches (the serializing
     // barrier that capped the RPC lane at local+server wall sum).
     const bool run_ahead_prefill = getenv("LLAMA_RPC_RUN_AHEAD") != nullptr && ubatch.n_tokens > 1;
-    bool can_reuse_graph = !run_ahead_prefill && !graph_reuse_disable && res->can_reuse(gparams);
+    // R219: nobody waits for the logits of this ubatch, so the first device can start with the next one while the last still computes. A
+    // graph that is used again would wait for all devices below; a new one takes 2 ms
+    const bool run_ahead_sink = logits_sink != nullptr && cparams.pipeline_parallel && !sched_is_tg;
+    bool can_reuse_graph = !run_ahead_prefill && !run_ahead_sink && !graph_reuse_disable && res->can_reuse(gparams);
 
     if (late.backend != nullptr && !can_reuse_graph) {
         // R200: a new graph needs memory, and that can wait for the device, which waits for this thread: nothing is launched
@@ -3689,6 +3698,18 @@ int llama_context::decode(const llama_batch & batch_inp) {
             n_ubatch_full++;
         }
 
+        if (logits_sink != nullptr && (t_logits || halves) && n_outputs > 0) {
+            const auto & out_ids = balloc->get_out_ids();
+            GGML_ASSERT((size_t) (n_outputs_prev + n_outputs) <= out_ids.size());
+            for (int h = 0; h < (halves ? 2 : 1); ++h) {
+                ggml_tensor * t = halves ? t_half[h].logits : t_logits;
+                if (!logits_sink(ggml_backend_sched_get_tensor_backend(sched.get(), t), t, h*n_vocab/2,
+                            out_ids.data() + n_outputs_prev, logits_sink_data)) {
+                    return -3;
+                }
+            }
+        }
+
         // extract logits
         if (n_ubatch_topk == 0 && have_logits && needs_raw_logits(ubatch, sampling.samplers)) {
             get_logits_async();
@@ -3871,7 +3892,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits = true;
+    bool has_logits = logits_sink == nullptr;
     bool has_embd   = cparams.embeddings;
 
     // TODO: hacky enc-dec support
@@ -5608,6 +5629,10 @@ int32_t llama_n_threads(llama_context * ctx) {
 
 int32_t llama_n_threads_batch(llama_context * ctx) {
     return ctx->n_threads_batch();
+}
+
+void llama_set_logits_sink(llama_context * ctx, llama_logits_sink sink, void * user_data) {
+    ctx->set_logits_sink(sink, user_data);
 }
 
 void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void * data), void * abort_callback_data) {

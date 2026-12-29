@@ -52,6 +52,7 @@ add_library(llama
             llama-memory-recurrent.cpp
             llama-mmap.cpp
             llama-weights-check.cpp
+            llama-weights-upload.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp
