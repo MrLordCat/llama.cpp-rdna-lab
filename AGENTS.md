@@ -161,10 +161,15 @@ validation without launching extra backend discovery paths.
 - Avoid `cmd.exe` wrappers for long builds and benchmarks; use PowerShell or
   direct executables.
 
+`.github/`, `.subharness/` and `.vscode/` left the repository on 2026-12-29 and exist only on this machine: git has no copy of later
+changes, so never delete or clean them. The last tracked version is in commit `6fb6081d0`.
+
 Protected local paths:
 
 ```text
 .github/**
+.subharness/**
+.vscode/**
 docs/**
 README.md
 AGENTS.md
@@ -269,7 +274,7 @@ required for `--spec-type draft-mtp`.
 
 ## Minimum validation
 
-The checks live in `.subharness/checks.json`; an agent runs them with the
+The checks live in `.subharness/checks.json` (local, not in the repository); an agent runs them with the
 `run_checks` tool (all of them, or by name), a person with the same commands
 in PowerShell 7. None of them starts a GPU program.
 

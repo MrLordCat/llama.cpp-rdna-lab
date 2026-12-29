@@ -17,8 +17,6 @@
 # ggml-org/llama-server     : ggerganov, ngxson, allozaur, angt, ServeurpersoCom
 # ggml-org/llama-webui      : allozaur
 
-/.github/actions/                       @ggml-org/ci
-/.github/workflows/                     @ggml-org/ci
 /cmake/                                 @ggerganov
 /common/                                @ggml-org/llama-common
 /common/fit.*                           @JohannesGaessler

@@ -14,7 +14,7 @@ and any client that supports subagents.
 4. `.github/agents/*.agent.md` and `.github/prompts/*.prompt.md` define narrow
    roles and entry points.
 
-When instructions conflict, the earlier item wins.
+When instructions conflict, the earlier item wins. The files under `.github/` are local, they are not in the repository.
 
 ## Coordinator Responsibility
 

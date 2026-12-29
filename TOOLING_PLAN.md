@@ -72,7 +72,7 @@ Size: one or two sessions. Removes the manual PATH steps and the stale instructi
 
 - [x] 1.1 Fix the stale agent instructions: [AGENTS.md](AGENTS.md) names `D:\GitHub\llama.cpp-with-GUI`
       as the root (the checkout is `C:\Users\ChirsWork\Documents\GitHub\llama.cpp-with-GUI`; better say
-      "the folder that holds this file"); [.github/copilot-instructions.md](.github/copilot-instructions.md)
+      "the folder that holds this file"); `.github/copilot-instructions.md`
       still sends agents to the `D:\GitHub\llama.cpp-gui2` worktree on branch `gui-2.0`.
 - [x] 1.2 `scripts/lab/env.ps1 -Profile cpu|vulkan|rocm` (dot-source; `-Print` only shows what it
       resolves): winlibs (cmake 4.4, Ninja, GCC) for every profile, the newest Vulkan SDK, or the ROCm

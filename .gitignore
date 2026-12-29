@@ -70,10 +70,6 @@
 /main
 /server
 
-# CI
-
-!/.github/workflows/*.yml
-
 # Models
 
 /models/*
@@ -180,9 +176,12 @@ a.out.*
 /log*.text
 
 # Local-only agent/runtime overrides
+/.github/
+/.subharness/
+/.gemini/
+/.pi/
 subProject_q4/
 AGENTS.local.md
-.pi/SYSTEM.md
 NUL
 build-vulkan/bin/*.dll
 

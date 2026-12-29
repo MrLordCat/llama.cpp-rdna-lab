@@ -23,6 +23,4 @@ gui/README.md merge=ours
 gui/QUICKSTART.md merge=ours
 
 # Этот форк не импортирует upstream automation/docs/instructions автоматически.
-.github/** merge=ours
 docs/** merge=ours
-.gemini/** merge=ours
