@@ -1067,8 +1067,8 @@ struct common_kv_groups_length {
 
     int32_t best(int32_t n_max, llama_pos n_past) const {
         const double e = share_wrong();
-        const double ms_token = 19.0;                        // to draft a token
-        const double ms_check = 45.0 + 2.6 * n_past / 1000;  // everything else: the state, the check over the link, sampling
+        const double ms_token = 19.0;                         // to draft a token
+        const double ms_check = 25.0 + 2.35 * n_past / 1000;  // everything else: the state, the check over the link (R220), sampling
         int32_t n_best = 0;
         double  r_best = 0.0;
         for (const int32_t n : { 8, 16, 24, 32, 48, 64, 96, 128 }) {
@@ -1708,8 +1708,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
 
         // the recurrent state does not roll back that far
-        groups_state.resize(llama_state_seq_get_size_ext(ctx_tgt, seq_id, flags));
-        if (llama_state_seq_get_data_ext(ctx_tgt, groups_state.data(), groups_state.size(), seq_id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC) == 0 &&
+        const bool quick = llama_draft_state_save(ctx_tgt, 4);
+        if (!quick) {
+            groups_state.resize(llama_state_seq_get_size_ext(ctx_tgt, seq_id, flags));
+        }
+        if (!quick && llama_state_seq_get_data_ext(ctx_tgt, groups_state.data(), groups_state.size(), seq_id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC) == 0 &&
             llama_state_seq_get_data_ext(ctx_tgt, groups_state.data(), groups_state.size(), seq_id, flags) == 0) {
             llama_set_kv_groups(ctx_tgt, false);
             return false;
@@ -1795,7 +1798,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int64_t t2 = ggml_time_us();
 
         llama_set_kv_groups(ctx_tgt, false);
-        if (llama_state_seq_set_data_ext(ctx_tgt, groups_state.data(), groups_state.size(), seq_id, flags) == 0 ||
+        if (quick) {
+            llama_draft_state_back(ctx_tgt);
+        }
+        if ((!quick && llama_state_seq_set_data_ext(ctx_tgt, groups_state.data(), groups_state.size(), seq_id, flags) == 0) ||
                 !llama_context_seq_rm(ctx_tgt, seq_id, dp.n_past, -1)) {
             GGML_ABORT("the state before a draft on groups of KV cells could not be restored");
         }

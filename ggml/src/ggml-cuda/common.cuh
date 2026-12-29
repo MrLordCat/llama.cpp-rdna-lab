@@ -1617,6 +1617,8 @@ struct ggml_backend_cuda_context {
 
     // R215: groups of KV cells for drafts (runtime_kv_groups.inc)
     struct ggml_cuda_kvg * kvg = nullptr;
+    // R220: the cells before this one are final, no graph writes them until the next call of ggml_backend_kv_stream
+    int kv_final = 0;
 
     // R199: intermediate results of the decode fusions (runtime_decode_rows.inc)
     char * rows_scratch = nullptr;

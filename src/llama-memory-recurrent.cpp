@@ -912,6 +912,53 @@ void llama_memory_recurrent::replay_live(const ggml_tensor * t, int kind, uint32
     }
 }
 
+bool llama_memory_recurrent::snapshot_take(uint32_t n_rows, snapshot & s) const {
+    if (!rs_replay || size != 1 || n_rows > n_rs_seq + 1) {
+        return false;
+    }
+    s.ranges.clear();
+    s.most = 0;
+    std::vector<std::pair<size_t, size_t>> live;
+    const auto add = [&](ggml_tensor * t, int kind) {
+        if (t != nullptr) {
+            replay_live(t, kind, n_rows, live);
+            for (const auto & part : live) {
+                s.most += part.second;
+            }
+            replay_live(t, kind, std::min(cells[0].rs_pend, n_rows), live);
+            for (const auto & [off, n] : live) {
+                s.ranges.push_back({ t, off, n });
+            }
+        }
+    };
+    for (size_t il = 0; il < r_l.size(); ++il) {
+        add(r_l[il], 0);
+        if (s_l[il] != nullptr) {
+            s.ranges.push_back({ s_l[il], 0, ggml_nbytes(s_l[il]) });
+            s.most += ggml_nbytes(s_l[il]);
+        }
+        add(spk_l[il],  1);
+        add(spv_l[il],  1);
+        add(spgb_l[il], 2);
+    }
+    s.cells  = cells;
+    s.rs_idx = rs_idx;
+    s.head   = head;
+    s.used   = used;
+    s.n      = n;
+    s.rs_z   = rs_z;
+    return true;
+}
+
+void llama_memory_recurrent::snapshot_back(const snapshot & s) {
+    cells  = s.cells;
+    rs_idx = s.rs_idx;
+    head   = s.head;
+    used   = s.used;
+    n      = s.n;
+    rs_z   = s.rs_z;
+}
+
 // D169 v2.2: marks a replay tensor written in its live ranges only (in place of the row size)
 static constexpr uint64_t LLAMA_RS_REPLAY_LIVE = UINT64_MAX;
 

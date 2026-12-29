@@ -11,5 +11,6 @@
 #include "runtime/runtime_score.inc"
 #include "runtime/runtime_backend.inc"
 #include "runtime/runtime_graph.inc"
+#include "runtime/runtime_kv_stream.inc"
 #include "runtime/runtime_device_api.inc"
 #include "runtime/runtime_registry.inc"

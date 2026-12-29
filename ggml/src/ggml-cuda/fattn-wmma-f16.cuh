@@ -49,3 +49,30 @@ static bool ggml_cuda_should_use_wmma_fattn(const int cc) {
 }
 
 void ggml_cuda_flash_attn_ext_wmma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+#if defined(GGML_USE_HIP)
+// R220: flash attention over f8 K and V that come in pieces (runtime_kv_stream.inc). The pieces of a node add up in its output, the last
+// one divides; in between nothing else may use the output. Heads of 256, I32 mask
+struct ggml_cuda_fattn_piece {
+    const char *    k       = nullptr;  // the first cell of the piece, rows of K->nb[1] and V->nb[1] bytes
+    const char *    v       = nullptr;
+    int             n_cells = 0;        // a multiple of 256
+    const int32_t * ranges  = nullptr;  // the visible cells of each token, counted from the piece. nullptr: all
+    bool            first   = false;
+    bool            last    = false;
+};
+
+constexpr int GGML_CUDA_FATTN_PIECE_PARTS = 2;
+
+struct ggml_cuda_fattn_piece_scratch {
+    float   * part;       // [nrows(dst)][PARTS][256]
+    float2  * part_meta;  // [nrows(dst)][PARTS]
+    float2  * sum_meta;   // [nrows(dst)]
+};
+
+bool ggml_cuda_flash_attn_ext_f8_piece_ok(int device, const ggml_tensor * dst);
+void ggml_cuda_flash_attn_ext_f8_piece(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_fattn_piece & piece, const ggml_cuda_fattn_piece_scratch & tmp);
+
+// out[i]: the part of the range in[i] = { first cell, cells } from the cell `from` on, counted from there
+void ggml_cuda_fattn_ranges_from(ggml_backend_cuda_context & ctx, const int32_t * in, int32_t * out, int n, int from);
+#endif

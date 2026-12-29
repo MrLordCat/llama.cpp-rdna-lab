@@ -96,6 +96,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   `ggml_cuda_stream_apart`, which tests it (R185).
 - **A graph that is used again makes two cards work in turns.** `process_ubatch` waits for all devices before it writes the inputs of a reused graph; a
   graph built anew (2 ms) does not wait. Qwen3.8 without `LLAMA_TP`: 1,840 -> 2,350 t/s with two scheduler copies (R219).
+- **One stream leaves 0.1 ms between two copies,** two streams that copy in turns close the gap. For pieces of 16 MiB that is the difference between a gain and a loss: 731 against
+  663 ms for 8 GiB with work in between (R220, `streambench.hip`).
 - **A mapped file is read at 3 GB/s,** one page fault per 4 KiB. `ReadFile` gives 10 per thread from the file cache (R219).
 - **Commands of a stream are ordered only if they touch the same allocation.** A copy into another buffer can overtake; wait for the
   event of the first one. Copies below 4 KiB take 0.12 ms longer (R185).
@@ -215,6 +217,7 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - Let one lane on the card wait for the processor, not every group. 96 groups that polled one flag over the link slowed the processor's reads from RAM to 60%; a pass of four tokens went from 23.2 to 16.2 ms with one (R214).
 - Give every emulator run a control that must show only noise. The exact scheme at 0.07 instead of 0.0003 showed that answers over 64 tokens lost cells; the schemes under test alone looked plausible (R214).
 - A second attention may be wrong as long as the exact one checks it. Where one pass costs the same for 1 and 32 tokens, let the model itself write the draft on a coarse KV: 5 -> 20 t/s behind 250K tokens on one card (R216).
+- Look at the outliers of a round, not at its mean. The state before a draft took 1 ms in most rounds and 100-240 in some: a pinned buffer that was allocated again whenever the state grew. And copy what is overwritten, not all there is (R220).
 - A limit belongs to the cost it was made for. ngram-v2 drafted at most 31 tokens after an edit, right for a check that costs more per row; where 1 and 49 rows cost the same it made edits of a Russian text slower than no copies at all (24 against 27 t/s, 31 without the limit). Look for such constants when a drafter moves to another plan (R218).
 - An optimization that copies only what the first reader needs breaks without an error when a graph reads the same weights again. A model that runs its layers more than once is the test for that: KLD 0.123 instead of 0.023
   with 8 expert layers in RAM (R217).

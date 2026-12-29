@@ -7187,6 +7187,9 @@ struct ggml_cuda_kv_prefetch {
 static ggml_cuda_kv_prefetch ggml_cuda_kv_prefetches[GGML_CUDA_MAX_DEVICES];
 
 #if defined(GGML_USE_HIP)
+static bool ggml_cuda_kv_stream_plan(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);              // runtime_kv_stream.inc
+static bool ggml_cuda_kv_stream_has(const ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+
 // R216: the stage for something else, at least `size` bytes, for work on the stream of ctx between graphs that prefetch. What is
 // there is lost when *uses changes. nullptr: no VRAM
 static char * ggml_cuda_kv_stage_borrow(ggml_backend_cuda_context & ctx, size_t size, uint64_t * uses) {
@@ -7254,6 +7257,11 @@ static void ggml_cuda_kv_prefetch_plan(ggml_backend_cuda_context & ctx, const gg
     pf.writers.clear();
     pf.cur = 0;
     const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_kv_stream_plan(ctx, cgraph)) {
+        return;  // R220
+    }
+#endif
     // an expert ring on this device: part of a split graph may hold no expert node, the link is busy all the same
     // (R173 section 3s: next to a ring of three slots it gave nothing either, and next to four it spilled VRAM)
     if (!enabled || pf.failed || min_tokens <= 0 || ggml_cuda_expert_prefetches[ctx.device].used) {
@@ -7491,6 +7499,9 @@ static bool ggml_cuda_host_stage_begin(ggml_backend_cuda_context & ctx, ggml_ten
 #if defined(GGML_USE_HIP)
     if (ggml_cuda_kvg_layer(ctx, node) >= 0) {
         return false;  // R215: reads a few cells of the KV in RAM, not all of it
+    }
+    if (ggml_cuda_kv_stream_has(ctx, node)) {
+        return false;  // R220: the node takes its cells piece by piece
     }
 #endif
     const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();

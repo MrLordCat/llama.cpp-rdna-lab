@@ -7,7 +7,7 @@
 | State | adopted. `.\serve.ps1 qwen38 -Mtp -Ctx 262144` on one 16 GB ROCm card turns it on by itself |
 | Best result | an agent's file edits: **39 t/s instead of 26 behind 250K tokens, 112 instead of 49 behind 62K**. Text without copies is not slower. Every token is checked by the full KV |
 | Open question | how much of a real agent session is copied text: sessions run on command only |
-| Next step | section 7 |
+| Next step | went on in [R220](R220_kv_in_pieces.md): 50 instead of 39 t/s; wider passes are closed there |
 
 Before: [R216](R216_drafts_by_groups_in_the_server.md), whose list of next steps named it. The matcher: D169, `ngram-v2`.
 

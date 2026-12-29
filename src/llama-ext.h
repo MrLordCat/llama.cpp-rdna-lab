@@ -107,6 +107,12 @@ LLAMA_API bool llama_get_kv_groups_active(const struct llama_context * ctx);
 LLAMA_API void llama_prepare_kv_groups(struct llama_context * ctx, int32_t n_min);
 LLAMA_API bool llama_kv_groups_ready(struct llama_context * ctx, uint32_t n_tokens);
 
+// R220: the recurrent state before a draft that the model itself writes, in batches of up to n_rows tokens with all outputs. The first
+// call queues a copy of what these batches overwrite, the second one brings it back; the cells of the KV are up to the caller.
+// false: not possible here (one device and a memory with replay only), nothing done
+LLAMA_API bool llama_draft_state_save(struct llama_context * ctx, uint32_t n_rows);
+LLAMA_API void llama_draft_state_back(struct llama_context * ctx);
+
 // Select which appended NextN block the DECODER_MTP graph runs.
 LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 

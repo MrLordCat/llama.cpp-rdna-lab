@@ -2098,6 +2098,7 @@ static bool ggml_cuda_ablate_match(const ggml_tensor * node) {
 
 #if defined(GGML_USE_HIP)
 static bool ggml_cuda_kvg_attention(ggml_backend_cuda_context & ctx, ggml_tensor * node);  // runtime_kv_groups.inc
+static bool ggml_cuda_kv_stream_attention(ggml_backend_cuda_context & ctx, ggml_tensor * node);  // runtime_kv_stream.inc
 #endif
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -2403,6 +2404,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
 #if defined(GGML_USE_HIP)
             if (ggml_cuda_kvg_attention(ctx, dst)) {
                 break;  // R215
+            }
+            if (ggml_cuda_kv_stream_attention(ctx, dst)) {
+                break;  // R220
             }
 #endif
             ggml_cuda_flash_attn_ext(ctx, dst);

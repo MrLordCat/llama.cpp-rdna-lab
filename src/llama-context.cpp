@@ -2261,6 +2261,87 @@ void llama_context::kv_groups_begin(const llama_ubatch & ubatch) {
     }
 }
 
+struct llama_context::draft_state {
+    llama_memory_recurrent *         mem = nullptr;
+    llama_memory_recurrent::snapshot s;
+    ggml_backend_buffer_ptr          buf;
+    bool                             saved = false;
+};
+
+bool llama_context::draft_state_save(uint32_t n_rows) {
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    if (hybrid == nullptr || !kv_groups_open()) {  // open: a single device
+        return false;
+    }
+    if (!draft) {
+        draft = std::make_unique<draft_state>();
+        draft->mem = hybrid->get_mem_recr();
+    }
+    auto & d = *draft;
+    if (!d.mem->snapshot_take(n_rows, d.s)) {
+        return false;
+    }
+    for (const auto & r : d.s.ranges) {
+        if (ggml_backend_buffer_is_host(r.tensor->buffer)) {
+            return false;
+        }
+    }
+    if (!state_pinned_alloc(d.buf, d.s.most)) {
+        return false;
+    }
+    auto * p = (uint8_t *) ggml_backend_buffer_get_base(d.buf.get());
+    for (const auto & r : d.s.ranges) {
+        ggml_backend_tensor_get_async(kv_groups.backend, r.tensor, p, r.offset, r.size);
+        p += r.size;
+    }
+    d.saved = true;
+    return true;
+}
+
+void llama_context::draft_state_back() {
+    GGML_ASSERT(draft && draft->saved);
+    const auto * p = (const uint8_t *) ggml_backend_buffer_get_base(draft->buf.get());
+    for (const auto & r : draft->s.ranges) {
+        ggml_backend_tensor_set_async(kv_groups.backend, r.tensor, p, r.offset, r.size);
+        p += r.size;
+    }
+    draft->mem->snapshot_back(draft->s);
+    draft->saved = false;
+}
+
+void llama_context::kv_stream_tell(const llama_ubatch & ubatch) {
+    if (!kv_stream.open) {
+        kv_stream.open = true;
+        for (auto * backend : backend_ptrs) {
+            auto * dev = ggml_backend_get_device(backend);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (reg == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            if (auto tell = (kv_stream_state::tell_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_stream")) {
+                kv_stream.to.emplace_back(backend, tell);
+            }
+        }
+    }
+    if (kv_stream.to.empty()) {
+        return;
+    }
+    // a prompt batch keeps the card busy for longer than its copies take
+    uint32_t n_past = 0;
+    if (cparams.n_seq_max == 1 && ubatch.n_tokens <= 128) {
+        const auto * kv = kv_groups_cache();
+        if (kv == nullptr || !kv->groups_view(&ubatch, kv_stream.k, kv_stream.v, n_past)) {
+            n_past = 0;
+        }
+    }
+    if (n_past != kv_stream.told) {
+        kv_stream.told = n_past;
+        for (const auto & [backend, tell] : kv_stream.to) {
+            tell(backend, (int) n_past);
+        }
+    }
+}
+
 void llama_context::set_nextn_tg_cache(bool enabled) {
     sched_cache_nextn_tg_enabled = enabled;
     if (!enabled) {
@@ -2823,6 +2904,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     kv_groups_begin(ubatch);
+    kv_stream_tell(ubatch);
 
     const int64_t t_compute_start_us = trace_timing ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -5712,6 +5794,14 @@ void llama_prepare_kv_groups(llama_context * ctx, int32_t n_min) {
 
 bool llama_kv_groups_ready(llama_context * ctx, uint32_t n_tokens) {
     return ctx->kv_groups_ready(n_tokens);
+}
+
+bool llama_draft_state_save(llama_context * ctx, uint32_t n_rows) {
+    return ctx->draft_state_save(n_rows);
+}
+
+void llama_draft_state_back(llama_context * ctx) {
+    ctx->draft_state_back();
 }
 
 bool llama_set_kv_groups(llama_context * ctx, bool enabled) {

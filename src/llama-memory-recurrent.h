@@ -125,6 +125,22 @@ public:
 
     std::vector<mem_cell> cells;
 
+    // R220: the state before a run of batches that is thrown away afterwards (a draft). Such batches of 2 to n_rows tokens write the state
+    // and the first n_rows pending rows; the rows behind stay where they are, so only what is written has to be kept
+    struct snapshot {
+        struct range { ggml_tensor * tensor; size_t offset; size_t size; };
+        std::vector<range>    ranges;    // to be copied out before the run and back behind it
+        size_t                most = 0;  // bytes of ranges with n_rows pending rows or more
+        std::vector<mem_cell> cells;
+        std::vector<uint32_t> rs_idx;
+        uint32_t head = 0;
+        uint32_t used = 0;
+        uint32_t n    = 0;
+        int32_t  rs_z = -1;
+    };
+    bool snapshot_take(uint32_t n_rows, snapshot & s) const;  // false: not this memory
+    void snapshot_back(const snapshot & s);                   // the cells; the caller copies the ranges
+
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;

@@ -87,6 +87,8 @@ struct llama_context {
     bool    get_kv_groups_active() const { return kv_groups.active; }
     void    prepare_kv_groups(int32_t n_min);
     bool    kv_groups_ready(uint32_t n_tokens);
+    bool    draft_state_save(uint32_t n_rows);
+    void    draft_state_back();
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
@@ -374,6 +376,20 @@ private:
     bool kv_groups_open();
     void kv_groups_begin(const llama_ubatch & ubatch);
     llama_kv_cache * kv_groups_cache() const;
+
+    // R220: the recurrent state before a draft, in pinned memory. The copies wait in the queue of the device like a batch
+    struct draft_state;
+    std::unique_ptr<draft_state> draft;
+
+    // R220: tells the devices which cells of the KV the next batch leaves as they are, so that they can fetch them from RAM early
+    struct kv_stream_state {
+        using tell_t = void (*)(ggml_backend_t, int);
+        std::vector<std::pair<ggml_backend_t, tell_t>> to;
+        std::vector<ggml_tensor *> k, v;
+        bool     open = false;
+        uint32_t told = 0;
+    } kv_stream;
+    void kv_stream_tell(const llama_ubatch & ubatch);
 
     bool ensure_nextn_device_output(ggml_backend_t backend, uint32_t n_rows);
     bool store_nextn_device_output(ggml_backend_t backend, const ggml_tensor * src, uint32_t first_row, uint32_t n_rows, uint32_t capacity);

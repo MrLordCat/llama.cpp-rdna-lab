@@ -1529,3 +1529,94 @@ void ggml_cuda_flash_attn_ext_wmma_f16(ggml_backend_cuda_context & ctx, ggml_ten
             break;
     }
 }
+
+#if defined(GGML_USE_HIP)
+
+template <int D>
+__launch_bounds__(D, 1)
+static __global__ void flash_attn_add_piece(
+        const float  * __restrict__ part,
+        const float2 * __restrict__ part_meta,
+        const int n_part,
+        float  * __restrict__ sum,
+        float2 * __restrict__ sum_meta,
+        const bool first,
+        const bool last) {
+    const int row = blockIdx.x;
+    const int i   = threadIdx.x;
+    part      += (size_t) row*n_part*D;
+    part_meta += row*n_part;
+    sum       += (size_t) row*D;
+
+    const float2 old = first ? make_float2(-FLT_MAX/2.0f, 0.0f) : sum_meta[row];
+    float kqmax = old.x;
+    for (int l = 0; l < n_part; ++l) {
+        kqmax = max(kqmax, part_meta[l].x);
+    }
+    const float scale_old = first ? 0.0f : expf(old.x - kqmax);
+    float num = first ? 0.0f : scale_old*sum[i];
+    float den = scale_old*old.y;
+    for (int l = 0; l < n_part; ++l) {
+        const float scale = expf(part_meta[l].x - kqmax);
+        num += scale*part[l*D + i];
+        den += scale*part_meta[l].y;
+    }
+    sum[i] = last ? num/den : num;
+
+    __syncthreads();  // every thread has read sum_meta
+    if (i == 0) {
+        sum_meta[row] = make_float2(kqmax, den);
+    }
+}
+
+bool ggml_cuda_flash_attn_ext_f8_piece_ok(int device, const ggml_tensor * dst) {
+    const ggml_tensor * m = dst->src[3];
+    return dst->src[0]->ne[0] == 256 && dst->src[0]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+           ggml_cuda_flash_attn_ext_range_mask_ok(device, dst) && ggml_cuda_flash_attn_ext_use_rdna4_f8_native_kq(device, dst) &&
+           m->ne[0] == 2 && m->ne[1] == dst->src[0]->ne[1] && ggml_is_contiguous(m);
+}
+
+void ggml_cuda_flash_attn_ext_f8_piece(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_fattn_piece & piece, const ggml_cuda_fattn_piece_scratch & tmp) {
+    constexpr int D = 256, ncols = 16, nwarps = 8, n_part = GGML_CUDA_FATTN_PIECE_PARTS;
+    static_assert(n_part > 1, "a single part comes divided from the kernel");
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    GGML_ASSERT(Q->type == GGML_TYPE_F32 && Q->ne[0] == D && Q->ne[3] == 1);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+    GGML_ASSERT(piece.n_cells > 0 && piece.n_cells % FATTN_KQ_STRIDE == 0);
+
+    // the variant with ranges for a mask of ranges, the dense one, here without a mask, for none
+    const fattn_kernel_t kernel = ggml_cuda_fattn_wmma_f8_kernel<D, ncols, nwarps, 16, true>(piece.ranges ? dst->src[3] : nullptr);
+    const dim3 blocks((Q->ne[1] + ncols - 1)/ncols, n_part, Q->ne[2]);
+    const dim3 threads(ggml_cuda_info().devices[ctx.device].warp_size, nwarps, 1);
+    const cudaStream_t stream = ctx.stream();
+    kernel<<<blocks, threads, 0, stream>>>(
+        (const char *) Q->data, piece.k, piece.v, (const char *) piece.ranges, nullptr, nullptr, tmp.part, tmp.part_meta,
+        ggml_get_op_params_f32(dst, 0), 0.0f, 1.0f, 1.0f, 1, 0.0f,
+        Q->ne[0], init_fastdiv_values(Q->ne[1]), Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
+        K->ne[0], piece.n_cells, K->ne[2], K->ne[3], K->nb[1], K->nb[2], K->nb[3],
+        V->nb[1], V->nb[2], V->nb[3],
+        Q->ne[1], 1, 1, 2*sizeof(int32_t), 0, 0);
+    CUDA_CHECK(cudaGetLastError());
+    flash_attn_add_piece<D><<<dim3(ggml_nrows(dst), 1, 1), dim3(D, 1, 1), 0, stream>>>(
+        tmp.part, tmp.part_meta, n_part, (float *) dst->data, tmp.sum_meta, piece.first, piece.last);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static __global__ void fattn_ranges_from_kernel(const int32_t * __restrict__ in, int32_t * __restrict__ out, const int n, const int from) {
+    const int i = threadIdx.x;
+    if (i < n) {
+        const int lo = max(in[2*i], from);
+        out[2*i]     = lo - from;
+        out[2*i + 1] = max(in[2*i] + in[2*i + 1] - lo, 0);
+    }
+}
+
+void ggml_cuda_fattn_ranges_from(ggml_backend_cuda_context & ctx, const int32_t * in, int32_t * out, int n, int from) {
+    GGML_ASSERT(n <= 256);
+    fattn_ranges_from_kernel<<<1, 256, 0, ctx.stream()>>>(in, out, n, from);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+#endif
