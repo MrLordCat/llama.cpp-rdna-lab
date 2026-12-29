@@ -212,6 +212,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - Let one lane on the card wait for the processor, not every group. 96 groups that polled one flag over the link slowed the processor's reads from RAM to 60%; a pass of four tokens went from 23.2 to 16.2 ms with one (R214).
 - Give every emulator run a control that must show only noise. The exact scheme at 0.07 instead of 0.0003 showed that answers over 64 tokens lost cells; the schemes under test alone looked plausible (R214).
 - A second attention may be wrong as long as the exact one checks it. Where one pass costs the same for 1 and 32 tokens, let the model itself write the draft on a coarse KV: 5 -> 20 t/s behind 250K tokens on one card (R216).
+- An optimization that copies only what the first reader needs breaks without an error when a graph reads the same weights again. A model that runs its layers more than once is the test for that: KLD 0.123 instead of 0.023
+  with 8 expert layers in RAM (R217).
 - Nothing that follows a clock may decide what a draft holds: length from measured times, sums in the order in which threads finish, lists filled by atomics. Each of them gave another text for the same request. Test it with the same question twice and another chat in between: that also shows state which the prompt cache does not bring back (R216).
 - A missing expert is not worth a cache slot by itself. Copy it only if it was used later than the expert it replaces: a third of the copies, the same hits. On one card the copies
   had taken the bandwidth of the RAM from the CPU threads, NemoChonk +20%; on two cards, with half the misses, it changes nothing (R210).

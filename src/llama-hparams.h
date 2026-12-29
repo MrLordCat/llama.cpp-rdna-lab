@@ -46,6 +46,10 @@ struct llama_hparams {
     uint32_t n_embd;
     uint32_t n_layer;
     uint32_t n_layer_all = 0; // all layers incl. nextn/MTP (qwen4exp uses it for per-layer tables)
+    // R217: a model can run blocks of its file more than once (Looped-Qwen4), each time as a layer with caches of its own. Then
+    // layer il has the weights of block block_of[il]. n_block 0: every layer is a block of its own
+    uint32_t n_block = 0;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> block_of = {};
     uint32_t n_tp = 1; // R191: 2 = two devices compute halves of every layer: layers [0, n_layer/2) are the halves of the first one
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_expert = 0;
@@ -354,6 +358,9 @@ struct llama_hparams {
 
     // alias used by the upstream hybrid codepaths
     bool is_recr(uint32_t il) const { return is_recurrent(il); }
+
+    uint32_t blocks() const { return n_block > 0 ? n_block : n_layer; }
+    uint32_t block(uint32_t il) const { return n_block > 0 ? block_of[il] : il; }
 
     uint32_t n_pos_per_embd() const;
 

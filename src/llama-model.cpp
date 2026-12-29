@@ -592,6 +592,20 @@ static bool llama_model_tensor_is_nextn(llm_tensor tensor) {
     }
 }
 
+static bool llama_model_tensor_is_loop_entry(llm_tensor tensor) {
+    switch (tensor) {
+        case LLM_TENSOR_LOOP_ENTRY_NORM_S:
+        case LLM_TENSOR_LOOP_ENTRY_NORM_A:
+        case LLM_TENSOR_LOOP_ENTRY_A:
+        case LLM_TENSOR_LOOP_ENTRY_B:
+        case LLM_TENSOR_LOOP_ENTRY_GS:
+        case LLM_TENSOR_LOOP_ENTRY_GM:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static const char * llama_expert_gating_func_name(llama_expert_gating_func_type type) {
     switch (type) {
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX: return "softmax";
@@ -761,6 +775,7 @@ struct llama_model::impl {
     layer_dev dev_input = {};
     layer_dev dev_output = {};
     std::vector<layer_dev> dev_layer;
+    std::vector<layer_dev> dev_block;  // R217: by block of the file, see llama_hparams::block_of
 
     bool has_tensor_overrides;
 };
@@ -1054,8 +1069,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] /= split_sum;
     }
 
-    const int i_gpu_start = std::max(int(hparams.n_layer) + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, int(n_layer) + 1);
+    const int n_block = hparams.blocks();  // the weights are divided, not the runs over them
+    const int i_gpu_start = std::max(n_block + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_block + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         if (hparams.n_tp == 2) {
             auto * dev = devices.at(il < n_layer/2 ? 0 : 1).dev;
@@ -1073,9 +1089,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     };
 
     // assign the repeating layers to the devices according to the splits
+    pimpl->dev_block.resize(n_block);
+    for (int ib = 0; ib < n_block; ++ib) {
+        pimpl->dev_block[ib] = get_layer_buft_list(ib);
+    }
     pimpl->dev_layer.resize(n_layer);
     for (int il = 0; il < n_layer; ++il) {
-        pimpl->dev_layer[il] = get_layer_buft_list(il);
+        pimpl->dev_layer[il] = pimpl->dev_block[hparams.block(il)];
     }
 
     // assign the input layer
@@ -1104,7 +1124,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
     if (!no_input_offload && !force_input_offload && !devices.empty()) {
         ggml_backend_dev_t dev     = devices.front().dev;
-        ggml_backend_dev_t out_dev = get_layer_buft_list(n_layer).dev;
+        ggml_backend_dev_t out_dev = get_layer_buft_list(n_block).dev;
         size_t free  = 0;
         size_t total = 0;
         ggml_backend_dev_memory(dev, &free, &total);
@@ -1116,7 +1136,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             int il = -1;
             if (sscanf(name.c_str(), "blk.%d.", &il) == 1) {
-                if (il >= 0 && il < n_layer && pimpl->dev_layer[il].dev != dev) {
+                if (il >= 0 && il < n_block && pimpl->dev_block[il].dev != dev) {
                     continue;
                 }
             } else if (name.rfind("token_embd", 0) != 0 && name.rfind("position_embd", 0) != 0 &&
@@ -1168,7 +1188,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     } else if (output_host_gpu_dev) {
         pimpl->dev_output = { devices.front().dev, &pimpl->cpu_buft_list };
     } else {
-        pimpl->dev_output = no_output_offload ? llama_model::impl::layer_dev{cpu_dev, &pimpl->cpu_buft_list} : get_layer_buft_list(n_layer);
+        pimpl->dev_output = no_output_offload ? llama_model::impl::layer_dev{cpu_dev, &pimpl->cpu_buft_list} : get_layer_buft_list(n_block);
     }
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
@@ -1192,7 +1212,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         // generic pass: load optional per-tensor/per-expert ".scale" tensors (e.g. NVFP4 scale2)
         // this avoids having to add scale loading to every architecture
-        for (int i = 0; i < n_layer; ++i) {
+        for (int i = 0; i < n_block; ++i) {
             auto & layer = layers[i];
 
             // attention weight scales (per-tensor, shape {1})
@@ -1319,6 +1339,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 layer.ssm_beta_in_s = create_tensor(tn(LLM_TENSOR_SSM_BETA, "input_scale", i), {1}, TENSOR_NOT_REQUIRED);
             }
         }
+
+        // R217: the layers that run a block of the file again have its weights, with the scales from above
+        if (hparams.n_block > 0) {
+            const std::vector<llama_layer> blocks(layers.begin(), layers.begin() + n_block);
+            for (int il = 0; il < n_layer; ++il) {
+                layers[il] = blocks[hparams.block(il)];
+            }
+        }
     }
 
     ml.done_getting_tensors(false);
@@ -1429,7 +1457,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (llama_supports_gpu_offload()) {
-        const int n_gpu = std::min(n_gpu_layers, int(hparams.n_layer));
+        const int n_gpu = std::min(n_gpu_layers, n_block);
 
         int n_repeating = n_gpu;
         if (n_repeating > 0 && !output_not_device_local) {
@@ -1442,10 +1470,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
 
-        const int max_backend_supported_layers = hparams.n_layer + 1;
-        const int max_offloadable_layers       = hparams.n_layer + 1;
+        const int max_backend_supported_layers = n_block + 1;
+        const int max_offloadable_layers       = n_block + 1;
 
-        const int offloaded_layers = std::min(n_gpu_layers, output_not_device_local ? int(hparams.n_layer) : max_offloadable_layers);
+        const int offloaded_layers = std::min(n_gpu_layers, output_not_device_local ? n_block : max_offloadable_layers);
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, offloaded_layers, max_backend_supported_layers);
     }
 
@@ -1580,7 +1608,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-    const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
+    int bid = tn.bid;
+    if (llama_model_tensor_is_loop_entry(tn.tensor)) {
+        // R217: the number in the name is that of the passes. They run before the first block of a pass
+        bid = hparams.n_block > 0 ? (int) hparams.block(hparams.n_block - hparams.nextn_predict_layers) : 0;
+    }
+    const buft_list_t * buft_list_layer = bid == -1 ? nullptr : pimpl->dev_block.at(bid).buft_list;
     const char * mtp_nextn_main_env = std::getenv("LLAMA_VK_MTP_NEXTN_MAIN_DEVICE");
     // D148: qwen4exp keeps eh_proj/enorm/hnorm with the rest of its MTP block (attention, HC mixers,
     // HC head) on the block's device: on the main device every draft step crossed the GPUs twice

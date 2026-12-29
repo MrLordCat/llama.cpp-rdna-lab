@@ -149,6 +149,7 @@ Keep Qwen4 and NemoChonk on an NVMe drive: parts of them are read from disk whil
 .\serve.ps1 q6 -Ctx 65536       # smaller context, more room on the cards
 .\serve.ps1 q6 -Devices Vulkan2 # one card (names: build-vulkan\bin\llama-server --list-devices)
 .\serve.ps1 q6 -DryRun          # only print the plan and the command
+.\serve.ps1 q4 -Mtp -Loop 3     # Looped-Qwen4, off by default (see the tips)
 ```
 
 ```bash
@@ -192,6 +193,9 @@ Tips:
   answers correct ([V174](docs/research/experiments/V174_one_card_oom_external_report.md) §10.2).
 - Qwen3.8 past 48K on one card, ROCm: `qwen38 -Mtp -Ctx 262144`. The KV lies in RAM, the full KV checks every token, and it writes
   24-38 t/s behind 62K tokens and 17-23 behind 250K ([R216](docs/research/experiments/R216_drafts_by_groups_in_the_server.md)). It takes 17 GiB of RAM at 262K.
+- `-Loop 3` (Qwen4) runs the middle layers three times, [Looped-Qwen4](https://github.com/internet-projects/looped-qwen4) by Jason Titus, ported
+  by Theo59er. Its authors see half of the thinking tokens in planning and bug fixing, almost no gain in math and competition code. It writes at 63% of the speed (143 instead
+  of 227 t/s on two cards with MTP), so it is off by default ([R217](docs/research/experiments/R217_looped_qwen4.md)). Tested with the ROCm build.
 - One card with `q6` on Vulkan: the first start writes a padded copy of the disk-resident experts
   (~10 GB, `.vkpad`) next to the model.
 - To run your own command, start from the one the script prints. Every switch is listed in

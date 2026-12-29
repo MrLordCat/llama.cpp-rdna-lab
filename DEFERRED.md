@@ -47,6 +47,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | --- | --- |
 | Muse answers a chat request with a GBNF grammar with HTTP 500 | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §6 |
 | **`llama-bench` stops on Muse Glimmer with "the two devices lost each other"**, 4 of 4 full sets, after 6-10 new contexts. The server, with one context, did not stop in 14 runs | [R206](docs/research/experiments/R206_tests_again.md) §6 |
+| NemoChonk with MTP on two cards spills 235 MiB when the desktop holds next to nothing (54 MiB on 2026-12-29, 461 the day before): the plan of `serve.ps1` then gives 350-650 MiB more to the expert arenas and ends at 15,361 / 15,385 MiB. Answers are right, the speed was not compared | [R217](docs/research/experiments/R217_looped_qwen4.md) §6 |
 | An exchange between the cards that takes more than 1 s stops the server | [R191](docs/research/experiments/R191_two_cards_one_layer.md) |
 | The gate does not cover the halves under `LLAMA_TP=1` (Qwen3.8, Muse); they were compared by hand | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §5 |
 
@@ -56,6 +57,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | --- | --- |
 | The agent session of Muse Glimmer at 475K, 14 minutes; its row in the README is from 2026-12-25 | on command |
 | The full BetterBench, 20 passes ([R193](docs/research/experiments/R193_external_tests.md)) | last, only on command |
+| An agent session of Qwen4 with `-Loop 3` against plain MTP: does it save the 37% of tokens that it costs in speed ([R217](docs/research/experiments/R217_looped_qwen4.md)) | on command |
 | Qwen3.8-Flash-Next on these cards | an idea for later, nothing was run |
 
 ## 1. Needs hardware that is not here
@@ -84,6 +86,7 @@ All Vulkan work is paused since 2026-12-23 by user decision (AGENTS.md, "Current
 | --- | --- | --- | --- |
 | **Expert selection for short prompts** - load only the experts a batch needs, as ROCm does | Vulkan is paused | [R179](docs/research/experiments/R179_expert_selection.md) | a port, bit-identical in `seltest.py`, with the first-word times of one-card Qwen4 Q6 |
 | **Cell ranges instead of the attention mask** - two numbers per row, for Qwen3.8 and other dense models | Vulkan is paused | [R190](docs/research/experiments/R190_muse_glimmer.md) §4 | the I32 mask in the flash attention shaders and in `supports_op`, the `range=` cases of `test-backend-ops`, a Qwen3.8 prompt at 128K |
+| **No import of pinned memory past the buffer limit of the device** - five lines of [PR #3](https://github.com/MrLordCat/llama.cpp-rdna-lab/pull/3) in `vk_transfer.inc`: plain RAM instead of an error inside Vulkan | Vulkan is paused. The rest of the PR is merged; Looped-Qwen4 builds with Vulkan, it was not run there | [R217](docs/research/experiments/R217_looped_qwen4.md) §2 | a buffer above the limit on this machine, before and after, and `gate vulkan` |
 
 Closed on 2026-12-20: G2 ported, bit-exact here and no speed change (D165 §8.17);
 replay rollback for `qwen35moe` dropped, the fork has no such model (D169 §14); `-np 2` on the dense model

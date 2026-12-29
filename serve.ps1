@@ -20,6 +20,7 @@
   .\serve.ps1 q6 -Devices Vulkan2 -Ctx 65536
   .\serve.ps1 nemochonk     # NemoChonk Nano 95B-A7B, 256K context: two 16 GB cards, 64 GB RAM, the ROCm build
   .\serve.ps1 muse          # Muse Glimmer 1.5 30B Q6, 256K context (up to 475K): two 16 GB cards, the ROCm build
+  .\serve.ps1 q4 -Mtp -Loop 3   # Looped-Qwen4 (R217): the middle layers run 3 times. Off by default: it writes at 60% of the speed
   .\serve.ps1 q4 -Json      # the plan as one JSON object (for scripts), nothing started
 #>
 param(
@@ -27,6 +28,7 @@ param(
     [int]$Ctx = 0,
     [switch]$Mtp,
     [switch]$NoNgram,
+    [ValidateRange(0, 3)][int]$Loop = 0,   # Qwen4: passes over blocks 12-27, 2 or 3; 0 and 1: the plain model
     [string[]]$Devices = @(),
     [string]$Bin = '',
     [string]$ModelPath = '',
@@ -236,7 +238,7 @@ $qsaExtra = 0   # R176: QSA slice buffers past the 98K size, set by the two-card
 # the prefetch ring (3 slots of an expert tensor) and 64 cache slots per layer.
 function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [int]$kRam, [bool]$mtp, [int]$free) {
     $w = 0.0; $attnC = 0
-    for ($i = $a; $i -lt $b; $i++) { $w += $p.lw[$i]; if ($i % 4 -eq 3) { $attnC++ } }
+    for ($i = $a; $i -lt $b; $i++) { $w += $p.lw[$i]; if ($i % 4 -eq 3) { $attnC += $(if ($i -ge 12 -and $i -lt 28) { $passes } else { 1 }) } }
     # R203: with $halves each card holds one half of the output matrix
     if ($last) { $w += $(if ($halves) { $p.out / 2 } else { $p.out }) } elseif ($halves) { $w += $p.out / 2 }
     # llama-model.cpp keeps the input layer on the CPU unless the first card keeps 3 GiB free next to its weights
@@ -250,6 +252,7 @@ function Card-Need([int]$a, [int]$b, [bool]$first, [bool]$last, [bool]$kvRam, [i
     # slice: +57 MiB at 475K over 98K.
     $fixed = 65 + 495 + $qsaExtra + $(if ($kvRam) { 261 } else { 157 }) + 0.15 * [math]::Max(0, $ctxK - 96) + $ngramMiB
     if ($kRam -gt 0) { $fixed += 1.06 * $p.ex[$p.L - 1] + $kRam * $p.S }
+    if ($passes -gt 1) { $fixed += 110 }   # R217: the loop tensors, recurrent states and buffers, measured with 3 passes
     if ($last -and $mtp) { $w += $p.mtpw; $fixed += Draft-Need $kvRam }
     return $w + $ctx + $fixed
 }
@@ -262,6 +265,20 @@ function Draft-Need([bool]$kvRam) {
 }
 
 $halves = $false
+
+# R217: every further pass over blocks 12-27 is 16 layers with caches of their own, 4 of them with attention
+$passes = [math]::Max(1, $Loop)
+$loopKv = 1.0
+if ($passes -gt 1) {
+    if ($Model -notin 'q4', 'q6') { throw "-Loop is for Qwen4-35B-A3B (q4, q6): there are no loop tensors for $($p.name)" }
+    $loopFile = 'models/Qwen4-35B-A3B/loop/looped-qwen4-loop.gguf'
+    if (-not (Test-Path $loopFile)) {
+        throw "$loopFile is missing (94 MB). Get it with: hf download netprojects/Looped-Qwen4 Qwen4-35B-A3B/looped-qwen4-loop.gguf --local-dir models/loop-tmp, then move it there"
+    }
+    $loopKv = 1 + 4 * ($passes - 1) / $p.attn
+    $args_ += @('--loop-file', $loopFile, '--loop', "$passes")
+    $notes += "$passes passes over blocks 12-27: writing takes about $(if ($passes -eq 3) { '1.7' } else { '1.3' }) times as long per token; meant for planning and bug fixing"
+}
 
 # the layer split (and with no -Devices the card order) that leaves the most room on the tighter card
 # kvFirst: only the first card's attention KV goes to RAM
@@ -300,7 +317,7 @@ function Find-Plan([bool]$mtp) {
     $s = Find-Split $false 0 $mtp
     if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 0; k = 0; kvRam = $false; kvFirst = $false; split = $s } }
     $s = Find-Split $false 0 $mtp $true
-    if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 0.5; k = 0; kvRam = $false; kvFirst = $true; split = $s } }
+    if ($s.spare -ge 0 -and $passes -eq 1) { return [pscustomobject]@{ rank = 0.5; k = 0; kvRam = $false; kvFirst = $true; split = $s } }
     $s = Find-Split $true 0 $mtp
     if ($s.spare -ge 0) { return [pscustomobject]@{ rank = 1; k = 0; kvRam = $true; kvFirst = $false; split = $s } }
     for ($k = 1; $k -le $p.L / 2; $k++) {
@@ -436,7 +453,7 @@ if ($Model -eq 'nemochonk') {
         $s = $plan.split
         $gpus = @($gpus[$s.order[0]], $gpus[$s.order[1]])
         $ts = @($s.n0, ($p.L + 2 - $s.n0))   # n_layer counts the MTP block: L + 2 split units with the output
-        if ($plan.kvRam) { $env_.LLAMA_VK_KV_HOST_LAYERS = "$($p.attn)"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1' }
+        if ($plan.kvRam) { $env_.LLAMA_VK_KV_HOST_LAYERS = "$([int]($p.attn * $loopKv))"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1' }
         elseif ($plan.kvFirst) {
             $attn0 = @(0..($s.n0 - 1) | Where-Object { $_ % 4 -eq 3 }).Count
             $env_.LLAMA_VK_KV_HOST_LAYERS = "$attn0"; $env_.LLAMA_VK_KV_HOST_POSITION = 'first'; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
@@ -455,7 +472,7 @@ if ($Model -eq 'nemochonk') {
         # one card: last k layers of experts in VRAM, then RAM up to the pinned cap, the rest on disk
         $tier = 'experts'
         $batch = 4096; $ubatch = 4096
-        $env_.LLAMA_VK_KV_HOST_LAYERS = "$($p.attn)"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
+        $env_.LLAMA_VK_KV_HOST_LAYERS = "$([int]($p.attn * $loopKv))"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
         # R173 section 3l: ROCm keeps freed VRAM in the HIP runtime's resource cache, and its decode block cache
         # of the host KV (P2c) is made after the prompt: with 64 slots on Q4 at 98K every prompt after the first
         # decode ran 2.2x slower, 60 slots leave room (+9% decode against 64 without P2c). The ROCm build reads
@@ -471,7 +488,8 @@ if ($Model -eq 'nemochonk') {
         # V174 fix 6: what other processes hold on this card (a desktop, a browser) can grow during a session. The
         # two-card limit keeps a quarter of it free (D168: a desktop card spilled under its budget); so does this.
         $margin = 400 + $(if ($gpus[0].others -ge 64) { [int]($gpus[0].others / 4) } else { 0 })
-        $hostKv = $ctxK * $p.kv
+        $hostKv = $ctxK * $p.kv * $loopKv
+        $loopC = if ($passes -gt 1) { 260 } else { 0 }   # R217: as above
         # V174: the compute buffer (the QSA slice mask and scores) and the lazy KV stages grow with the context beyond
         # the indexer cache. 2026-12-20, with the pool mask gone (DEFERRED): the PP compute buffer is 952 / 1114 /
         # 1236 MiB at 131K / 160K / 200K (one chunk each; it was 1306 at 131K with the mask, 1914 before R173 3s),
@@ -480,7 +498,7 @@ if ($Model -eq 'nemochonk') {
         # this term was fitted to include it, and the plan at 200K was run with a 189K prompt.
         $planOne = {
             param([double]$mtpC)
-            $fixed = $dense + $p.L * $p.S + 37 + $ctxK * $p.idx + 2950 - 1.5 * $ctxK + 4 * [math]::Max(0, $ctxK - 128) + $mtpC
+            $fixed = $dense + $p.L * $p.S + 37 + $ctxK * $p.idx * $loopKv + $loopC + 2950 - 1.5 * $ctxK + 4 * [math]::Max(0, $ctxK - 128) + $mtpC
             $kv = [math]::Floor(($gpus[0].free - $margin - $fixed) / ($p.E - $p.S))
             if ($kv -lt 0) { return @{ kv = -1; need = [int]($fixed + $margin) } }
             $kv = [math]::Min($kv, $p.L)
@@ -518,7 +536,7 @@ if ($Model -eq 'nemochonk') {
             # their buffers, answers cache experts in all of it.
             # 1040: recurrent state, decode buffers, the block cache of the KV and what the runtime holds (two plans).
             # R210: 300 less, all plans ended 500 to 700 MiB below the WDDM budget
-            $left = $gpus[0].free - $margin - $ctxK * $p.idx - $(if ($hipSmall) { 600 } else { 740 })
+            $left = $gpus[0].free - $margin - $ctxK * $p.idx * $loopKv - $loopC - $(if ($hipSmall) { 600 } else { 740 })
             if ($kd -eq 0) {
                 # R198: all cached experts are one pool, so a layer that is in VRAM whole only wastes room on experts nobody asks
                 # for: as many layers in RAM as can be pinned

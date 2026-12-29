@@ -1508,9 +1508,11 @@ private:
                     const std::string & dft_path = params_base.speculative.draft.mparams.path;
                     const std::string   dft_name = dft_path.empty()
                         ? std::string("mtp") : std::filesystem::path(dft_path).filename().string();
+                    // R217: an MTP block inside the main model has no model of its own (this crashed the server at the start)
+                    const llama_model * m_dft = model_dft != nullptr ? model_dft : model;
                     draft_id = string_format("%s:%llu:%llu", dft_name.c_str(),
-                            (unsigned long long) llama_model_n_params(model_dft),
-                            (unsigned long long) llama_model_size(model_dft));
+                            (unsigned long long) llama_model_n_params(m_dft),
+                            (unsigned long long) llama_model_size(m_dft));
                 }
 
                 // the backend family decides how AUTO flash attention resolves; the device index does not
@@ -1524,9 +1526,24 @@ private:
                     backends.append(dev_name, strcspn(dev_name, "0123456789"));
                 }
 
+                // R217: --override-kv, --loop and --loop-cd change the layers or what they compute, with the same model file
+                std::string overrides;
+                for (const auto & o : params_base.kv_overrides) {
+                    if (o.key[0] == 0) {
+                        break;
+                    }
+                    overrides += string_format("|%s=", o.key);
+                    switch (o.tag) {
+                        case LLAMA_KV_OVERRIDE_TYPE_INT:   overrides += std::to_string(o.val_i64);       break;
+                        case LLAMA_KV_OVERRIDE_TYPE_FLOAT: overrides += string_format("%.9g", o.val_f64); break;
+                        case LLAMA_KV_OVERRIDE_TYPE_BOOL:  overrides += o.val_bool ? "1" : "0";          break;
+                        case LLAMA_KV_OVERRIDE_TYPE_STR:   overrides += o.val_str;                       break;
+                    }
+                }
+
                 // NOTE: flash_attn_type is what the user asked for; AUTO is resolved from the model and the
                 // build named here, so two runs that share this tag also share the effective layout
-                const std::string tag = string_format("%s|%s|%s|%llu|%llu|k=%s|v=%s|fa=%s|swa_full=%d|kvu=%d|n_ctx_seq=%u|n_seq_max=%u|backends=%s|draft=%s",
+                const std::string tag = string_format("%s|%s|%s|%llu|%llu|k=%s|v=%s|fa=%s|swa_full=%d|kvu=%d|n_ctx_seq=%u|n_seq_max=%u|backends=%s|draft=%s%s",
                         llama_build_info(), std::filesystem::path(params_base.model.path).filename().string().c_str(), desc,
                         (unsigned long long) llama_model_n_params(model), (unsigned long long) llama_model_size(model),
                         ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
@@ -1535,7 +1552,7 @@ private:
                         params_base.kv_unified ? 1 : 0,
                         llama_n_ctx_seq(ctx), llama_n_seq_max(ctx),
                         backends.c_str(),
-                        draft_id.c_str());
+                        draft_id.c_str(), overrides.c_str());
 
                 prompt_cache->disk_init(params_base.cache_disk_path, std::max(0, params_base.cache_disk_mib), tag);
             }

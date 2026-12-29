@@ -792,6 +792,7 @@ struct ggml_backend_sched_split {
     int i_start;
     int i_end;
     struct ggml_tensor * inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
+    bool input_again[GGML_SCHED_MAX_SPLIT_INPUTS]; // R217: another node reads the same copy of these weights later
     int n_inputs;
     // graph view of this split
     struct ggml_cgraph graph;
@@ -1391,6 +1392,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         int n_inputs = split->n_inputs++;
                         GGML_ASSERT(n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS);
                         split->inputs[n_inputs] = src;
+                        split->input_again[n_inputs] = false;
+                    } else if (j == 0 && node->op == GGML_OP_MUL_MAT_ID && src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                        // a looped model runs its experts again and selects others: the copy must hold all of them
+                        for (int s = 0; s <= i_split; s++) {
+                            for (int k = 0; k < sched->splits[s].n_inputs; k++) {
+                                sched->splits[s].input_again[k] |= sched->splits[s].backend_id == cur_backend_id && sched->splits[s].inputs[k] == src;
+                            }
+                        }
                     }
                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
                 }
@@ -1740,7 +1749,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     // command order is preserved; the scheduler thread does not
                     // block on the source GPU graph.
                     sched->async_pending.push_back({ input_backend_id, split_backend_id, input, input_cpy });
-                } else if (split->graph.n_nodes > 0 &&
+                } else if (split->graph.n_nodes > 0 && !split->input_again[input_id] &&
                     ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     ggml_backend_buffer_is_host(input->buffer) && (
                     (node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID)

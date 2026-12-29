@@ -159,9 +159,154 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     }
 
     llama_output_halves_split(ml, devices, params, hparams.n_layer);
+    load_loop_hparams(ml);
+}
+
+// Looped-Qwen4 v2.2 (PR #3, after internet-projects/looped-qwen4): loop.count passes over the core [loop.start, loop.end). A loop file
+// next to the model holds its settings in loop.info = [start, end, advised passes, LoopCD omega for 2, 3, ... 8 passes]; the keys of
+// the model file and --loop-cd / --override-kv win
+void llama_model_qwen4exp::load_loop_hparams(llama_model_loader & ml) {
+    n_phys      = (int) (hparams.n_layer - hparams.nextn_predict_layers);
+    loop_passes = 1;
+    uint32_t n_advised = 0;
+    float loop_info[3 + 7] = { 0.0f };
+    bool  has_info = false;
+    if (const auto * w = ml.get_weight(tn(LLM_TENSOR_LOOP_INFO, "weight").str().c_str())) {
+        const int64_t n = ggml_nelements(w->tensor);
+        if (w->tensor->type != GGML_TYPE_F32 || n < 4 || n > 10) {
+            throw std::runtime_error("qwen4exp loop: loop.info.weight must hold 4 to 10 F32 values");
+        }
+        ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+        ml.files.at(w->idx)->read_raw(loop_info, n*sizeof(float));
+        loop_start  = (uint32_t) loop_info[0];
+        loop_end    = (uint32_t) loop_info[1];
+        n_advised   = (uint32_t) loop_info[2];
+        has_info    = n == 10;
+    }
+    // Only --loop N (an override of the key) turns the loop on, never a file alone: it costs speed and helps some kinds of work only
+    if (ml.kv_overrides.count(ml.llm_kv(LLM_KV_LOOP_COUNT)) > 0) {
+        ml.get_key(LLM_KV_LOOP_COUNT, loop_passes, false);
+    } else if (n_advised > 1) {
+        LLAMA_LOG_INFO("%s: the loop tensors stay unused, --loop %u turns them on\n", __func__, n_advised);
+    }
+    ml.get_key(LLM_KV_LOOP_START,    loop_start,    false);
+    ml.get_key(LLM_KV_LOOP_END,      loop_end,      false);
+    if (has_info && loop_passes >= 2 && loop_passes <= 8) {
+        loop_cd_omega = loop_info[3 + loop_passes - 2];
+    }
+    ml.get_key(LLM_KV_LOOP_CD_OMEGA, loop_cd_omega, false);
+    if (loop_passes <= 1) {
+        loop_passes = 1;
+        return;
+    }
+    if (ml.get_weight(tn(LLM_TENSOR_LOOP_ENTRY_A, "weight", (int) loop_passes).str().c_str()) == nullptr) {
+        throw std::runtime_error(format("qwen4exp loop: the file has no loop tensors for %u passes", loop_passes));
+    }
+    if (loop_start == 0 || loop_start >= loop_end || loop_end > (uint32_t) n_phys) {
+        throw std::runtime_error(format("qwen4exp loop: invalid core [%u, %u) for %d layers", loop_start, loop_end, n_phys));
+    }
+    const uint32_t width   = loop_end - loop_start;
+    const uint32_t n_main  = (uint32_t) n_phys + (loop_passes - 1)*width;
+    const uint32_t n_total = n_main + hparams.nextn_predict_layers;
+    if (n_total > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("qwen4exp loop: %u layers exceed the maximum of %d", n_total, LLAMA_MAX_LAYERS));
+    }
+    LLAMA_LOG_INFO("%s: %u passes over blocks [%u, %u), LoopCD omega %.3f: %u layers with caches of their own instead of %d\n",
+            __func__, loop_passes, loop_start, loop_end, loop_cd_omega, n_main, n_phys);
+
+    hparams_file    = hparams;
+    hparams.n_block = hparams.n_layer;
+    for (uint32_t il = 0; il < n_total; ++il) {
+        const uint32_t ib = il < (uint32_t) n_phys ? il : il < n_main ? loop_start + (il - n_phys) % width : n_phys + (il - n_main);
+        const llama_hparams & f = hparams_file;
+        hparams.block_of[il]             = ib;
+        hparams.n_head_arr[il]           = f.n_head_arr[ib];
+        hparams.n_head_kv_arr[il]        = f.n_head_kv_arr[ib];
+        hparams.n_ff_arr[il]             = f.n_ff_arr[ib];
+        hparams.n_ff_exp_arr[il]         = f.n_ff_exp_arr[ib];
+        hparams.recurrent_layer_arr[il]  = f.recurrent_layer_arr[ib];
+        hparams.is_ple_impl[il]          = f.is_ple_impl[ib];
+        hparams.dsv4_compress_ratios[il] = f.dsv4_compress_ratios[ib];
+        hparams.swa_layers[il]           = f.swa_layers[ib];
+        hparams.swiglu_clamp_exp[il]     = f.swiglu_clamp_exp[ib];
+        hparams.swiglu_clamp_shexp[il]   = f.swiglu_clamp_shexp[ib];
+    }
+    hparams.n_layer     = n_total;
+    hparams.n_layer_all = n_total;
 }
 
 void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+    if (loop_passes > 1) {
+        const llama_hparams looped = hparams;
+        hparams = hparams_file;
+        load_file_tensors(ml);
+        hparams = looped;
+    } else {
+        load_file_tensors(ml);
+    }
+    load_loop_tensors(ml);
+}
+
+void llama_model_qwen4exp::load_loop_tensors(llama_model_loader & ml) {
+    const int64_t n_embd = hparams.n_embd;
+    const int64_t hc     = hparams.dsv4_hc_mult;
+    const int64_t hc_dim = hc * n_embd;
+    auto file_ne = [&](const std::string & name, int dim) -> int64_t {
+        const auto * w = ml.get_weight(name.c_str());
+        return w ? w->tensor->ne[dim] : 0;
+    };
+    if (ml.get_weight(tn(LLM_TENSOR_LOOP_INFO, "weight").str().c_str())) {
+        create_tensor(tn(LLM_TENSOR_LOOP_INFO, "weight"),
+                { ml.get_weight(tn(LLM_TENSOR_LOOP_INFO, "weight").str().c_str())->tensor->ne[0] },
+                TENSOR_NOT_REQUIRED | TENSOR_SKIP);
+    }
+    // a file can hold the tensors of several pass counts, only those of the selected one are used
+    for (int T = 2; T <= 8; ++T) {
+        const std::string name_a = tn(LLM_TENSOR_LOOP_ENTRY_A, "weight", T).str();
+        if (!ml.get_weight(name_a.c_str())) {
+            continue;
+        }
+        const bool use   = (uint32_t) T == loop_passes;
+        const int  flags = use ? 0 : (TENSOR_NOT_REQUIRED | TENSOR_SKIP);
+        const int64_t rank = file_ne(name_a, 1);
+        auto * norm_s = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_S, "weight", T), { n_embd, hc }, flags);
+        auto * norm_a = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM_A, "weight", T), { n_embd, hc }, flags);
+        auto * ent_a  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_A,      "weight", T), { 2*hc_dim, rank }, flags);
+        auto * ent_b  = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_B,      "weight", T), { rank, hc_dim }, flags);
+        auto * gs     = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_GS,     "weight", T), { n_embd, hc, T - 1 }, flags);
+        auto * gm     = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_GM,     "weight", T), { n_embd, hc, T - 1 }, flags);
+        std::vector<loop_mixer> mixers;
+        for (int il = 0; il < n_phys; ++il) {
+            const std::string name_m = tn(LLM_TENSOR_LOOP_MIX_A, "weight", il, T).str();
+            if (!ml.get_weight(name_m.c_str())) {
+                continue;
+            }
+            if (use && (il < (int) loop_start || il >= (int) loop_end)) {
+                throw std::runtime_error(format("qwen4exp loop: mixer at layer %d is outside the core", il));
+            }
+            const int64_t mrank = file_ne(name_m, 1);
+            loop_mixer mx;
+            mx.il    = il;
+            mx.norm  = create_tensor(tn(LLM_TENSOR_LOOP_MIX_NORM,  "weight", il, T), { n_embd, hc }, flags);
+            mx.mix_a = create_tensor(tn(LLM_TENSOR_LOOP_MIX_A,     "weight", il, T), { hc_dim, mrank }, flags);
+            mx.mix_b = create_tensor(tn(LLM_TENSOR_LOOP_MIX_B,     "weight", il, T), { mrank, hc_dim }, flags);
+            mx.gamma = create_tensor(tn(LLM_TENSOR_LOOP_MIX_GAMMA, "weight", il, T), { n_embd, hc, T - 1 }, flags);
+            mx.opd   = create_tensor(tn(LLM_TENSOR_LOOP_MIX_OPD,   "weight", il, T), { n_embd, hc, T - 1 }, flags);
+            mixers.push_back(mx);
+        }
+        if (use) {
+            loop_norm_s  = norm_s;
+            loop_norm_a  = norm_a;
+            loop_entry_a = ent_a;
+            loop_entry_b = ent_b;
+            loop_gs      = gs;
+            loop_gm      = gm;
+            loop_mixers  = std::move(mixers);
+        }
+    }
+}
+
+void llama_model_qwen4exp::load_file_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     const int64_t hc     = hparams.dsv4_hc_mult;
@@ -609,7 +754,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, ple_emb);
     }
 
-    for (int il = 0; il < n_main; ++il) {
+    // the passes over the core lie behind the trunk: the last layer to run is that of the file
+    const auto & qm      = static_cast<const llama_model_qwen4exp &>(model);
+    const int    il_last = qm.loop_passes > 1 ? qm.n_phys - 1 : n_main - 1;
+
+    auto run_layer = [&](int il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
@@ -637,7 +786,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
         }
 
-        if (il == n_main - 1 && crop_early) {
+        if (il == il_last && crop_early) {
             // everything below is per token
             cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
             inject = ggml_get_rows(ctx0, inject, inp_out_ids);
@@ -665,6 +814,81 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         // the [n_embd] control vector broadcasts over all hc streams; "l_last" is the name imatrix looks for
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
+    };
+
+    if (qm.loop_passes <= 1) {
+        for (int il = 0; il < n_main; ++il) {
+            run_layer(il);
+        }
+    } else {
+        // prelude, pass 0 over the core in the layers of the file, the further passes in layers of their own, coda
+        const int start  = (int) qm.loop_start;
+        const int end    = (int) qm.loop_end;
+        const int width  = end - start;
+        const int n_phys = qm.n_phys;
+        auto loop_norm = [&](ggml_tensor * x, ggml_tensor * w1) {
+            return ggml_mul(ctx0, ggml_rms_norm(ctx0, x, 1e-6f), w1);
+        };
+        auto loop_rms = [&](ggml_tensor * x) {
+            return ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, x)), 1.0f, 1e-6f));
+        };
+        auto rms_match = [&](ggml_tensor * src, ggml_tensor * ref) {
+            return ggml_mul(ctx0, src, ggml_div(ctx0, loop_rms(ref), loop_rms(src)));
+        };
+        auto pass_gate = [&](ggml_tensor * g, int pp) {
+            return ggml_view_2d(ctx0, g, g->ne[0], g->ne[1], g->nb[1], (size_t) (pp - 1)*g->nb[2]);
+        };
+        auto lowrank = [&](ggml_tensor * a, ggml_tensor * b, ggml_tensor * x) {
+            ggml_tensor * y = ggml_mul_mat(ctx0, b, ggml_mul_mat(ctx0, a, x));
+            return ggml_reshape_3d(ctx0, y, n_embd, hc, n_tokens);
+        };
+        for (int il = 0; il < start; ++il) {
+            run_layer(il);
+        }
+        ggml_tensor * anchor = res_hc;
+        for (int il = start; il < end; ++il) {
+            run_layer(il);
+        }
+        ggml_tensor * s0     = res_hc;
+        ggml_tensor * s_prev = res_hc;
+        ggml_tensor * na = loop_norm(anchor, qm.loop_norm_a);
+        for (int pp = 1; pp < (int) qm.loop_passes; ++pp) {
+            ggml_tensor * ns    = loop_norm(s_prev, qm.loop_norm_s);
+            ggml_tensor * s_hat = rms_match(ns, anchor);
+            ggml_tensor * cat   = ggml_concat(ctx0,
+                    ggml_reshape_2d(ctx0, ns, n_embd*hc, n_tokens),
+                    ggml_reshape_2d(ctx0, na, n_embd*hc, n_tokens), 0);
+            ggml_tensor * delta = rms_match(lowrank(qm.loop_entry_a, qm.loop_entry_b, cat), anchor);
+            ggml_tensor * x = ggml_add(ctx0, anchor,
+                    ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), pass_gate(qm.loop_gs, pp)));
+            x = ggml_add(ctx0, x, ggml_mul(ctx0, delta, pass_gate(qm.loop_gm, pp)));
+            cb(x, "loop_entry", pp);
+            res_hc = x;
+            const int base = n_phys + (pp - 1)*width;
+            for (int ip = start; ip < end; ++ip) {
+                for (const auto & mx : qm.loop_mixers) {
+                    if (mx.il != ip) {
+                        continue;
+                    }
+                    ggml_tensor * u = ggml_reshape_2d(ctx0, loop_norm(s_prev, mx.norm), n_embd*hc, n_tokens);
+                    ggml_tensor * d = rms_match(lowrank(mx.mix_a, mx.mix_b, u), res_hc);
+                    res_hc = ggml_add(ctx0,
+                            ggml_mul(ctx0, res_hc, pass_gate(mx.opd, pp)),
+                            ggml_mul(ctx0, d, pass_gate(mx.gamma, pp)));
+                    cb(res_hc, "loop_mix", ip);
+                }
+                run_layer(base + (ip - start));
+            }
+            s_prev = res_hc;
+        }
+        if (qm.loop_cd_omega != 0.0f) {
+            ggml_tensor * ext = ggml_add(ctx0, res_hc, ggml_scale(ctx0, ggml_sub(ctx0, res_hc, s0), qm.loop_cd_omega));
+            res_hc = rms_match(ext, res_hc);
+            cb(res_hc, "loop_cd", -1);
+        }
+        for (int il = end; il < n_phys; ++il) {
+            run_layer(il);
+        }
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer
