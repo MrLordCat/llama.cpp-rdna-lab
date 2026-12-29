@@ -371,6 +371,7 @@ private:
         int32_t n_min = -1;     // R216: groups are made in the background behind so many cells, < 0: no
         bool on     = false;
         bool active = false;  // the last batch ran on groups
+        bool fed    = false;  // the device keeps something made of the KV: every write has to be told
         std::vector<ggml_tensor *> k, v;
     } kv_groups;
     bool kv_groups_open();

@@ -166,12 +166,12 @@ def _full_card_mib(resolved: lanes.ResolvedLane, cfg: dict[str, Any]) -> int | N
 
 
 def _memory(samples: list[memwatch.Sample], t_loaded: float | None, phases: dict[str, tuple[float, float]],
-            full_mib: int | None = None) -> dict[str, Any] | None:
+            full_mib: int | None = None, pinned: int = 0) -> dict[str, Any] | None:
     if not samples:
         return None
     cards = memwatch.card_adapters(samples)
     out: dict[str, Any] = {"samples": len(samples), "cards": {}, "full_card_mib": full_mib}
-    spilled = memwatch.spill(samples, t_loaded, full_mib) if t_loaded else {}
+    spilled = memwatch.spill(samples, t_loaded, full_mib, pinned=pinned) if t_loaded else {}
     loaded = memwatch.at(samples, t_loaded) if t_loaded else {}
     total = memwatch.peaks(samples)
     grow = memwatch.growth(samples, t_loaded) if t_loaded else {}
@@ -205,7 +205,7 @@ def _spill_now(mw: memwatch.MemWatch | None, t_loaded: float | None, full_mib: i
     if mw is None or t_loaded is None:
         return 0
     try:
-        return memwatch.max_spill(mw.samples(), t_loaded, full_mib)
+        return memwatch.max_spill(mw.samples(), t_loaded, full_mib, mw.pinned())
     except Exception:
         return 0
 
@@ -639,7 +639,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
         result["fatal_lines"] = srv.fatal_lines() if srv.proc is not None else []
         if mw_on:
             mw.stop()
-            result["memory"] = _memory(mw.samples(), t_loaded, phases, full_mib)
+            result["memory"] = _memory(mw.samples(), t_loaded, phases, full_mib, mw.pinned())
         if (result["server_stop"] or {}).get("graceful"):
             result["grown_buffers"] = agent.grown_buffers(_read_log(log_path))
         result["metrics"] = agent.metrics(result)

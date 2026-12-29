@@ -118,10 +118,10 @@ One RX 9070 XT, 8-bit KV, the plans of `serve.ps1 <model> -Ctx 486400 -Devices R
 | Qwen4-35B-A3B Q6 | 80 | - | - | - |
 | Qwen4-35B-A3B Q6, MTP | 90 | 457K | 3037 (150 s) | 76-80 |
 | **NemoChonk Nano 95B-A7B** Q4_K_XL | 55 | 429K | 1337 (321 s) | 45-46 |
-| **Qwen3.8-27B IQ4_XS**, MTP, 262K (its largest context) | - | 250K | 625 (400 s) | 19-33 |
-| the same with 128K of context | - | 62K, half of it | 1126 (56 s) | 32-50 |
+| **Qwen3.8-27B IQ4_XS**, MTP, 262K (its largest context) | - | 250K | 625 (400 s) | 19-36 |
+| the same with 128K of context | - | 62K, half of it | 1126 (56 s) | 31-42 |
 
-Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 48 tokens on groups of KV cells, and one pass over the full KV checks them ([R216](research/experiments/R216_drafts_by_groups_in_the_server.md), 2026-12-29; before that 5-6 t/s behind 200K and more, [R213](research/experiments/R213_kv_in_ram_small_batches.md)). That pass takes the KV in pieces, as fast as the link brings it ([R220](research/experiments/R220_kv_in_pieces.md), all numbers here). Where the model repeats a file with changes, the earlier text is the draft ([R218](research/experiments/R218_copies_next_to_groups.md)): 50 t/s over three edits behind 250K tokens and 139 over four behind 62K. Up to 48K of context the KV stays in VRAM. Muse Glimmer Q6 does not fit on one card. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
+Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 48 tokens on groups of KV cells, and one pass over the full KV checks them ([R216](research/experiments/R216_drafts_by_groups_in_the_server.md), 2026-12-29; before that 5-6 t/s behind 200K and more, [R213](research/experiments/R213_kv_in_ram_small_batches.md)). That pass takes the KV in pieces, as fast as the link brings it ([R220](research/experiments/R220_kv_in_pieces.md)), and packed without loss to 0.83 of its bytes ([R221](research/experiments/R221_packed_kv.md), all numbers here). Where the model repeats a file with changes, the earlier text is the draft ([R218](research/experiments/R218_copies_next_to_groups.md)): 57 t/s over three edits behind 250K tokens and 139 over four behind 62K. Up to 48K of context the KV stays in VRAM. Muse Glimmer Q6 does not fit on one card. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
 
 ### Long context, older measurements (2026-12-22)
 

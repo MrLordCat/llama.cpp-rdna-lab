@@ -2231,13 +2231,14 @@ bool llama_context::kv_groups_ready(uint32_t n_tokens) {
     if (kv == nullptr || !kv->groups_view(nullptr, kv_groups.k, kv_groups.v, n)) {
         return false;
     }
+    kv_groups.fed = true;
     const int have = kv_groups.feed(kv_groups.backend, (int) kv_groups.k.size(), kv_groups.k.data(), kv_groups.v.data(), (int) n,
             (int) std::min<uint32_t>(kv->get_parked().written_take(), INT32_MAX), (int) (n + n_tokens));
     return (int64_t) n + n_tokens <= have;
 }
 
 void llama_context::kv_groups_begin(const llama_ubatch & ubatch) {
-    if (!kv_groups.on && !kv_groups.active && kv_groups.n_min < 0) {
+    if (!kv_groups.on && !kv_groups.active && kv_groups.n_min < 0 && !kv_groups.fed) {
         return;
     }
     auto * kv = kv_groups_cache();
@@ -2246,8 +2247,9 @@ void llama_context::kv_groups_begin(const llama_ubatch & ubatch) {
     }
     uint32_t n_past = 0;
     const bool ok = kv->groups_view(&ubatch, kv_groups.k, kv_groups.v, n_past);
-    if (!kv_groups.on && !kv_groups.active && ok && n_past < (uint32_t) kv_groups.n_min / 2) {
-        return;  // may stay a short one
+    const bool is_short = kv_groups.n_min < 0 || n_past < (uint32_t) kv_groups.n_min / 2;  // and may stay so
+    if (!kv_groups.on && !kv_groups.active && !kv_groups.fed && ok && is_short) {
+        return;
     }
     // what was written in between is told with the next call; this batch itself is part of it
     int known = (int) std::min<uint32_t>(kv->get_parked().written_take(), INT32_MAX);
@@ -2256,8 +2258,9 @@ void llama_context::kv_groups_begin(const llama_ubatch & ubatch) {
                 ok && kv_groups.on ? (int) ubatch.n_tokens : 0, known);
         known = INT32_MAX;
     }
-    if (!kv_groups.on && kv_groups.n_min >= 0) {
-        kv_groups.feed(kv_groups.backend, (int) kv_groups.k.size(), kv_groups.k.data(), kv_groups.v.data(), ok ? (int) n_past : 0, known, 0);
+    if (!kv_groups.on && (kv_groups.n_min >= 0 || kv_groups.fed)) {
+        kv_groups.feed(kv_groups.backend, (int) kv_groups.k.size(), kv_groups.k.data(), kv_groups.v.data(), ok && !is_short ? (int) n_past : 0, known, 0);
+        kv_groups.fed = true;
     }
 }
 

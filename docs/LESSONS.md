@@ -98,6 +98,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   graph built anew (2 ms) does not wait. Qwen3.8 without `LLAMA_TP`: 1,840 -> 2,350 t/s with two scheduler copies (R219).
 - **One stream leaves 0.1 ms between two copies,** two streams that copy in turns close the gap. For pieces of 16 MiB that is the difference between a gain and a loss: 731 against
   663 ms for 8 GiB with work in between (R220, `streambench.hip`).
+- **"Shared GPU memory" holds pinned RAM as well as VRAM that was paged out.** On a card that is nearly full `scripts/lab` counts its growth as a spill, so code that pins RAM
+  after the load has to say so (`pinned since the load`, R221). VRAM in use that goes down is the sure sign of paging.
 - **A mapped file is read at 3 GB/s,** one page fault per 4 KiB. `ReadFile` gives 10 per thread from the file cache (R219).
 - **Commands of a stream are ordered only if they touch the same allocation.** A copy into another buffer can overtake; wait for the
   event of the first one. Copies below 4 KiB take 0.12 ms longer (R185).
@@ -192,6 +194,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 
 ## Experts and KV outside VRAM
 
+- An f8 KV packs to 0.83 of its bytes without loss: sign and mantissa are noise, the exponents of a dimension are mostly three neighbours. One digit
+  of 2 bits at a fixed place and the rest in a row per lane unpack at 275 GB/s, twenty times the link (R221). Q4 weights and f16 were not tried.
 - A miss of the expert cache costs link speed, about 61 us per expert at 31 GB/s and 130 us at 14.6; an expert from a cold
   drive about 1 ms. Decode loss is misses times that price, so slots and the x8 card decide.
 - One pool of cached experts for all layers beats equal shares: 40% fewer misses with the same VRAM, half with drafts. Layers kept in VRAM whole waste
@@ -283,6 +287,7 @@ These notes replace the missing D147-D149 reports.
   a change against that floor, not against zero. Qwen3.8's floor is 0.0012 (D163, D171).
 - Two correct attention kernels differ in the last digits, and the fp8 softmax makes more of it. Judge them by their distance to upstream and by
   `test-backend-ops` against the CPU, not by equal bits (R190).
+- A check for stale or wrong data has to be seen failing once: take out the line it guards and run it (R221, `GGML_CUDA_KV_PACK_CHECK`).
 - With `--kl-divergence` the tool reports the base PPL about 0.2% too low; compare with the reference's own final estimate.
 - MTP verification is judged with `llama-perplexity -ub 3` against a Q6 reference.
 - Compare PPL only at the same `-ub`: Qwen4 Q4 gives 6.458 at 512 and 6.486 at 2048 on the same 40 chunks (R219).

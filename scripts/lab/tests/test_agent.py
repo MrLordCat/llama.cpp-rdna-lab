@@ -398,6 +398,14 @@ class MemwatchTests(unittest.TestCase):
         self.assertEqual(memwatch.spill(samples, 10.0, None), {a: 700, b: 1134})
         self.assertEqual(memwatch.spill(samples, 10.0, 16191 - 1024), {a: 700, b: 0})
         self.assertEqual(memwatch.max_spill(samples, 10.0, 16191 - 1024), 700)
+        # R221: what the server has pinned itself since the load is no spill
+        self.assertEqual(memwatch.spill(samples, 10.0, None, pinned=600), {a: 100, b: 534})
+        self.assertEqual(memwatch.max_spill(samples, 10.0, 16191 - 1024, 1000), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            self.assertEqual(memwatch.pinned_mib(log), 0)
+            log.write_text("x: pinned since the load: 276 MiB\ny\nx: pinned since the load: 496 MiB\n", encoding="utf-8")
+            self.assertEqual(memwatch.pinned_mib(log), 496)
         mem = cli_agent._memory(samples, 10.0, {}, 15167)
         self.assertEqual((mem["max_shared_growth_mib"], mem["spill_mib"], mem["full_card_mib"]), (1134, 700, 15167))
         self.assertEqual(mem["cards"]["12a83"]["spill_mib"], 0)

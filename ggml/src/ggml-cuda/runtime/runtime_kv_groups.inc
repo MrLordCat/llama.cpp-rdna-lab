@@ -6,10 +6,12 @@
 // GGML_CUDA_KV_GROUPS_TAU (default 0.0002): the threshold, see ggml_kvg_call::tau.
 // GGML_CUDA_KV_GROUPS_THREADS (default 7), GGML_CUDA_KV_GROUPS_MAKERS (default 2): threads for drafts, and for groups in the background.
 // GGML_CUDA_KV_GROUPS_STATS=N: a line every N batches.
+// R221: the same final cells are packed for runtime_kv_stream.inc, see kv-pack.h. GGML_CUDA_KV_PACK=N: threads for that, default 2, 0: off.
 
 #if defined(GGML_USE_HIP)
 
 #include "kv-groups.cuh"
+#include "kv-pack.cuh"
 
 static bool   ggml_cuda_tensor_is_host_direct(const ggml_tensor * t);                                    // runtime_graph.inc
 static char * ggml_cuda_kv_stage_borrow(ggml_backend_cuda_context & ctx, size_t size, uint64_t * uses);  // runtime_graph.inc
@@ -36,6 +38,7 @@ struct ggml_cuda_kvg {  // of a backend context
     cudaEvent_t          mark       = nullptr;
     int                  mark_cells = 0;  // that are final when the event has happened
     int64_t              n_batches  = 0;
+    ggml_kvp_store *     packed     = nullptr;  // R221
 
     static constexpr size_t RING_BYTES = (size_t) GGML_KVG_RING * GGML_KVG_ROW;
 
@@ -54,6 +57,9 @@ static void ggml_cuda_kvg_free(ggml_backend_cuda_context * ctx) {
     if (g == nullptr) {
         return;
     }
+    if (g->packed != nullptr) {
+        ggml_kvp_store_free(g->packed);
+    }
     if (g->cpu != nullptr) {
         ggml_kvg_cpu_free(g->cpu);
     }
@@ -68,6 +74,26 @@ static void ggml_cuda_kvg_free(ggml_backend_cuda_context * ctx) {
     }
     delete g;
     ctx->kvg = nullptr;
+}
+
+// The counters of Windows show pinned RAM and VRAM that was paged out as one number; scripts/lab reads this line to tell them apart
+static void ggml_cuda_kvg_pinned(size_t size) {
+    static std::atomic<size_t> sum{0};
+    GGML_LOG_INFO("%s: pinned since the load: %zu MiB\n", __func__, (sum += size) >> 20);
+}
+
+// called by the threads of the store
+static void * ggml_cuda_kvp_alloc(void * ctx, size_t size) {
+    void * p = nullptr;
+    if (hipSetDevice((int) (intptr_t) ctx) != hipSuccess || hipHostMalloc(&p, size, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
+        return nullptr;
+    }
+    ggml_cuda_kvg_pinned(size);
+    return p;
+}
+
+static void ggml_cuda_kvp_free(void * /*ctx*/, void * p) {
+    CUDA_CHECK(cudaFreeHost(p));
 }
 
 static ggml_cuda_kvg * ggml_cuda_kvg_new(ggml_backend_cuda_context & ctx, int n_layers, ggml_tensor * const * k, ggml_tensor * const * v) {
@@ -89,6 +115,7 @@ static ggml_cuda_kvg * ggml_cuda_kvg_new(ggml_backend_cuda_context & ctx, int n_
     const unsigned flags = hipHostMallocMapped | hipHostMallocPortable;
     CUDA_CHECK(hipHostMalloc((void **) &g->box, sizeof(ggml_kvg_box), flags | hipHostMallocCoherent));
     CUDA_CHECK(hipHostMalloc((void **) &g->host, b_blocks, flags));
+    ggml_cuda_kvg_pinned(sizeof(ggml_kvg_box) + b_blocks);
     CUDA_CHECK(hipEventCreateWithFlags(&g->mark, hipEventDisableTiming | hipEventReleaseToSystem));
     memset((void *) g->box, 0, sizeof(ggml_kvg_box));
 
@@ -104,6 +131,16 @@ static ggml_cuda_kvg * ggml_cuda_kvg_new(ggml_backend_cuda_context & ctx, int n_
     GGML_LOG_INFO("%s: groups of KV cells for drafts: %d layers, %.0f MiB of the VRAM of the KV stage (%.0f groups, %.0f newest cells), up to %.0f MiB of RAM\n",
             __func__, n_layers, g->vram_size / 1048576.0, b_blocks / 1048576.0, b_ring / 1048576.0,
             (2.0 * GGML_KVG_ROW * GGML_KVG_BLOCK * n_layers * g->cap_blocks + b_blocks) / 1048576.0);
+
+    static_assert(GGML_KVP_DIMS == GGML_KVG_ROW && GGML_KVP_PIECE_CELLS % GGML_KVG_BLOCK == 0, "a piece is a few whole blocks");
+    const char * p         = getenv("GGML_CUDA_KV_PACK");
+    const int    n_packers = p ? atoi(p) : 2;
+    const int    n_pieces  = (int) (k[0]->ne[1] / GGML_KVP_PIECE_CELLS);
+    if (n_packers > 0 && n_pieces > 0) {
+        g->packed = ggml_kvp_store_new(n_layers, n_pieces, (const uint8_t * const *) g->k.data(), (const uint8_t * const *) g->v.data(), n_packers,
+                { ggml_cuda_kvp_alloc, ggml_cuda_kvp_free, (void *) (intptr_t) ctx.device });
+        GGML_LOG_INFO("%s: the KV is packed for the link, up to %.0f MiB of RAM\n", __func__, (double) GGML_KVP_PIECE_ROOM * n_layers * n_pieces / 1048576.0);
+    }
     return g;
 }
 
@@ -113,6 +150,16 @@ static void ggml_cuda_kvg_forget(ggml_cuda_kvg & g, int known) {
     g.mark_cells = std::min(g.mark_cells, known);
     g.n_vram     = std::min(g.n_vram, known / GGML_KVG_BLOCK);
     g.ring_end   = std::min(g.ring_end, known);
+    if (g.packed != nullptr) {
+        ggml_kvp_store_drop(g.packed, known / GGML_KVP_PIECE_CELLS);
+    }
+}
+
+// the cells before n are final, and everything launched before they were is done
+static void ggml_cuda_kvg_final(ggml_cuda_kvg & g, int n) {
+    if (g.packed != nullptr) {
+        ggml_kvp_store_make(g.packed, n / GGML_KVP_PIECE_CELLS);
+    }
 }
 
 static void ggml_cuda_kvg_stats(ggml_cuda_kvg & g) {
@@ -156,6 +203,7 @@ static int ggml_backend_cuda_kv_groups_feed(ggml_backend_t backend, int n_layers
     }
     if (g->mark_cells > 0 && hipEventQuery(g->mark) == hipSuccess) {
         ggml_kvg_cpu_make(g->cpu, g->mark_cells / GGML_KVG_BLOCK, false);
+        ggml_cuda_kvg_final(*g, g->mark_cells);
         g->mark_cells = 0;
     }
     int made = ggml_kvg_cpu_make(g->cpu, 0, false);
@@ -164,6 +212,7 @@ static int ggml_backend_cuda_kv_groups_feed(ggml_backend_t backend, int n_layers
         if (need > made && need * GGML_KVG_BLOCK <= n_cells) {
             CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
             g->mark_cells = 0;
+            ggml_cuda_kvg_final(*g, n_cells);
             const bool wait = need <= made + 2 || ggml_kvg_cpu_unknown(g->cpu, made, need) <= 2;
             made = ggml_kvg_cpu_make(g->cpu, need, wait);
             if (!wait) {

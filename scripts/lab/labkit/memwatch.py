@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from . import paths
 SCRIPT = paths.ROOT / "scripts" / "lab" / "memwatch.ps1"
 # an adapter counts as a discrete card when it held this much at some point of the run
 CARD_MIN_DEDICATED_MB = 2000
+PINNED_RE = re.compile(r"pinned since the load: (\d+) MiB")
 
 
 @dataclass(frozen=True)
@@ -131,7 +133,17 @@ def demoted(samples: list[Sample], t_ref: float, t1: float | None = None, min_mi
     return out
 
 
-def spill(samples: list[Sample], t_ref: float, full_mib: int | None, t1: float | None = None) -> dict[str, int]:
+def pinned_mib(server_log: str | Path) -> int:
+    """MiB of host memory the server says it has pinned since the load (R221: groups of KV cells, the packed KV)."""
+    try:
+        found = PINNED_RE.findall(Path(server_log).read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return 0
+    return max(map(int, found), default=0)
+
+
+def spill(samples: list[Sample], t_ref: float, full_mib: int | None, t1: float | None = None,
+          pinned: int = 0) -> dict[str, int]:
     """Per card: the memory WDDM paged out to RAM since t_ref. On a card whose dedicated use reached full_mib after
     t_ref, all of its shared growth; on the others only what moved from dedicated to shared (demoted). With
     full_mib None every card's shared growth counts.
@@ -139,8 +151,11 @@ def spill(samples: list[Sample], t_ref: float, full_mib: int | None, t1: float |
     The shared counter also holds pinned host memory the process maps for the card: Qwen3.8 at 262K pinned 1064 MiB
     (ROCm_Host) for its prompt graph's f32 mask and ~2 GB more for copies of its context checkpoints, with the cards
     1.5-2 GB below full. The R176 spills that slowed fills and turns all came with the card at 15.6-16.1 GB of 16.2.
+    pinned: growth the server has named itself (pinned_mib), taken off the shared growth.
     """
     g = growth(samples, t_ref, t1)
+    for v in g.values():
+        v["shared"] = max(0, v["shared"] - pinned)
     if full_mib is None:
         return {card: v["shared"] for card, v in g.items()}
     pk = peaks([s for s in samples if s.t >= t_ref], None, t1)
@@ -149,8 +164,8 @@ def spill(samples: list[Sample], t_ref: float, full_mib: int | None, t1: float |
             for card, v in g.items()}
 
 
-def max_spill(samples: list[Sample], t_ref: float, full_mib: int | None) -> int:
-    return max(spill(samples, t_ref, full_mib).values(), default=0)
+def max_spill(samples: list[Sample], t_ref: float, full_mib: int | None, pinned: int = 0) -> int:
+    return max(spill(samples, t_ref, full_mib, pinned=pinned).values(), default=0)
 
 
 class MemWatch:
@@ -186,6 +201,10 @@ class MemWatch:
 
     def samples(self) -> list[Sample]:
         return read_samples(self.out)
+
+    def pinned(self) -> int:
+        """pinned_mib of the server of this run; its log lies next to the samples."""
+        return pinned_mib(self.out.with_name("server.log"))
 
     def wait_after(self, t: float, timeout: float = 10.0) -> float:
         """The time of the first sweep taken after t, for a reference that already holds what the server allocated last

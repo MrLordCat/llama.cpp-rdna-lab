@@ -1068,7 +1068,7 @@ struct common_kv_groups_length {
     int32_t best(int32_t n_max, llama_pos n_past) const {
         const double e = share_wrong();
         const double ms_token = 19.0;                         // to draft a token
-        const double ms_check = 25.0 + 2.35 * n_past / 1000;  // everything else: the state, the check over the link (R220), sampling
+        const double ms_check = 25.0 + 1.95 * n_past / 1000;  // everything else: the state, the check over the link (R220, R221), sampling
         int32_t n_best = 0;
         double  r_best = 0.0;
         for (const int32_t n : { 8, 16, 24, 32, 48, 64, 96, 128 }) {

@@ -8,10 +8,13 @@
 // The pieces are cells that no graph writes any more (ggml_backend_kv_stream). The rest, up to 255 of them and the cells of this batch,
 // is copied in line behind the writes of the layer.
 // GGML_CUDA_KV_STREAM=0: off.
+// R221: a piece that kv-pack.h has packed by now takes 0.83 of the link's time. The card unpacks it behind the last slot of the ring.
+// GGML_CUDA_KV_PACK_CHECK=1: for tests, the card compares every unpacked byte with the KV in RAM.
 
 #if defined(GGML_USE_HIP)
 
 #include "fattn-wmma-f16.cuh"
+#include "kv-pack.cuh"
 
 constexpr size_t GGML_CUDA_KV_STREAM_CELLS = 8192;                                          // of a piece
 constexpr size_t GGML_CUDA_KV_STREAM_PIECE = 2 * GGML_CUDA_KV_STREAM_CELLS * GGML_KVG_ROW;  // bytes
@@ -33,6 +36,11 @@ struct ggml_cuda_kv_stream_state {
     int          n_slots = 0;
     int          n_sent  = 0;   // pieces of all layers
     char *       ring    = nullptr;
+    char *       plain   = nullptr;     // one piece, unpacked; nullptr: nothing comes packed
+    std::vector<int> packed;            // the layer of ggml_kvp_store for each of layers
+    ggml_kvp_piece   slot[MAX_SLOTS];   // what is on its way into a slot; size 0: not packed
+    int64_t      n_packed = 0;          // pieces so far
+    uint32_t *   n_bad    = nullptr;    // GGML_CUDA_KV_PACK_CHECK
 };
 
 static ggml_cuda_kv_stream_state ggml_cuda_kv_streams[GGML_CUDA_MAX_DEVICES];
@@ -57,7 +65,8 @@ static bool ggml_cuda_kv_stream_node_ok(const ggml_backend_cuda_context & ctx, c
            ggml_cuda_flash_attn_ext_f8_piece_ok(ctx.device, node);
 }
 
-static void ggml_cuda_kv_stream_send(ggml_cuda_kv_stream_state & s) {
+// store: nullptr or that of the groups
+static void ggml_cuda_kv_stream_send(ggml_cuda_kv_stream_state & s, ggml_kvp_store * store) {
     const int          c     = s.n_sent++;
     const int          slot  = c % s.n_slots;
     const cudaStream_t link  = s.link[c % 2];
@@ -67,6 +76,12 @@ static void ggml_cuda_kv_stream_send(ggml_cuda_kv_stream_state & s) {
     const size_t       n     = std::min<size_t>(GGML_CUDA_KV_STREAM_CELLS, s.n_cells - first) * row;
     char *             dst   = s.ring + slot * GGML_CUDA_KV_STREAM_PIECE;
     CUDA_CHECK(cudaStreamWaitEvent(link, c < s.n_slots ? s.start : s.freed[slot], 0));
+    s.slot[slot].size = 0;
+    if (store != nullptr && n == GGML_CUDA_KV_STREAM_CELLS * row && ggml_kvp_store_get(store, s.packed[c / s.n_piece], c % s.n_piece, &s.slot[slot])) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, s.slot[slot].data, s.slot[slot].size, cudaMemcpyHostToDevice, link));
+        CUDA_CHECK(cudaEventRecord(s.ready[slot], link));
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(dst,                                 (const char *) node->src[1]->data + first * row, n, cudaMemcpyHostToDevice, link));
     CUDA_CHECK(cudaMemcpyAsync(dst + GGML_CUDA_KV_STREAM_PIECE / 2, (const char *) node->src[2]->data + first * row, n, cudaMemcpyHostToDevice, link));
     CUDA_CHECK(cudaEventRecord(s.ready[slot], link));
@@ -129,7 +144,24 @@ static bool ggml_cuda_kv_stream_plan(ggml_backend_cuda_context & ctx, const ggml
     }
     s.ring    = pf.stage + at;
     s.n_slots = (int) std::min({ (size_t) s.MAX_SLOTS, size / GGML_CUDA_KV_STREAM_PIECE, (pf.size - at) / GGML_CUDA_KV_STREAM_PIECE });
+    s.plain   = nullptr;
+    s.packed.clear();
+    ggml_kvp_store * store = g != nullptr && s.n_slots > 2 ? g->packed : nullptr;
+    for (size_t i = 0; store != nullptr && i < s.layers.size(); i++) {
+        const auto it = std::find(g->k.begin(), g->k.end(), (const char *) s.layers[i]->src[1]->data);
+        if (it == g->k.end() || g->v[it - g->k.begin()] != (const char *) s.layers[i]->src[2]->data) {
+            store = nullptr;
+            break;
+        }
+        s.packed.push_back((int) (it - g->k.begin()));
+    }
+    if (store != nullptr) {
+        s.plain = s.ring + --s.n_slots * GGML_CUDA_KV_STREAM_PIECE;
+    }
     GGML_ASSERT(s.n_slots >= 2);
+    if (s.n_bad != nullptr && *(volatile uint32_t *) s.n_bad != 0) {
+        GGML_ABORT("ggml_cuda: %u words of the packed KV are not those of the KV", *s.n_bad);
+    }
     s.n_piece = (s.n_cells + (int) GGML_CUDA_KV_STREAM_CELLS - 1) / (int) GGML_CUDA_KV_STREAM_CELLS;
 
     if (s.start == nullptr) {
@@ -150,7 +182,7 @@ static bool ggml_cuda_kv_stream_plan(ggml_backend_cuda_context & ctx, const ggml
     // earlier graphs of this device may still be writing these cells, or reading the stage
     CUDA_CHECK(cudaEventRecord(s.start, ctx.stream()));
     while (s.n_sent < s.n_slots && s.n_sent < (int) s.layers.size() * s.n_piece) {
-        ggml_cuda_kv_stream_send(s);
+        ggml_cuda_kv_stream_send(s, store);
     }
     return true;
 }
@@ -158,6 +190,20 @@ static bool ggml_cuda_kv_stream_plan(ggml_backend_cuda_context & ctx, const ggml
 static bool ggml_cuda_kv_stream_has(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     const ggml_cuda_kv_stream_state & s = ggml_cuda_kv_streams[ctx.device];
     return s.cur < s.layers.size() && s.layers[s.cur] == node;
+}
+
+static void ggml_cuda_kv_stream_check(ggml_cuda_kv_stream_state & s, const ggml_tensor * node, int piece, cudaStream_t stream) {
+    if (s.n_bad == nullptr) {
+        CUDA_CHECK(hipHostMalloc((void **) &s.n_bad, sizeof(uint32_t), hipHostMallocMapped | hipHostMallocCoherent));
+        *s.n_bad = 0;
+    }
+    for (int w = 0; w < 2; w++) {
+        ggml_kvp_compare(s.plain + w * GGML_CUDA_KV_STREAM_PIECE / 2, (const char *) node->src[1 + w]->data + piece * GGML_CUDA_KV_STREAM_PIECE / 2,
+                GGML_CUDA_KV_STREAM_PIECE / 2, s.n_bad, stream);
+    }
+    if (s.n_packed % 4096 == 0) {
+        GGML_LOG_INFO("%s: %lld packed pieces compared, %u words wrong\n", __func__, (long long) s.n_packed, *(volatile uint32_t *) s.n_bad);
+    }
 }
 
 // runs the node; false: it is not one of ours
@@ -171,6 +217,7 @@ static bool ggml_cuda_kv_stream_attention(ggml_backend_cuda_context & ctx, ggml_
     const int           n_tok  = (int) node->src[0]->ne[1];
     const int64_t       n_rows = ggml_nrows(node);
     const size_t        n_tail = (size_t) (k->ne[1] - s.n_cells) * k->nb[1];
+    static const bool   check  = getenv("GGML_CUDA_KV_PACK_CHECK") != nullptr && atoi(getenv("GGML_CUDA_KV_PACK_CHECK")) != 0;
 
     ggml_cuda_pool_alloc<float>   part     (ctx.pool(), n_rows * GGML_CUDA_FATTN_PIECE_PARTS * 256);
     ggml_cuda_pool_alloc<float2>  part_meta(ctx.pool(), n_rows * GGML_CUDA_FATTN_PIECE_PARTS);
@@ -183,14 +230,30 @@ static bool ggml_cuda_kv_stream_attention(ggml_backend_cuda_context & ctx, ggml_
     for (int i = 0; i < s.n_piece; i++) {
         const int slot = (int) (s.cur * s.n_piece + i) % s.n_slots;
         CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), s.ready[slot], 0));
-        p.k       = s.ring + slot * GGML_CUDA_KV_STREAM_PIECE;
+        const ggml_kvp_piece & packed = s.slot[slot];
+        char * const           from   = s.ring + slot * GGML_CUDA_KV_STREAM_PIECE;
+        if (packed.size > 0) {
+            static_assert(4 * GGML_KVP_RAW == GGML_CUDA_KV_STREAM_PIECE && ggml_kvp_job::MAX == 4, "the pieces of both are the same");
+            ggml_kvp_job job;
+            job.n = 4;
+            for (int b = 0; b < 4; b++) {
+                job.in [b] = from + packed.off[b];
+                job.out[b] = s.plain + b * GGML_KVP_RAW;
+            }
+            ggml_kvp_unpack(job, ctx.stream());
+            s.n_packed++;
+            if (check) {
+                ggml_cuda_kv_stream_check(s, node, i, ctx.stream());
+            }
+        }
+        p.k       = packed.size > 0 ? s.plain : from;
         p.v       = p.k + GGML_CUDA_KV_STREAM_PIECE / 2;
         p.n_cells = std::min((int) GGML_CUDA_KV_STREAM_CELLS, s.n_cells - i * (int) GGML_CUDA_KV_STREAM_CELLS);
         p.first   = i == 0;
         ggml_cuda_flash_attn_ext_f8_piece(ctx, node, p, tmp);
         CUDA_CHECK(cudaEventRecord(s.freed[slot], ctx.stream()));
         if (s.n_sent < (int) s.layers.size() * s.n_piece) {
-            ggml_cuda_kv_stream_send(s);
+            ggml_cuda_kv_stream_send(s, s.plain != nullptr ? ctx.kvg->packed : nullptr);
         }
     }
 

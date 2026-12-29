@@ -242,7 +242,7 @@ def run_ext(tool: str, resolved: lanes.ResolvedLane, tool_args: list[str], *, ta
                     except subprocess.TimeoutExpired:
                         pass
                     fatal = srv.fatal_lines()
-                    spill = memwatch.max_spill(mw.samples(), t_loaded, full_mib) if mw_on else 0
+                    spill = memwatch.max_spill(mw.samples(), t_loaded, full_mib, mw.pinned()) if mw_on else 0
                     if fatal:
                         status, error = "interrupted", f"fatal server log line: {fatal[0]}"
                     elif srv.proc is not None and srv.proc.poll() is not None:
@@ -282,7 +282,7 @@ def run_ext(tool: str, resolved: lanes.ResolvedLane, tool_args: list[str], *, ta
             peaks = memwatch.peaks(samples)
             result["memory"] = {
                 "peak_mib": {memwatch.short_name(c): peaks[c]["dedicated"] for c in memwatch.card_adapters(samples) if c in peaks},
-                "spill_mib": memwatch.max_spill(samples, t_loaded, full_mib) if t_loaded else None}
+                "spill_mib": memwatch.max_spill(samples, t_loaded, full_mib, mw.pinned()) if t_loaded else None}
         result["server"] = server_totals(_read_log(log_path))
         result.update({"status": status, "error": error, "exit_code": _lane_exit_code(status), "finished": _now_iso(),
                        "wall_s": round(time.monotonic() - started, 1)})

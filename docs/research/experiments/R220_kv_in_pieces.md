@@ -6,8 +6,8 @@
 | --- | --- |
 | State | adopted, on by default. Nothing to set: `.\serve.ps1 qwen38 -Mtp -Ctx 262144` on one 16 GB ROCm card |
 | Best result | file edits behind 250K tokens **50 t/s instead of 39**, new code 33 instead of 29; behind 62K 107-156 instead of 81-127. The same VRAM, the same texts of the edits |
-| Open question | does the KV survive a lossless packing of 8 to 6.5 bits at the speed of the link (section 6) |
-| Next step | section 7 |
+| Open question | answered: the KV packs without loss, [R221](R221_packed_kv.md) |
+| Next step | went on in [R221](R221_packed_kv.md): 57 instead of 50 t/s |
 
 Before: [R218](R218_copies_next_to_groups.md) (copies as drafts), [R216](R216_drafts_by_groups_in_the_server.md) (drafts on groups of KV cells). The plan was to widen the passes on groups; the simulation showed that this gives nothing and what does.
 
