@@ -70,7 +70,7 @@ A check costs the same for 8 and 64 tokens, but everything behind the first wron
 
 - **The check beside the draft** (step 4 of R214): 1.5-3 t/s by calculation. It needs the groups and the copy of a KV layer in VRAM at the same time, which does not fit at 262K. Put off, see `DEFERRED.md`.
 - **MTP drafts of a varying length inside a draft.** Now always 3 tokens. Another width makes the graph anew (5-8 ms of 50), so it needs one kept graph per width first.
-- **ngram-v2 next to it.** Off in this plan: its short drafts would each cost a full check. Long ones, when an agent rewrites a file, would be nearly free.
+- **ngram-v2 next to it.** Done in [R218](R218_copies_next_to_groups.md): file edits 39 t/s instead of 26 behind 250K tokens. Drafts are up to 48 tokens long since then.
 - Not measured: temperature above 0, where drafts are accepted less often, and a whole agent session.
 - One thing still follows the clock: a draft uses the newest block of groups as soon as the background has made it, else the exact newest cells. While an answer passes a block border, two runs could draft differently there. Not seen in the tests of section 3; `use = least` in `ggml_backend_cuda_kv_groups_begin` would close it, at the cost of a longer ring in every pass.
 - About one draft per answer waits 140-150 ms for the recurrent state on its way out, the others 1-6 ms. Not explained; about 1% of the time.

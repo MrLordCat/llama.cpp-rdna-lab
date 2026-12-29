@@ -1092,6 +1092,20 @@ struct common_kv_groups_length {
     }
 };
 
+// R218: next to drafts on groups of KV cells a draft is as good as free where the model copies earlier text (an agent that rewrites a
+// file), but its check costs a pass over the full KV like any other. So the MTP implementation asks ngram-v2 for long matches only: before
+// a draft, and after every pass on groups, where the match may include tokens that the draft itself has just written
+struct common_copy_source {
+    virtual ~common_copy_source() = default;
+
+    // appends to dp.result up to n_max tokens, the way earlier text went on after dp.prompt, dp.id_last and dp.result.
+    // Returns their number, 0: no match that is worth a check
+    virtual int32_t copy(common_speculative_draft_params & dp, int32_t n_max) = 0;
+
+    // n_accepted: of the whole draft that the last copy was the end of
+    virtual void copy_checked(int32_t n_accepted) = 0;
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
     common_mtp_draft_cost cost;
@@ -1156,6 +1170,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t              n_exact    = 0;      // see common_speculative_draft_n_exact
     llama_batch          groups_batch = {};
     std::vector<uint8_t> groups_state;
+    common_copy_source * copies   = nullptr;  // R218
+    int32_t              n_copied = 0;        // tokens at the end of the draft that is being checked that are a copy
 
     bool flush_deferred_sparse() {
         if (!deferred_sparse_prefill) {
@@ -1349,7 +1365,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         auto * ctx_dft = this->params.ctx_dft;
 
-        groups_len = {};
+        groups_len     = {};
+        groups_drafted = 0;  // of a draft that a cancelled request never checked
+        n_copied       = 0;
         flush_deferred_sparse();
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
@@ -1711,6 +1729,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int32_t     n_pass  = 0;
         bool        go      = true;
         while (go && (int32_t) out.size() < n_want) {
+            if (copies != nullptr && !out.empty()) {
+                n_copied = copies->copy(dp, n_most - (int32_t) out.size());
+                if (n_copied > 0) {
+                    break;
+                }
+            }
             small.clear();
             inner[0].drafting = true;
             inner[0].n_max    = params.n_max;
@@ -1765,7 +1789,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             n_past += (llama_pos) small.size();
         }
         params.n_max = n_max;
-        if ((int32_t) out.size() > n_want) {
+        if (n_copied == 0 && (int32_t) out.size() > n_want) {
             out.resize(n_want);
         }
         const int64_t t2 = ggml_time_us();
@@ -1782,11 +1806,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_exact = 1;
 
         const int64_t t3 = ggml_time_us();
-        groups_drafted = (int32_t) out.size();
+        groups_drafted = (int32_t) out.size() - n_copied;
         groups_t_done  = t3;
 
         if (groups_log) {
-            SPC_INF("draft on groups: %d tokens in %d passes, %.1f ms (%.1f per pass), state out %.1f ms, back %.1f ms\n", (int) out.size(), n_pass,
+            SPC_INF("draft on groups: %d tokens and %d copied in %d passes, %.1f ms (%.1f per pass), state out %.1f ms, back %.1f ms\n",
+                    groups_drafted, n_copied, n_pass,
                     (t2 - t1) / 1000.0, (t2 - t1) / 1000.0 / std::max(1, n_pass), (t1 - t0) / 1000.0, (t3 - t2) / 1000.0);
         }
         return true;
@@ -1795,8 +1820,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         n_exact        = 0;
         groups_drafted = 0;
-        if (groups_n > 0 && dparams[0].drafting && draft_on_groups(dparams[0])) {
-            return;
+        n_copied       = 0;
+        if (groups_n > 0 && dparams[0].drafting) {
+            auto & dp = dparams[0];
+            if (copies != nullptr && dp.n_past >= groups_min) {
+                n_copied      = copies->copy(dp, std::min(groups_n, dp.n_max));
+                groups_t_done = ggml_time_us();
+            }
+            if (n_copied > 0 || draft_on_groups(dp)) {
+                return;
+            }
         }
         draft_mtp(dparams);
     }
@@ -2003,13 +2036,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
-        if (groups_drafted > 0) {
-            groups_len.add(groups_drafted, n_accepted);
+        if (groups_drafted + n_copied > 0) {
+            if (groups_drafted > 0) {
+                groups_len.add(groups_drafted, std::min<int32_t>(n_accepted, groups_drafted));
+            }
+            if (n_copied > 0) {
+                copies->copy_checked(n_accepted);
+            }
             if (groups_log) {
-                SPC_INF("draft on groups: %d of %d right, checked in %.1f ms; one in %.0f wrong so far\n",
-                        (int) n_accepted, groups_drafted, (ggml_time_us() - groups_t_done) / 1000.0, 1.0 / groups_len.share_wrong());
+                SPC_INF("draft on groups: %d of %d + %d copied right, checked in %.1f ms; one in %.0f wrong so far\n", (int) n_accepted,
+                        groups_drafted, n_copied, (ggml_time_us() - groups_t_done) / 1000.0, 1.0 / groups_len.share_wrong());
             }
             groups_drafted = 0;
+            n_copied       = 0;
         }
 
         if (trace && !trace_p.empty()) {
@@ -2345,7 +2384,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 // with the sampled token a 64-row verify, the width of one matmul tile; a 65th row costs a whole extra tile). A
 // continuation that runs into the end of the history goes on from the draft itself (repeated lines, table rows).
 // Nothing is shared between sequences and nothing is reset on low acceptance: a match is either exact or absent.
-struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
+struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public common_copy_source {
     common_params_speculative_ngram_v2 params;
 
     static constexpr int32_t MAX_CAND  = 64;  // most recent candidates compared per lookup
@@ -2364,6 +2403,15 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
     static constexpr int32_t RE_WIN  = 16;
     static constexpr int32_t RE_LEN  = 31;
     static constexpr int32_t RE_GIVE = 48;
+
+    // R218, see common_copy_source (one sequence). Behind copy_from tokens only copy() drafts, draft() does nothing. A copy of which fewer
+    // than COPY_MIN tokens were right doubles the match that the next one needs. Simulated on Qwen3.8 (build_logs/r218-ngram-groups/sim.py):
+    // eight file edits 18 -> 36 t/s behind 250K tokens and 33 -> 102 behind 62K
+    static constexpr int32_t COPY_MIN  = 8;
+    static constexpr int32_t COPY_RE_K = 3;
+    int32_t copy_from = INT32_MAX;
+    int32_t copy_need = 0;  // tokens of the match, from n_match on
+    int32_t copy_pre  = 0;  // tokens of the draft before the copy
 
     struct seq_info {
         llama_tokens h;                              // committed tokens of the sequence
@@ -2483,6 +2531,7 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         auto & s = sinfos[seq_id];
         sync(s, prompt, true);
+        copy_need  = params.n_match;
         s.n_prompt = (int64_t) prompt.size();
         s.last_src = -1;
         s.ptr      = -1;
@@ -2495,20 +2544,21 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         sync(s, *dp.prompt, false);
         s.last_src = -1;
 
-        if (params.n_max <= 0 || dp.id_last < 0) {
+        if (params.n_max <= 0 || dp.id_last < 0 || dp.n_past >= copy_from) {
             return;
         }
         const int32_t n_max = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
         const int64_t n     = (int64_t) s.h.size();
 
-        int64_t src = draft_match(s, dp, n_max);
+        int32_t len = 0;
+        int64_t src = draft_match(s, dp, n_max, len);
         if (result.empty() && reanchor) {
             if (s.ptr >= 0) {
                 ++n_re_try;
             } else {
                 ++n_re_blind;
             }
-            src = draft_reanchor(s, dp, n_max);
+            src = draft_reanchor(s, dp, std::min(RE_LEN, n_max), RE_K);
             if (src >= 0) {
                 ++n_re_hit;
             }
@@ -2520,13 +2570,65 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         }
     }
 
-    // continuation of the longest match of the last n_match tokens; returns its source position, -1 = none
-    int64_t draft_match(seq_info & s, common_speculative_draft_params & dp, int32_t n_max) {
+    int32_t copy(common_speculative_draft_params & dp, int32_t n_max) override {
+        auto & s = sinfos[0];
         auto & result = *dp.result;
 
-        const int32_t m = params.n_match;
-        const int64_t n = (int64_t) s.h.size();
-        if (n + 1 < m) {
+        sync(s, *dp.prompt, false);
+        s.last_src = -1;
+        if (n_max <= 0 || dp.id_last < 0) {
+            return 0;
+        }
+        const size_t n_pre = result.size();
+        int32_t len = 0;
+        int64_t src = draft_match(s, dp, n_max, len);
+        if (src >= 0 && len < copy_need) {
+            result.resize(n_pre);
+            src = -1;
+        }
+        if (src < 0 && reanchor && copy_need <= 4 * params.n_match) {
+            src = draft_reanchor(s, dp, n_max, COPY_RE_K);
+        }
+        const int32_t n = (int32_t) (result.size() - n_pre);
+        if (src < 0 || n < std::min(COPY_MIN, n_max)) {
+            result.resize(n_pre);
+            return 0;
+        }
+        s.last_src  = src;
+        s.last_n    = n;
+        s.last_base = (int64_t) s.h.size();
+        copy_pre    = (int32_t) n_pre;
+        return n;
+    }
+
+    void copy_checked(int32_t n_accepted) override {
+        auto & s = sinfos[0];
+        if (s.last_src < 0) {
+            return;
+        }
+        if (n_accepted >= copy_pre) {  // else the draft was wrong before the copy: nothing learned, an earlier anchor stays
+            const int32_t n = n_accepted - copy_pre;
+            copy_need = n >= std::min(COPY_MIN, s.last_n) ? params.n_match : std::min(2 * copy_need, 128);
+            if (n < s.last_n && s.last_src + n < s.n_prompt) {
+                s.ptr    = s.last_src + n;
+                s.rej_at = s.last_base + 1 + n_accepted;
+            } else {
+                s.ptr = -1;
+            }
+        }
+        s.last_src = -1;
+    }
+
+    // appends the continuation of the longest match (its length: len) of the last n_match tokens, those that the result already holds
+    // included; returns its source position, -1 = none
+    int64_t draft_match(seq_info & s, common_speculative_draft_params & dp, int32_t n_max, int32_t & len) {
+        auto & result = *dp.result;
+
+        const int32_t m     = params.n_match;
+        const int64_t n     = (int64_t) s.h.size();
+        const size_t  n_pre = result.size();
+        const int64_t end   = n + 1 + (int64_t) n_pre;
+        if (end < m) {
             return -1;
         }
 
@@ -2537,7 +2639,7 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
 
         llama_tokens q(m);
         for (int32_t j = 0; j < m; ++j) {
-            q[j] = tok(n + 1 - m + j);
+            q[j] = tok(end - m + j);
             if (q[j] < 0) {
                 return -1;
             }
@@ -2564,7 +2666,7 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
                 continue; // hash collision
             }
             int32_t l = m;
-            while (l < MAX_MATCH && (int64_t) e - l - 1 >= 0 && s.h[e - l - 1] == tok(n - l)) {
+            while (l < MAX_MATCH && (int64_t) e - l - 1 >= 0 && s.h[e - l - 1] == tok(end - 1 - l)) {
                 ++l;
             }
             if (l > best_l) {
@@ -2578,8 +2680,8 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         if (best_e < 0) {
             return -1;
         }
+        len = best_l;
 
-        result.clear();
         for (int32_t i = 0; i < n_max; ++i) {
             const llama_token t = tok(best_e + i);
             if (t < 0) {
@@ -2592,50 +2694,52 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl {
         // make the history ambiguous from their first difference on. The draft stops there: past it, next to MTP,
         // a 64-row verify bought the few tokens before it (Qwen4, ten numbered lines: 152 t/s, MTP alone 196).
         // A candidate's continuation that runs into the draft reads the draft itself, as the target would
-        size_t n_keep = result.size();
+        size_t n_keep = result.size() - n_pre;
         for (const int64_t e : ties) {
             size_t i = 0;
-            while (i < n_keep && tok(e + (int64_t) i) == result[i]) {
+            while (i < n_keep && tok(e + (int64_t) i) == result[n_pre + i]) {
                 ++i;
             }
             n_keep = i;
         }
-        result.resize(n_keep);
+        result.resize(n_pre + n_keep);
         return best_e;
     }
 
-    // v2.3: the last RE_K tokens found again within RE_WIN input tokens after the rejected one; returns the source
-    // position of the draft, -1 = none
-    int64_t draft_reanchor(seq_info & s, common_speculative_draft_params & dp, int32_t n_max) {
+    // v2.3: the last k tokens (those of the result included) found again within RE_WIN input tokens after the rejected one; appends
+    // what follows them and returns its source position, -1 = none
+    int64_t draft_reanchor(seq_info & s, common_speculative_draft_params & dp, int32_t n_max, int32_t k) {
         auto & result = *dp.result;
 
-        const int64_t n = (int64_t) s.h.size();
-        if (s.ptr < 0 || n + 1 - s.rej_at > RE_GIVE || n + 1 < RE_K) {
+        const int64_t n     = (int64_t) s.h.size();
+        const size_t  n_pre = result.size();
+        const int64_t e     = n + 1 + (int64_t) n_pre;
+        if (s.ptr < 0 || e - s.rej_at > RE_GIVE || e < k) {
             return -1;
         }
-        llama_token tail[RE_K];
-        for (int32_t j = 0; j < RE_K; ++j) {
-            const int64_t i = n + 1 - RE_K + j;
-            tail[j] = i < n ? s.h[i] : dp.id_last;
+        llama_token tail[COPY_RE_K];
+        static_assert(RE_K <= COPY_RE_K);
+        for (int32_t j = 0; j < k; ++j) {
+            const int64_t i = e - k + j;
+            tail[j] = i < n ? s.h[i] : i == n ? dp.id_last : result[i - n - 1];
             if (tail[j] < 0) {
                 return -1;
             }
         }
         const int64_t hi = std::min<int64_t>(s.ptr + RE_WIN, std::min<int64_t>(s.n_prompt, n));
-        for (int64_t q = s.ptr + RE_K; q <= hi; ++q) {
+        for (int64_t q = s.ptr + k; q <= hi; ++q) {
             bool same = true;
-            for (int32_t j = 0; j < RE_K && same; ++j) {
-                same = s.h[q - RE_K + j] == tail[j];
+            for (int32_t j = 0; j < k && same; ++j) {
+                same = s.h[q - k + j] == tail[j];
             }
             if (!same) {
                 continue;
             }
-            result.clear();
-            const int64_t end = std::min<int64_t>(q + std::min(RE_LEN, n_max), n);
+            const int64_t end = std::min<int64_t>(q + n_max, n);
             for (int64_t i = q; i < end && s.h[i] >= 0; ++i) {
                 result.push_back(s.h[i]);
             }
-            return result.empty() ? -1 : q;
+            return result.size() == n_pre ? -1 : q;
         }
         return -1;
     }
@@ -3341,6 +3445,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     if (impls.empty()) {
         SPC_TRC("%s", "no implementations specified for speculative decoding\n");
         return nullptr;
+    }
+
+    // R218
+    {
+        common_speculative_impl_ngram_v2  * v2  = nullptr;
+        common_speculative_impl_draft_mtp * mtp = nullptr;
+        for (auto & impl : impls) {
+            if (impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_V2) {
+                v2 = static_cast<common_speculative_impl_ngram_v2 *>(impl.get());
+            } else if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                mtp = static_cast<common_speculative_impl_draft_mtp *>(impl.get());
+            }
+        }
+        if (v2 != nullptr && mtp != nullptr && mtp->groups_n > 0) {
+            mtp->copies   = v2;
+            v2->copy_from = mtp->groups_min;
+        }
     }
 
     auto * result = new common_speculative {

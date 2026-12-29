@@ -647,15 +647,17 @@ if ($Model -eq 'nemochonk') {
         $room = $gpus[0].limitLast - ($W + 1664 + 2 * $ctxK) - 150
         if ($room -ge 0) {
             $mtpRam = $true
-            $NoNgram = $true   # its buffers spilled 400 MiB here
-            # R216: the model writes drafts of up to 64 tokens on groups of KV cells, the full KV checks them. They use the VRAM copy of one KV layer
-            # (but at least 212 MiB + 1.07 per 1K), a wider rollback and wider graphs (measured at 262K: 15119 MiB with 32, 15424 and a spill with
-            # 64), and the KV a second time in RAM
-            foreach ($g in 64, 32) {
-                $held = $W + 1664 + [math]::Max(2 * $ctxK, 1.07 * $ctxK + 212) + $(if ($g -eq 64) { 420 } else { 110 })
-                if (-not $kvGroups -and $env:LLAMA_SPEC_KV_GROUPS -ne '0' -and $Ctx -ge 65536 -and $gpus[0].limitLast - $held -ge 150 -and
+            # R216: the model writes drafts of up to 48 tokens on groups of KV cells, the full KV checks them. They use the VRAM copy of one KV layer
+            # (but at least 212 MiB + 1.07 per 1K), a wider rollback and wider graphs, and the KV a second time in RAM. R218: one spare graph of the
+            # target instead of three is as fast. Peaks behind 250K tokens: 15255 MiB with 48, 15163 with 32. 64 spills at 262K, and where it fits it is
+            # no faster than 48
+            foreach ($g in 48, 32) {
+                $held = $W + 1664 + [math]::Max(2 * $ctxK, 1.07 * $ctxK + 212) + @{ 48 = 255; 32 = 160 }[$g]
+                if (-not $kvGroups -and $env:LLAMA_SPEC_KV_GROUPS -ne '0' -and $Ctx -ge 65536 -and $gpus[0].limitLast - $held -ge 100 -and
                     $ramMiB -ge 64 * $ctxK + 20000) { $kvGroups = $g }
             }
+            # R218: next to groups ngram-v2 drafts long copies only, no longer than the groups. Its own buffers for 64 tokens spilled 400 MiB here
+            if (-not $kvGroups) { $NoNgram = $true }
         } else {
             $Mtp = $false
             $notes += "MTP is off: next to this model and a context of $Ctx tokens it is $([int]-$room) MiB too large for the card; lower -Ctx"
@@ -702,7 +704,7 @@ if ($Model -eq 'nemochonk') {
     }
     if ($mtpRam) {
         $h = if ($kvGroups) { $p.attn } else { [math]::Max(1, $p.attn - [math]::Floor($room / (2 * $ctxK))) }
-        if ($kvGroups) { $env_.LLAMA_SPEC_KV_GROUPS = "$kvGroups" }
+        if ($kvGroups) { $env_.LLAMA_SPEC_KV_GROUPS = "$kvGroups"; $env_.LLAMA_TG_GRAPH_SLOTS_TARGET = '1' }
         $env_.LLAMA_VK_KV_HOST_LAYERS = "$h"; $env_.LLAMA_VK_KV_HOST_DIRECT = '1'
         $env_.LLAMA_MTP_CTX = '32768'; $env_.LLAMA_SPEC_PREFILL_SPARSE_STRIDE = '0'
         $tier = "kv-ram ($h of $($p.attn) KV layers in RAM)"
@@ -766,6 +768,7 @@ if ($Mtp) {
         $args_ += @('--shard', $p.head)
     }
     $args_ += @('--spec-draft-n-max', "$draftN")
+    if ($ngram -and $kvGroups) { $args_ += @('--spec-ngram-v2-n-max', "$kvGroups") }
     if ($ngram -and $expertsOut) {
         $args_ += @('--spec-ngram-v2-n-max', "$draftN")
         $ngramLabel = ", ngram-v2 (drafts of up to $draftN tokens: experts in RAM)"
