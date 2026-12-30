@@ -144,6 +144,17 @@ Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 48 tokens on 
 
 A draft holds the most probable tokens, and the full model draws its own. With one or two tokens per draft that costs little; a draft of 48 breaks at the first token that was drawn otherwise. Two cards and Qwen3.8 at 250K were not measured with sampling. What would help: [DEFERRED.md](../DEFERRED.md), first row.
 
+Temperature 0 is there to compare runs, not to be used. What the authors recommend (model cards, read on 2026-12-30):
+
+| Model | Temperature | top-p | top-k | min-p | Presence penalty |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B, Qwen3.8-27B, thinking | 1.0 | 0.95 | 20 | 0 | 0 |
+| the same, not thinking | 0.7 | 0.80 | 20 | 0 | 1.5 |
+| NemoChonk Nano 95B-A7B | 1.0 | 1.0 | - | 0.005 | - |
+| Muse Glimmer 1.5 30B (values in the GGUF file) | 1.0 | 0.95 | 64 | - | - |
+
+The server takes temperature, top-p and top-k from the GGUF file when a client sends none, so for Qwen the thinking row. Its min-p is 0.05 then, because the Qwen files do not name one. The runs with sampling above had thinking off and so combined the sampling of the first row with the mode of the second; the recommended pairs themselves were not measured.
+
 ### Long context, older measurements (2026-12-22)
 
 | Model | Machine | Context | Prompt | Reading | Writing |

@@ -50,7 +50,8 @@ Windows 11, Ryzen 7 5800X3D, 64 GB DDR4, RX 9070 XT 16 GB at stock settings (PCI
 | Qwen3.8-27B IQ4_XS, 128K | `qwen38 -Cards 1 -Ctx 131072` | 62K | 1468 | 43 s | 40-47 | 11 GiB |
 
 - **Writing was measured at temperature 0**, here and in the sessions below. With the sampling the model file asks for (temperature 1.0) Qwen4 Q4 stays about as fast, 114-122 against
-  123 t/s behind 62K tokens. **Qwen3.8 on one card falls from 44 to 15-17 t/s there**: its long drafts break off sooner. Set temperature 0 in the client for the speed of the table ([numbers](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
+  123 t/s behind 62K tokens. **Qwen3.8 on one card falls from 44 to 15-17 t/s there**: its long drafts break off sooner. Temperature 0 makes runs comparable, it is not a setting to use: keep what the authors of the model recommend
+  ([numbers and recommended values](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
 - Behind short prompts Qwen4 writes 131 t/s (Q4) and 90 (Q6), NemoChonk 55.
 - Qwen3.8 writes faster where it repeats a file with changes: 109-158 t/s behind 62K and 45-61 behind 250K ([R221](docs/research/experiments/R221_packed_kv.md)). 262K is its largest context.
 - The long prompt is read once. After it the prompt cache works, and a request reads only what is new.
