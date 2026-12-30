@@ -3708,6 +3708,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.ngram_v2.n_max = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-v2-n-short"}, "N",
+        string_format("ngram-v2: where nothing longer matches, drafts of up to N tokens from what followed the last one or two tokens before; for models "
+                      "where a pass over 2-4 tokens takes hardly longer than one over a single token (default: %d, 0 = off)", params.speculative.ngram_v2.n_short),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 7) {
+                throw std::invalid_argument("ngram-v2 n-short must be between 0 and 7 inclusive");
+            }
+            params.speculative.ngram_v2.n_short = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
         {"--spec-ngram-simple-size-n"}, "N",

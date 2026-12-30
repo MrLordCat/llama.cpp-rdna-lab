@@ -840,6 +840,9 @@ $specTypes = @()
 if ($ngram) { $specTypes += 'ngram-v2'; $ngramLabel = ', ngram-v2' }
 if ($Mtp) { $specTypes += 'draft-mtp' }
 if ($specTypes.Count -gt 0) { $args_ += @('--spec-type', ($specTypes -join ',')) }
+# R236: Muse has no MTP, and a pass over 2-4 tokens takes 1 ms per token more than one over a single token (22 ms): where no long match is
+# found, up to 3 tokens from what followed the last one or two tokens before. Six tasks 52.9 -> 57.3 t/s, none slower
+if ($ngram -and $Model -eq 'muse') { $args_ += @('--spec-ngram-v2-n-short', '3') }
 if ($Mtp) {
     $draftN = 2; if (-not $p.moe) { $draftN = 3 }
     if ($Model -eq 'qwen38' -and $mtpRam) { $draftN = 8 }

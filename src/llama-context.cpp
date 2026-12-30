@@ -567,6 +567,7 @@ llama_context::llama_context(
         const uint32_t n_widths = model.arch == LLM_ARCH_NEMOCHONK && cparams.n_rs_seq > 0 && cparams.n_rs_seq < 8 ? cparams.n_rs_seq + 1 : 0u;
         tg_graph_slots_max = llama_env_u32_clamped("LLAMA_TG_GRAPH_SLOTS_TARGET",
                 std::max(tg_wide_verify ? 3u : 0u, n_widths), 0u, 8u);
+        tg_graph_slots_asked = getenv("LLAMA_TG_GRAPH_SLOTS_TARGET") != nullptr;
     }
 
     cparams.op_offload = params.op_offload;
@@ -959,7 +960,7 @@ bool llama_context::tg_graph_slots_active(const llama_ubatch & ubatch) const {
     GGML_UNUSED(ubatch);
     // D148: only the decode-shaped TG scheduler of an MTP draft context or of a target that emits h_nextn
     return tg_graph_slots_max > 0 && tg_graph_slot_max_nodes > 0 && sched_is_tg && !graph_reuse_disable &&
-           (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.embeddings_nextn || tg_wide_verify);
+           (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.embeddings_nextn || tg_wide_verify || tg_graph_slots_asked);
 }
 
 void llama_context::tg_graph_slots_reset() {

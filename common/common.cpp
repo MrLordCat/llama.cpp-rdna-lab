@@ -1701,6 +1701,15 @@ struct llama_context_params common_context_params_to_llama(const common_params &
             setenv("LLAMA_TG_SCHED_MAX_SEQ_TOKENS", n_tg.c_str(), 0);
 #endif
         }
+        // R236: short drafts change the width of nearly every pass. One graph for each width is kept: 1 to n_short + 1 rows and the long verify
+        if (has_v2 && !has_mtp && params.speculative.ngram_v2.n_short > 0 && std::getenv("LLAMA_TG_GRAPH_SLOTS_TARGET") == nullptr) {
+            const std::string n_slots = std::to_string(params.speculative.ngram_v2.n_short + 1);
+#ifdef _WIN32
+            _putenv_s("LLAMA_TG_GRAPH_SLOTS_TARGET", n_slots.c_str());
+#else
+            setenv("LLAMA_TG_GRAPH_SLOTS_TARGET", n_slots.c_str(), 0);
+#endif
+        }
     }
 
     return cparams;

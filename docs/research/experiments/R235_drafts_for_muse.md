@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | open: calculated from measured times and real probabilities, nothing built in the server |
+| State | closed (2026-12-30) by the user: a second model is the same way as DFlash and not wanted. Calculated only, nothing built |
 | Best result | **a small model with another vocabulary, Qwen3.5-0.8B in 4 bits (497 MiB): about 57 t/s by calculation instead of 44** |
-| Open question | whether 0.7 GB on one card and a second model file are worth it. That is for the user to decide: DFlash was closed because of its memory |
-| Next step | "Next", item 1 |
+| Open question | none |
+| Next step | none here. Cheaper passes of Muse itself: R236 |
 
 Harness: `build_logs/r235-muse-drafts/` (git-ignored): `corpus.py`, `save.ps1`, `coarse.py`, `agree.py`, `cross.py`, `simulate.py`. Related: [R191](R191_two_cards_one_layer.md) (both cards on every layer),
 [R225](R225_shared_draws.md) (the shared draw), [R230](R230_rdna_boosts_survey.md) §2 (DFlash, closed).
@@ -82,6 +82,8 @@ tokens (f8), its states and a compute buffer (estimated). It never needs the who
 
 ## Next
 
-1. If the user agrees: a drafter with its own vocabulary in `common/speculative.cpp`. Each token of Muse becomes the tokens of the small model with the same bytes, its candidates go back to tokens of Muse, and the sampler of the request draws from
+Not to be done unless the user asks for it.
+
+1. A drafter with its own vocabulary in `common/speculative.cpp`. Each token of Muse becomes the tokens of the small model with the same bytes, its candidates go back to tokens of Muse, and the sampler of the request draws from
    them (`common_sampler_clone_draft`). ngram-v2 keeps the first turn. First check: speed and drafts on the six texts at 128K, against `ngram-v2` alone.
 2. Three bits of the own weights only if no memory may be spent.

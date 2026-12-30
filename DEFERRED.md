@@ -27,7 +27,8 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | 2 | **Missing experts of Qwen4 on the CPU** on one card, as NemoChonk does | 7.5 of 20 ms of a target pass are missing experts; 50 us each on the CPU, 152 over the link. Prompts: a third less time at 2K tokens, half at 300-1,000 (estimates) | [R198](docs/research/experiments/R198_expert_pool.md) §5, [R208](docs/research/experiments/R208_prompt_lengths.md) §7 |
 | 3 | One kernel for the convolution before the linear attention of NemoChonk, 4 launches per layer since [R234](docs/research/experiments/R234_matrices_of_linear_attention_in_one_launch.md) | about 1% | [R189](docs/research/experiments/R189_nemochonk_small_ops.md) |
 | 4 | The first layer of Qwen4 still runs its experts the old way | not estimated | [R199](docs/research/experiments/R199_decode_kernels.md) §6 |
-| 5 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
+| 5 | **Muse Glimmer: leave weights unread that matter little for a token.** 14% of the bytes at the noise of the kernels, 23% at twice the error. Every weight would be stored in two planes, with new kernels for prompts, checks and writing and a step per layer that picks the rows. Not worth it unless the picking gets nearly free | at most 3 of 22 ms per token | [R236](docs/research/experiments/R236_muse_reads_less.md) §2 |
+| 6 | One compute buffer for all graph slots of NemoChonk | up to 0.6 GB more cached experts with MTP | [R184](docs/research/experiments/R184_nemochonk_mtp.md) |
 
 ### Reading speed and waiting
 

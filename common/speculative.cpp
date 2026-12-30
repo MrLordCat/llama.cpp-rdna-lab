@@ -2727,7 +2727,28 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
     int32_t copy_need = 0;  // tokens of the match, from n_match on
     int32_t copy_pre  = 0;  // tokens of the draft before the copy
 
+    // R236: short drafts (params.n_short). A dense model that waits for its weights checks a second token for 6% of a pass, so a guess pays from a
+    // chance of about 5% on. The guess: what followed the last two tokens, or the last one, when they stood there before. A guess belongs to a
+    // class: tokens of the context, how many of the places before that one agree with it, how many there are. How often a class is right is
+    // learned while writing, whatever the language or kind of text
+    static constexpr int32_t SHORT_K    = 2;
+    static constexpr int32_t SHORT_LOOK = 3;
+    static constexpr float   SHORT_KEEP = 400.0f; // guesses a class remembers
+    float short_min = 0.05f; // least chance that a token and all before it are right
+    struct short_rate {
+        float right = 0.6f;
+        float asked = 4.0f;
+    };
+    short_rate short_rates[SHORT_K][SHORT_LOOK + 1][SHORT_LOOK + 1];
+    struct short_index {
+        std::unordered_map<llama_token, uint32_t> head1;
+        std::unordered_map<uint64_t, uint32_t>    head2;
+        std::vector<uint32_t> prev[SHORT_K]; // like seq_info::prev
+    };
+
     struct seq_info {
+        short_index low;
+        std::vector<short_rate *> asked;             // the classes of the pending short draft, token by token
         llama_tokens h;                              // committed tokens of the sequence
         std::unordered_map<uint64_t, uint32_t> head; // hash of an n_match-gram -> its latest end position (exclusive)
         std::vector<uint32_t> prev;                  // prev[e]: previous end position with the same hash, 0 = none
@@ -2764,6 +2785,8 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
         reanchor = env == nullptr || std::atoi(env) != 0;
         const char * tr = std::getenv("LLAMA_NGRAM_V2_TRACE");
         re_trace = tr != nullptr && std::atoi(tr) != 0;
+        const char * sm = std::getenv("LLAMA_NGRAM_V2_SHORT_MIN");
+        short_min = sm != nullptr ? (float) std::atof(sm) : short_min;
     }
 
     ~common_speculative_impl_ngram_v2() override {
@@ -2790,12 +2813,45 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
         s.n_prompt = 0;
         s.last_src = -1;
         s.ptr      = -1;
+        s.low.head1.clear();
+        s.low.head2.clear();
+        for (auto & p : s.low.prev) {
+            p.assign(1, 0);
+        }
+        s.asked.clear();
+    }
+
+    static uint64_t pair_key(llama_token a, llama_token b) {
+        return (uint64_t) (uint32_t) a << 32 | (uint32_t) b;
+    }
+
+    // the last token of h ends a context of one and of two tokens
+    static void push_short(seq_info & s) {
+        const uint32_t    e = (uint32_t) s.h.size();
+        const llama_token b = s.h[e - 1], a = e > 1 ? s.h[e - 2] : LLAMA_TOKEN_NULL;
+        for (auto & p : s.low.prev) {
+            p.push_back(0);
+        }
+        if (b < 0) {
+            return;
+        }
+        uint32_t & h1 = s.low.head1[b];
+        s.low.prev[0][e] = h1;
+        h1 = e;
+        if (a >= 0) {
+            uint32_t & h2 = s.low.head2[pair_key(a, b)];
+            s.low.prev[1][e] = h2;
+            h2 = e;
+        }
     }
 
     void push(seq_info & s, llama_token tok) const {
         const int32_t m = params.n_match;
         s.h.push_back(tok);
         s.prev.push_back(0);
+        if (params.n_short > 0) {
+            push_short(s);
+        }
         const size_t e = s.h.size();
         if ((int32_t) e < m) {
             return;
@@ -2857,6 +2913,7 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
 
         sync(s, *dp.prompt, false);
         s.last_src = -1;
+        s.asked.clear();
 
         if (params.n_max <= 0 || dp.id_last < 0 || dp.n_past >= copy_from) {
             return;
@@ -2881,6 +2938,62 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
             s.last_src  = src;
             s.last_n    = (int32_t) result.size();
             s.last_base = n;
+        }
+        if (result.empty() && params.n_short > 0) {
+            draft_short(s, dp, std::min(params.n_short, n_max));
+        }
+    }
+
+    // R236, see SHORT_K
+    void draft_short(seq_info & s, common_speculative_draft_params & dp, int32_t n_max) {
+        auto & result = *dp.result;
+        const int64_t n = (int64_t) s.h.size();
+        auto tok = [&](int64_t i) -> llama_token {
+            return i < n ? s.h[i] : (i == n ? dp.id_last : result[i - n - 1]);
+        };
+        float chance = 1.0f;
+        while ((int32_t) result.size() < n_max) {
+            const int64_t     end = n + 1 + (int64_t) result.size();
+            const llama_token b = tok(end - 1), a = end > 1 ? tok(end - 2) : LLAMA_TOKEN_NULL;
+            llama_token  best = LLAMA_TOKEN_NULL;
+            short_rate * rate = nullptr;
+            for (int32_t k = 0; k < SHORT_K; ++k) {
+                uint32_t e = 0;
+                if (k == 0) {
+                    const auto it = s.low.head1.find(b);
+                    e = it != s.low.head1.end() ? it->second : 0;
+                } else if (a >= 0) {
+                    const auto it = s.low.head2.find(pair_key(a, b));
+                    e = it != s.low.head2.end() ? it->second : 0;
+                }
+                if (e == 0) {
+                    continue;
+                }
+                const llama_token t = tok(e); // e <= n: the token behind the last committed one is id_last
+                if (t < 0) {
+                    continue;
+                }
+                int32_t n_same = 0, n_seen = 0;
+                bool    same = true;
+                for (uint32_t q = s.low.prev[k][e]; q != 0 && n_seen < SHORT_LOOK; q = s.low.prev[k][q], ++n_seen) {
+                    same    = same && s.h[q] == t;
+                    n_same += same;
+                }
+                short_rate & r = short_rates[k][n_same][n_seen];
+                if (rate == nullptr || r.right*rate->asked > rate->right*r.asked) {
+                    best = t;
+                    rate = &r;
+                }
+            }
+            if (rate == nullptr) {
+                return;
+            }
+            chance *= rate->right/rate->asked;
+            if (chance < short_min) {
+                return;
+            }
+            result.push_back(best);
+            s.asked.push_back(rate);
         }
     }
 
@@ -3083,6 +3196,16 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
             return;
         }
         auto & s = sinfos[seq_id];
+        for (size_t i = 0; i < s.asked.size() && i <= n_accepted; ++i) { // what stands behind a wrong token was not judged
+            short_rate & r = *s.asked[i];
+            r.right += i < n_accepted;
+            r.asked += 1.0f;
+            if (r.asked > SHORT_KEEP) {
+                r.right *= 0.5f;
+                r.asked *= 0.5f;
+            }
+        }
+        s.asked.clear();
         if (s.last_src < 0) {
             return;
         }

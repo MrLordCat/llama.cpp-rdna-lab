@@ -375,6 +375,7 @@ struct common_params_speculative_ngram_mod {
 struct common_params_speculative_ngram_v2 {
     int32_t n_match = 12; // shortest suffix match (tokens, the sampled one included) that gives a draft
     int32_t n_max   = 63; // longest draft: with the sampled token a 64-row verify, one matmul tile
+    int32_t n_short = 0;  // R236: without such a match, up to this many tokens from what stood behind the last one or two tokens before
 };
 
 struct common_params_speculative_ngram_map {
