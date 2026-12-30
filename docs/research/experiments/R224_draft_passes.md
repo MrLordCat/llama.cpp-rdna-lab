@@ -129,7 +129,7 @@ Switch: `GGML_ROCM_MMVQ_GRID=0` = the old kernels.
 
 **Drafts under sampling** (found on 2026-12-30, done in [R225](R225_shared_draws.md)). Everything above is at temperature 0 without thinking. With thinking and the recommended sampling the same server wrote 11 instead of 44 t/s behind 62K; since R225 it writes 29.
 
-**The check beside the next draft.** `pp-beside.txt`: next to a copy like that of a check a pass takes 54-57 instead of 41 ms, and the check 0.62 instead of 0.51 s. Put into the rounds of the real runs (`overlap.py`; a draft that turns out wrong loses what was drafted behind it):
+**The check beside the next draft.** (At temperature 0. With thinking it is 6%, [R227](R227_errors_of_drafts_on_groups.md).) `pp-beside.txt`: next to a copy like that of a check a pass takes 54-57 instead of 41 ms, and the check 0.62 instead of 0.51 s. Put into the rounds of the real runs (`overlap.py`; a draft that turns out wrong loses what was drafted behind it):
 
 | t/s | now | beside |
 | --- | ---: | ---: |

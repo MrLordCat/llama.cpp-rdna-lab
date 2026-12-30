@@ -69,6 +69,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
   against 0.04). Discard it.
 - **Measure writing as a user gets it: thinking, with the sampling the model card recommends.** At temperature 0 without thinking Qwen3.8 on one card wrote 44 t/s behind 62K, as a user starts it 11 (29 since
   [R225](research/experiments/R225_shared_draws.md)), and no note before 2026-12-30 saw it. Short drafts on two cards lost up to 18%. `deep.py`, `twice.py` and `lab agent` send temperature 0; `build_logs/serve-one-card/recommended.py` does not.
+- **The width of a batch alone changes 1 to 1.5 draws in 100 at temperature 1.0.** Qwen3.8 with the same tokens in batches of 1, 2, 4 or 64: every pair of widths differs that much, most likely because K, V and the activations are rounded to 8 bits and any last digit moves
+  some of them by a whole step. So a text that parts with the same seed is no sign of a fault, and a draft cannot agree better than that. Do not count errors in a few answers: the chance of a different draw follows from the two distributions
+  ([R227](research/experiments/R227_errors_of_drafts_on_groups.md) §2).
 - After Ctrl+C PowerShell drops the rest of the line. `$env:X = 1; server; Remove-Item env:X` leaves X behind, and it cost the next run 4%. Set such variables in a script that starts the server as its own process (R225).
   Temperature 0 is for comparing runs and never advice to a user: the recommended values are in [RESULTS](RESULTS.md#one-card-475k-of-context-rocm-2026-12-28).
 - `llama-bench`: `-fa` takes 0 or 1, `-dev` and `-ts` separate with `/` (a comma starts a sweep), traces need `-v`. It is

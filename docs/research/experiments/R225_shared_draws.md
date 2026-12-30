@@ -8,7 +8,7 @@
 | Best result | Qwen3.8 on one card, thinking, the sampling its authors recommend, behind 62K tokens: **28.8 instead of 11.3 t/s**. Behind 250K: 18.8 |
 | Cost | none in quality: the full model draws from its own distribution as before (section 3). A fixed seed gives another text than before |
 | Open question | how much of the rest up to temperature 0 (44 t/s) is the text of the thinking and how much the sampling |
-| Next step | the check beside the next draft ([R224](R224_draft_passes.md) §6) |
+| Next step | none: the check beside the next draft was calculated again in [R227](R227_errors_of_drafts_on_groups.md), +6%, not built |
 
 Before: [R224](R224_draft_passes.md), [R216](R216_drafts_by_groups_in_the_server.md). Harness (git-ignored): `build_logs/r225-shared-draws/`, `build_logs/serve-one-card/recommended.py`.
 
@@ -78,5 +78,5 @@ Three questions (`llama_context`, a Python module, a refrigerator in Russian), 3
 
 ## 6. Next
 
-- **The check beside the next draft** ([R224](R224_draft_passes.md) §6). Its calculation is for drafts at temperature 0. With 17 instead of 26 tokens per check it has to be repeated on the rounds of this note.
+- **The check beside the next draft** ([R224](R224_draft_passes.md) §6). Its calculation is for drafts at temperature 0. With 17 instead of 26 tokens per check it brings 6%, see [R227](R227_errors_of_drafts_on_groups.md), which also explains where the wrong tokens come from.
 - The number of passes per draft: with thinking the MTP block is right less often, a draft of 32 tokens takes 11 to 17 passes. Section 2 says that no other way of drawing helps there.
