@@ -76,7 +76,7 @@ static __global__ void gdp_gates_kernel(const ggml_cuda_gdp_gates_args a, const 
             const int tok = i / per_tok;
             const int e   = i % per_tok;
             if (e < a.h) {
-                const float x = a.alpha[tok*a.h + e];
+                const float x = a.bias != nullptr ? gdp_opaque(a.alpha[tok*a.h + e] + a.bias[e]) : a.alpha[tok*a.h + e];
                 const float s = (x > 20.0f) ? x : logf(1.0f + expf(x));  // op_softplus
                 g[l] = gdp_opaque(s) * a.a[e];
             }

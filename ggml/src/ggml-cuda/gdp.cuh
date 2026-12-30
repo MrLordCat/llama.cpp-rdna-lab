@@ -23,9 +23,10 @@ struct ggml_cuda_gdp_inputs_args {
 static constexpr int GGML_CUDA_GDP_D = 128;
 void ggml_cuda_gdp_inputs(const ggml_cuda_gdp_inputs_args & a, int n_tok, cudaStream_t stream);
 
-// g = PAD(SOFTPLUS(alpha) * a) with r - 1 zeros behind every token, beta = SIGMOID(beta)
+// g = PAD(SOFTPLUS(alpha + bias) * a) with r - 1 zeros behind every token, beta = SIGMOID(beta)
 struct ggml_cuda_gdp_gates_args {
     const float * alpha = nullptr;  // [h, n_tok]
+    const float * bias  = nullptr;  // [h] or none
     const float * a     = nullptr;  // [h]
     const float * beta  = nullptr;  // [h*r, n_tok]
     float *       g_out = nullptr;  // [h, r, n_tok]

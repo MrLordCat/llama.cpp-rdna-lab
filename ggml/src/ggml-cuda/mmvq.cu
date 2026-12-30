@@ -1872,18 +1872,129 @@ static __global__ void mul_mat_vec_q_set(const ggml_cuda_mmvq_set set, const blo
     }
 }
 
+// R234: 2 to 4 tokens. The body is that of mul_mat_vec_q for this type and number of tokens, for the same bits: with -ffast-math
+// already a branch over the type inside of the kernel changed the order of the sums
+template <ggml_type type, int ncols_dst>
+__launch_bounds__(GGML_MMVQ_RDNA4_MC_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_set_rows(const ggml_cuda_mmvq_set set, const void * __restrict__ vy, const uint32_t ncols_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int nwarps = GGML_MMVQ_RDNA4_MC_NWARPS;
+    constexpr int rows_per_cuda_block = GGML_CUDA_MMVQ_SET_ROWS;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    int row0 = rows_per_cuda_block*blockIdx.x;
+    int m    = 0;
+    while (row0 >= set.rows[m]) {
+        row0 -= set.rows[m++];
+    }
+    const void * vx = set.x[m];
+
+    const     int tid = warp_size*threadIdx.y + threadIdx.x;
+    const     int blocks_per_row_x = ncols_x / qk;
+    constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
+
+    // partial sum for each thread
+    float tmp[ncols_dst][rows_per_cuda_block] = {{0.0f}};
+    const block_q8_1 * y = (const block_q8_1 *) vy;
+    const int kbx_offset = row0*stride_row_x;
+
+#pragma unroll 2
+    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (tid % (qi/vdr));
+
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp[j][i] += vec_dot_q_cuda(
+                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            }
+        }
+    }
+
+    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
+
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y == 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+                for (int l = 0; l < nwarps-1; ++l) {
+                    tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                }
+            }
+        }
+    }
+    if (threadIdx.y > 0) {
+        return;
+    }
+
+    float *   dst            = set.dst[m] + row0;
+    const int stride_col_dst = set.step[m];
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            tmp[j][i] = warp_reduce_sum<warp_size>(tmp[j][i]);
+        }
+        if (threadIdx.x < rows_per_cuda_block) {
+            dst[j*stride_col_dst + threadIdx.x] = tmp[j][threadIdx.x];
+        }
+    }
+}
+
+static_assert(GGML_CUDA_MMVQ_SET_ROWS == GGML_MMVQ_RDNA4_MC_ROWS, "the rows of a block of mul_mat_vec_q");
+
 bool ggml_cuda_mmvq_set_supported(const int device, const ggml_type type) {
     const auto & info = ggml_cuda_info().devices[device];
     return get_device_table_id(info.cc) == MMVQ_PARAMETERS_RDNA4 && info.warp_size == 32 &&
         (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K);
 }
 
-void ggml_cuda_mmvq_set_launch(const ggml_cuda_mmvq_set & set, const int n, const void * vy, const int ncols_x, cudaStream_t stream) {
+void ggml_cuda_mmvq_set_launch(const ggml_cuda_mmvq_set & set, const int n, const void * vy, const int ncols_x, const int n_tok, const int stride_y, cudaStream_t stream) {
     int blocks = 0;
     for (int m = 0; m < n; ++m) {
         blocks += set.rows[m];
     }
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    if (n_tok > 1) {
+        const auto launch = [&](auto type, auto t) {
+            mul_mat_vec_q_set_rows<decltype(type)::value, decltype(t)::value><<<dim3(blocks / GGML_CUDA_MMVQ_SET_ROWS, 1, 1), dim3(warp_size, GGML_MMVQ_RDNA4_MC_NWARPS, 1), 0, stream>>>(
+                set, vy, ncols_x, ncols_x / ggml_blck_size(decltype(type)::value), stride_y);
+        };
+        const auto launch_type = [&](auto t) {
+            if (set.type[0] == GGML_TYPE_Q8_0) {
+                launch(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, t);
+            } else {
+                launch(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}, t);
+            }
+        };
+        switch (n_tok) {
+            case 2: launch_type(std::integral_constant<int, 2>{}); break;
+            case 3: launch_type(std::integral_constant<int, 3>{}); break;
+            case 4: launch_type(std::integral_constant<int, 4>{}); break;
+            default: GGML_ABORT("fatal error");
+        }
+        return;
+    }
     mul_mat_vec_q_set<<<dim3(blocks, 1, 1), dim3(warp_size, MMVQ_SET_NWARPS, 1), 0, stream>>>(
         set, (const block_q8_1 *) vy, ncols_x);
 }

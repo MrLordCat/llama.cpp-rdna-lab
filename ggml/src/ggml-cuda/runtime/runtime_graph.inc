@@ -344,7 +344,9 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 //   MMVQ_BIAS              try_fuse: MUL_MAT[_ID] + bias ADD[_ID] in one MMVQ launch (2 nodes)
 //   MMF_BIAS               try_fuse: the same pattern in one MMVF launch (2 nodes)
 //   QKV_STORE              ggml_cuda_try_qkv_store_fuse: QK-norm, RoPE and the cache rows of K and V for one token (R191)
-//   MMVQ_SET               ggml_cuda_try_mmvq_set_fuse: up to 4 x MUL_MAT(q8_0 / q6_K) with one src1 of one row (R191)
+//   MMVQ_SET               ggml_cuda_try_mmvq_set_fuse: up to 6 x MUL_MAT(q8_0 / q6_K) with one src1 of one row (R191)
+//   MMVQ_SET_ROWS          the same with 2 to 4 rows (R234)
+//   MMVQ_SET_CONCAT        in either: two CONCATs that join three of the products (R234)
 //   XCHG_NORM              ggml_cuda_xchg_norm_match / try_fuse: XCHG(SUM) [-> RMS_NORM -> MUL] -> ADD -> RMS_NORM -> MUL (R191, R192)
 //   RMS_NORM_MUL_ADD       ggml_cuda_can_fuse / try_fuse: RMS_NORM -> MUL -> ADD (ggml_cuda_op_rms_norm_fused_add)
 //   RMS_NORM_MUL           ggml_cuda_can_fuse / try_fuse: RMS_NORM -> MUL (ggml_cuda_op_rms_norm_fused)
@@ -3260,7 +3262,7 @@ static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_c
 
 // R189: the small operations around the delta net of NemoChonk (build_gdp, gdp.cuh). Decode-sized batches.
 //   GDP_INPUTS  RMS_NORM, SCALE, PAD (q), RMS_NORM, SCALE (k), PAD (u)
-//   GDP_GATES   UNARY(SOFTPLUS), MUL, PAD (g), UNARY(SIGMOID) (beta)
+//   GDP_GATES   [ADD,] UNARY(SOFTPLUS), MUL, PAD (g), UNARY(SIGMOID) (beta)
 //   GDP_OUTPUT  CONT, UNARY(SILU), MUL, RMS_NORM, MUL, and the q8_1 copy for the next matmul
 // GGML_CUDA_GDP_FUSE=0 turns them off. Returns the number of nodes after i that are done too.
 static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
@@ -3273,7 +3275,10 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
     constexpr int64_t max_tok = 32;
     const ggml_tensor * first = cg->nodes[i];
     const bool inputs = first->op == GGML_OP_RMS_NORM && first->ne[0] == D && first->ne[2] == 1;
-    const bool gates  = first->op == GGML_OP_UNARY && ggml_get_unary_op(first) == GGML_UNARY_OP_SOFTPLUS;
+    // R234: with the ADD of a bias in front
+    const int  i_soft = first->op == GGML_OP_ADD ? ggml_cuda_hc_seg_next(cg, i + 1) : i;
+    const bool gates  = i_soft < cg->n_nodes && cg->nodes[i_soft]->op == GGML_OP_UNARY && ggml_get_unary_op(cg->nodes[i_soft]) == GGML_UNARY_OP_SOFTPLUS &&
+        (i_soft == i || cg->nodes[i_soft]->src[0] == first);
     const bool output = first->op == GGML_OP_CONT && first->src[0]->op == GGML_OP_VIEW && first->src[0]->ne[0] == V;
     if (!enabled || !(inputs || gates || output) || first->type != GGML_TYPE_F32) {
         return 0;
@@ -3281,7 +3286,7 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
     // the launched nodes from i on
     const ggml_tensor * n[6];
     int idx[6];
-    const int count = inputs ? 6 : gates ? 4 : 5;
+    const int count = inputs ? 6 : gates ? (i_soft == i ? 4 : 5) : 5;
     for (int k = 0, j = i; k < count; k++) {
         if (j >= cg->n_nodes || cg->nodes[j]->type != GGML_TYPE_F32) {
             return 0;
@@ -3367,7 +3372,18 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
         if (ggml_cuda_fusion_skipped("GDP_GATES")) {
             return 0;
         }
-        const ggml_tensor * alpha = n[0]->src[0];
+        const ggml_tensor * bias = nullptr;
+        if (i_soft != i) {
+            bias = n[0]->src[1];
+            if (!once(n[0]) || !whole(bias, n[0]->ne[0]) || bias->op != GGML_OP_NONE || !ggml_are_same_shape(n[0]->src[0], n[0])) {
+                return 0;
+            }
+            for (int k = 0; k < 4; k++) {
+                n[k]   = n[k + 1];
+                idx[k] = idx[k + 1];
+            }
+        }
+        const ggml_tensor * alpha = bias != nullptr ? first->src[0] : n[0]->src[0];
         const int64_t H = alpha->ne[0], T = alpha->ne[1];
         const ggml_tensor * w = n[1]->src[1];
         const int64_t R = n[2]->ne[1];
@@ -3379,6 +3395,7 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
         }
         ggml_cuda_gdp_gates_args a;
         a.alpha = (const float *) alpha->data;
+        a.bias  = bias != nullptr ? (const float *) bias->data : nullptr;
         a.a     = (const float *) w->data;
         a.beta  = (const float *) n[3]->src[0]->data;
         a.g_out = (float *) n[2]->data;
@@ -3833,18 +3850,20 @@ static int ggml_cuda_try_gate_add_fuse(ggml_backend_cuda_context * cuda_ctx, ggm
     return 4;
 }
 
-// R191: neighbours that multiply the same activation of one token, with nothing but views between them, in one launch
+// R191: neighbours that multiply the same activation, with nothing but views between them, in one launch. One token, or 2 to 4 (R234)
 static int ggml_cuda_try_mmvq_set_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int64_t n_tok = cgraph->nodes[i]->op == GGML_OP_MUL_MAT ? cgraph->nodes[i]->ne[1] : 0;
     const auto fits = [&](const ggml_tensor * t) {
         const ggml_tensor * w = t->src[0];
         const ggml_tensor * x = t->src[1];
         return t->op == GGML_OP_MUL_MAT && ggml_cuda_mmvq_set_supported(cuda_ctx->device, w->type) &&
-            t->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && ggml_nrows(x) == 1 && ggml_nrows(w) == w->ne[1] &&
+            t->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && x->ne[1] == n_tok && ggml_nrows(x) == n_tok && ggml_nrows(w) == w->ne[1] &&
+            (n_tok == 1 || (w->type == cgraph->nodes[i]->src[0]->type && w->ne[1] % GGML_CUDA_MMVQ_SET_ROWS == 0 && ggml_is_contiguous(t))) &&
             ggml_is_contiguous(w) && ggml_is_contiguous(x) && w->buffer != nullptr &&
             !ggml_backend_buft_is_cuda_split(w->buffer->buft) &&
             ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
     };
-    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || ggml_cuda_fusion_skipped("MMVQ_SET") || !fits(cgraph->nodes[i])) {
+    if (n_tok < 1 || n_tok > GGML_CUDA_MMVQ_SET_MAX_TOK || ggml_cuda_fusion_skipped(n_tok > 1 ? "MMVQ_SET_ROWS" : "MMVQ_SET") || !fits(cgraph->nodes[i])) {
         return 0;
     }
     ggml_tensor * set[GGML_CUDA_MMVQ_SET_MAX] = { cgraph->nodes[i] };
@@ -3867,8 +3886,45 @@ static int ggml_cuda_try_mmvq_set_fuse(ggml_backend_cuda_context * cuda_ctx, ggm
     if (n < 2 || (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_GLU)) {
         return 0;
     }
-    ggml_cuda_mul_mat_vec_q_set(*cuda_ctx, set, n);
-    ggml_cuda_fusion_trace("MMVQ_SET");
+    float * dst [GGML_CUDA_MMVQ_SET_MAX];
+    int     step[GGML_CUDA_MMVQ_SET_MAX];
+    for (int m = 0; m < n; ++m) {
+        dst [m] = (float *) set[m]->data;
+        step[m] = (int) (set[m]->nb[1] / sizeof(float));
+    }
+    // R234: CONCAT(CONCAT(a, b), c) of three of them that nobody else reads (Q, K and V of linear attention): their rows go right there
+    const int           j2    = j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CONCAT ? ggml_cuda_hc_seg_next(cgraph, j + 1) : cgraph->n_nodes;
+    const ggml_tensor * inner = j2 < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+    const ggml_tensor * outer = j2 < cgraph->n_nodes ? cgraph->nodes[j2] : nullptr;
+    if (outer != nullptr && outer->op == GGML_OP_CONCAT && outer->src[0] == inner && ggml_get_op_params_i32(inner, 0) == 0 && ggml_get_op_params_i32(outer, 0) == 0 &&
+            ggml_cuda_gdn_single_use(cgraph, inner) && outer->type == GGML_TYPE_F32 && ggml_is_contiguous(outer) && outer->ne[1] == n_tok && ggml_nrows(outer) == n_tok &&
+            !ggml_cuda_fusion_skipped("MMVQ_SET_CONCAT")) {
+        const ggml_tensor * part[3] = { inner->src[0], inner->src[1], outer->src[1] };
+        int64_t offs[GGML_CUDA_MMVQ_SET_MAX];
+        bool    ok = true;
+        for (int m = 0; m < n; ++m) {
+            int64_t at = 0;
+            int     p  = 0;
+            for (; p < 3 && part[p] != set[m]; ++p) {
+                at += part[p]->ne[0];
+            }
+            offs[m] = p < 3 ? at : -1;
+            ok = ok && (p < 3 ? ggml_cuda_gdn_single_use(cgraph, set[m]) : !ggml_cuda_r172_overlap(outer, set[m]));
+        }
+        if (ok && std::count_if(offs, offs + n, [](int64_t o) { return o >= 0; }) == 3) {
+            for (int m = 0; m < n; ++m) {
+                if (offs[m] >= 0) {
+                    dst [m] = (float *) outer->data + offs[m];
+                    step[m] = (int) outer->ne[0];
+                }
+            }
+            last = j2;
+            ggml_cuda_fusion_trace("MMVQ_SET_CONCAT");
+        }
+    }
+    ggml_cuda_mul_mat_vec_q_set(*cuda_ctx, set, n, dst, step);
+    ggml_cuda_moe_tail_trace(n == 6 ? "MMVQ_SET fused (6)" : "MMVQ_SET fused (2 to 5)", set[0]);
+    ggml_cuda_fusion_trace(n_tok > 1 ? "MMVQ_SET_ROWS" : "MMVQ_SET");
     return last - i;
 }
 

@@ -536,15 +536,17 @@ void ggml_cuda_mul_mat_vec_q(
         ne03,              ne3,           s03, s13,              s3,               ids_stride, q3k_padded_storage, stream);
 }
 
-void ggml_cuda_mul_mat_vec_q_set(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
+void ggml_cuda_mul_mat_vec_q_set(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n, float * const * dst, const int * step) {
     GGML_ASSERT(n > 0 && n <= GGML_CUDA_MMVQ_SET_MAX);
 
     const ggml_tensor * src1   = nodes[0]->src[1];
     cudaStream_t        stream = ctx.stream();
 
     const int64_t ne10        = src1->ne[0];
+    const int64_t n_tok       = src1->ne[1];
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    const size_t  q8_bytes    = ne10_padded*sizeof(block_q8_1)/QK8_1;
+    const size_t  q8_bytes    = n_tok*ne10_padded*sizeof(block_q8_1)/QK8_1;
+    GGML_ASSERT(n_tok <= GGML_CUDA_MMVQ_SET_MAX_TOK && ggml_nrows(src1) == n_tok);
 
     bool   hit      = false;
     bool   produced = false;
@@ -555,20 +557,21 @@ void ggml_cuda_mul_mat_vec_q_set(ggml_backend_cuda_context & ctx, ggml_tensor * 
         y = y_pool.alloc(q8_bytes);
     }
     if (!hit) {
-        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, y, nodes[0]->src[0]->type, ne10, ne10, ne10, ne10, ne10_padded,
-            1, 1, 1, stream);
+        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, y, nodes[0]->src[0]->type, ne10, ne10, ne10*n_tok, ne10*n_tok, ne10_padded,
+            n_tok, 1, 1, stream);
     }
 
     ggml_cuda_mmvq_set set{};
     for (int m = 0; m < n; ++m) {
-        const ggml_tensor * dst = nodes[m];
-        GGML_ASSERT(dst->src[1] == src1 && dst->type == GGML_TYPE_F32);
-        set.x   [m] = dst->src[0]->data;
-        set.dst [m] = (float *) dst->data;
-        set.rows[m] = (int) dst->src[0]->ne[1];
-        set.type[m] = dst->src[0]->type;
+        const ggml_tensor * node = nodes[m];
+        GGML_ASSERT(node->src[1] == src1 && node->type == GGML_TYPE_F32);
+        set.x   [m] = node->src[0]->data;
+        set.dst [m] = dst[m];
+        set.rows[m] = (int) node->src[0]->ne[1];
+        set.step[m] = step[m];
+        set.type[m] = node->src[0]->type;
     }
-    ggml_cuda_mmvq_set_launch(set, n, y, (int) ne10, stream);
+    ggml_cuda_mmvq_set_launch(set, n, y, (int) ne10, (int) n_tok, (int) (ne10_padded / QK8_1), stream);
 }
 
 void ggml_cuda_op_mul_mat_vec_q(

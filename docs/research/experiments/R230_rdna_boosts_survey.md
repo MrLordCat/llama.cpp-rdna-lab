@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| State | open: candidates 1 ([R232](R232_text_stays_text.md)) and 2 ([R233](R233_weights_in_the_compute_buffer.md)) are in; the others are read and compared, not ported or measured here |
+| State | open: candidates 1 ([R232](R232_text_stays_text.md)), 2 ([R233](R233_weights_in_the_compute_buffer.md)) and 3 ([R234](R234_matrices_of_linear_attention_in_one_launch.md)) are in, the fork had 4 already; 5 is read, not measured here |
 | Best result | five candidates (section 1), two of them with the same bits and a measured gain at the neighbour |
 | Open question | whether DFlash is opened again for Muse Glimmer. It is closed by decision of the user, and nothing else found here makes that model much faster |
 | Next step | "Next", item 1 |
@@ -37,7 +37,7 @@ On one R9700, UD-Q4_K_XL, q8_0 KV, the neighbour writes 37 t/s without a drafter
 
 - Neighbouring matmuls of the same activation are joined already, up to four of them and for one token only (`MMVQ_SET`, [R191](R191_two_cards_one_layer.md)); the first version of this note said that no fusion does it.
   `src/models/nemochonk.cpp` puts other nodes between Q, K, V, gate, alpha and beta, and a pass that checks drafts has 2 to 4 tokens.
-- The two norms of candidate 4 follow each other in the graph of `src/models/muse-glimmer.cpp`, on both cards as well.
+- The two norms of candidate 4 follow each other in the graph of `src/models/muse-glimmer.cpp`, on both cards as well. There `XCHG_NORM` (R191) has them in one launch, which the first version of this note missed.
 - The server cuts the whole rendered chat into tokens with special tokens on (`tokenize_input_prompts(..., true, true)`), so such a string in a file that a tool reads becomes a real token. Seen in the code, not tried.
 - The range check skipped every leaf, as the neighbour's did before the fix. A fusion of the fork that does not use it gave wrong answers for the same reason ([R233](R233_weights_in_the_compute_buffer.md)).
 
@@ -50,7 +50,7 @@ On one R9700, UD-Q4_K_XL, q8_0 KV, the neighbour writes 37 t/s without a drafter
 
 ## Next
 
-1. Candidates 1 and 2 are done ([R232](R232_text_stays_text.md), [R233](R233_weights_in_the_compute_buffer.md)).
-2. Candidates 3 and 4, with the same texts before and after.
+1. Candidates 1 to 3 are done ([R232](R232_text_stays_text.md), [R233](R233_weights_in_the_compute_buffer.md), [R234](R234_matrices_of_linear_attention_in_one_launch.md)). Candidate 3 brought 2.5-3% here.
+2. Candidate 4 is not needed: on two cards `XCHG_NORM` joins the two norms already (R234 §4).
 3. The share of the indexer in a NemoChonk step behind 256K and more. Candidate 5 only if it is worth it.
 4. DFlash only after a decision of the user.

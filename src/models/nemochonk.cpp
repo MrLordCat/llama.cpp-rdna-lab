@@ -714,17 +714,25 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     // R189: in a small batch the matmuls that feed the small operations run first, so that these operations are neighbours and a
     // backend can merge them. Prompts keep the order that needs less memory.
+    // R234: all six next to each other, for a backend that computes neighbours with one activation in one launch
     ggml_tensor * beta  = build_lora_mm(l.ssm_beta, x);
-    ggml_tensor * alpha = ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b);
+    ggml_tensor * alpha = build_lora_mm(l.ssm_alpha, x);
     ggml_tensor * gate  = build_lora_mm(l.wqkv_gate, x);
+    ggml_tensor * mm_q  = build_lora_mm(l.wq, x);
+    ggml_tensor * mm_k  = build_lora_mm(l.wk, x);
+    ggml_tensor * mm_v  = build_lora_mm(l.wv, x);
     if (n_tokens <= 32) {
-        ggml_build_forward_expand(gf, beta);
-        ggml_build_forward_expand(gf, alpha);
-        ggml_build_forward_expand(gf, gate);
+        for (ggml_tensor * t : { beta, alpha, gate, mm_q, mm_k, mm_v }) {
+            ggml_build_forward_expand(gf, t);
+        }
     }
+    alpha = ggml_add(ctx0, alpha, l.ssm_dt_b);
 
-    ggml_tensor * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    ggml_tensor * qkv = ggml_concat(ctx0, mm_q, mm_k, 0);
+    qkv = ggml_concat(ctx0, qkv, mm_v, 0);
+    if (n_tokens <= 32) {
+        ggml_build_forward_expand(gf, qkv);
+    }
     qkv = ggml_reshape_3d(ctx0, qkv, n_ch, t, s);
     cb(qkv, "qkv_mixed", il);
 

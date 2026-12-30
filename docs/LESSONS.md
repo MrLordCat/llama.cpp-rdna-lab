@@ -162,6 +162,7 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - q8_0 KV drops NemoChonk to dense attention (561 t/s); use `f8_e4m3`. NVFP4 files ran at 79 t/s on ROCm 7.2.
 - Bit-exact kernels under `-ffast-math`: `#pragma clang fp reassociate(off)`, `fmaf`, and `asm volatile("" : "+v"(v))`. Pin a value only where
   the original wrote it to memory: inside one expression of the original the compiler reorders too (`silu(x) * y`, R189).
+  A copy of a kernel gives its bits only with the same body for one type: a branch over the type inside of it changed the sums (R234).
 - The compiler does not fuse a square with the first addition when a loop lies between them. Written as one expression it does, and the last bit changes: `#pragma clang fp
   contract(off)` around the square. To find the order of a sum, try all orders against the old kernel in a small test, 24 for four terms (R199).
 - **A fusion that fits only one of two graph shapes must give the exact bits of the nodes.** With and without rollback snapshots the graphs differ, and so did the text (R199).
