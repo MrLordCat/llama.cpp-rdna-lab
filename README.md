@@ -11,8 +11,9 @@ and a 95B MoE model, two cards make it fast. One script picks the settings for y
 | Qwen3.8-27B, a dense model | 262K of context, writes 23-32 t/s behind 250K tokens | 262K of context, writes 74 t/s behind 233K |
 | Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 37 t/s |
 
-ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, temperature 0, with MTP except for NemoChonk on one card and Muse Glimmer. The conditions are under [Results](#results).
-Thinking and with the sampling its authors recommend, Qwen3.8 on one card writes 18-29 t/s behind 250K tokens.
+ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, with MTP except for NemoChonk on one card and Muse Glimmer. The conditions are under [Results](#results).
+The speeds were measured at temperature 0, which makes runs comparable. The server itself uses the sampling that the authors of the model put into its file: with it, and thinking,
+Qwen3.8 on one card writes 18-29 t/s behind 250K tokens.
 
 ## What is different
 
@@ -80,7 +81,9 @@ old tool results cleared. All times are measured at the client.
 | Muse Glimmer 1.5 30B Q6_K_XL | - | 128K | 80K | 1838 | 44 s | 0.7 s / 14 s | 42 | 4 min 4 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | - | **475K** | 435K | 1052 | 6 min 54 s | 1.4 s / 31 s | 37 | 5 min 26 s |
 
-These sessions ran at temperature 0 and, for Qwen, without thinking. **As a user gets it**, thinking and with the recommended sampling, up to 2,048 tokens of thinking per answer (Qwen3.8 8,192), 128K of context, MTP (2026-12-30):
+**These sessions ran at temperature 0**, Qwen without thinking, NemoChonk and Muse Glimmer with `reasoning_effort` low. These are settings of the bench, not of the server.
+
+**As a user gets it**, thinking and with the recommended sampling, up to 2,048 tokens of thinking per answer (Qwen3.8 8,192), 128K of context, MTP (2026-12-30):
 
 | Model | Cards | First prompt, tokens | Reading it, t/s | Next answer starts: typical / worst | Writing: short / long answer, t/s | Work after the first prompt |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -88,6 +91,7 @@ These sessions ran at temperature 0 and, for Qwen, without thinking. **As a user
 | Qwen3.8-27B IQ4_XS | **1** | 47K | 1564 | 0.6 s / 20 s | 43 / 37 | 8 min 44 s, 21K tokens written |
 
 Both made all 13 tool calls as asked and recalled every record ([details](docs/research/experiments/R226_thinking_with_tools.md#5-agent-sessions-with-thinking)).
+NemoChonk and Muse Glimmer have no such session yet. Outside of a session NemoChonk on two cards writes 83 t/s behind 62K tokens with these settings ([table](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
 
 - **MTP** (`-Mtp`) is the model's own draft head. Qwen4 writes about 1.5x faster with it, Qwen3.8 1.7x, NemoChonk 1.25x. It takes VRAM: with Qwen4 Q6 on two cards it does not fit.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the client cleared three old tool
