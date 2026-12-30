@@ -4696,6 +4696,54 @@ static void test_developer_role_to_system_workaround() {
     }
 }
 
+// R226: every template has its own levels of reasoning, a client asks for any of them
+static void test_reasoning_effort() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto levels = [](const std::string & allowed, const std::string & by_default, bool can_be_off) {
+        const std::string source =
+            "{%- set effort = reasoning_effort | default('" + by_default + "', true) -%}\n"
+            "{%- if effort not in [" + allowed + "] -%}{{- raise_exception('unknown effort') -}}{%- endif -%}\n" +
+            std::string(can_be_off ? "{%- if enable_thinking is defined and not enable_thinking -%}{{- 'off ' -}}{%- endif -%}\n" : "") +
+            "{{- '<' + effort + '>' -}}\n"
+            "{%- for message in messages -%}{{- message.role + ':' + message.content + '\n' -}}{%- endfor -%}\n"
+            "{%- if add_generation_prompt -%}{{- 'assistant:' -}}{%- endif -%}";
+        return common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, source));
+    };
+    const auto check = [](const common_chat_templates_ptr & tmpls, const std::string & effort, const std::string & want) {
+        assert_equals(want, common_chat_templates_reasoning_effort(tmpls.get(), effort, false));
+    };
+
+    const auto low_high_max = levels("'low', 'high', 'max'", "high", false);  // NemoChonk
+    check(low_high_max, "none",    "low");  // it always thinks
+    check(low_high_max, "minimal", "low");
+    check(low_high_max, "low",     "low");
+    check(low_high_max, "medium",  "");     // high, its default
+    check(low_high_max, "high",    "");
+    check(low_high_max, "xhigh",   "max");
+    check(low_high_max, "max",     "max");
+
+    const auto low_high_xhigh = levels("'low', 'high', 'xhigh'", "high", true);  // Qwen4
+    check(low_high_xhigh, "none",  "none");
+    check(low_high_xhigh, "off",   "none");
+    check(low_high_xhigh, "low",   "low");
+    check(low_high_xhigh, "xhigh", "xhigh");
+    check(low_high_xhigh, "max",   "xhigh");  // nothing above it
+
+    const auto no_levels = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr,
+        "{%- for message in messages -%}{{- message.role + ':' + message.content -}}{%- endfor -%}"));
+    check(no_levels, "high", "");
+    check(no_levels, "none", "");
+
+    bool refused = false;
+    try {
+        common_chat_templates_reasoning_effort(low_high_max.get(), "a lot", false);
+    } catch (const std::invalid_argument &) {
+        refused = true;
+    }
+    assert_equals(true, refused);
+}
+
 static void test_msg_diffs_compute() {
     LOG_DBG("%s\n", __func__);
     {
@@ -4847,6 +4895,7 @@ int main(int argc, char ** argv) {
 #endif
     {
         test_msg_diffs_compute();
+        test_reasoning_effort();
         test_msgs_oaicompat_json_conversion();
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();

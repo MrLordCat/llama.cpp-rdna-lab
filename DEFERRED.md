@@ -50,6 +50,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | Muse answers a chat request with a GBNF grammar with HTTP 500 | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §6 |
 | **`llama-bench` stops on Muse Glimmer with "the two devices lost each other"**, 4 of 4 full sets, after 6-10 new contexts. The server, with one context, did not stop in 14 runs | [R206](docs/research/experiments/R206_tests_again.md) §6 |
 | NemoChonk with MTP on two cards spills 235 MiB when the desktop holds next to nothing (54 MiB on 2026-12-29, 461 the day before): the plan of `serve.ps1` then gives 350-650 MiB more to the expert arenas and ends at 15,361 / 15,385 MiB. Answers are right, the speed was not compared | [R217](docs/research/experiments/R217_looped_qwen4.md) §6 |
+| **The CPU build crashes on models with IQ4 weights** (Qwen3.8 IQ4_XS): GCC for Windows puts a 32-byte AVX value on a stack that is only aligned to 16 bytes, in `ggml_gemv_iq4_nl_8x8_q8_0`. `--no-repack` avoids the kernel. The likely fix is the assembler flag `-muse-unaligned-vector-move` for this compiler, not tried. ROCm and Vulkan are not affected | [R226](docs/research/experiments/R226_thinking_with_tools.md) §4 |
 | An exchange between the cards that takes more than 1 s stops the server | [R191](docs/research/experiments/R191_two_cards_one_layer.md) |
 | The gate does not cover the halves under `LLAMA_TP=1` (Qwen3.8, Muse); they were compared by hand | [R202](docs/research/experiments/R202_halves_and_three_bugs.md) §5 |
 

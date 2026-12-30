@@ -1341,12 +1341,35 @@ json oaicompat_chat_params_parse(
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
 
+    // D038: no thinking in requests with tools. On by default until R226: it was made for a 3-bit Qwen3.6 that spent short answers on thinking
     if (!inputs.tools.empty() &&
             inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
             !chat_template_kwargs_object.contains("enable_thinking") &&
-            server_env_flag_enabled("LLAMA_SERVER_TOOL_CALL_THINKING_GUARD", true)) {
+            server_env_flag_enabled("LLAMA_SERVER_TOOL_CALL_THINKING_GUARD", false)) {
         inputs.chat_template_kwargs["enable_thinking"] = "false";
         inputs.enable_thinking = false;
+    }
+
+    // R226: reasoning_effort as OpenAI clients send it, or reasoning.effort of the Responses API. chat_template_kwargs of the request goes first
+    std::string effort = json_value(body, "reasoning_effort", std::string());
+    if (effort.empty() && body.contains("reasoning") && body.at("reasoning").is_object()) {
+        effort = json_value(body.at("reasoning"), "effort", std::string());
+    }
+    if (!effort.empty() && opt.use_jinja && !chat_template_kwargs_object.contains("reasoning_effort")) {
+        const std::string level = common_chat_templates_reasoning_effort(opt.tmpls.get(), effort, !inputs.tools.empty());
+        inputs.chat_template_kwargs.erase("reasoning_effort");  // of the command line
+        if (level == "none") {
+            if (!chat_template_kwargs_object.contains("enable_thinking")) {
+                inputs.chat_template_kwargs["enable_thinking"] = "false";
+            }
+        } else if (!level.empty()) {
+            // a template that can switch thinking off refuses a level together with enable_thinking = false
+            const auto thinking = inputs.chat_template_kwargs.find("enable_thinking");
+            const bool on       = thinking == inputs.chat_template_kwargs.end() ? inputs.enable_thinking : thinking->second != "false";
+            if (on || common_chat_templates_source(opt.tmpls.get()).find("enable_thinking") == std::string::npos) {
+                inputs.chat_template_kwargs["reasoning_effort"] = json(level).dump();
+            }
+        }
     }
 
     // parse the "enable_thinking" kwarg to override the default value

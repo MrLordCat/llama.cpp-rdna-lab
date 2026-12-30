@@ -15,6 +15,8 @@
 
 #include "nlohmann/json.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -2566,6 +2568,67 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         LOG_DBG("Parsed message: %s\n", common_chat_msgs_to_json_oaicompat({ msg }).at(0).dump().c_str());
     }
     return msg;
+}
+
+std::string common_chat_templates_reasoning_effort(const common_chat_templates * chat_templates, const std::string & effort, bool has_tools) {
+    GGML_ASSERT(chat_templates != nullptr);
+    static const std::array<std::string, 6> names = { "minimal", "low", "medium", "high", "xhigh", "max" };
+
+    const auto & tmpl = has_tools && chat_templates->template_tool_use ? *chat_templates->template_tool_use : *chat_templates->template_default;
+    const auto & src  = tmpl.source();
+
+    const bool off = effort == "none" || effort == "off";
+    if (off && src.find("enable_thinking") != std::string::npos) {
+        return "none";
+    }
+    // a model that always thinks gets its lowest level
+    const auto it = std::find(names.begin(), names.end(), off ? names.front() : effort);
+    if (it == names.end()) {
+        throw std::invalid_argument("reasoning_effort must be none, minimal, low, medium, high, xhigh or max, but got: " + effort);
+    }
+    if (src.find("reasoning_effort") == std::string::npos) {
+        return "";
+    }
+
+    // what the template takes depends on the template only: try every level once with a short chat
+    enum level { REFUSED, TAKEN, DEFAULT };
+    static std::mutex mutex;
+    static std::map<std::string, std::array<level, names.size()>> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    auto known = cache.find(src);
+    if (known == cache.end()) {
+        autoparser::generation_params params;
+        params.messages              = json::array({ { { "role", "user" }, { "content", "test" } } });
+        params.enable_thinking       = true;
+        params.add_generation_prompt = true;
+        const auto render = [&](const json & extra) -> std::optional<std::string> {
+            params.extra_context = extra;
+            try {
+                return common_chat_template_direct_apply_impl(tmpl, params);
+            } catch (const std::exception &) {
+                return std::nullopt;
+            }
+        };
+        const auto by_default = render(json::object());
+        std::array<level, names.size()> levels;
+        for (size_t i = 0; i < names.size(); i++) {
+            const auto prompt = render({ { "reasoning_effort", names[i] } });
+            levels[i] = !prompt ? REFUSED : prompt == by_default ? DEFAULT : TAKEN;
+        }
+        known = cache.emplace(src, levels).first;
+    }
+
+    const auto & levels = known->second;
+    const int    want   = (int) (it - names.begin());
+    int          best   = want;
+    while (best < (int) names.size() && levels[best] == REFUSED) {
+        best++;
+    }
+    if (best == (int) names.size()) {
+        for (best = want; best >= 0 && levels[best] == REFUSED; best--) {}
+    }
+    return best < 0 || levels[best] == DEFAULT ? "" : names[best];
 }
 
 std::map<std::string, bool> common_chat_templates_get_caps(const common_chat_templates * chat_templates) {

@@ -2,9 +2,11 @@
 
 Date: 2026-05-27
 
-Status: implemented, built, measured, and promoted to the default server-side
-guard for tool-call requests. This is a quality/agent-behavior compensation
-route, not a TPS route.
+Status: **off by default since [R226](../experiments/R226_thinking_with_tools.md)
+(2026-12-30)**; `LLAMA_SERVER_TOOL_CALL_THINKING_GUARD=1` turns it on. The
+current models call their tools with thinking as well. Before that it was the
+default server-side guard for tool-call requests: a quality/agent-behavior
+compensation route for Qwen3.6 at 3 bits, not a TPS route.
 
 ## Trigger
 

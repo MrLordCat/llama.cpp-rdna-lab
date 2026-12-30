@@ -274,6 +274,7 @@ These are diagnostic-only and have no effect on results.
 | Var | Purpose |
 | --- | --- |
 | `LLAMA_CACHE` | server cache directory |
+| `LLAMA_SERVER_TOOL_CALL_THINKING_GUARD` | D038, **off by default since R226**: `1` renders requests with tools without thinking unless the client names `enable_thinking` |
 | `LLAMA_SERVER_TOKEN_CACHE` | R178, default on: a chat request repeats the whole conversation, so the server keeps the tokens of the pieces between messages (cut at a special token of the template, BPE vocabularies, prompts from 16 KiB, 64 MiB of pieces) and tokenizes only the new ones: 612 -> 12 ms per request at 470K tokens. `0` off; `verify` also tokenizes the whole text and logs whether the tokens are the same |
 | `LLAMA_STATE_PARK` | R183, default on: a chat that leaves the slot stays in the KV cache, and only the blocks of 1024 rows that another request overwrites are copied to RAM (one slot, no SWA, flash attention): 1281 -> 49 ms per switch at 431K tokens. `0` copies the whole state |
 | `LLAMA_STATE_PARK_VERIFY` | R183, off: `1` keeps a copy of every parked state and compares all bytes when it is parked, before it returns and after; differences go to the log with their number of bytes and bits (one bit: bad RAM). Slow and takes the size of the state in RAM |

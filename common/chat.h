@@ -253,6 +253,12 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::strin
 
 bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
 
+// R226: the reasoning_effort to give to the template for the one a client asked for (none or off, minimal, low, medium, high, xhigh, max).
+// Every model has its own levels, and most templates refuse the others: the result is the level itself, else the next higher one that the
+// template takes, else the next lower one. "": nothing to pass (the template has no levels, or this is its default). "none": do not think.
+// Throws std::invalid_argument for other names
+std::string common_chat_templates_reasoning_effort(const common_chat_templates * chat_templates, const std::string & effort, bool has_tools);
+
 // Parses a JSON array of messages in OpenAI's chat completion API format.
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const nlohmann::ordered_json & messages);
 

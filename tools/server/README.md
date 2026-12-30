@@ -1233,6 +1233,8 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `chat_template_kwargs`: Allows sending additional parameters to the json templating system. For example: `{"enable_thinking": false}`
 
+`reasoning_effort`: How much the model reasons before it answers: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (R226). Every model has its own levels, so the template gets the named one, else the next higher one it knows, else the next lower. `none` switches thinking off where the model can do without; others get their lowest level. `reasoning: {"effort": ...}` of the Responses API works too. A `reasoning_effort` in `chat_template_kwargs` goes first and reaches the template as it is.
+
 `reasoning_format`: The reasoning format to be parsed. If set to `none`, it will output the raw generated text.
 
 `generation_prompt`: The generation prompt that was prefilled in by the template. Prepended to model output before parsing.
