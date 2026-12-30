@@ -89,6 +89,16 @@ struct llama_context {
     bool    kv_groups_ready(uint32_t n_tokens);
     bool    draft_state_save(uint32_t n_rows);
     void    draft_state_back();
+
+    // R228, see llama_beside_init in llama-ext.h. Of the context that checks:
+    llama_context * beside_init();
+    bool            idle() const;
+    // of the one that drafts:
+    bool beside_begin(llama_context & mtp);
+    bool beside_active() const;
+    void beside_refresh();
+    void beside_end(llama_context & mtp);
+
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
@@ -381,6 +391,22 @@ private:
     // R220: the recurrent state before a draft, in pinned memory. The copies wait in the queue of the device like a batch
     struct draft_state;
     std::unique_ptr<draft_state> draft;
+
+    // R228
+    struct beside_state {
+        // of the context that checks
+        bool (*open)   (ggml_backend_t, ggml_backend_t, void *, size_t) = nullptr;
+        void (*refresh)(ggml_backend_t, int) = nullptr;
+        bool (*idle)   (ggml_backend_t) = nullptr;
+        bool on = false;  // the other one has its state, and the memory for it
+        // of the one that drafts: the compute buffer for prompts of the other
+        ggml_backend_buffer_t buf  = nullptr;
+        void *                base = nullptr;
+        size_t                size = 0;
+    } beside;
+    ggml_backend_buffer_t beside_buffer() const;
+    void beside_revoke();
+    void share_queues(llama_context & other);
 
     // R220: tells the devices which cells of the KV the next batch leaves as they are, so that they can fetch them from RAM early
     struct kv_stream_state {

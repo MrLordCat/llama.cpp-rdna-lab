@@ -107,8 +107,13 @@ void common_speculative_draft(common_speculative * spec);
 // R216: how many cells from n_past on the last draft left in the draft context that are what process() would write
 int32_t common_speculative_draft_n_exact(const common_speculative * spec);
 
-// informs the speculative context that n_accepted tokens were accepted by the target model
-void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// informs the speculative context that n_accepted tokens were accepted by the target model. id_next: the token behind them
+void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, llama_token id_next = LLAMA_TOKEN_NULL);
+
+// R228: true: the caches hold tokens behind the accepted ones that the next draft goes on from, do not remove them
+bool common_speculative_ahead(const common_speculative * spec);
+// removes them, when no draft follows
+void common_speculative_stop(common_speculative * spec);
 
 // D169: implementation that produced the last draft of seq_id ("none" before the first one) and the length of
 // that draft before the caller's cap (common_speculative_draft_params::n_max)

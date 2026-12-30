@@ -50,6 +50,7 @@ static llm_graph_type llama_ctx_type_to_graph_type(llama_context_type ctx_type) 
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DECODER;
         case LLAMA_CONTEXT_TYPE_MTP:     return LLM_GRAPH_TYPE_DECODER_MTP;
+        case LLAMA_CONTEXT_TYPE_BESIDE:  return LLM_GRAPH_TYPE_DECODER;
     }
 
     return LLM_GRAPH_TYPE_DECODER;
@@ -679,16 +680,9 @@ llama_context::llama_context(
 
         // R200: the MTP head and its target work in turn, so they take one queue of each device
         if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr) {
-            for (auto & backend : backends) {
-                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
-                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-                auto * share = reg ? (bool (*)(ggml_backend_t, ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_share_stream") : nullptr;
-                for (auto & other : params.ctx_other->backends) {
-                    if (share != nullptr && ggml_backend_get_device(other.get()) == dev && share(backend.get(), other.get())) {
-                        shared_queues.emplace_back(other.get(), backend.get());
-                        LLAMA_LOG_INFO("%s: shares the queue of %s with the target\n", __func__, ggml_backend_name(backend.get()));
-                    }
-                }
+            share_queues(*params.ctx_other);
+            for (const auto & q : shared_queues) {
+                LLAMA_LOG_INFO("%s: shares the queue of %s with the target\n", __func__, ggml_backend_name(q.second));
             }
         }
 
@@ -714,7 +708,18 @@ llama_context::llama_context(
             /*.swa_full =*/ params.swa_full,
         };
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        if (params.ctx_type == LLAMA_CONTEXT_TYPE_BESIDE) {
+            const auto * other = params.ctx_other ? dynamic_cast<llama_memory_hybrid *>(params.ctx_other->memory.get()) : nullptr;
+            beside.buf = params.ctx_other ? params.ctx_other->beside_buffer() : nullptr;
+            if (other == nullptr || beside.buf == nullptr) {
+                throw std::runtime_error("no context to work beside, or no compute buffer for prompts");
+            }
+            beside.base = ggml_backend_buffer_get_base(beside.buf);
+            beside.size = ggml_backend_buffer_get_size(beside.buf);
+            memory.reset(new llama_memory_hybrid(model, *other, cparams.n_rs_seq, beside.buf));
+        } else {
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
 
         // R187: with MTP the target keeps one decode graph per draft width, and every step of n_kv rebuilt them all
         // (8 graphs, 15-20 ms each, per 256 tokens). Other contexts keep the step of 256: another n_kv adds the same
@@ -913,6 +918,7 @@ void llama_context::sched_release_inactive_pp() {
         return;
     }
 
+    beside_revoke();
     ggml_backend_sched_synchronize(sched_tg.get());
     sched_tg.reset();
     gf_res_prev_tg.reset();
@@ -995,6 +1001,8 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+
+    beside_revoke();
 
     LLAMA_LOG_DEBUG("%s: reserving ...\n", __func__);
 
@@ -2312,6 +2320,160 @@ void llama_context::draft_state_back() {
     draft->saved = false;
 }
 
+// R228: drafts beside the check of the draft before, see llama_beside_init
+
+void llama_context::share_queues(llama_context & other) {
+    shared_queues.clear();
+    for (auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto * share = reg ? (bool (*)(ggml_backend_t, ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_share_stream") : nullptr;
+        for (auto & o : other.backends) {
+            if (share != nullptr && ggml_backend_get_device(o.get()) == dev && share(backend.get(), o.get())) {
+                shared_queues.emplace_back(o.get(), backend.get());
+            }
+        }
+    }
+}
+
+ggml_backend_buffer_t llama_context::beside_buffer() const {
+    const auto & pp = sched_is_tg ? sched_tg : sched;
+    return pp && kv_groups.backend ? ggml_backend_sched_get_buffer(pp.get(), kv_groups.backend) : nullptr;
+}
+
+llama_context * llama_context::beside_init() {
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    if (hybrid == nullptr || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.n_seq_max != 1 || !cparams.flash_attn ||
+            !hybrid->get_mem_recr()->rs_replay || !kv_groups_open()) {
+        return nullptr;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(kv_groups.backend));
+    beside.open    = (decltype(beside.open))    ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_groups_beside");
+    beside.refresh = (decltype(beside.refresh)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_groups_refresh");
+    beside.idle    = (decltype(beside.idle))    ggml_backend_reg_get_proc_address(reg, "ggml_backend_idle");
+    if (beside.open == nullptr || beside.refresh == nullptr || beside.idle == nullptr) {
+        return nullptr;
+    }
+
+    llama_context_params params = llama_context_default_params();
+    params.n_ctx            = cparams.n_ctx;
+    params.n_batch          = 4;  // that many tokens run on groups
+    params.n_ubatch         = 4;
+    params.n_seq_max        = 1;
+    params.n_rs_seq         = 3;
+    params.n_rs_seq_replay  = 3;
+    params.n_outputs_max    = 4;
+    params.n_threads        = cparams.n_threads;
+    params.n_threads_batch  = cparams.n_threads_batch;
+    params.ctx_type         = LLAMA_CONTEXT_TYPE_BESIDE;
+    params.pooling_type     = cparams.pooling_type;
+    params.flash_attn_type  = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    params.rope_freq_base   = cparams.rope_freq_base;
+    params.rope_freq_scale  = cparams.rope_freq_scale;
+    params.yarn_ext_factor  = cparams.yarn_ext_factor;
+    params.yarn_attn_factor = cparams.yarn_attn_factor;
+    params.yarn_beta_fast   = cparams.yarn_beta_fast;
+    params.yarn_beta_slow   = cparams.yarn_beta_slow;
+    params.yarn_orig_ctx    = cparams.n_ctx_orig_yarn;
+    params.offload_kqv      = cparams.offload_kqv;
+    params.no_perf          = true;
+    params.op_offload       = cparams.op_offload;
+    params.kv_unified       = cparams.kv_unified;
+    params.ctx_other        = this;
+    try {
+        return new llama_context(model, params);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("%s: no drafts beside checks: %s\n", __func__, err.what());
+        return nullptr;
+    }
+}
+
+bool llama_context::idle() const {
+    return beside.idle == nullptr || beside.idle(kv_groups.backend);
+}
+
+bool llama_context::beside_begin(llama_context & mtp) {
+    llama_context & t = *cparams.ctx_other;
+    ggml_backend_buffer_t buf = t.beside_buffer();
+    if (!kv_groups_open() || buf != beside.buf || ggml_backend_buffer_get_base(buf) != beside.base || ggml_backend_buffer_get_size(buf) != beside.size) {
+        return false;
+    }
+    if (t.nextn_device_output.tensor == nullptr || t.nextn_device_output.rows_valid == 0 ||
+            !ensure_nextn_device_output(kv_groups.backend, 1 + cparams.n_batch)) {
+        return false;
+    }
+    t.synchronize();
+    mtp.synchronize();
+    synchronize();
+
+    auto * recr = static_cast<llama_memory_hybrid *>(memory.get())->get_mem_recr();
+    std::vector<llama_memory_recurrent::part> parts;
+    if (!recr->take(*static_cast<llama_memory_hybrid *>(t.memory.get())->get_mem_recr(), parts)) {
+        return false;
+    }
+    // the ring of the check lies behind the state
+    const size_t used = GGML_PAD(recr->placed(), 4096);
+    if (used >= beside.size || !t.beside.open(t.kv_groups.backend, kv_groups.backend, (char *) beside.base + used, beside.size - used)) {
+        return false;
+    }
+
+    for (const auto & p : parts) {
+        const auto view = [&](const ggml_tensor * of, size_t offset) {
+            ggml_tensor v = *of;
+            v.ne[0] = (int64_t) (p.size / ggml_type_size(of->type));
+            v.ne[1] = v.ne[2] = v.ne[3] = 1;
+            v.nb[1] = v.nb[2] = v.nb[3] = p.size;
+            v.data      = (char *) of->data + offset;
+            v.view_src  = nullptr;
+            v.view_offs = 0;
+            return v;
+        };
+        const ggml_tensor from = view(p.from, p.from_offset);
+        ggml_tensor       to   = view(p.to,   p.to_offset);
+        ggml_backend_tensor_copy_async(t.kv_groups.backend, t.kv_groups.backend, &from, &to);
+    }
+    const ggml_tensor from = nextn_tensor_row_view(t.nextn_device_output.tensor, 0, 1);
+    ggml_tensor       to   = nextn_tensor_row_view(nextn_device_output.tensor,   0, 1);
+    ggml_backend_tensor_copy_async(t.kv_groups.backend, t.kv_groups.backend, &from, &to);
+    nextn_device_output.rows_valid = std::max(nextn_device_output.rows_valid, 1u);
+    t.synchronize();
+
+    t.beside.on = true;
+    mtp.share_queues(*this);
+    set_logits_topk(t.logits_topk, t.logits_topk_keep);
+    if (!set_kv_groups(true)) {
+        beside_end(mtp);
+        return false;
+    }
+    return true;
+}
+
+bool llama_context::beside_active() const {
+    return cparams.ctx_other->beside.on;
+}
+
+void llama_context::beside_refresh() {
+    uint32_t n = 0;
+    if (beside_active() && kv_groups_cache()->groups_view(nullptr, kv_groups.k, kv_groups.v, n)) {
+        cparams.ctx_other->beside.refresh(kv_groups.backend, (int) n);
+    }
+}
+
+void llama_context::beside_revoke() {
+    if (beside.on) {
+        beside.on = false;
+        beside.open(kv_groups.backend, nullptr, nullptr, 0);
+    }
+}
+
+void llama_context::beside_end(llama_context & mtp) {
+    llama_context & t = *cparams.ctx_other;
+    mtp.synchronize();
+    synchronize();
+    t.beside_revoke();
+    mtp.share_queues(t);
+}
+
 void llama_context::kv_stream_tell(const llama_ubatch & ubatch) {
     if (!kv_stream.open) {
         kv_stream.open = true;
@@ -2752,6 +2914,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (sched_tg || sched_is_tg) {
         const int64_t t_start_us = trace_timing ? ggml_time_us() : 0;
         const bool want_tg = ubatch.n_seq_tokens <= sched_tg_max_seq_tokens && !(sched_pp_tail && ubatch.n_seq_tokens > 3);
+
+        if (!want_tg) {
+            beside_revoke();
+        }
 
         if (!want_tg && sched_is_tg && !sched_tg) {
             sched_need_reserve = true;
@@ -5805,6 +5971,30 @@ bool llama_draft_state_save(llama_context * ctx, uint32_t n_rows) {
 
 void llama_draft_state_back(llama_context * ctx) {
     ctx->draft_state_back();
+}
+
+llama_context * llama_beside_init(llama_context * ctx) {
+    return ctx->beside_init();
+}
+
+bool llama_beside_begin(llama_context * beside, llama_context * mtp) {
+    return beside->beside_begin(*mtp);
+}
+
+bool llama_beside_active(const llama_context * beside) {
+    return beside->beside_active();
+}
+
+void llama_beside_refresh(llama_context * beside) {
+    beside->beside_refresh();
+}
+
+void llama_beside_end(llama_context * beside, llama_context * mtp) {
+    beside->beside_end(*mtp);
+}
+
+bool llama_beside_check_done(const llama_context * ctx) {
+    return ctx->idle();
 }
 
 bool llama_set_kv_groups(llama_context * ctx, bool enabled) {

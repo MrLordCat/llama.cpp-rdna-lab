@@ -6,7 +6,7 @@ NextN MTP работает с Qwen3.8 и Qwen4 на Vulkan и ROCm; запуск
 по умолчанию рядом с MTP включён драфтер `ngram-v2` (D169), `--spec-type ngram-mod` выбирает прежний.
 Скрипты выключают MTP и пишут об этом там, где он не помещается или не окупается: Qwen4 Q6 на двух картах, одна карта с экспертами на диске. На одной карте с ROCm Qwen4 пишет с ним быстрее
 ([R198](docs/research/experiments/R198_expert_pool.md)), а Qwen3.8 с контекстом от 64K включает его сам ([R216](docs/research/experiments/R216_drafts_by_groups_in_the_server.md)). Нужен GGUF с NextN tensors; у NemoChonk голова MTP лежит в отдельном файле.
-При температуре выше 0 черновик и полная модель выбирают токены с одними и теми же случайными числами ([R225](docs/research/experiments/R225_shared_draws.md)): длинные черновики Qwen3.8 на одной карте дают 29 т/с вместо 11, распределение ответа не меняется.
+При температуре выше 0 черновик и полная модель выбирают токены с одними и теми же случайными числами ([R225](docs/research/experiments/R225_shared_draws.md)): длинные черновики Qwen3.8 на одной карте дают 29 т/с вместо 11, распределение ответа не меняется. Там же следующий черновик пишется, пока проверяется предыдущий ([R228](docs/research/experiments/R228_check_beside_the_next_draft.md)): 31 т/с за 62K токенов и 22 за 250K.
 Результаты и условия: [README](README.md#results), [RESULTS](docs/RESULTS.md#current-tables), [D164](docs/research/experiments/D164_fp8_cleanup_mtp_one_card.md), [D165](docs/research/experiments/D165_decode_research_plan.md); D148 упоминается в [D152](docs/research/experiments/D152_upstream_sync_ple_mtp_hnorm.md).
 
 ## Что такое MTP

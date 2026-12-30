@@ -103,6 +103,8 @@ text. `serve.ps1 qwen38 -Cards 1 -Ctx 262144` turns this on:
 - **The same random numbers for draft and check** (`LLAMA_SHARED_DRAWS=0` = off, [R225](research/experiments/R225_shared_draws.md)): above temperature 0
   the full model draws its tokens. The draft draws with the same numbers, so it guesses the draw itself, and the text still follows the distribution
   of the full model exactly. Thinking, behind 62K tokens: 29 instead of 11 t/s. This part works for every model with MTP; short drafts gain little.
+- **The check beside the next draft** (`LLAMA_SPEC_BESIDE=0` = off, [R228](research/experiments/R228_check_beside_the_next_draft.md)): the check waits for the link, a draft does not need it. So a second context of the same model writes the
+  next draft meanwhile, in memory that only prompts use. If the check finds a wrong token, that draft is thrown away. Thinking: 31 instead of 29 t/s behind 62K tokens, 22 instead of 20 behind 250K.
 - **The KV on the link**: in pieces while the card computes ([R220](research/experiments/R220_kv_in_pieces.md)), and packed
   without loss to 0.83 of its bytes for 6.9 GiB more RAM (`GGML_CUDA_KV_PACK=0` = off, [R221](research/experiments/R221_packed_kv.md)).
 - **Prompts**: an attention kernel of our own (`GGML_ROCM_FATTN_PROMPT=0` = off, [R222](research/experiments/R222_prompt_attention.md)) and the

@@ -7,6 +7,7 @@
 // check copies the newest cells only.
 // The pieces are cells that no graph writes any more (ggml_backend_kv_stream). The rest, up to 255 of them and the cells of this batch,
 // is copied in line behind the writes of the layer.
+// R228: when another context drafts on the groups meanwhile, the newest cells are in use too, and the ring lies in lent VRAM.
 // GGML_CUDA_KV_STREAM=0: off.
 // R221: a piece that kv-pack.h has packed by now takes 0.83 of the link's time. The card unpacks it behind the last slot of the ring.
 // GGML_CUDA_KV_PACK_CHECK=1: for tests, the card compares every unpacked byte with the KV in RAM.
@@ -35,7 +36,7 @@ struct ggml_cuda_kv_stream_state {
     int          n_piece = 0;   // of a layer
     int          n_slots = 0;
     int          n_sent  = 0;   // pieces of all layers
-    char *       ring    = nullptr;
+    char *       ring[MAX_SLOTS + 1] = {};
     char *       plain   = nullptr;     // one piece, unpacked; nullptr: nothing comes packed
     std::vector<int> packed;            // the layer of ggml_kvp_store for each of layers
     ggml_kvp_piece   slot[MAX_SLOTS];   // what is on its way into a slot; size 0: not packed
@@ -74,7 +75,7 @@ static void ggml_cuda_kv_stream_send(ggml_cuda_kv_stream_state & s, ggml_kvp_sto
     const ggml_tensor * node = s.layers[c / s.n_piece];
     const size_t       row   = node->src[1]->nb[1];
     const size_t       n     = std::min<size_t>(GGML_CUDA_KV_STREAM_CELLS, s.n_cells - first) * row;
-    char *             dst   = s.ring + slot * GGML_CUDA_KV_STREAM_PIECE;
+    char *             dst   = s.ring[slot];
     CUDA_CHECK(cudaStreamWaitEvent(link, c < s.n_slots ? s.start : s.freed[slot], 0));
     s.slot[slot].size = 0;
     if (store != nullptr && n == GGML_CUDA_KV_STREAM_CELLS * row && ggml_kvp_store_get(store, s.packed[c / s.n_piece], c % s.n_piece, &s.slot[slot])) {
@@ -85,6 +86,89 @@ static void ggml_cuda_kv_stream_send(ggml_cuda_kv_stream_state & s, ggml_kvp_sto
     CUDA_CHECK(cudaMemcpyAsync(dst,                                 (const char *) node->src[1]->data + first * row, n, cudaMemcpyHostToDevice, link));
     CUDA_CHECK(cudaMemcpyAsync(dst + GGML_CUDA_KV_STREAM_PIECE / 2, (const char *) node->src[2]->data + first * row, n, cudaMemcpyHostToDevice, link));
     CUDA_CHECK(cudaEventRecord(s.ready[slot], link));
+}
+
+static void ggml_cuda_kv_stream_open(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_kv_stream_state & s = ggml_cuda_kv_streams[ctx.device];
+    if (s.start != nullptr) {
+        return;
+    }
+    s.link[0] = ggml_cuda_stream_apart({ ctx.stream() });
+    s.link[1] = ggml_cuda_stream_apart({ ctx.stream(), s.link[0] });
+    CUDA_CHECK(cudaEventCreateWithFlags(&s.start, cudaEventDisableTiming));
+    for (int i = 0; i < s.MAX_SLOTS; i++) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.ready[i], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.freed[i], cudaEventDisableTiming));
+    }
+}
+
+// R228: from now on `other` drafts on the groups of `backend`, while that one checks the draft before over the full KV. The two work at
+// the same time then: `other` gets a queue apart, and the ring of the check goes to `room`, VRAM that nobody else uses meanwhile.
+// Nothing of the two is under way. other nullptr: no longer. false: not possible, nothing has changed
+static bool ggml_backend_cuda_kv_groups_beside(ggml_backend_t backend, ggml_backend_t other, void * room, size_t size) {
+    if (!ggml_backend_is_cuda(backend) || (other != nullptr && !ggml_backend_is_cuda(other))) {
+        return false;
+    }
+    auto & ctx = *(ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_kvg * g = ctx.kvg;
+    if (g == nullptr || g->owner != &ctx || g->failed || g->vram == nullptr) {
+        return false;
+    }
+    if (other == nullptr) {
+        if (g->beside != nullptr) {
+            // the lent VRAM goes back to its owner, whatever works on this queue may still write there
+            if (const cudaStream_t q = g->beside->stream_if_any(); q != nullptr) {
+                ggml_cuda_set_device(ctx.device);
+                CUDA_CHECK(cudaStreamSynchronize(q));
+            }
+            g->active   = g->active == g->beside ? nullptr : g->active;
+            g->beside   = nullptr;
+            g->ring_end = std::min(g->ring_end, g->stale);
+            g->stale    = INT_MAX;
+        }
+        return true;
+    }
+    auto & guest = *(ggml_backend_cuda_context *) other->context;
+    ggml_cuda_kv_stream_state & s = ggml_cuda_kv_streams[ctx.device];
+    // 4 slots and the place to unpack: less, and the check waits for the link
+    const int n = (int) std::min<size_t>(s.MAX_SLOTS + 1, size / GGML_CUDA_KV_STREAM_PIECE);
+    if (guest.device != ctx.device || (guest.kvg != nullptr && guest.kvg != g) || (g->guest != nullptr && g->guest != &guest) || n < 5 || s.failed) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx.device);
+    ggml_cuda_kv_stream_open(ctx);
+    if (guest.kvg == nullptr) {
+        if (guest.share != nullptr) {
+            return false;
+        }
+        if (cudaStream_t & own = guest.streams[guest.device][0]; own != nullptr) {
+            guest.launcher.wait();
+            CUDA_CHECK(cudaStreamSynchronize(own));
+            CUDA_CHECK(cudaStreamDestroy(own));
+            own = nullptr;
+        }
+        guest.streams[guest.device][0] = ggml_cuda_stream_apart({ ctx.stream(), s.link[0], s.link[1] });
+        guest.kvg = g;
+        g->guest  = &guest;
+        GGML_LOG_INFO("%s: device %d: drafts beside their check, the ring of the check takes %d pieces of %.0f MiB of lent VRAM\n", __func__, ctx.device, n,
+                GGML_CUDA_KV_STREAM_PIECE / 1048576.0);
+    }
+    g->beside      = &guest;
+    g->room        = (char *) room;
+    g->room_pieces = n;
+    g->stale       = INT_MAX;
+    return true;
+}
+
+// The last check is done and the cells before n are final. The ring still has those that the drafts wrote; it gets the final ones
+static void ggml_backend_cuda_kv_groups_refresh(ggml_backend_t backend, int n) {
+    auto & ctx = *(ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_kvg * g = ctx.kvg;
+    if (g != nullptr && g->beside == &ctx && g->stale < n) {
+        ggml_cuda_set_device(ctx.device);
+        ggml_cuda_kvg_ring_fill(ctx, *g, std::max(g->stale, g->use_blocks * GGML_KVG_BLOCK), std::min(n, g->ring_end));
+        g->stale = INT_MAX;
+    }
 }
 
 // finds the attention nodes of this graph and starts the first copies; called before anything of the graph is launched
@@ -122,28 +206,38 @@ static bool ggml_cuda_kv_stream_plan(ggml_backend_cuda_context & ctx, const ggml
 
     ggml_cuda_kv_prefetch & pf = ggml_cuda_kv_prefetches[ctx.device];
     ggml_cuda_kvg * g = ctx.kvg != nullptr && !ctx.kvg->failed ? ctx.kvg : nullptr;
-    size_t at   = 0;  // the ring in the stage
-    size_t size = s.MAX_SLOTS * GGML_CUDA_KV_STREAM_PIECE;
-    size_t need = 6 * GGML_CUDA_KV_STREAM_PIECE;  // 6.6 ms of the link, longer than the card computes between two attention nodes
-    if (g != nullptr) {
-        at   = sizeof(ggml_kvg_block) * g->k.size() * g->cap_blocks;
-        size = ggml_cuda_kvg::RING_BYTES * 2 * g->k.size();
-        need = g->vram_size - at;
-    }
-    uint64_t uses;
-    if (pf.size < at + need && ggml_cuda_kv_stage_borrow(ctx, at + need, &uses) == nullptr) {
-        GGML_LOG_WARN("%s: device %d: no VRAM for a ring, small batches wait for whole layers of the KV\n", __func__, ctx.device);
-        s.failed = true;
-        s.layers.clear();
-        return false;
-    }
-    if (g != nullptr) {
-        g->ring_end = 0;
+    const bool beside = g != nullptr && g->beside != nullptr && g->owner == &ctx;  // R228
+    if (beside) {
+        s.n_slots = g->room_pieces;
+        for (int i = 0; i < s.n_slots; i++) {
+            s.ring[i] = g->room + i * GGML_CUDA_KV_STREAM_PIECE;
+        }
     } else {
-        pf.uses++;
+        size_t at   = 0;  // the ring in the stage
+        size_t size = s.MAX_SLOTS * GGML_CUDA_KV_STREAM_PIECE;
+        size_t need = 6 * GGML_CUDA_KV_STREAM_PIECE;  // 6.6 ms of the link, longer than the card computes between two attention nodes
+        if (g != nullptr) {
+            at   = sizeof(ggml_kvg_block) * g->k.size() * g->cap_blocks;
+            size = ggml_cuda_kvg::RING_BYTES * 2 * g->k.size();
+            need = g->vram_size - at;
+        }
+        uint64_t uses;
+        if (pf.size < at + need && ggml_cuda_kv_stage_borrow(ctx, at + need, &uses) == nullptr) {
+            GGML_LOG_WARN("%s: device %d: no VRAM for a ring, small batches wait for whole layers of the KV\n", __func__, ctx.device);
+            s.failed = true;
+            s.layers.clear();
+            return false;
+        }
+        if (g != nullptr) {
+            g->ring_end = 0;
+        } else {
+            pf.uses++;
+        }
+        s.n_slots = (int) std::min({ (size_t) s.MAX_SLOTS, size / GGML_CUDA_KV_STREAM_PIECE, (pf.size - at) / GGML_CUDA_KV_STREAM_PIECE });
+        for (int i = 0; i < s.n_slots; i++) {
+            s.ring[i] = pf.stage + at + i * GGML_CUDA_KV_STREAM_PIECE;
+        }
     }
-    s.ring    = pf.stage + at;
-    s.n_slots = (int) std::min({ (size_t) s.MAX_SLOTS, size / GGML_CUDA_KV_STREAM_PIECE, (pf.size - at) / GGML_CUDA_KV_STREAM_PIECE });
     s.plain   = nullptr;
     s.packed.clear();
     ggml_kvp_store * store = g != nullptr && s.n_slots > 2 ? g->packed : nullptr;
@@ -156,23 +250,16 @@ static bool ggml_cuda_kv_stream_plan(ggml_backend_cuda_context & ctx, const ggml
         s.packed.push_back((int) (it - g->k.begin()));
     }
     if (store != nullptr) {
-        s.plain = s.ring + --s.n_slots * GGML_CUDA_KV_STREAM_PIECE;
+        s.plain = s.ring[--s.n_slots];
     }
+    s.n_slots = std::min<int>(s.n_slots, s.MAX_SLOTS);
     GGML_ASSERT(s.n_slots >= 2);
     if (s.n_bad != nullptr && *(volatile uint32_t *) s.n_bad != 0) {
         GGML_ABORT("ggml_cuda: %u words of the packed KV are not those of the KV", *s.n_bad);
     }
     s.n_piece = (s.n_cells + (int) GGML_CUDA_KV_STREAM_CELLS - 1) / (int) GGML_CUDA_KV_STREAM_CELLS;
 
-    if (s.start == nullptr) {
-        s.link[0] = ggml_cuda_stream_apart({ ctx.stream() });
-        s.link[1] = ggml_cuda_stream_apart({ ctx.stream(), s.link[0] });
-        CUDA_CHECK(cudaEventCreateWithFlags(&s.start, cudaEventDisableTiming));
-        for (int i = 0; i < s.MAX_SLOTS; i++) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&s.ready[i], cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventCreateWithFlags(&s.freed[i], cudaEventDisableTiming));
-        }
-    }
+    ggml_cuda_kv_stream_open(ctx);
     if (!s.logged) {
         s.logged = true;
         GGML_LOG_INFO("%s: device %d: small batches take the KV of %zu layers in pieces of %zu cells, a ring of %d in %.0f MiB\n", __func__, ctx.device,
@@ -232,7 +319,7 @@ static bool ggml_cuda_kv_stream_attention(ggml_backend_cuda_context & ctx, ggml_
         const int slot = (int) (s.cur * s.n_piece + i) % s.n_slots;
         CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), s.ready[slot], 0));
         const ggml_kvp_piece & packed = s.slot[slot];
-        char * const           from   = s.ring + slot * GGML_CUDA_KV_STREAM_PIECE;
+        char * const           from   = s.ring[slot];
         if (packed.size > 0) {
             static_assert(4 * GGML_KVP_RAW == GGML_CUDA_KV_STREAM_PIECE && ggml_kvp_job::MAX == 4, "the pieces of both are the same");
             ggml_kvp_job job;

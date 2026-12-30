@@ -134,12 +134,12 @@ One RX 9070 XT, 8-bit KV, the plans of `serve.ps1 <model> -Ctx 486400 -Devices R
 
 Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 48 tokens on groups of KV cells, and one pass over the full KV checks them ([R216](research/experiments/R216_drafts_by_groups_in_the_server.md), 2026-12-29; before that 5-6 t/s behind 200K and more, [R213](research/experiments/R213_kv_in_ram_small_batches.md)). That pass takes the KV in pieces, as fast as the link brings it ([R220](research/experiments/R220_kv_in_pieces.md)), and packed without loss to 0.83 of its bytes ([R221](research/experiments/R221_packed_kv.md)). Prompts are read with an own attention kernel ([R222](research/experiments/R222_prompt_attention.md), 625 t/s before it). Where the model repeats a file with changes, the earlier text is the draft ([R218](research/experiments/R218_copies_next_to_groups.md)): 57 t/s over three edits behind 250K tokens and 139 over four behind 62K. Up to 48K of context the KV stays in VRAM. Muse Glimmer Q6 does not fit on one card. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
 
-**All of this is at temperature 0 and without thinking.** As a user gets it, with thinking and the recommended sampling (temperature 1.0, top-p 0.95, top-k 20, min-p 0), 2026-12-30, answers of 384 tokens, writing in t/s over all of them ([R225](research/experiments/R225_shared_draws.md)):
+**All of this is at temperature 0 and without thinking.** As a user gets it, with thinking and the recommended sampling (temperature 1.0, top-p 0.95, top-k 20, min-p 0), 2026-12-30, answers of 384 tokens (1,024 behind 256K), writing in t/s over all of them ([R225](research/experiments/R225_shared_draws.md), one card: [R228](research/experiments/R228_check_beside_the_next_draft.md)):
 
 | With MTP | Behind | Answers | Writing | from - to |
 | --- | ---: | ---: | ---: | ---: |
-| **Qwen3.8-27B IQ4_XS**, one card, 128K of context | 62K | 6 | **28.8** (11.3 before R225) | 25-31 |
-| **Qwen3.8-27B IQ4_XS**, one card, 262K of context | 256K | 3 | **18.8** | 17-23 |
+| **Qwen3.8-27B IQ4_XS**, one card, 128K of context | 62K | 6 | **31.1** (29.4 before R228, 11.3 before R225) | 27-36 |
+| **Qwen3.8-27B IQ4_XS**, one card, 262K of context | 256K | 6 | **21.9** (19.9 before R228) | 18-29 |
 | Qwen3.8-27B Q4_K_M, two cards | 62K | 6 | 82 | 77-89 |
 | Qwen4-35B-A3B Q4, two cards | 62K | 6 | 182 | 172-191 |
 | NemoChonk Nano 95B-A7B Q4_K_XL, two cards (1.0 / top-p 1.0 / min-p 0.005) | 62K | 6 | 83 | 72-94 |

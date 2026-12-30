@@ -35,7 +35,8 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
-                         bool   rs_replay = false);
+                         bool   rs_replay = false,
+        ggml_backend_buffer_t   place     = nullptr); // R228: the tensors go to the start of this buffer, which belongs to somebody else
 
     ~llama_memory_recurrent() = default;
 
@@ -141,6 +142,12 @@ public:
     bool snapshot_take(uint32_t n_rows, snapshot & s) const;  // false: not this memory
     void snapshot_back(const snapshot & s);                   // the cells; the caller copies the ranges
 
+    // R228: takes over the state of a memory with the same layers, which may keep another number of pending rows. The caller copies the parts.
+    // false: not possible, nothing has changed
+    struct part { const ggml_tensor * from; size_t from_offset; ggml_tensor * to; size_t to_offset; size_t size; };
+    bool take(const llama_memory_recurrent & other, std::vector<part> & parts);
+    size_t placed() const { return n_placed; }  // bytes of `place` that the tensors take
+
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
@@ -156,7 +163,9 @@ private:
     const uint32_t n_seq_max = 1;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
+    // R228: no buffer: the tensors lie in one that belongs to somebody else
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    size_t n_placed = 0;
 
     size_t total_size() const;
 

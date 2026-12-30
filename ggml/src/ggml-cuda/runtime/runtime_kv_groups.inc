@@ -3,6 +3,7 @@
 // without the copy of the whole KV over the link. Every other graph runs as before.
 // R216: ggml_backend_kv_groups_feed has the groups made while a prompt is read. In VRAM they and the newest cells use the stage
 // of the KV prefetch, which only a batch over the full KV needs; such a batch overwrites them, and the next draft brings them back.
+// R228: a second backend context can draft on the groups while this one checks the draft before, see ggml_backend_cuda_kv_groups_beside.
 // GGML_CUDA_KV_GROUPS_TAU (default 0.0002): the threshold, see ggml_kvg_call::tau.
 // GGML_CUDA_KV_GROUPS_THREADS (default 7), GGML_CUDA_KV_GROUPS_MAKERS (default 2): threads for drafts, and for groups in the background.
 // GGML_CUDA_KV_GROUPS_STATS=N: a line every N batches.
@@ -22,7 +23,14 @@ struct ggml_cuda_kvg {  // of a backend context
     int                  n_vram     = 0;  // blocks in VRAM
     int                  use_blocks = 0;  // of the next graph
     int                  ring_end   = 0;  // the ring holds the cells from use_blocks * GGML_KVG_BLOCK to here
-    bool                 active     = false;
+    ggml_backend_cuda_context * owner  = nullptr;  // makes the groups
+    ggml_backend_cuda_context * active = nullptr;  // whose next graph runs on groups
+    // R228, see ggml_backend_cuda_kv_groups_beside
+    ggml_backend_cuda_context * guest  = nullptr;  // the second context that uses these groups
+    ggml_backend_cuda_context * beside = nullptr;  // the same, while it drafts and the owner checks
+    char *               room        = nullptr;    // VRAM for the ring of that check
+    int                  room_pieces = 0;
+    int                  stale       = INT_MAX;    // the owner has replaced the cells from here on, the ring still has the old ones
     bool                 fed        = false;  // the groups are made in the background
     bool                 failed     = false;  // no VRAM
     uint64_t             epoch      = 0;  // of the constants in a captured graph
@@ -56,6 +64,16 @@ static void ggml_cuda_kvg_free(ggml_backend_cuda_context * ctx) {
     ggml_cuda_kvg * g = ctx->kvg;
     if (g == nullptr) {
         return;
+    }
+    if (g->owner != ctx) {
+        g->beside = nullptr;
+        g->guest  = nullptr;
+        g->active = g->active == ctx ? nullptr : g->active;
+        ctx->kvg  = nullptr;
+        return;
+    }
+    if (g->guest != nullptr) {
+        g->guest->kvg = nullptr;
     }
     if (g->packed != nullptr) {
         ggml_kvp_store_free(g->packed);
@@ -103,6 +121,7 @@ static ggml_cuda_kvg * ggml_cuda_kvg_new(ggml_backend_cuda_context & ctx, int n_
         }
     }
     auto * g = ctx.kvg = new ggml_cuda_kvg;
+    g->owner = &ctx;
     for (int l = 0; l < n_layers; l++) {
         g->k.push_back((const char *) k[l]->data);
         g->v.push_back((const char *) v[l]->data);
@@ -144,12 +163,16 @@ static ggml_cuda_kvg * ggml_cuda_kvg_new(ggml_backend_cuda_context & ctx, int n_
     return g;
 }
 
-// the cells from known on have been written since
-static void ggml_cuda_kvg_forget(ggml_cuda_kvg & g, int known) {
+// the cells from known on have been written since. ctx: the one that says so
+static void ggml_cuda_kvg_forget(ggml_cuda_kvg & g, int known, const ggml_backend_cuda_context & ctx) {
     ggml_kvg_cpu_drop(g.cpu, known / GGML_KVG_BLOCK);
     g.mark_cells = std::min(g.mark_cells, known);
     g.n_vram     = std::min(g.n_vram, known / GGML_KVG_BLOCK);
-    g.ring_end   = std::min(g.ring_end, known);
+    if (g.beside != nullptr && g.beside != &ctx) {
+        g.stale = std::min(g.stale, known);  // R228: a check is about to replace them, the draft beside it goes on with its own
+    } else {
+        g.ring_end = std::min(g.ring_end, known);
+    }
     if (g.packed != nullptr) {
         ggml_kvp_store_drop(g.packed, known / GGML_KVP_PIECE_CELLS);
     }
@@ -197,7 +220,7 @@ static int ggml_backend_cuda_kv_groups_feed(ggml_backend_t backend, int n_layers
         known = 0;
     }
     g->fed = true;
-    ggml_cuda_kvg_forget(*g, known);
+    ggml_cuda_kvg_forget(*g, known, ctx);
     if (g->failed) {
         return 0;
     }
@@ -228,6 +251,21 @@ static int ggml_backend_cuda_kv_groups_feed(ggml_backend_t backend, int n_layers
     return made > 0 ? made * GGML_KVG_BLOCK + GGML_KVG_RING - GGML_KVG_T : 0;
 }
 
+// the cells [from, to) from RAM into the ring
+static void ggml_cuda_kvg_ring_fill(ggml_backend_cuda_context & ctx, const ggml_cuda_kvg & g, int from, int to) {
+    for (int c = from; c < to;) {
+        const int r = c % GGML_KVG_RING;
+        const int n = std::min(to - c, GGML_KVG_RING - r);
+        for (size_t l = 0; l < g.k.size(); l++) {
+            for (int w = 0; w < 2; w++) {
+                CUDA_CHECK(cudaMemcpyAsync(g.ring_at((int) l, w) + (size_t) r * GGML_KVG_ROW, (w ? g.v : g.k)[l] + (size_t) c * GGML_KVG_ROW, (size_t) n * GGML_KVG_ROW,
+                        cudaMemcpyHostToDevice, ctx.stream()));
+            }
+        }
+        c += n;
+    }
+}
+
 // Before a batch of n_tok tokens in the cells [n_past, n_past + n_tok), all cells before it used and visible. k, v: the KV of
 // the layers. known: as above. true: the next graph takes its attention from groups. n_tok 0: no more groups until the next call.
 static bool ggml_backend_cuda_kv_groups_begin(ggml_backend_t backend, int n_layers, ggml_tensor * const * k, ggml_tensor * const * v, int n_past, int n_tok, int known) {
@@ -241,8 +279,8 @@ static bool ggml_backend_cuda_kv_groups_begin(ggml_backend_t backend, int n_laye
     const int least = std::max(1, (n_past + n_tok - GGML_KVG_RING + GGML_KVG_BLOCK - 1) / GGML_KVG_BLOCK);
     if (n_tok <= 0 || n_tok > GGML_KVG_T || n_layers <= 0 || most == 0) {
         if (g != nullptr) {
-            ggml_cuda_kvg_forget(*g, known);
-            g->active = false;
+            ggml_cuda_kvg_forget(*g, known, ctx);
+            g->active = nullptr;
         }
         return false;
     }
@@ -258,8 +296,8 @@ static bool ggml_backend_cuda_kv_groups_begin(ggml_backend_t backend, int n_laye
     if (((volatile ggml_kvg_box *) g->box)->late != 0) {
         GGML_ABORT("ggml_cuda: device %d waited more than 1 s for KV cells computed on the CPU", ctx.device);
     }
-    ggml_cuda_kvg_forget(*g, known);
-    g->active = false;
+    ggml_cuda_kvg_forget(*g, known, ctx);
+    g->active = nullptr;
     if (g->failed) {
         return false;
     }
@@ -314,19 +352,9 @@ static bool ggml_backend_cuda_kv_groups_begin(ggml_backend_t backend, int n_laye
         }
         g->n_vram = use;
     }
-    for (int c = g->ring_end; c < n_past;) {
-        const int r = c % GGML_KVG_RING;
-        const int n = std::min(n_past - c, GGML_KVG_RING - r);
-        for (int l = 0; l < n_layers; l++) {
-            for (int w = 0; w < 2; w++) {
-                CUDA_CHECK(cudaMemcpyAsync(g->ring_at(l, w) + (size_t) r * GGML_KVG_ROW, (w ? g->v : g->k)[l] + (size_t) c * GGML_KVG_ROW, (size_t) n * GGML_KVG_ROW,
-                        cudaMemcpyHostToDevice, ctx.stream()));
-            }
-        }
-        c += n;
-    }
+    ggml_cuda_kvg_ring_fill(ctx, *g, g->ring_end, n_past);
     g->ring_end = n_past + n_tok;  // the graph brings its own cells
-    g->active   = true;
+    g->active   = &ctx;
     ggml_cuda_kvg_stats(*g);
     ggml_kvg_cpu_wake(g->cpu);
     return true;
@@ -335,7 +363,7 @@ static bool ggml_backend_cuda_kv_groups_begin(ggml_backend_t backend, int n_laye
 // the layer whose KV the node reads, or -1
 static int ggml_cuda_kvg_layer(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     const ggml_cuda_kvg * g = ctx.kvg;
-    if (g == nullptr || !g->active || node->op != GGML_OP_FLASH_ATTN_EXT) {
+    if (g == nullptr || g->active != &ctx || node->op != GGML_OP_FLASH_ATTN_EXT) {
         return -1;
     }
     const ggml_tensor * q = node->src[0];
@@ -389,7 +417,7 @@ static bool ggml_cuda_kvg_attention(ggml_backend_cuda_context & ctx, ggml_tensor
 
 // what a captured graph has to be captured with again: 0 without groups
 static uint64_t ggml_cuda_kvg_epoch(const ggml_backend_cuda_context & ctx) {
-    return ctx.kvg != nullptr && ctx.kvg->active ? ctx.kvg->epoch : 0;
+    return ctx.kvg != nullptr && ctx.kvg->active == &ctx ? ctx.kvg->epoch : 0;
 }
 
 #endif

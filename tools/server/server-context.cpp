@@ -827,6 +827,9 @@ struct server_slot {
 
         if (spec_draft.empty()) {
             // no speculative decoding
+            if (can_speculate()) {
+                common_speculative_stop(spec);
+            }
             i_batch = batch.n_tokens;
 
             common_batch_add(batch, sampled, prompt.tokens.pos_next(), { this->id }, true);
@@ -869,6 +872,9 @@ struct server_slot {
 
             // an idle slot has no checkpoint in flight
             checkpoints_wait();
+            if (can_speculate()) {
+                common_speculative_stop(spec);
+            }
 
             // do not keep context of the child slots - the parent's context is enough
             if (task->is_child()) {
@@ -3845,7 +3851,7 @@ private:
                         SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                     }
 
-                    common_speculative_accept(slot.spec, slot.id, accepted.size() - 1);
+                    common_speculative_accept(slot.spec, slot.id, accepted.size() - 1, accepted.back());
 
                     if (trace_spec_phase) {
                         SLT_INF(slot, "spec phase=verify draft=%zu accepted=%zu wait=%.3f ms sample=%.3f ms accept=%.3f ms total=%.3f ms t0=%lld\n",
@@ -3888,12 +3894,14 @@ private:
                 // sequence starts behind them (llama_decode then fails with inconsistent positions). The
                 // bounded rollback can only drop what the last ubatch of the sequence kept pending, so the
                 // callers keep the draft within it; this says so loudly instead of failing one batch later.
-                if (!llama_context_seq_rm(slot.ctx, slot.id, slot.prompt.tokens.pos_next(), -1)) {
+                // R228: nothing to roll back when the next draft goes on from what is there
+                const bool ahead = common_speculative_ahead(slot.spec);
+                if (!ahead && !llama_context_seq_rm(slot.ctx, slot.id, slot.prompt.tokens.pos_next(), -1)) {
                     SLT_ERR(slot, "failed to roll back the rejected draft to position %d: the cache keeps them and "
                                   "the next batch of this sequence will fail\n", slot.prompt.tokens.pos_next());
                 }
                 const int64_t t_rm_target = trace_spec_phase ? ggml_time_us() : 0;
-                if (slot.ctx_dft) {
+                if (slot.ctx_dft && !ahead) {
                     llama_context_seq_rm(slot.ctx_dft, slot.id, slot.prompt.tokens.pos_next(), -1);
                 }
                 if (trace_spec_phase) {

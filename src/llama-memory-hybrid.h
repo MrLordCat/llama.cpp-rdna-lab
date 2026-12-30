@@ -43,6 +43,9 @@ public:
                      bool   rs_replay   = false,  // D148: see llama_memory_recurrent
                      bool   is_mtp_context = false); // D161: see llama_kv_cache
 
+    // R228: the attention cells of other, the same ones, and a recurrent state of its own at the start of a buffer that belongs to somebody else
+    llama_memory_hybrid(const llama_model & model, const llama_memory_hybrid & other, uint32_t n_rs_seq, ggml_backend_buffer_t place);
+
     ~llama_memory_hybrid() = default;
 
     //
@@ -102,7 +105,7 @@ public:
 private:
     const llama_hparams & hparams;
 
-    const std::unique_ptr<llama_kv_cache> mem_attn;
+    const std::shared_ptr<llama_kv_cache> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
 
     struct parked_recr {

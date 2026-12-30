@@ -113,6 +113,24 @@ LLAMA_API bool llama_kv_groups_ready(struct llama_context * ctx, uint32_t n_toke
 LLAMA_API bool llama_draft_state_save(struct llama_context * ctx, uint32_t n_rows);
 LLAMA_API void llama_draft_state_back(struct llama_context * ctx);
 
+// R228: a second context that drafts on groups of KV cells while ctx checks the draft before (ROCm, one device, the KV of a dense hybrid model
+// in RAM). It uses the KV cells of ctx, takes batches of up to 4 tokens and has a recurrent state of its own. That one and the VRAM that a
+// check needs beside the groups lie in the compute buffer for prompts of ctx, which nobody uses while an answer is written.
+// nullptr: not possible. To be freed before ctx
+LLAMA_API struct llama_context * llama_beside_init(struct llama_context * ctx);
+// beside goes on where ctx stands behind its last batch, which ran on groups: the recurrent state, the hidden state selected for the MTP block.
+// The MTP context works for beside from now on. false: not possible with this context, the buffer has moved: free it and make another
+LLAMA_API bool llama_beside_begin(struct llama_context * beside, struct llama_context * mtp);
+// false: a prompt has taken the memory, or none has begun
+LLAMA_API bool llama_beside_active(const struct llama_context * beside);
+// the check of all cells before the last one in use is done: what it has written takes the place of what beside had drafted. beside may be ahead of
+// ctx by the cells of one draft; the caller removes these from the cache before the check of them, which brings them back
+LLAMA_API void llama_beside_refresh(struct llama_context * beside);
+// the MTP context works for ctx again
+LLAMA_API void llama_beside_end(struct llama_context * beside, struct llama_context * mtp);
+// whether ctx has done all it was given; does not wait
+LLAMA_API bool llama_beside_check_done(const struct llama_context * ctx);
+
 // Select which appended NextN block the DECODER_MTP graph runs.
 LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 

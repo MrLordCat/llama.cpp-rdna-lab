@@ -1659,6 +1659,18 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     return true;
 }
 
+ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    const struct vbuffer * buf = galloc->buffers[buffer_id];
+    ggml_backend_buffer_t  res = NULL;
+    for (int i = 0; buf != NULL && i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i] != NULL; ++i) {
+        if (res == NULL || ggml_backend_buffer_get_size(buf->chunks[i]) > ggml_backend_buffer_get_size(res)) {
+            res = buf->chunks[i];
+        }
+    }
+    return res;
+}
+
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
 

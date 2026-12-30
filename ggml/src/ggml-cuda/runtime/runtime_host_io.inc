@@ -151,6 +151,24 @@ static void ggml_cuda_flush(ggml_backend_cuda_context & ctx) {
     }
 }
 
+// R228: whether all that was launched has ended; does not wait. hipStreamQuery says "not ready" long after the end
+static bool ggml_backend_cuda_idle(ggml_backend_t backend) {
+    auto & ctx = *(ggml_backend_cuda_context *) backend->context;
+    cudaStream_t s = ctx.stream_if_any();
+    if (s == nullptr) {
+        return true;
+    }
+    if (ctx.gated || !ggml_cuda_memory_sync_enabled() || !ggml_cuda_d2h_ring(ctx)) {
+        return false;
+    }
+    if (ctx.mark_uses != ctx.n_uses) {
+        ggml_cuda_mark_end(ctx, s);  // the next wait uses it too
+        ctx.unflushed = true;
+    }
+    ggml_cuda_flush(ctx);
+    return (int32_t) (__atomic_load_n((const uint32_t *) ctx.d2h_ring, __ATOMIC_ACQUIRE) - ctx.mark_seq) >= 0;
+}
+
 // false: a graph behind a gate is still to run
 static bool ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
     cudaStream_t s = ctx.stream_if_any();
@@ -332,6 +350,7 @@ static bool ggml_backend_cuda_gate_begin(ggml_backend_t) { return false; }
 static bool ggml_backend_cuda_gate_patch(ggml_backend_t, const void *) { return false; }
 static void ggml_backend_cuda_gate_open(ggml_backend_t) {}
 static void ggml_cuda_flush(ggml_backend_cuda_context &) {}
+static bool ggml_backend_cuda_idle(ggml_backend_t) { return false; }
 static bool ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     return true;
@@ -366,7 +385,8 @@ static void ggml_backend_cuda_flush(ggml_backend_t backend) {
     ggml_cuda_flush(*(ggml_backend_cuda_context *) backend->context);
 }
 
-// The contexts must not work at the same time in two threads. GGML_CUDA_SHARE_STREAM=0 leaves them their own queues
+// The contexts must not work at the same time in two threads. GGML_CUDA_SHARE_STREAM=0 leaves them their own queues.
+// R228: a backend that shares a queue already moves to that of `other`; nothing of its work is under way then
 static bool ggml_backend_cuda_share_stream(ggml_backend_t backend, ggml_backend_t other) {
     static const bool on = [] {
         const char * env = getenv("GGML_CUDA_SHARE_STREAM");
@@ -377,10 +397,20 @@ static bool ggml_backend_cuda_share_stream(ggml_backend_t backend, ggml_backend_
     }
     auto * ctx   = (ggml_backend_cuda_context *) backend->context;
     auto * ctx_o = (ggml_backend_cuda_context *) other->context;
-    if (ctx == ctx_o || ctx->device != ctx_o->device || ctx->share != nullptr) {
+    if (ctx == ctx_o || ctx->device != ctx_o->device) {
         return false;
     }
     ggml_cuda_set_device(ctx->device);
+    if (ctx->share != nullptr) {
+        if (ctx->share == ctx_o->share) {
+            return true;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(ctx->stream_if_any()));
+        if (ctx->share->owner == ctx) {
+            ctx->share->owner = nullptr;
+        }
+        ctx->share = nullptr;
+    }
     if (ctx_o->share == nullptr) {
         auto share    = std::make_shared<ggml_cuda_stream_share>();
         share->stream = ctx_o->stream(ctx_o->device, 0);

@@ -162,6 +162,16 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_kv_stream") == 0) {
         return (void *)ggml_backend_cuda_kv_stream;  // R220
     }
+    // R228: a draft beside the check of the one before
+    if (strcmp(name, "ggml_backend_kv_groups_beside") == 0) {
+        return (void *)ggml_backend_cuda_kv_groups_beside;
+    }
+    if (strcmp(name, "ggml_backend_kv_groups_refresh") == 0) {
+        return (void *)ggml_backend_cuda_kv_groups_refresh;
+    }
+    if (strcmp(name, "ggml_backend_idle") == 0) {
+        return (void *)ggml_backend_cuda_idle;
+    }
 #endif
     if (strcmp(name, "ggml_backend_buft_compute_max_chunk") == 0) {
         return (void *)ggml_backend_cuda_compute_max_chunk;

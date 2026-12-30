@@ -65,6 +65,22 @@ llama_memory_hybrid::llama_memory_hybrid(
         rs_replay
     )) {}
 
+llama_memory_hybrid::llama_memory_hybrid(const llama_model & model, const llama_memory_hybrid & other, uint32_t n_rs_seq, ggml_backend_buffer_t place) :
+    hparams(model.hparams),
+    mem_attn(other.mem_attn),
+    mem_recr(new llama_memory_recurrent(
+        model,
+        GGML_TYPE_F32,
+        GGML_TYPE_F32,
+        /* offload   */ true,
+        /* mem_size  */ 1,
+        /* n_seq_max */ 1,
+        n_rs_seq,
+        [&](int32_t il) { return other.mem_recr->r_l[il] != nullptr; },
+        /* rs_replay */ true,
+        place
+    )) {}
+
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
         balloc.split_reset();

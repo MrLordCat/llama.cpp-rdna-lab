@@ -282,6 +282,13 @@ struct common_speculative_impl {
 
     virtual int32_t draft_n_exact() const { return 0; }
 
+    // R228: the token behind the accepted ones, for accept()
+    llama_token id_next = LLAMA_TOKEN_NULL;
+    // the caches hold tokens behind the accepted ones that the next draft goes on from
+    virtual bool ahead() const { return false; }
+    // no longer
+    virtual void stop() {}
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -1086,6 +1093,43 @@ struct common_kv_groups_length {
         return n_best;
     }
 
+    // R228: the tokens that a pass on groups brings, 1 to 4. The text decides that, not the time, like the share of wrong tokens
+    double passes = 0.0;
+    double tokens = 0.0;
+
+    void add_passes(int32_t n_passes, int32_t n_tokens) {
+        passes = 0.8 * passes + n_passes;
+        tokens = 0.8 * tokens + n_tokens;
+    }
+
+    // R228: the drafts behind the first one of a chain, each of them written while the one before is checked. The first wrong token ends the chain,
+    // so the best length is the one with the shortest chain: a check costs its time once more for every draft, a long draft goes on when the check is
+    // done. Times as above. The first draft has nothing beside it, so it is short (build_logs/r228-beside/choose.py: within 1% of the best length)
+    static constexpr int32_t BESIDE_FIRST = 12;
+    int32_t beside(int32_t n_max, llama_pos n_past) const {
+        const double e        = share_wrong();
+        const double per_pass = (tokens + 2.2 * 4) / (passes + 4);
+        const double ms_check = 16.0 + 1.2 * (25.0 + 1.95 * n_past / 1000);  // with its launch, beside passes
+        const double n_beside = (ms_check - 16.0) / 52.0;                    // passes meanwhile
+        const double r_first  = std::pow(1.0 - e, BESIDE_FIRST + 1.5);
+        int32_t n_best = 0;
+        double  t_best = 0.0;
+        for (const int32_t n : { 8, 10, 12, 16, 20, 24, 28, 32, 38, 44 }) {
+            if (n > n_max && n_best > 0) {
+                break;
+            }
+            const double m     = n + 0.5 + per_pass / 2;  // tokens on average: a pass brings some more
+            const double r     = std::pow(1.0 - e, m);
+            const double round = ms_check + std::max(0.0, m / per_pass - n_beside) * 45.0;
+            const double t     = r_first * (round + ms_check + r * round / (1.0 - r));
+            if (n_best == 0 || t < t_best) {
+                t_best = t;
+                n_best = n;
+            }
+        }
+        return std::min(n_best, n_max);
+    }
+
     void add(int32_t n_draft, int32_t n_accepted) {
         wrong = 0.9 * wrong + (n_accepted < n_draft ? 1.0 : 0.0);
         right = 0.9 * right + n_accepted;
@@ -1172,6 +1216,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<uint8_t> groups_state;
     common_copy_source * copies   = nullptr;  // R218
     int32_t              n_copied = 0;        // tokens at the end of the draft that is being checked that are a copy
+
+    // R228: a second context goes on drafting while the target checks, see llama_beside_init. The last token of such a draft is not checked with the
+    // others: the second context starts with it, and no cell of the KV is written by both. The check brings the token for its place anyway
+    struct beside_draft {
+        bool            off = false;  // LLAMA_SPEC_BESIDE=0, or it is not possible
+        llama_context * ctx = nullptr;
+        bool on       = false;        // ctx stands behind the draft that is being checked or was checked last
+        bool expected = false;        // the next batch of the target is the check
+        bool go       = false;        // ctx can go on
+        llama_token guess = LLAMA_TOKEN_NULL;  // the last token of that draft
+        llama_pos   pos   = 0;        // and its position
+        llama_pos   pending = -1;     // pending_pos of the target
+        int32_t     n_want  = 0;      // tokens of the next draft, fixed before the check: how far ctx gets meanwhile must not change the text
+        std::vector<llama_tokens> passes;  // that ctx has written behind the guess
+        llama_token        id_last = LLAMA_TOKEN_NULL;  // where ctx goes on
+        llama_pos          n_past  = 0;
+        common_sampler_ptr draw;
+        llama_batch        check   = {};
+        int32_t n_failed    = 0;      // starts in a row
+        int32_t n_meanwhile = 0;      // passes beside the last check
+        int64_t t_begin     = 0;      // of these passes
+        int64_t t_end       = 0;
+        bool    done        = false;  // the check was done by then
+    } beside;
 
     bool flush_deferred_sparse() {
         if (!deferred_sparse_prefill) {
@@ -1307,6 +1375,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             groups_log   = common_speculative_env_enabled("LLAMA_SPEC_KV_GROUPS_LOG", false);
             groups_fixed = common_speculative_env_enabled("LLAMA_SPEC_KV_GROUPS_FIXED", false);
             groups_batch = llama_batch_init(4, 0, 1);
+            beside.off   = !common_speculative_env_enabled("LLAMA_SPEC_BESIDE", true) || groups_n < 16;
+            beside.check = llama_batch_init(groups_n + 1, 0, 1);
             llama_prepare_kv_groups(ctx_tgt, groups_min);
             SPC_INF("drafts of up to %d tokens on groups of KV cells behind %d tokens or more\n", groups_n, groups_min);
         }
@@ -1349,12 +1419,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         llama_batch_free(batch);
         if (groups_n > 0) {
+            stop();
+            if (beside.ctx != nullptr) {
+                llama_free(beside.ctx);
+            }
+            llama_batch_free(beside.check);
             llama_batch_free(groups_batch);
         }
     }
 
     int32_t draft_n_exact() const override {
         return n_exact;
+    }
+
+    bool ahead() const override {
+        return beside.on;
+    }
+
+    // the draft context works for the target again, and what the second context has written ahead is gone
+    void stop() override {
+        if (!beside.on) {
+            return;
+        }
+        beside.on       = false;
+        beside.expected = false;
+        beside.passes.clear();
+        beside.draw.reset();
+        llama_beside_end(beside.ctx, params.ctx_dft);
+        llama_context_seq_rm(params.ctx_tgt, 0, beside.pos, -1);
+        llama_context_seq_rm(params.ctx_dft, 0, beside.pos, -1);
+        pending_pos[0]   = beside.pending;
+        verify_h_rows[0] = 0;
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1365,6 +1460,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         auto * ctx_dft = this->params.ctx_dft;
 
+        stop();
         groups_len     = {};
         groups_drafted = 0;  // of a draft that a cancelled request never checked
         n_copied       = 0;
@@ -1426,6 +1522,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in) override {
+        if (beside.on && beside.expected && batch_in.n_tokens == beside.check.n_tokens && batch_in.token != nullptr &&
+                batch_in.pos[0] == beside.check.pos[0] && batch_in.token[0] == beside.check.token[0]) {
+            // the draft context has its rows from the second context. accept() brings those of the target when a token was wrong
+            beside.expected = false;
+            draft_beside();
+            return true;
+        }
+        stop();
+        return process_rows(batch_in);
+    }
+
+    bool process_rows(const llama_batch & batch_in) {
         if (!process_enabled) {
             return true;
         }
@@ -1692,13 +1800,216 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // One pass of ctx on groups of KV cells behind id_last, with a draft of the MTP block inside. Appends the tokens it brings to out; id_last and
+    // n_past are then those of the next pass. go: another one can follow. false: it failed
+    bool pass_on_groups(llama_context * ctx, common_sampler * draw, llama_token & id_last, llama_pos & n_past, llama_tokens & out, bool & go) {
+        const llama_seq_id seq_id  = 0;
+        const llama_vocab * vocab  = llama_model_get_vocab(llama_get_model(ctx));
+        const int32_t      n_vocab = llama_vocab_n_tokens(vocab);
+
+        // what works for the target works for ctx meanwhile
+        const int32_t   n_max   = params.n_max;
+        llama_context * ctx_tgt = params.ctx_tgt;
+        params.n_max   = std::min(n_max, 3);  // batches of up to 4 tokens run on groups
+        params.ctx_tgt = ctx;
+
+        llama_tokens small;
+        common_speculative_draft_params_vec inner(1);
+        inner[0].drafting = true;
+        inner[0].n_max    = params.n_max;
+        inner[0].n_past   = n_past;
+        inner[0].id_last  = id_last;
+        inner[0].result   = &small;
+        inner[0].smpl     = draw;
+        draft_mtp(inner);
+
+        common_batch_clear(groups_batch);
+        common_batch_add(groups_batch, id_last, n_past, { seq_id }, true);
+        for (size_t i = 0; i < small.size(); i++) {
+            common_batch_add(groups_batch, small[i], n_past + 1 + (llama_pos) i, { seq_id }, true);
+        }
+        bool ok = llama_decode(ctx, groups_batch) == 0 && process_rows(groups_batch);
+        if (!ok) {
+            SPC_ERR("%s", "a draft on groups of KV cells failed\n");
+        } else {
+            go = llama_get_kv_groups_active(ctx);
+
+            size_t      n_acc = 0;
+            llama_token next  = LLAMA_TOKEN_NULL;
+            for (;; n_acc++) {
+                if (draw) {
+                    next = common_sampler_sample(draw, ctx, (int) n_acc);
+                    common_sampler_accept(draw, next, true);
+                } else {
+                    const llama_token * ids  = nullptr;  // nullptr: the sampler of the server reads all of them
+                    const float *       vals = nullptr;
+                    const int32_t       k    = llama_get_logits_topk_ith(ctx, (int32_t) n_acc, &ids, &vals);
+                    if (k <= 0) {
+                        vals = llama_get_logits_ith(ctx, (int32_t) n_acc);
+                    }
+                    const int64_t best = std::max_element(vals, vals + (k > 0 ? k : n_vocab)) - vals;
+                    next = k > 0 ? ids[best] : (llama_token) best;
+                }
+                if (n_acc == small.size() || next != small[n_acc]) {
+                    break;
+                }
+            }
+            accept_rows(seq_id, (uint16_t) n_acc);
+            if (n_acc < small.size() && !llama_context_seq_rm(ctx, seq_id, n_past + 1 + (llama_pos) n_acc, -1)) {
+                SPC_ERR("%s", "a draft on groups of KV cells could not roll back\n");
+                ok = false;
+            } else {
+                small.resize(n_acc);
+                small.push_back(next);
+                for (const llama_token id : small) {
+                    out.push_back(id);
+                    if (llama_vocab_is_eog(vocab, id)) {
+                        go = false;
+                        break;
+                    }
+                }
+                id_last = next;
+                n_past += (llama_pos) small.size();
+            }
+        }
+        params.n_max   = n_max;
+        params.ctx_tgt = ctx_tgt;
+        go = go && ok;
+        return ok;
+    }
+
+    // R228: out was written behind dp.n_past, and the second context stands behind it. Its last token becomes the guess that this one goes on with
+    void beside_hold_back(const common_speculative_draft_params & dp) {
+        llama_tokens & out = *dp.result;
+        beside.guess    = out.back();
+        beside.pos      = dp.n_past + (llama_pos) out.size();
+        beside.expected = true;
+        beside.go       = true;
+        beside.n_want   = beside_n_want(dp, (int32_t) out.size());
+        beside.passes.clear();
+        out.pop_back();
+        common_batch_clear(beside.check);
+        common_batch_add(beside.check, dp.id_last, dp.n_past, { 0 }, true);
+        for (size_t i = 0; i < out.size(); i++) {
+            common_batch_add(beside.check, out[i], dp.n_past + 1 + (llama_pos) i, { 0 }, true);
+        }
+        n_exact = (int32_t) out.size() + 2;  // the draft context keeps all
+    }
+
+    static constexpr int32_t BESIDE_MIN = 8;  // the answer ends: a shorter draft is not worth a chain
+
+    // Tokens of the draft behind this one of n_out tokens. A pass brings up to 4, and the draft has to stay within groups_n and the end of the
+    // answer, which is only known when it is near: n_max is below groups_n then
+    int32_t beside_n_want(const common_speculative_draft_params & dp, int32_t n_out) const {
+        const int32_t n_most = (dp.n_max < groups_n ? dp.n_max - n_out : groups_n) - 3;
+        return groups_fixed || n_most < BESIDE_MIN ? n_most : groups_len.beside(n_most, dp.n_past);
+    }
+
+    // The target has just written a draft on groups: the second context takes over from there
+    bool beside_start() {
+        for (int i = 0; i < 2 && !beside.off; i++) {
+            if (beside.ctx == nullptr) {
+                const int64_t t0 = ggml_time_us();
+                beside.ctx = llama_beside_init(params.ctx_tgt);
+                if (beside.ctx == nullptr) {
+                    break;
+                }
+                llama_set_embeddings_nextn(beside.ctx, true, /*masked*/ false);
+                llama_set_embeddings_nextn_device(beside.ctx, true);
+                SPC_INF("drafts go on beside the check of the one before (%.0f ms)\n", (ggml_time_us() - t0) / 1000.0);
+            }
+            if (llama_beside_begin(beside.ctx, params.ctx_dft)) {
+                beside.n_failed = 0;
+                beside.on      = true;
+                beside.pending = -1;  // the drafts of the target have gone over it
+                return true;
+            }
+            llama_free(beside.ctx);  // its memory has moved
+            beside.ctx = nullptr;
+        }
+        if (++beside.n_failed >= 3) {
+            SPC_INF("%s", "no drafts beside the check of the one before\n");
+            beside.off = true;
+        }
+        return false;
+    }
+
+    bool beside_pass() {
+        llama_tokens out;
+        if (!beside.go || !llama_beside_active(beside.ctx) || !pass_on_groups(beside.ctx, beside.draw.get(), beside.id_last, beside.n_past, out, beside.go)) {
+            beside.go = false;
+            return false;
+        }
+        beside.passes.push_back(std::move(out));
+        return true;
+    }
+
+    // while the target checks
+    void draft_beside() {
+        size_t n = 0;
+        beside.n_meanwhile = 0;
+        beside.t_begin     = ggml_time_us();
+        beside.done        = false;
+        while (n <= (size_t) beside.n_want && !(beside.done = llama_beside_check_done(params.ctx_tgt)) && beside_pass()) {
+            n += beside.passes.back().size();
+            beside.n_meanwhile++;
+        }
+        beside.done  = beside.done || llama_beside_check_done(params.ctx_tgt);
+        beside.t_end = ggml_time_us();
+    }
+
+    // The draft behind a right one: the second context has written a part of it already. The result is the same, however large that part is
+    void draft_from_beside(common_speculative_draft_params & dp) {
+        const int64_t t0     = ggml_time_us();
+        const int32_t n_most = std::min(groups_n, dp.n_max);
+        const size_t  n_had  = beside.passes.size();
+        llama_tokens & out = *dp.result;
+        size_t n_used = 0;
+        while ((int32_t) out.size() <= beside.n_want) {
+            if (copies != nullptr && !out.empty()) {
+                n_copied = copies->copy(dp, n_most - (int32_t) out.size());
+                if (n_copied > 0) {
+                    break;
+                }
+            }
+            if (n_used == beside.passes.size() && !beside_pass()) {
+                break;
+            }
+            const llama_tokens & pass = beside.passes[n_used++];
+            out.insert(out.end(), pass.begin(), pass.end());
+        }
+        groups_len.add_passes((int32_t) n_used, (int32_t) out.size() - n_copied);
+        const bool more = n_copied == 0 && beside.go && llama_beside_active(beside.ctx) && (int32_t) out.size() > beside.n_want &&
+            beside_n_want(dp, (int32_t) out.size()) >= BESIDE_MIN;
+        if (more) {
+            // the check brings these cells back. What the one before it has written is final, the groups get it
+            llama_context_seq_rm(params.ctx_tgt, 0, dp.n_past, -1);
+            llama_beside_refresh(beside.ctx);
+        }
+        if (more && llama_kv_groups_ready(params.ctx_tgt, 2*groups_n + 8)) {  // for this draft and the next one
+            beside_hold_back(dp);
+        } else {
+            stop();
+            out.resize(std::min<size_t>(out.size(), n_most));
+        }
+        groups_drafted = (int32_t) out.size() - n_copied;
+        groups_t_done  = ggml_time_us();
+        if (groups_log) {
+            SPC_INF("draft on groups: %d tokens and %d copied in %d passes, %d of them beside the check, %.1f ms behind it\n", groups_drafted, n_copied,
+                    (int) n_used, (int) std::min(n_used, n_had), (groups_t_done - t0) / 1000.0);
+        }
+    }
+
     // R216: the target writes the draft on groups of KV cells (R215), with drafts of the MTP block inside. Its own pass over the
     // full KV then checks all of it at once. Behind a long prompt with the KV in RAM that pass takes as long for 30 tokens as for one.
     // false: not possible here, nothing has changed
     bool draft_on_groups(common_speculative_draft_params & dp) {
         auto * ctx_tgt = params.ctx_tgt;
         const int32_t n_most = std::min(groups_n, dp.n_max);
-        const int32_t n_want = groups_fixed ? n_most : groups_len.best(n_most, dp.n_past);
+        // R228: this draft starts a chain, if one more fits behind it
+        const int32_t n_first = groups_fixed ? n_most - 3 : common_kv_groups_length::BESIDE_FIRST;
+        bool chain = !beside.off && dp.n_past >= groups_min && beside_n_want(dp, n_first + 4) >= BESIDE_MIN && llama_kv_groups_ready(ctx_tgt, 2*groups_n + 8);
+        const int32_t n_want = chain ? n_first : groups_fixed ? n_most : groups_len.best(n_most, dp.n_past);
         if (n_want < 8 || dp.n_past < groups_min || !llama_kv_groups_ready(ctx_tgt, n_want + 4) || !llama_set_kv_groups(ctx_tgt, true)) {
             return false;
         }
@@ -1719,90 +2030,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         const int64_t t1 = ggml_time_us();
 
-        const llama_vocab * vocab   = llama_model_get_vocab(llama_get_model(ctx_tgt));
-        const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
-        const int32_t       n_max   = params.n_max;
-        params.n_max = std::min(n_max, 3);  // batches of up to 4 tokens run on groups
-        const common_sampler_ptr draw(common_sampler_clone_draft(dp.smpl));
+        common_sampler_ptr draw(common_sampler_clone_draft(dp.smpl));
 
         llama_tokens & out = *dp.result;
-        llama_tokens   small;
-        common_speculative_draft_params_vec inner(1);
         llama_token id_last = dp.id_last;
         llama_pos   n_past  = dp.n_past;
         int32_t     n_pass  = 0;
         bool        go      = true;
-        while (go && (int32_t) out.size() < n_want) {
+        chain = chain && quick;
+        while (go && (int32_t) out.size() < n_want + (chain ? 1 : 0)) {
             if (copies != nullptr && !out.empty()) {
                 n_copied = copies->copy(dp, n_most - (int32_t) out.size());
                 if (n_copied > 0) {
                     break;
                 }
             }
-            small.clear();
-            inner[0].drafting = true;
-            inner[0].n_max    = params.n_max;
-            inner[0].n_past   = n_past;
-            inner[0].id_last  = id_last;
-            inner[0].prompt   = dp.prompt;
-            inner[0].result   = &small;
-            inner[0].smpl     = draw.get();
-            draft_mtp(inner);
-
-            common_batch_clear(groups_batch);
-            common_batch_add(groups_batch, id_last, n_past, { seq_id }, true);
-            for (size_t i = 0; i < small.size(); i++) {
-                common_batch_add(groups_batch, small[i], n_past + 1 + (llama_pos) i, { seq_id }, true);
-            }
-            if (llama_decode(ctx_tgt, groups_batch) != 0 || !process(groups_batch)) {
-                SPC_ERR("%s", "a draft on groups of KV cells failed\n");
+            if (!pass_on_groups(ctx_tgt, draw.get(), id_last, n_past, out, go)) {
                 break;
             }
             n_pass++;
-            go = llama_get_kv_groups_active(ctx_tgt);
-
-            size_t      n_acc = 0;
-            llama_token next  = LLAMA_TOKEN_NULL;
-            for (;; n_acc++) {
-                if (draw) {
-                    next = common_sampler_sample(draw.get(), ctx_tgt, (int) n_acc);
-                    common_sampler_accept(draw.get(), next, true);
-                } else {
-                    const llama_token * ids  = nullptr;  // nullptr: the sampler of the server reads all of them
-                    const float *       vals = nullptr;
-                    const int32_t       k    = llama_get_logits_topk_ith(ctx_tgt, (int32_t) n_acc, &ids, &vals);
-                    if (k <= 0) {
-                        vals = llama_get_logits_ith(ctx_tgt, (int32_t) n_acc);
-                    }
-                    const int64_t best = std::max_element(vals, vals + (k > 0 ? k : n_vocab)) - vals;
-                    next = k > 0 ? ids[best] : (llama_token) best;
-                }
-                if (n_acc == small.size() || next != small[n_acc]) {
-                    break;
-                }
-            }
-            accept(seq_id, (uint16_t) n_acc, false);
-            if (n_acc < small.size() && !llama_context_seq_rm(ctx_tgt, seq_id, n_past + 1 + (llama_pos) n_acc, -1)) {
-                SPC_ERR("%s", "a draft on groups of KV cells could not roll back\n");
-                break;
-            }
-            small.resize(n_acc);
-            small.push_back(next);
-            for (const llama_token id : small) {
-                out.push_back(id);
-                if (llama_vocab_is_eog(vocab, id)) {
-                    go = false;
-                    break;
-                }
-            }
-            id_last = next;
-            n_past += (llama_pos) small.size();
-        }
-        params.n_max = n_max;
-        if (n_copied == 0 && (int32_t) out.size() > n_want) {
-            out.resize(n_want);
         }
         const int64_t t2 = ggml_time_us();
+        groups_len.add_passes(n_pass, (int32_t) out.size() - n_copied);
+        chain = chain && go && n_copied == 0 && (int32_t) out.size() > n_want && beside_start();
+        if (!chain && n_copied == 0 && (int32_t) out.size() > n_want) {
+            out.resize(n_want);
+        }
 
         llama_set_kv_groups(ctx_tgt, false);
         if (quick) {
@@ -1812,11 +2065,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 !llama_context_seq_rm(ctx_tgt, seq_id, dp.n_past, -1)) {
             GGML_ABORT("the state before a draft on groups of KV cells could not be restored");
         }
-        // the cell of id_last came from the exact row before it. The check brings the rows of the others
-        llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, dp.n_past + 1, -1);
-        pending_pos[seq_id]   = -1;
-        verify_h_rows[seq_id] = 0;
-        n_exact = 1;
+        if (chain) {
+            beside.id_last = id_last;
+            beside.n_past  = n_past;
+            beside.draw    = std::move(draw);
+            beside_hold_back(dp);
+        } else {
+            // the cell of id_last came from the exact row before it. The check brings the rows of the others
+            llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, dp.n_past + 1, -1);
+            pending_pos[seq_id]   = -1;
+            verify_h_rows[seq_id] = 0;
+            n_exact = 1;
+        }
 
         const int64_t t3 = ggml_time_us();
         groups_drafted = (int32_t) out.size() - n_copied;
@@ -1840,7 +2100,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 n_copied      = copies->copy(dp, std::min(groups_n, dp.n_max));
                 groups_t_done = ggml_time_us();
             }
-            if (n_copied > 0 || draft_on_groups(dp)) {
+            if (n_copied > 0 || !beside.on || dp.n_max < beside.n_want + 3 || dp.id_last != beside.guess || dp.n_past != beside.pos) {
+                stop();
+            }
+            if (n_copied > 0) {
+                return;
+            }
+            if (beside.on) {
+                draft_from_beside(dp);
+                return;
+            }
+            if (draft_on_groups(dp)) {
                 return;
             }
         }
@@ -2051,6 +2321,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
+        if (beside.on) {
+            // the token behind the draft was a guess, and right or wrong like the others
+            const bool right = n_accepted == groups_drafted && id_next == beside.guess && llama_beside_active(beside.ctx);
+            groups_len.add(groups_drafted + 1, right ? groups_drafted + 1 : n_accepted);
+            if (groups_log) {
+                const int64_t t_now = ggml_time_us();
+                SPC_INF("draft on groups: %d of %d right and the guess behind it %s, checked in %.1f ms beside %d passes (%.1f ms before them, %.1f ms "
+                        "in them, the check %s, %.1f ms behind them); one in %.0f wrong so far\n",
+                        (int) n_accepted, groups_drafted, right ? "too" : "not", (t_now - groups_t_done) / 1000.0, beside.n_meanwhile,
+                        (beside.t_begin - groups_t_done) / 1000.0, (beside.t_end - beside.t_begin) / 1000.0, beside.done ? "done" : "not done",
+                        (t_now - beside.t_end) / 1000.0, 1.0 / groups_len.share_wrong());
+            }
+            groups_drafted = 0;
+            if (right) {
+                // the exact row before the guess: for the draft context when this chain ends
+                beside.pending = llama_select_nextn_device_row(params.ctx_tgt, 1 + n_accepted, nullptr) ? beside.pos - 1 : -1;
+                return;
+            }
+            stop();
+            beside.check.n_tokens = std::min<int32_t>(beside.check.n_tokens, n_accepted + 1);
+            if (!process_rows(beside.check)) {
+                SPC_ERR("%s", "the draft context did not get the rows of a check\n");
+                return;
+            }
+        }
+
         if (groups_drafted + n_copied > 0) {
             if (groups_drafted > 0) {
                 groups_len.add(groups_drafted, std::min<int32_t>(n_accepted, groups_drafted));
@@ -2065,7 +2361,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             groups_drafted = 0;
             n_copied       = 0;
         }
+        accept_rows(seq_id, n_accepted);
+    }
 
+    void accept_rows(llama_seq_id seq_id, uint16_t n_accepted) {
         if (trace && !trace_p.empty()) {
             for (const float p : trace_p) {
                 fprintf(trace, "%.3f ", p);
@@ -3654,10 +3953,25 @@ void common_speculative_draft(common_speculative * spec) {
     }
 }
 
-void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+bool common_speculative_ahead(const common_speculative * spec) {
+    return spec != nullptr && std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) { return impl->ahead(); });
+}
+
+void common_speculative_stop(common_speculative * spec) {
+    if (spec != nullptr) {
+        for (auto & impl : spec->impls) {
+            impl->stop();
+        }
+    }
+}
+
+void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted, llama_token id_next) {
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     GGML_ASSERT(impl);
+    for (auto & i : spec->impls) {
+        i->id_next = id_next;
+    }
 
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);

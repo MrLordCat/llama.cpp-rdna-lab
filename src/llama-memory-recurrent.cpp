@@ -26,7 +26,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
     const layer_filter_cb & filter,
-                     bool   rs_replay) : hparams(model.hparams), n_seq_max(n_seq_max) {
+                     bool   rs_replay,
+    ggml_backend_buffer_t   place) : hparams(model.hparams), n_seq_max(n_seq_max) {
     const int32_t n_layer = hparams.n_layer;
 
     head = 0;
@@ -141,6 +142,22 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
+        if (place != nullptr) {
+            size_t need = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                need += GGML_PAD(ggml_backend_buffer_get_alloc_size(place, t), ggml_backend_buffer_get_alignment(place));
+            }
+            if (ctx_map.size() != 1 || ggml_backend_buffer_get_type(place) != buft || ggml_backend_buffer_get_size(place) < need) {
+                throw std::runtime_error("the rs cache does not fit into the given buffer");
+            }
+            ggml_tallocr talloc = ggml_tallocr_new(place);
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                ggml_tallocr_alloc(&talloc, t);
+            }
+            n_placed = talloc.offset;
+            ctxs_bufs.emplace_back(std::move(ctx), nullptr);
+            continue;
+        }
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
         if (!buf) {
             throw std::runtime_error("failed to allocate buffer for rs cache");
@@ -178,7 +195,9 @@ void llama_memory_recurrent::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+            if (buf) {
+                ggml_backend_buffer_clear(buf.get(), 0);
+            }
         }
     }
 }
@@ -443,7 +462,9 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [_, buf] : ctxs_bufs) {
-        ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+        if (buf) {
+            ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+        }
     }
     return ret;
 }
@@ -754,7 +775,7 @@ bool llama_memory_recurrent::get_can_shift() const {
 size_t llama_memory_recurrent::total_size() const {
     size_t size = 0;
     for (const auto & [_, buf] : ctxs_bufs) {
-        size += ggml_backend_buffer_get_size(buf.get());
+        size += buf ? ggml_backend_buffer_get_size(buf.get()) : 0;
     }
 
     return size;
@@ -947,6 +968,52 @@ bool llama_memory_recurrent::snapshot_take(uint32_t n_rows, snapshot & s) const 
     s.used   = used;
     s.n      = n;
     s.rs_z   = rs_z;
+    return true;
+}
+
+bool llama_memory_recurrent::take(const llama_memory_recurrent & other, std::vector<part> & parts) {
+    if (!rs_replay || !other.rs_replay || size != 1 || other.size != 1 || r_l.size() != other.r_l.size() || other.cells[0].rs_pend > n_rs_seq + 1) {
+        return false;
+    }
+    parts.clear();
+    const uint32_t n_kept = other.cells[0].rs_pend;
+    std::vector<std::pair<size_t, size_t>> a;
+    std::vector<std::pair<size_t, size_t>> b;
+    bool ok = true;
+    const auto add = [&](const ggml_tensor * from, ggml_tensor * to, int kind) {
+        if (from == nullptr || to == nullptr) {
+            ok = ok && from == nullptr && to == nullptr;
+            return;
+        }
+        if (kind < 0) {
+            ok = ok && ggml_nbytes(from) == ggml_nbytes(to);
+            parts.push_back({ from, 0, to, 0, ggml_nbytes(to) });
+            return;
+        }
+        other.replay_live(from, kind, n_kept, a);
+        replay_live(to, kind, n_kept, b);
+        ok = ok && a.size() == b.size();
+        for (size_t i = 0; ok && i < a.size(); ++i) {
+            ok = a[i].second == b[i].second;
+            parts.push_back({ from, a[i].first, to, b[i].first, a[i].second });
+        }
+    };
+    for (size_t il = 0; il < r_l.size(); ++il) {
+        add(other.r_l[il],    r_l[il],     0);
+        add(other.s_l[il],    s_l[il],    -1);
+        add(other.spk_l[il],  spk_l[il],   1);
+        add(other.spv_l[il],  spv_l[il],   1);
+        add(other.spgb_l[il], spgb_l[il],  2);
+    }
+    if (!ok) {
+        return false;
+    }
+    cells  = other.cells;
+    rs_idx = other.rs_idx;
+    head   = other.head;
+    used   = other.used;
+    n      = other.n;
+    rs_z   = other.rs_z;
     return true;
 }
 

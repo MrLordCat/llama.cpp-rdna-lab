@@ -7,7 +7,7 @@
 | State | closed (2026-12-30). Nothing changed in the code: every idea of this note brings 0-6% by calculation |
 | Best result | an answer to "why one wrong token in 31 to 45": more than half of the errors behind 62K remain when the draft reads the full KV too. It is rounding noise, not the groups |
 | Open question | the part of the noise that comes from activations at 8 bits was only calculated, not measured |
-| Next step | none here. The rest of the check beside the next draft is in `DEFERRED.md` |
+| Next step | none here. The check beside the next draft (§1) was built after all, without the VRAM: [R228](R228_check_beside_the_next_draft.md), +6% behind 62K and +10% behind 250K |
 
 Before: [R225](R225_shared_draws.md) (17 to 23 tokens per check with thinking), [R224](R224_draft_passes.md) §6, [R214](R214_drafts_by_groups.md) (the threshold of the groups).
 All with thinking, temperature 1.0, top-p 0.95, top-k 20, Qwen3.8 IQ4_XS, ROCm, one card.

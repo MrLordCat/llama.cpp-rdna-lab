@@ -72,7 +72,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - **The width of a batch alone changes 1 to 1.5 draws in 100 at temperature 1.0.** Qwen3.8 with the same tokens in batches of 1, 2, 4 or 64: every pair of widths differs that much, most likely because K, V and the activations are rounded to 8 bits and any last digit moves
   some of them by a whole step. So a text that parts with the same seed is no sign of a fault, and a draft cannot agree better than that. Do not count errors in a few answers: the chance of a different draw follows from the two distributions
   ([R227](research/experiments/R227_errors_of_drafts_on_groups.md) §2).
-- After Ctrl+C PowerShell drops the rest of the line. `$env:X = 1; server; Remove-Item env:X` leaves X behind, and it cost the next run 4%. Set such variables in a script that starts the server as its own process (R225).
+- **Print the errors of the drafts next to the speed.** With drafts of 10 to 48 tokens one wrong token costs 0.4 to 0.9 s, and nine answers of 384 tokens had 59 or 73 of them by luck: that hid a gain of 14%, and three lucky answers had shown one before the base was measured
+  (R228). Take answers of 1,000 tokens, measure the base in the same session, and check a simulation of the rounds against both.
+- After Ctrl+C PowerShell drops the rest of the line. `$env:X = 1; server; Remove-Item env:X` leaves X behind, and it cost the next run 4%. Use `try { $env:X = 1; server } finally { Remove-Item env:X }` (R225, again in R228).
   Temperature 0 is for comparing runs and never advice to a user: the recommended values are in [RESULTS](RESULTS.md#one-card-475k-of-context-rocm-2026-12-28).
 - `llama-bench`: `-fa` takes 0 or 1, `-dev` and `-ts` separate with `/` (a comma starts a sweep), traces need `-v`. It is
   useless for Qwen4 Q6, which spills there.
@@ -181,6 +183,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - With one workgroup only, a register array with a computed index is slow: it goes through memory (R199).
 - **Do not use `hipStreamQuery` to send launches off.** The worker thread of HIP then waits for the end of all work before it encodes the next: 0.15-0.25 ms of idle card. Record an event
   instead (R200). The source of the runtime (ROCm/rocm-systems, `projects/clr/rocclr/device/pal`) explains such things faster than tests.
+- **`hipStreamQuery` does not tell when work has ended either.** It said "not ready" in 81 of 82 cases where everything was done. Launch the mark kernel of R200 behind the work and read its word (`ggml_backend_cuda_idle`, R228).
+- **The compute buffer for prompts is free VRAM while an answer is written**, about 240 MiB for Qwen3.8 at `-ub 1024`. What lies there has to go before the next prompt graph and before the scheduler is made anew, and whoever takes it back waits for all queues that used it (R228).
 - End a submission with a short kernel. Behind one of more than 20 us the card needs 70-90 us to start the next submission (R200).
 - Work can be launched before its input is known: behind a kernel that waits for a word in coherent memory it starts 4 us after the host sets it, a launch takes 100-250 us (R200).
   Wait in the same queue: a spinning kernel in a second queue slows the others.
