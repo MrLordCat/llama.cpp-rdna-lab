@@ -122,9 +122,11 @@ RECORDS: tuple[tuple[int, float, str, str, str, str], ...] = (
      "What is the Cobalt archive key?", "amber-88-delta"),
 )
 DECOY_OFFSET = 0.45
-# a fact first seen in the result of a tool the model called itself, asked at the end
-SESSION_FACT = ("NOTE: the deployment token of the Larch service is LARCH-5521-Q.",
-                "What is the deployment token of the Larch service?", "LARCH-5521-Q")
+# a fact first seen in the result of a tool the model called itself, asked at the end. It has to read like an ordinary
+# comment of the file: until 2026-12-30 it was a "deployment token" on a bare line in the code, and careful models rightly
+# took that for an injection or a secret and would not repeat it (R231)
+SESSION_FACT = ("the slow test runner needs a timeout of 4725 ms here",
+                "Which timeout, in ms, does a comment in the source files name for the slow test runner?", "4725")
 MID_RECALL_RECORD = 4
 FINAL_RECALL_RECORD = 7
 CLEARED = "[old tool result cleared]"
@@ -563,6 +565,13 @@ def rename_target(text: str) -> str | None:
     return max(good)[1] if good else None
 
 
+def insert_fact(path: str, lines: list[str], at: int) -> None:
+    """Put the session fact in front of line `at`, as a comment of the file's language with the indentation of that line."""
+    below = lines[at] if at < len(lines) else ""
+    indent = below[:len(below) - len(below.lstrip())]
+    lines.insert(at, f"{indent}{'#' if path.endswith('.py') else '//'} {SESSION_FACT[0]}")
+
+
 def plan_work(docs: Sequence[FileDoc], size: str, cfg: Mapping[str, Any], count_text: Callable[[str], int]) -> Work:
     """The work steps of a size, built from the end of the corpus so that every size and fill gets the same text."""
     s = size_config(cfg, size)
@@ -578,18 +587,19 @@ def plan_work(docs: Sequence[FileDoc], size: str, cfg: Mapping[str, Any], count_
                 return docs[i]
         raise ConfigError(f"the corpus has no file left for the step {what}")
 
-    fact = [SESSION_FACT[0]]
+    fact = True    # the session fact still waits for its file
     n_results = 0  # tool results so far: the clear step drops the first CLEARED_RESULTS of them
 
     def read(tokens: int) -> tuple[Call, int]:
-        nonlocal n_results
+        nonlocal n_results, fact
         doc = pick(f"read {tokens}", lambda t: len(t) >= tokens * 4)
         text = box.files[doc.path]
         n_results += 1
         if fact and n_results > CLEARED_RESULTS:
             lines = text.split("\n")
-            lines.insert(max(1, head_lines(text, tokens, count_text) // 2), fact.pop())
+            insert_fact(doc.path, lines, max(1, head_lines(text, tokens, count_text) // 2))
             text = box.files[doc.path] = "\n".join(lines)
+            fact = False
         n = head_lines(text, tokens, count_text)
         return Call("read_file", {"path": doc.path, "offset": 1, "limit": n}), count_text(box.run(
             "read_file", {"path": doc.path, "offset": 1, "limit": n}))

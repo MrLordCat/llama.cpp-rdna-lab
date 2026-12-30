@@ -61,7 +61,6 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | What | When |
 | --- | --- |
 | The agent sessions of Qwen4 Q4 at 128K and of Qwen3.8 on one card with the server of R229; their rows of 2026-12-30 are from just before its last changes ([R231](docs/research/experiments/R231_as_a_user.md)) | on command, Qwen rests |
-| A last question for the agent bench that does not look like a trap: five of ten sessions refuse to repeat a "deployment token" ([R231](docs/research/experiments/R231_as_a_user.md) §3). It changes the text of every session | before the next full round |
 | The L3 table (`readme-*` lanes) runs at temperature 0.2 and top-p 0.9. It compares builds, so a change would cut the line to all older rows | only if the user wants it |
 | The full BetterBench, 20 passes ([R193](docs/research/experiments/R193_external_tests.md)) | last, only on command |
 | An agent session of Qwen4 with `-Loop 3` against plain MTP: does it save the 37% of tokens that it costs in speed ([R217](docs/research/experiments/R217_looped_qwen4.md)) | on command |

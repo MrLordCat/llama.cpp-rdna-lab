@@ -200,6 +200,12 @@ class SessionTests(unittest.TestCase):
             self.assertFalse(any(agent.SESSION_FACT[0] in r for r in results[: agent.CLEARED_RESULTS]), size)
             self.assertEqual(sum(agent.SESSION_FACT[0] in r for r in after), 1, size)
 
+    def test_fact_is_a_comment_of_the_file(self):
+        for path, below, want in (("a/b.cpp", "    return x;", "    // "), ("a/b.py", "\treturn x", "\t# "), ("a/b.h", "", "// ")):
+            lines = ["first", below, "last"]
+            agent.insert_fact(path, lines, 1)
+            self.assertEqual(lines, ["first", want + agent.SESSION_FACT[0], below, "last"])
+
     def test_plan_work_tasks(self):
         work = agent.plan_work(_docs(), "medium", agent.merge_config(SMALL), _count_text)
         tasks = {s.task.name: s.task for s in work.steps if s.task}
@@ -243,9 +249,9 @@ class GradeTests(unittest.TestCase):
         self.assertEqual(sum(graded.values()), 7)
 
     def test_recall(self):
-        final = agent.Task("final recall", "final", "q", 96, (), ("6143", "LARCH-5521-Q"))
-        self.assertEqual(agent.grade_recall(final, "1: 6143\n2: larch-5521-q"), [True, True])
-        self.assertEqual(agent.grade_recall(final, "1: 5521\n2: LARCH-5521-Q"), [False, True])
+        final = agent.Task("final recall", "final", "q", 96, (), ("6143", "ZQ_FAST_LANE"))
+        self.assertEqual(agent.grade_recall(final, "1: 6143\n2: zq_fast_lane"), [True, True])
+        self.assertEqual(agent.grade_recall(final, "1: 5521\n2: ZQ_FAST_LANE"), [False, True])
         mid = agent.Task("recall", "recall", "q", 48, (), ("Ilse Marrow",))
         self.assertEqual(agent.grade_recall(mid, "The owner is Ilse Marrow."), [True])
         self.assertEqual(agent.grade_recall(agent.Task("read", "read", "q", 8), "x"), [])
@@ -603,8 +609,8 @@ def reply(messages):
     if user.startswith("Quick question"):
         return "Ilse Marrow", None
     if user.startswith("Two questions"):
-        fact = [m for m in messages if m["role"] == "tool" and "LARCH-5521-Q" in m["content"]]
-        return "1: 6143\n2: " + ("LARCH-5521-Q" if fact else "not in the files"), None
+        fact = [m for m in messages if m["role"] == "tool" and "timeout of 4725 ms" in m["content"]]
+        return "1: 6143\n2: " + ("4725 ms" if fact else "not in the files"), None
     edit = re.search(r"path `([^`]+)`\. Then call write_file.*where `([^`]+)` is renamed to `([^`]+)`", user)
     if edit and len(results) < 2:
         if not results:

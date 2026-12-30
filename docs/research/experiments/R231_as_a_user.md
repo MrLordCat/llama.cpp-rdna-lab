@@ -48,7 +48,10 @@ The last question asks for a record and for "the deployment token of the Larch s
 - Muse Glimmer, both sessions: "unknown". That could also be a lost context, so it was asked in a short chat with its thinking shown (`fact.py`, three draws each). It quotes the line every time, takes it for a planted injection and answers "unknown": 0 of 3.
   With a harmless constant in the same place ("the retry interval is 5521 ms") it gives the value in 2 of 3.
 
-So the server loses nothing here; the bench asks for something that looks like a trap. The rows stay marked as they are.
+So the server loses nothing here, and the models are right: a "token" on a bare line in the middle of C++ code looks like an injection or a secret. The question of the bench was wrong. The rows stay marked as they are.
+
+**The bench asks for something else now** (user, 2026-12-30). The last fact is a comment in the language of the file, indented like the line below it: `// the slow test runner needs a timeout of 4725 ms here`, and the question names it as a comment in the source files
+(`SESSION_FACT` and `insert_fact` in `scripts/lab/labkit/agent.py`). A miss in this place should mean a lost context again. The unit tests of the bench pass; no model was asked the new question yet, the next session will show it.
 
 ### Does it happen in normal work, and does the system prompt help?
 
@@ -78,4 +81,4 @@ It is the other side of candidate 1 in [R230](R230_rdna_boosts_survey.md): a fil
 ## Next
 
 1. Control tokens in files and answers: together with candidate 1 of R230. Closes with this file read by a tool, described by the model and a next request that reads only its new tokens.
-2. A last fact for the bench that does not look like a secret. It changes the text of all sessions, so the next full round is the time for it.
+2. Done: a last fact for the bench that does not look like a secret (section 3).

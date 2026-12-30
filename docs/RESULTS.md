@@ -373,7 +373,8 @@ Muse Glimmer xhigh), [the recommended sampling](#one-card-475k-of-context-rocm-2
 
 - With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 8,192 tokens more (Qwen4 at 128K: 2,048). The work times of the two tables do not compare, and shorter prompts are read faster.
 - All 13 tool calls were right in every row, and so were the 8 records and the recall in the middle. The last recall asks for two facts. Five rows miss the second one, a "deployment token" in the result of a tool: Qwen3.8 at 128K, both of NemoChonk
-  and both of Muse Glimmer. The bench counts these sessions as failed. The models found it and would not repeat it ([R231](research/experiments/R231_as_a_user.md) §3).
+  and both of Muse Glimmer. The bench counted these sessions as failed, but the models were right to be careful: it looked like a secret or an injection ([R231](research/experiments/R231_as_a_user.md) §3). Sessions after 2026-12-30 ask for an
+  ordinary comment in the code instead. One line of the text differs, so the speeds stay comparable.
 - Two rows of Qwen3.8 missed the limit for tokens read again. On one card it was the longest answer, 5,197 tokens; the cause is fixed since, that session was not run again ([R229](research/experiments/R229_answers_read_again.md) §4). At 262K it was an answer of
   9,216 tokens, read again in 7.6 s, most likely for a control token inside the text ([R231](research/experiments/R231_as_a_user.md) §4). Not fixed.
 - The rows of Qwen4 at 128K and of Qwen3.8 on one card ran before the last changes of the server (R229).
