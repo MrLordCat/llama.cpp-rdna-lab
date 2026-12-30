@@ -632,6 +632,14 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     return true;
 }
 
+// R233: a leaf in the compute buffer is a copy that the scheduler made, for example of experts in RAM. Its place is free after the last
+// node that reads it, so the output of a later node may lie on it. That is right for the nodes one by one, but a fusion of them would
+// still read the weights while it writes there.
+static bool ggml_cuda_in_compute_buffer(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    return buf != nullptr && ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+}
+
 // returns whether the write (out) nodes overwrite the read nodes in operation
 static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           node_idx,
@@ -676,7 +684,9 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE) {
+                // leaves outside the compute buffer (weights, KV) keep their place. The case of the others was found by
+                // stew675 (llama-cpp-rdna-boosts, issue #287, MIT)
+                if (!src || (src->op == GGML_OP_NONE && !ggml_cuda_in_compute_buffer(src))) {
                     continue;
                 }
 
@@ -2122,7 +2132,7 @@ static bool ggml_cuda_dense_prompt_apart(const void * a, size_t na, const void *
 static bool ggml_cuda_dense_prompt_weight(const ggml_tensor * w, int device, int64_t ne0, int64_t ne1) {
     const ggml_tensor * base = w->view_src ? w->view_src : w;
     return w->data != nullptr && base->buffer != nullptr && base->buffer->buft == ggml_backend_cuda_buffer_type(device) && ggml_is_contiguous(w) &&
-           w->ne[0] == ne0 && w->ne[1] == ne1 && w->ne[2] == 1 && w->ne[3] == 1;
+           !ggml_cuda_in_compute_buffer(w) && w->ne[0] == ne0 && w->ne[1] == ne1 && w->ne[2] == 1 && w->ne[3] == 1;
 }
 
 static bool ggml_cuda_dense_prompt_f32(const ggml_tensor * t, int64_t ne0, int64_t n) {
@@ -3644,6 +3654,9 @@ static int ggml_cuda_try_moe_sum_fuse(ggml_backend_cuda_context * cuda_ctx, ggml
     // them; then the quantize launch in front of the kernel copies them to a private buffer (moe_side). src1 may
     // alias out: its f32 values are read only by that quantize.
     const bool side = ggml_cuda_r172_overlap(out, ids) || ggml_cuda_r172_overlap(out, w);
+    if (ggml_cuda_in_compute_buffer(src0)) {
+        return ggml_cuda_moe_tail_trace("F1 refused (a copy of the weights)", down);
+    }
     if (!ggml_cuda_mmvq_warp_row_epilogue_ok(cuda_ctx->device, src0->type, src0->ne[0], true)) {
         return ggml_cuda_moe_tail_trace("F1 refused (not one warp per row)", down);
     }
@@ -3789,6 +3802,9 @@ static int ggml_cuda_try_gate_add_fuse(ggml_backend_cuda_context * cuda_ctx, ggm
     const int out_idx = i + 4;
     if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, &out_idx, 1)) {
         return ggml_cuda_moe_tail_trace("F2 refused (uses)", mm);
+    }
+    if (ggml_cuda_in_compute_buffer(src0) || ggml_cuda_in_compute_buffer(gmv->src[0])) {
+        return ggml_cuda_moe_tail_trace("F2 refused (a copy of the weights)", mm);
     }
     // gmv now runs before mm: it must not overwrite mm's input; the epilogue reads gmv and resid while writing add
     // (add may alias src1, read only by the q8_1 quantize that completes first)
@@ -5727,6 +5743,9 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
         return buf != nullptr && buf->buft == ggml_backend_cuda_buffer_type(ctx.device);
     };
+    if (ggml_cuda_in_compute_buffer(up->src[0]) || ggml_cuda_in_compute_buffer(down->src[0])) {
+        return 0;
+    }
     if (in_vram(up->src[0]) && in_vram(down->src[0])) {
         if (prompt) {
             return 0;
@@ -7880,6 +7899,11 @@ static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
     for (ggml_tensor * n : { gate, up, down }) {
+        // R233: with only the gate experts in RAM as plain CPU tensors the output of the SWIGLU, where h goes, lay on their copy
+        if (ggml_cuda_in_compute_buffer(n->src[0])) {
+            ggml_cuda_fusion_trace("MOE_PROMPT refused (a copy of the weights)");
+            return 0;
+        }
         const bool outside = ggml_cuda_tensor_is_host_direct(n->src[0]) || ggml_cuda_tensor_is_disk(n->src[0]);
         if (outside && (cap != cudaStreamCaptureStatusNone || !ggml_cuda_prefetch_candidate(n, min_tokens))) {
             return 0;

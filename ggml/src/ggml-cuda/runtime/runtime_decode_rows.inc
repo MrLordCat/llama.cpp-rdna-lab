@@ -129,7 +129,8 @@ static bool ggml_cuda_rows_same(const ggml_tensor * t, const ggml_tensor * x) {
 
 static bool ggml_cuda_rows_vram_weight(const ggml_backend_cuda_context * ctx, const ggml_tensor * w) {
     const ggml_tensor * base = w->view_src ? w->view_src : w;
-    return w->data != nullptr && base->buffer != nullptr && base->buffer->buft == ggml_backend_cuda_buffer_type(ctx->device);
+    return w->data != nullptr && base->buffer != nullptr && base->buffer->buft == ggml_backend_cuda_buffer_type(ctx->device) &&
+           !ggml_cuda_in_compute_buffer(w);
 }
 
 #if defined(GGML_USE_HIP)
