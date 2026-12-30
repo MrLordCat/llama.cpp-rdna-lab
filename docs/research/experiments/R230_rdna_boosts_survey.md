@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| State | open: candidates 1 ([R232](R232_text_stays_text.md)), 2 ([R233](R233_weights_in_the_compute_buffer.md)) and 3 ([R234](R234_matrices_of_linear_attention_in_one_launch.md)) are in, the fork had 4 already; 5 is read, not measured here |
+| State | open: candidates 1 ([R232](R232_text_stays_text.md)), 2 ([R233](R233_weights_in_the_compute_buffer.md)) and 3 ([R234](R234_matrices_of_linear_attention_in_one_launch.md)) are in, the fork had 4 already, 5 is measured and not worth it ([R237](R237_nemochonk_far_into_the_context.md)) |
 | Best result | five candidates (section 1), two of them with the same bits and a measured gain at the neighbour |
 | Open question | whether DFlash is opened again for Muse Glimmer. It is closed by decision of the user, and nothing else found here makes that model much faster |
 | Next step | "Next", item 1 |
@@ -52,5 +52,5 @@ On one R9700, UD-Q4_K_XL, q8_0 KV, the neighbour writes 37 t/s without a drafter
 
 1. Candidates 1 to 3 are done ([R232](R232_text_stays_text.md), [R233](R233_weights_in_the_compute_buffer.md), [R234](R234_matrices_of_linear_attention_in_one_launch.md)). Candidate 3 brought 2.5-3% here.
 2. Candidate 4 is not needed: on two cards `XCHG_NORM` joins the two norms already (R234 §4).
-3. The share of the indexer in a NemoChonk step behind 256K and more. Candidate 5 only if it is worth it.
+3. Candidate 5 is closed: behind 187K the indexer takes 4% of a NemoChonk step, and a faster kernel changed nothing that can be measured ([R237](R237_nemochonk_far_into_the_context.md)).
 4. DFlash only after a decision of the user.
