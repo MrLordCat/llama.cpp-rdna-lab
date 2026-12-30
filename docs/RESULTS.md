@@ -355,10 +355,11 @@ All rows above are at temperature 0, and Qwen does not think in them. The same s
 | Model | Cards | MTP | Context | First prompt | Reading | Next answer starts: median / worst | Tool call, tool, first word | Writing: short / long answer | A file written back | Read again | Work |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B Q4 | 2 | yes | 128K | 46,537 in 6.9 s | 6815 t/s | 0.23 / 3.20 s | 0.89 s | 198 / 188 t/s | 588 t/s | 138 | 70 s |
-| Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,637 in 30.8 s | 1515 t/s | 0.85 / 19.74 s | 3.81 s | 44 / 33 t/s | 109 t/s | 8,182 | 493 s |
+| Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,637 in 29.9 s | 1564 t/s | 0.56 / 19.82 s | 3.78 s | 43 / 37 t/s | 106 t/s | 5,386 | 524 s |
 
-- With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 2,048 tokens more. The work times of the two tables do not compare.
-- Qwen3.8 missed one limit, the tokens read again: two answers ran into the token limit of the bench, one was cut into other tokens than the model wrote (R226 §5). The server keeps such answers since [R229](research/experiments/R229_answers_read_again.md); the session was not run again.
+- With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 2,048 tokens more (Qwen3.8: 8,192). The work times of the two tables do not compare.
+- Qwen3.8 missed one limit, the tokens read again: its longest answer, 5,197 tokens, was read a second time in 4.7 s. The cause is fixed since, the session was not run again ([R229](research/experiments/R229_answers_read_again.md) §4). A session
+  earlier that day, before R229, read three answers again: 8,182 tokens, the next answer started after 0.85 s in the median, 44 / 33 t/s, 493 s for 5% fewer tokens.
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
 - MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs

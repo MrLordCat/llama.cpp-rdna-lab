@@ -713,6 +713,14 @@ struct server_slot {
         return n_draft_max;
     }
 
+    // R229: a draft stops in front of the end of an answer. The model agreed with the tokens behind it (a new line, the start of the
+    // next message), they stayed in the cache, and the next request had to read the whole answer again. The end itself stays out as
+    // well: there are several such tokens, and the next prompt has the one of the template. The check draws it without a pass more
+    void draft_cut_end() {
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+        spec_draft.erase(std::find_if(spec_draft.begin(), spec_draft.end(), [&](llama_token id) { return llama_vocab_is_eog(vocab, id); }), spec_draft.end());
+    }
+
     void update_batch(llama_batch & batch) {
         const bool step_log = server_spec_step_log_get() != nullptr;
         if (step_log) {
@@ -740,6 +748,7 @@ struct server_slot {
                 if (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
                     GGML_ASSERT(!spec_ckpt.empty());
                 }
+                draft_cut_end();
             } else {
                 GGML_ASSERT(spec_i_batch.empty());
 
@@ -769,15 +778,7 @@ struct server_slot {
                 const int64_t t_draft_start = trace_spec_phase || step_log ? ggml_time_us() : 0;
                 common_speculative_draft(spec);
 
-                // R229: nothing behind the end of an answer. The model agreed with such tokens (a new line, the start of the next
-                // message), they stayed in the cache, and the next request had to read the whole answer again
-                {
-                    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
-                    const auto it = std::find_if(spec_draft.begin(), spec_draft.end(), [&](llama_token id) { return llama_vocab_is_eog(vocab, id); });
-                    if (it != spec_draft.end()) {
-                        spec_draft.erase(it + 1, spec_draft.end());
-                    }
-                }
+                draft_cut_end();
 
                 if (step_log) {
                     step_draft_ms = (ggml_time_us() - t_draft_start) / 1000.0;

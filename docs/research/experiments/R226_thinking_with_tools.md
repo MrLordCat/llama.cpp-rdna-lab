@@ -9,7 +9,7 @@
 | Cost | longer answers: 1.2 times the tokens for Qwen4 Q4 and 2.1 times for Qwen3.8 in small tasks with tools |
 | Agent sessions | with thinking, 128K: Qwen4 Q4 on two cards writes 198 / 188 t/s, Qwen3.8 on one card 44 / 33, all 13 tool calls right in both (§5) |
 | Open question | how much the thinking improves larger agent tasks. Not measured |
-| Next step | none here. The answers that were read again: [R229](R229_answers_read_again.md) |
+| Next step | none here. The answers that were read again, and a newer session of Qwen3.8: [R229](R229_answers_read_again.md) |
 
 Not a speed change. Measured on ROCm. Harness (git-ignored): `build_logs/serve-one-card/` (`effort.py`, `toolcheck.py`).
 

@@ -80,12 +80,12 @@ old tool results cleared. All times are measured at the client.
 | Muse Glimmer 1.5 30B Q6_K_XL | - | 128K | 80K | 1838 | 44 s | 0.7 s / 14 s | 42 | 4 min 4 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | - | **475K** | 435K | 1052 | 6 min 54 s | 1.4 s / 31 s | 37 | 5 min 26 s |
 
-These sessions ran at temperature 0 and, for Qwen, without thinking. **As a user gets it**, thinking and with the recommended sampling, up to 2,048 tokens of thinking per answer, 128K of context, MTP (2026-12-30):
+These sessions ran at temperature 0 and, for Qwen, without thinking. **As a user gets it**, thinking and with the recommended sampling, up to 2,048 tokens of thinking per answer (Qwen3.8 8,192), 128K of context, MTP (2026-12-30):
 
 | Model | Cards | First prompt, tokens | Reading it, t/s | Next answer starts: typical / worst | Writing: short / long answer, t/s | Work after the first prompt |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B Q4 | 2 | 47K | 6815 | 0.2 s / 3 s | 198 / 188 | 70 s, 12K tokens written |
-| Qwen3.8-27B IQ4_XS | **1** | 47K | 1515 | 0.9 s / 20 s | 44 / 33 | 8 min 13 s, 20K tokens written |
+| Qwen3.8-27B IQ4_XS | **1** | 47K | 1564 | 0.6 s / 20 s | 43 / 37 | 8 min 44 s, 21K tokens written |
 
 Both made all 13 tool calls as asked and recalled every record ([details](docs/research/experiments/R226_thinking_with_tools.md#5-agent-sessions-with-thinking)).
 
