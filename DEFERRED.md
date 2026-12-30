@@ -60,7 +60,11 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | What | When |
 | --- | --- |
 | The agent session of Muse Glimmer at 475K, 14 minutes; its row in the README is from 2026-12-25 | on command |
-| The agent session of Qwen3.8 on one card with the higher limit for thinking, 10-12 minutes ([R226](docs/research/experiments/R226_thinking_with_tools.md) §5) | on command |
+| **Muse Glimmer with the sampling of its authors** (1.0 / top-p 0.95 / top-k 64) and its usual thinking: nothing is measured. First the writing speed behind 62K tokens, then an agent session at 128K. The session needs a lane like `agent-q4-mtp-think-rocm` | first, the session on command |
+| **NemoChonk the same way** (1.0 / top-p 1.0 / min-p 0.005): the writing on two cards is measured (83 t/s behind 62K, [R225](docs/research/experiments/R225_shared_draws.md)). Missing: an agent session at 128K with MTP (needs a lane) and one card at 475K | the session on command |
+| One card at 475K with thinking and the recommended sampling: Qwen4 Q4 and Q6 with MTP. The README has 97-103 and 76-80 t/s at temperature 0 | on command, Qwen rests |
+| Agent sessions of Qwen on two cards with thinking: Qwen4 Q4 at 256K and 475K, Qwen3.8 at 128K and 262K. Measured so far: Qwen4 Q4 at 128K | on command, Qwen rests |
+| The L3 table (`readme-*` lanes) runs at temperature 0.2 and top-p 0.9. It compares builds, so a change would cut the line to all older rows | only if the user wants it |
 | The full BetterBench, 20 passes ([R193](docs/research/experiments/R193_external_tests.md)) | last, only on command |
 | An agent session of Qwen4 with `-Loop 3` against plain MTP: does it save the 37% of tokens that it costs in speed ([R217](docs/research/experiments/R217_looped_qwen4.md)) | on command |
 | Qwen3.8-Flash-Next on these cards | an idea for later, nothing was run |

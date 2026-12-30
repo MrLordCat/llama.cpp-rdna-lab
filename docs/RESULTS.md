@@ -16,7 +16,8 @@ The quick speed check, kept next to the [agent sessions](#agent-sessions) of the
 it covers every plan, one-card plans included, and compares builds and versions directly. Run it with
 `python -I scripts/lab/lab.py lane <readme-lane> --levels 3`.
 
-Tokens per second, reading / writing: one long prompt, then 256 tokens of answer (`lab lane readme-*`), the `serve` plans, 8-bit KV, stock cards.
+Tokens per second, reading / writing: one long prompt, then 256 tokens of answer (`lab lane readme-*`), the `serve` plans, 8-bit KV, stock cards. Temperature 0.2 and top-p 0.9 in all rows, `reasoning_effort` low for NemoChonk and Muse Glimmer.
+These are settings of the bench, not [what the authors recommend](#one-card-475k-of-context-rocm-2026-12-28).
 
 | Machine | Model | ROCm | Vulkan | Where the model is |
 | --- | --- | ---: | ---: | --- |
