@@ -488,6 +488,32 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     gsmpl->prev.push_back(token);
 }
 
+// R238: token by token the clock was read four times for each, 10 ms per request behind 100K tokens. The samplers of the chain do not look at
+// each other, so each one takes the whole prompt. None may be left out: dist-pos counts the tokens
+void common_sampler_accept_prompt(struct common_sampler * gsmpl, const std::vector<llama_token> & tokens) {
+    if (!gsmpl) {
+        return;
+    }
+
+    const auto tm = gsmpl->tm();
+
+    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); i++) {
+        auto * smpl = llama_sampler_chain_get(gsmpl->chain, i);
+        // a name with '?' is a sampler that does nothing (llama_sampler_init_empty)
+        if (smpl->iface->accept == nullptr || llama_sampler_name(smpl)[0] == '?') {
+            continue;
+        }
+        for (const llama_token token : tokens) {
+            smpl->iface->accept(smpl, token);
+        }
+    }
+
+    const size_t n_prev = std::max(32, gsmpl->params.n_prev); // the size of the ring
+    for (size_t i = tokens.size() > n_prev ? tokens.size() - n_prev : 0; i < tokens.size(); i++) {
+        gsmpl->prev.push_back(tokens[i]);
+    }
+}
+
 void common_sampler_reset(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;

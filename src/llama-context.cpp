@@ -540,7 +540,11 @@ llama_context::llama_context(
             std::min(tg_seq_tokens_default, std::max(1u, cparams.n_ubatch)),
             1u,
             std::max(1u, cparams.n_ubatch));
+    // R238: the draft head of NemoChonk keeps them. They are 62 MiB, which every prompt has to find anyway, and a new scheduler
+    // per request costs 20 ms of a chat turn
+    const bool keep_inactive_pp = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_NEMOCHONK;
     const bool drop_inactive_pp_default =
+            !keep_inactive_pp &&
             !hparams.no_alloc &&
             cparams.n_seq_max == 1 &&
             cparams.n_ubatch > sched_tg_max_seq_tokens;

@@ -265,7 +265,10 @@ static void server_prompt_checkpoint_update_data(std::vector<uint8_t> & data, ll
     const int64_t t_start = trace ? ggml_time_us() : 0;
     const size_t checkpoint_size = llama_state_seq_get_size_ext(ctx, id, flags);
     const int64_t t_sized = trace ? ggml_time_us() : 0;
-    data.resize(checkpoint_size);
+    if (data.size() != checkpoint_size) {
+        data.clear(); // nothing to keep when it moves
+        data.resize(checkpoint_size);
+    }
     const int64_t t_allocated = trace ? ggml_time_us() : 0;
 
     // state_seq_get_data_ext() synchronizes internally. Make that wait visible
@@ -447,6 +450,18 @@ struct server_slot {
     // freed before checkpoints_wait()
     mutable bool checkpoints_pending = false;
 
+    // R238: a checkpoint of 54 MiB (NemoChonk) in new memory costs 13-17 ms, mostly page faults. The slot keeps the memory of one
+    std::list<server_prompt_checkpoint> checkpoint_spare;
+
+    std::list<server_prompt_checkpoint>::iterator checkpoint_drop(std::list<server_prompt_checkpoint>::iterator it) {
+        if (!checkpoint_spare.empty()) {
+            return prompt.checkpoints.erase(it);
+        }
+        const auto next = std::next(it);
+        checkpoint_spare.splice(checkpoint_spare.end(), prompt.checkpoints, it);
+        return next;
+    }
+
     void checkpoints_wait() const {
         if (checkpoints_pending) {
             llama_synchronize(ctx);
@@ -610,19 +625,20 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        int n_text = 0;
+        llama_tokens text;
+        text.reserve(prompt.tokens.size());
 
         for (int i = 0; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
-                common_sampler_accept(smpl.get(), id, false);
-                n_text++;
+                text.push_back(id);
             }
         }
+        common_sampler_accept_prompt(smpl.get(), text);
 
         SLT_INF(*this, "init sampler, took %0.2f ms, tokens: text = %d, total = %d\n",
-                (ggml_time_us() - t_start) / 1000.0, n_text, (int) prompt.tokens.size());
+                (ggml_time_us() - t_start) / 1000.0, (int) text.size(), (int) prompt.tokens.size());
     }
 
     // if the context does not have a memory module then all embeddings have to be computed within a single ubatch
@@ -884,6 +900,10 @@ struct server_slot {
 
             // an idle slot has no checkpoint in flight
             checkpoints_wait();
+            if (checkpoint_spare.empty() && !prompt.checkpoints.empty()) {
+                // the answer is out: nobody waits for the memory of the next checkpoint now
+                checkpoint_spare.emplace_back().data_tgt.resize(prompt.checkpoints.back().data_tgt.size());
+            }
             if (can_speculate()) {
                 common_speculative_stop(spec);
             }
@@ -2473,6 +2493,16 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task ? slot.task->id : -1;
 
+        // R238: a request that starts from a checkpoint has it already, a second copy of the same state cost 8-13 ms
+        const int64_t n_tokens_ckpt = slot.prompt.n_tokens() - n_tokens_cur;
+        bool have = false;
+        for (auto & cur : slot.prompt.checkpoints) {
+            if (cur.n_tokens == n_tokens_ckpt && cur.pos_min == pos_min && cur.pos_max == pos_max) {
+                cur.id_task = id_task;
+                have = true;
+            }
+        }
+
         // Keep older rollback points distributed across the prompt. Checkpoints
         // from the active request are exempt because the two prompt-end points
         // intentionally straddle the final physical ubatch.
@@ -2483,11 +2513,14 @@ private:
                 SLT_INF(slot, "erasing context checkpoint too close to an earlier one "
                         "(pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
-                it = slot.prompt.checkpoints.erase(it);
+                it = slot.checkpoint_drop(it);
                 continue;
             }
             last = it->n_tokens;
             ++it;
+        }
+        if (have) {
+            return;
         }
 
         server_prompt_checkpoint * cur_ptr = nullptr;
@@ -2506,7 +2539,11 @@ private:
 
             slot.prompt.checkpoints.splice(slot.prompt.checkpoints.end(), slot.prompt.checkpoints, old);
             cur_ptr = &slot.prompt.checkpoints.back();
-            cur_ptr->clear();
+            cur_ptr->recycle();
+        } else if (!slot.checkpoint_spare.empty()) {
+            slot.prompt.checkpoints.splice(slot.prompt.checkpoints.end(), slot.checkpoint_spare, slot.checkpoint_spare.begin());
+            cur_ptr = &slot.prompt.checkpoints.back();
+            cur_ptr->recycle();
         } else {
             cur_ptr = &slot.prompt.checkpoints.emplace_back();
         }
@@ -3216,7 +3253,7 @@ private:
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next) {
                                         SLT_WRN(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
-                                        it = slot.prompt.checkpoints.erase(it);
+                                        it = slot.checkpoint_drop(it);
                                     } else {
                                         ++it;
                                     }

@@ -591,12 +591,17 @@ struct server_prompt_checkpoint {
     }
 
     void clear() {
+        recycle();
+        data_tgt.clear();
+        data_dft.clear();
+    }
+
+    // the state is written over: it keeps its bytes, clearing tens of MiB first takes milliseconds (R238)
+    void recycle() {
         pos_min = 0;
         pos_max = 0;
         n_tokens = 0;
         id_task = -1;
-        data_tgt.clear();
-        data_dft.clear();
         data_spec.clear();
     }
 };

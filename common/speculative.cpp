@@ -2872,8 +2872,40 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
         }
     }
 
-    // bring the index in line with the committed tokens; within a request they only grow, a context shift or a
-    // different prompt rebuilds it (full_check compares everything, otherwise the last 64 shared tokens)
+    // R238: takes the last token back, the index is as before its push()
+    void pop(seq_info & s) const {
+        const size_t e = s.h.size();
+        const auto undo = [](auto & head, const auto & key, uint32_t before) {
+            if (before != 0) {
+                head[key] = before;
+            } else {
+                head.erase(key);
+            }
+        };
+        if (params.n_short > 0) {
+            const llama_token b = s.h[e - 1], a = e > 1 ? s.h[e - 2] : LLAMA_TOKEN_NULL;
+            if (b >= 0) {
+                undo(s.low.head1, b, s.low.prev[0][e]);
+                if (a >= 0) {
+                    undo(s.low.head2, pair_key(a, b), s.low.prev[1][e]);
+                }
+            }
+            for (auto & p : s.low.prev) {
+                p.pop_back();
+            }
+        }
+        const size_t m = params.n_match;
+        if (e >= m && std::all_of(s.h.end() - m, s.h.end(), [](llama_token t) { return t >= 0; })) {
+            undo(s.head, hash(s.h.data() + e - m, m), s.prev[e]);
+        }
+        s.prev.pop_back();
+        s.h.pop_back();
+    }
+
+    // bring the index in line with the committed tokens; within a request they only grow. A context shift or another
+    // prompt takes back what is different, or rebuilds it when that is more than half: a chat loses the reasoning of the
+    // last answer in every turn, and a new index took 10 ms behind 100K tokens (R238)
+    // (full_check compares everything, otherwise the last 64 shared tokens)
     void sync(seq_info & s, const llama_tokens & p, bool full_check) const {
         bool ok = p.size() >= s.h.size();
         if (ok) {
@@ -2886,7 +2918,21 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
             }
         }
         if (!ok) {
-            reset(s);
+            size_t same = 0;
+            while (same < s.h.size() && same < p.size() && s.h[same] == p[same]) {
+                same++;
+            }
+            if (same > s.h.size()/2) {
+                while (s.h.size() > same) {
+                    pop(s);
+                }
+                s.n_prompt = 0;
+                s.last_src = -1;
+                s.ptr      = -1;
+                s.asked.clear();
+            } else {
+                reset(s);
+            }
         }
         if (s.h.empty()) {
             s.h.reserve(p.size() + 1024);
