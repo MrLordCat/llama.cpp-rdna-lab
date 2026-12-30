@@ -124,10 +124,13 @@ def stream_chat(
     thinking: bool | None = None,
     seed: int | None = None,
     temperature: float | None = 0.0,
+    sampling: dict[str, Any] | None = None,
     cancel_after: float | None = None,
     timeout: float = 900.0,
 ) -> dict[str, Any]:
     """POST one streamed chat completion and time it at the client, as an agent sees it.
+
+    `sampling` holds more sampler fields of the request (top_p, top_k, min_p); None values are left out.
 
     Times are seconds from before the request is serialized: `ttft_s` to the first text, reasoning or tool call,
     `wall_s` to the end, `first_s` per kind (text, reasoning, tool). `cancel_after` closes the connection that many
@@ -135,7 +138,8 @@ def stream_chat(
     """
     t0 = time.monotonic()
     payload = build_payload(messages, max_tokens=max_tokens, temperature=temperature, seed=seed, cache_prompt=True,
-                            thinking=thinking, extra={"stream": True, "stream_options": {"include_usage": True}})
+                            thinking=thinking, extra={"stream": True, "stream_options": {"include_usage": True},
+                                                      **{k: v for k, v in (sampling or {}).items() if v is not None}})
     if tools:
         payload["tools"] = tools
     request = urllib.request.Request(f"http://{host}:{port}/v1/chat/completions",

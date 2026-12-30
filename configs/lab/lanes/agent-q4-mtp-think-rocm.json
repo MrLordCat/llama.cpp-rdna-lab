@@ -1,0 +1,34 @@
+{
+  "lane": "agent-q4-mtp-think-rocm",
+  "description": "Agent session (lab agent) as a user gets it: Qwen4-35B-A3B Q4 thinks before every answer, recommended sampling, its reasoning is sent back. Two cards, ROCm build-rocm102, serve plan q4 -Mtp.",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "q4",
+      "mtp": true,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "env": {
+    "LLAMA_ARG_THREADS": "8"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "thinking": true,
+    "keep_reasoning": true,
+    "reasoning_tokens": 2048,
+    "reasoning_limit": 8192,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0
+    }
+  }
+}

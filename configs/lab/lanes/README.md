@@ -26,7 +26,7 @@ file name. The JSON is UTF-8, LF.
 | `bench` | bench2 options: `levels`, `runs`, `seed`, `temperature`, `top_p`, `warmup_shot`, `context_source` |
 | `answers` | run the early-record/middle-record answer checks (`true`/`false`, default `true`) |
 | `expect` | assertions after readiness: `devices_from_plan`, `n_ctx_from_plan` (booleans, default `false`) |
-| `agent` | settings for `lab agent` (ignored by `lab lane`), merged over `labkit/agent.py` `DEFAULTS`: `sizes` (`quick`, `medium`, `max`, each with `ctx` (int or `"max"`; `quick` null = that of `max`), `fill_tokens` (null = as much as fits), `answer_tokens`, `idle_s`), `kv` (the cache type the plan's `-ctk`/`-ctv` must have, default `f8_e4m3`; `"any"` skips the check), `corpus` (`commit`, `dirs`, `exts`, `max_file_bytes`), `reasoning_tokens` (added to every answer limit for a model that always reasons), `keep_reasoning`, `thinking`, `long_answer_tokens`, `recall_tokens`, `call_tokens`, `cancel_after_s`, `seed`, `thresholds` (`fill_tps`, `decode_tps`, `first_word_base_s`, `first_word_min_tps`, `reread_tokens`, `reread_rollback_tokens`, `spill_mib`, `spill_near_full_mib`), `watchdog` (`fill_abort_factor`, `min_elapsed_s`, `no_progress_s`, `spill_abort_mib`, `request_timeout_s`). Unknown keys are refused; `--config a.b=V` overrides one |
+| `agent` | settings for `lab agent` (ignored by `lab lane`), merged over `labkit/agent.py` `DEFAULTS`: `sizes` (`quick`, `medium`, `max`, each with `ctx` (int or `"max"`; `quick` null = that of `max`), `fill_tokens` (null = as much as fits), `answer_tokens`, `idle_s`), `kv` (the cache type the plan's `-ctk`/`-ctv` must have, default `f8_e4m3`; `"any"` skips the check), `corpus` (`commit`, `dirs`, `exts`, `max_file_bytes`), `reasoning_tokens` (for a model that reasons first: room kept per request, and added to every answer limit), `reasoning_limit` (added to the limits instead of it, for single answers that think longer), `keep_reasoning` (send the reasoning of earlier answers back), `thinking`, `sampling` (`temperature`, default 0, `top_p`, `top_k`, `min_p`; null = the server's own value), `long_answer_tokens`, `recall_tokens`, `call_tokens`, `cancel_after_s`, `seed`, `thresholds` (`fill_tps`, `decode_tps`, `first_word_base_s`, `first_word_min_tps`, `reread_tokens`, `reread_rollback_tokens`, `spill_mib`, `spill_near_full_mib`), `watchdog` (`fill_abort_factor`, `min_elapsed_s`, `no_progress_s`, `spill_abort_mib`, `request_timeout_s`). Unknown keys are refused; `--config a.b=V` overrides one |
 
 ### Serve plan
 
@@ -97,6 +97,9 @@ reasons, so its lane adds room for that to every answer. `agent-q4-mtp-rocm`, `a
 `agent-qwen38-mtp-rocm` are the same sessions on the `-Mtp` plans; their `max` is 486,400 (Qwen4 on ROCm,
 since R207), and 262,144 (Qwen4 on Vulkan, Qwen3.8).
 Where MTP does not fit, a lane goes one context tier lower instead of close to the VRAM limit.
+`agent-q4-mtp-think-rocm` and `agent-qwen38-mtp-1card-think-rocm` (one card: `--devices ROCm1`) are sessions as a user gets
+them: the model thinks, samples with the recommended values and gets its earlier reasoning back. The others run at
+temperature 0 and, for Qwen, without thinking.
 
 ## Running
 

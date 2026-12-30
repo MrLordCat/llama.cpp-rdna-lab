@@ -57,12 +57,18 @@ DEFAULTS: dict[str, Any] = {
     "recall_tokens": 48,
     "long_answer_tokens": 1024,
     "call_tokens": 200,
-    # added to every limit above for a model that always reasons first
+    # for a model that reasons first: the room kept for it in the context, per request, and what is added to every limit
+    # above. reasoning_limit null = the same. A higher one lets a single answer think longer than the average: a cut-off
+    # answer is also read again by the next request
     "reasoning_tokens": 0,
+    "reasoning_limit": None,
     # send the reasoning of earlier answers back (reasoning_content); most clients drop it, which makes the server
     # roll back to the end of the previous prompt
     "keep_reasoning": False,
     "thinking": False,
+    # sent with every request; null leaves the value to the server. Temperature 0 keeps runs comparable, a user gets
+    # the values the authors of a model recommend: the lanes with "think" in their name use those
+    "sampling": {"temperature": 0.0, "top_p": None, "top_k": None, "min_p": None},
     "seed": 42,
     "cancel_after_s": 1.0,
     "thresholds": {
@@ -173,6 +179,12 @@ def merge_config(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(out["kv"], str) or not out["kv"].strip():
         raise ConfigError("agent.kv must be a cache type name such as f8_e4m3, or \"any\"")
     return out
+
+
+def reasoning_limit(cfg: Mapping[str, Any]) -> int:
+    """Tokens added to the limit of every answer."""
+    limit = cfg["reasoning_limit"]
+    return int(cfg["reasoning_tokens"] if limit is None else limit)
 
 
 def size_config(cfg: Mapping[str, Any], size: str) -> dict[str, Any]:

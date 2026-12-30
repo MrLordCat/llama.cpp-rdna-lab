@@ -40,6 +40,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | **One wrong check, seen once.** Qwen3.8 on one card, 2026-12-29: the first check behind a prompt of 32K that had just been read chose another token than in every later run. 81 repeats at that depth did not show it. Either a rare race of the KV in RAM or a memory error of this machine. Not to be hunted; if it comes again, run `build_logs/r224-draft-passes/flip3.py` with `GGML_CUDA_KV_PACK=0` and `GGML_CUDA_KV_STREAM=0` | [R224](docs/research/experiments/R224_draft_passes.md) §5 |
 | The first prompt after a start takes 0.6-0.8 s longer than the next one: the kernels of the prompt path are loaded into each card at their first use, one card after the other. They could be loaded by a thread while the weights are read. Check that this is safe next to the uploads first | [R219](docs/research/experiments/R219_faster_perplexity.md) §6 |
 | `llama-perplexity -ub 1` (the decode check of the gate, 13-20 s) still runs the two cards in turns | [R219](docs/research/experiments/R219_faster_perplexity.md) §6 |
+| **An answer read again because its tokens differ.** Above temperature 0 a model sometimes writes a word in other tokens than the tokenizer cuts it into, 1 of 6 answers of 1,000 tokens in a test. The next request then reads that answer again: 2 s for 2,109 tokens with Qwen3.8 on one card, once in 28 requests. The server knows the tokens it wrote and could keep them where the text is the same. It must compare the text exactly, else the model sees another prompt than the client sent | [R226](docs/research/experiments/R226_thinking_with_tools.md) §5 |
 | Muse at 475K reads the last 1,000-1,800 tokens of a long answer again in the next request | [R190](docs/research/experiments/R190_muse_glimmer.md) §7 |
 | Qwen4 writes slowly under a JSON schema (58 t/s when it was measured): the grammar rejects many first choices | [R183](docs/research/experiments/R183_side_requests.md) |
 
@@ -59,6 +60,7 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | What | When |
 | --- | --- |
 | The agent session of Muse Glimmer at 475K, 14 minutes; its row in the README is from 2026-12-25 | on command |
+| The agent session of Qwen3.8 on one card with the higher limit for thinking, 10-12 minutes ([R226](docs/research/experiments/R226_thinking_with_tools.md) §5) | on command |
 | The full BetterBench, 20 passes ([R193](docs/research/experiments/R193_external_tests.md)) | last, only on command |
 | An agent session of Qwen4 with `-Loop 3` against plain MTP: does it save the 37% of tokens that it costs in speed ([R217](docs/research/experiments/R217_looped_qwen4.md)) | on command |
 | Qwen3.8-Flash-Next on these cards | an idea for later, nothing was run |

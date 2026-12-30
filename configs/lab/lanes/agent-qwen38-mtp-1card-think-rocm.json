@@ -1,0 +1,45 @@
+{
+  "lane": "agent-qwen38-mtp-1card-think-rocm",
+  "description": "Agent session (lab agent) as a user gets it: Qwen3.8-27B IQ4_XS on one card with its KV in RAM (pass --devices), thinks before every answer, recommended sampling, its reasoning is sent back. ROCm build-rocm102, serve plan qwen38 -Mtp.",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "qwen38",
+      "mtp": true,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "requires": ["devices"],
+  "env": {
+    "LLAMA_ARG_THREADS": "8"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "sizes": {
+      "max": {
+        "ctx": "max"
+      }
+    },
+    "thinking": true,
+    "keep_reasoning": true,
+    "reasoning_tokens": 2048,
+    "reasoning_limit": 8192,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0
+    },
+    "thresholds": {
+      "fill_tps": 700,
+      "decode_tps": 20,
+      "first_word_min_tps": 250
+    }
+  }
+}

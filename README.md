@@ -12,7 +12,7 @@ and a 95B MoE model, two cards make it fast. One script picks the settings for y
 | Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 37 t/s |
 
 ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, temperature 0, with MTP except for NemoChonk on one card and Muse Glimmer. The conditions are under [Results](#results).
-Thinking and with the sampling its authors recommend, Qwen3.8 on one card writes 17-23 t/s behind 250K tokens.
+Thinking and with the sampling its authors recommend, Qwen3.8 on one card writes 18-29 t/s behind 250K tokens.
 
 ## What is different
 
@@ -79,6 +79,15 @@ old tool results cleared. All times are measured at the client.
 | NemoChonk Nano 95B-A7B Q4_K_XL | - | 256K | 211K | 2313 | 92 s | 0.9 s / 10 s | 69 | 3 min 26 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | - | 128K | 80K | 1838 | 44 s | 0.7 s / 14 s | 42 | 4 min 4 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | - | **475K** | 435K | 1052 | 6 min 54 s | 1.4 s / 31 s | 37 | 5 min 26 s |
+
+These sessions ran at temperature 0 and, for Qwen, without thinking. **As a user gets it**, thinking and with the recommended sampling, up to 2,048 tokens of thinking per answer, 128K of context, MTP (2026-12-30):
+
+| Model | Cards | First prompt, tokens | Reading it, t/s | Next answer starts: typical / worst | Writing: short / long answer, t/s | Work after the first prompt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4 | 2 | 47K | 6815 | 0.2 s / 3 s | 198 / 188 | 70 s, 12K tokens written |
+| Qwen3.8-27B IQ4_XS | **1** | 47K | 1515 | 0.9 s / 20 s | 44 / 33 | 8 min 13 s, 20K tokens written |
+
+Both made all 13 tool calls as asked and recalled every record ([details](docs/research/experiments/R226_thinking_with_tools.md#5-agent-sessions-with-thinking)).
 
 - **MTP** (`-Mtp`) is the model's own draft head. Qwen4 writes about 1.5x faster with it, Qwen3.8 1.7x, NemoChonk 1.25x. It takes VRAM: with Qwen4 Q6 on two cards it does not fit.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the client cleared three old tool

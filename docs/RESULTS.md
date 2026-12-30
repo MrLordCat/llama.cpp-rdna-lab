@@ -349,6 +349,16 @@ ROCm: 2026-12-28 ([R206](research/experiments/R206_tests_again.md)), Muse Glimme
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80,490 in 43.9 s | 1838 t/s | 0.73 / 13.96 s | 3.27 s | 43 / 42 t/s | 152 t/s | 5,307 | 244 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435,337 in 414.3 s | 1052 t/s | 1.42 / 30.83 s | 5.15 s | 37 / 37 t/s | 131 t/s | 6,550 | 326 s |
 
+All rows above are at temperature 0, and Qwen does not think in them. The same session with thinking, the recommended sampling (temperature 1.0, top-p 0.95, top-k 20, min-p 0) and the earlier thinking sent back, 2026-12-30
+(`agent-q4-mtp-think-rocm`, `agent-qwen38-mtp-1card-think-rocm --devices ROCm1`, `--size medium`, [R226](research/experiments/R226_thinking_with_tools.md) §5):
+
+| Model | Cards | MTP | Context | First prompt | Reading | Next answer starts: median / worst | Tool call, tool, first word | Writing: short / long answer | A file written back | Read again | Work |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4 | 2 | yes | 128K | 46,537 in 6.9 s | 6815 t/s | 0.23 / 3.20 s | 0.89 s | 198 / 188 t/s | 588 t/s | 138 | 70 s |
+| Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,637 in 30.8 s | 1515 t/s | 0.85 / 19.74 s | 3.81 s | 44 / 33 t/s | 109 t/s | 8,182 | 493 s |
+
+- With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 2,048 tokens more. The work times of the two tables do not compare.
+- Qwen3.8 missed one limit, the tokens read again: two answers ran into the token limit of the bench, one was cut into other tokens than the model wrote (R226 §5).
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
 - MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs

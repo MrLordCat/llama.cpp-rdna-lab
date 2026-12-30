@@ -22,7 +22,7 @@ for _entry in (str(_LAB_DIR), str(Path(__file__).resolve().parent)):
         sys.path.insert(0, _entry)
 
 from labkit import (  # noqa: E402
-    agent, argv, cli_agent, gguf_meta, jsonio, lanes, memwatch, paths, record, sysinfo,
+    agent, argv, cli_agent, client, gguf_meta, jsonio, lanes, memwatch, paths, record, sysinfo,
 )
 
 DATA = _LAB_DIR / "tests" / "data" / "serve_q4.json"
@@ -83,6 +83,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(agent.size_config(cfg, "quick")["ctx"], "max")
         self.assertEqual(agent.size_config(cfg, "medium")["ctx"], 131072)
 
+    def test_reasoning_limit(self):
+        self.assertEqual(agent.reasoning_limit(agent.merge_config({"reasoning_tokens": 800})), 800)
+        self.assertEqual(agent.reasoning_limit(agent.merge_config({"reasoning_tokens": 800, "reasoning_limit": 0})), 0)
+        self.assertEqual(agent.reasoning_limit(agent.merge_config({"reasoning_tokens": 800, "reasoning_limit": 8192})), 8192)
+
     def test_refusals(self):
         for bad in ({"nope": 1}, {"sizes": {"nope": {}}}, {"sizes": 3}, {"sizes": {"max": {"ctx": -5}}},
                     {"sizes": {"max": {"ctx": None}}}, {"sizes": {"max": {"ctx": "huge"}}},
@@ -98,6 +103,24 @@ class ConfigTests(unittest.TestCase):
                                "sizes": {"quick": {"idle_s": 1}}})
         with self.assertRaises(agent.ConfigError):
             agent.parse_overrides(["novalue"])
+
+
+class SamplingTests(unittest.TestCase):
+    def _payload(self, **kw) -> dict:
+        response = mock.MagicMock()
+        response.__enter__.return_value = [b"data: [DONE]\n"]
+        with mock.patch("labkit.client.urllib.request.urlopen", return_value=response) as urlopen:
+            client.stream_chat("127.0.0.1", 1, [{"role": "user", "content": "x"}], max_tokens=1, **kw)
+        return json.loads(urlopen.call_args.args[0].data)
+
+    def test_fields_of_a_request(self):
+        plain = self._payload()
+        self.assertEqual(plain["temperature"], 0.0)
+        self.assertFalse({"top_p", "top_k", "min_p"} & set(plain))
+        got = self._payload(temperature=1.0, sampling={"top_p": 0.95, "top_k": None, "min_p": 0.0})
+        self.assertEqual((got["temperature"], got["top_p"], got["min_p"]), (1.0, 0.95, 0.0))  # 0 is a value
+        self.assertNotIn("top_k", got)
+        self.assertNotIn("temperature", self._payload(temperature=None))
 
 
 class ToolTests(unittest.TestCase):
@@ -477,14 +500,19 @@ class AgentLaneTest(unittest.TestCase):
                                  ("agent-qwen38-rocm", "build-rocm"), ("agent-nemochonk-rocm", "build-rocm"),
                                  ("agent-q4-mtp-rocm", "build-rocm"), ("agent-q4-mtp-vulkan", "build-vulkan"),
                                  ("agent-qwen38-mtp-rocm", "build-rocm"),
+                                 ("agent-q4-mtp-think-rocm", "build-rocm"),
+                                 ("agent-qwen38-mtp-1card-think-rocm", "build-rocm"),
                                  ("agent-nemochonk-mtp-rocm", "build-rocm"), ("agent-muse-rocm", "build-rocm")):
             cfg = lanes.load_lane(lane_id)
             self.assertEqual(cfg["plan"]["serve"]["mtp"], "-mtp-" in lane_id)
             self.assertTrue(cfg.get("description"))
-            resolved = lanes.resolve_lane(cfg, lanes.Overrides(), self.fixture)
+            over = lanes.Overrides(devices="ROCm1") if "-1card-" in lane_id else lanes.Overrides()
+            resolved = lanes.resolve_lane(cfg, over, self.fixture)
             self.assertEqual(argv.duplicates(resolved.argv), [], lane_id)
             self.assertIn(backend, resolved.binary)
-            agent.merge_config(cfg.get("agent"))  # no unknown keys
+            merged = agent.merge_config(cfg.get("agent"))  # no unknown keys
+            self.assertEqual(merged["thinking"], "-think-" in lane_id)
+            self.assertEqual(merged["sampling"]["temperature"], 1.0 if "-think-" in lane_id else 0.0)
 
     def _dry(self, plan_file: Path, **kw) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()

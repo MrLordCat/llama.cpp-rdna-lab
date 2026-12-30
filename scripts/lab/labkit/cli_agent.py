@@ -299,7 +299,7 @@ class Chat:
     def request(self, task: str, kind: str, role: str, max_tokens: int, messages: list[dict[str, Any]] | None = None,
                 tools: bool = True, cancel_after: float | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         resp = self.send(self.messages if messages is None else messages,
-                         max_tokens=max_tokens + int(self.cfg["reasoning_tokens"]), tools=tools,
+                         max_tokens=max_tokens + agent.reasoning_limit(self.cfg), tools=tools,
                          cancel_after=cancel_after)
         row = {"index": len(self.result["requests"]) + 1, "task": task, "task_kind": kind,
                "role": role or ("call" if resp["tool_calls"] else "answer"), "after": self.after if not messages else None,
@@ -465,6 +465,8 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
     phases: dict[str, tuple[float, float]] = {}
     status, reason, error = "error", None, None
     thinking = bool(cfg["thinking"])
+    sampling = dict(cfg["sampling"])
+    temperature = sampling.pop("temperature")
 
     def common_stop() -> tuple[str, str] | None:
         fatal = srv.fatal_lines()
@@ -484,7 +486,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
         tools = kw.pop("tools", True)
         return _watched_request(lambda: client.stream_chat(
             "127.0.0.1", port, messages, tools=agent.TOOLS if tools else None, thinking=thinking,
-            seed=int(cfg["seed"]), timeout=timeout, **kw), check, abort)
+            seed=int(cfg["seed"]), temperature=temperature, sampling=sampling, timeout=timeout, **kw), check, abort)
 
     def send(messages: list[dict[str, Any]], **kw: Any) -> dict[str, Any]:
         """One request of the work part, under the watchdog of a single request."""
@@ -570,7 +572,7 @@ def run_session(resolved: lanes.ResolvedLane, cfg: dict[str, Any], facts: dict[s
         chat.messages = list(sess.fill)
         try:
             resp = stream(chat.messages, fill_check, fill_limit + 300.0,
-                          max_tokens=int(cfg["records_tokens"]) + int(cfg["reasoning_tokens"]))
+                          max_tokens=int(cfg["records_tokens"]) + agent.reasoning_limit(cfg))
         finally:
             phases["fill"] = (fill_w0, time.time())
         graded = agent.grade_records(resp["content"])
