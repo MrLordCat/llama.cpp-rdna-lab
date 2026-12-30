@@ -276,6 +276,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
   request (`build_logs/nemochonk/parktest.py`); the text alone hides small faults for a long time. Everything a turn depends
   on belongs into the state, also what lives in the model or is derived from the rows: Qwen4's PLE history, the pooled
   keys, the 2D positions (R183).
+- **One token that differs costs a whole answer** with a recurrent state, which only goes back to a checkpoint. Count what each turn of a real chat reads (`cache_n`, `prompt_n`), at the recommended temperature: at 0, and in long sessions
+  with other drafts, two such faults did not show (R229). `LLAMA_SERVER_SLOTS_DEBUG=1` prints the tokens around the first difference.
+- Whatever decides about the rows of a cached prompt has to compare prompts in the same way: choice of the slot, parking, loading, start (R229).
 - State copies need a stream of their own. In the stream of the graphs they wait for the graphs in flight and break the
   overlap of the two cards (a 43K prompt 13.6 s instead of 8.8, R183).
 - Every write into the KV tensors must go through `llama_kv_park::touch` first, also writes outside the cells of the

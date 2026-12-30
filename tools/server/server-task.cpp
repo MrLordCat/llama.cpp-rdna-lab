@@ -2620,10 +2620,12 @@ std::list<server_prompt>::iterator server_prompt_cache::cheapest() {
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot, bool & found) {
     found = false;
 
-    const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx_main));
 
-    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
-    float sim_best    = float(lcp_best) / tokens_new.size();
+    const auto lcp_best = prompt.tokens.get_prefix(tokens_new, vocab);
+
+    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best.n_old) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
+    float sim_best    = float(lcp_best.n_new) / tokens_new.size();
 
     SRV_WRN(" - looking for better prompt, base f_keep = %.3f, sim = %.3f\n", f_keep_best, sim_best);
 
@@ -2631,10 +2633,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->tokens.get_common_prefix(tokens_new);
+        const auto lcp_cur = it->tokens.get_prefix(tokens_new, vocab);
 
-        const float f_keep_cur = float(lcp_cur) / it->tokens.size();
-        const float sim_cur    = float(lcp_cur) / tokens_new.size();
+        const float f_keep_cur = float(lcp_cur.n_old) / it->tokens.size();
+        const float sim_cur    = float(lcp_cur.n_new) / tokens_new.size();
 
         // don't trash large prompts
         if (f_keep_cur < 0.25f) {
@@ -2663,10 +2665,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         for (const auto & p : pending) {
-            const int lcp_cur = p->tokens.get_common_prefix(tokens_new);
+            const auto lcp_cur = p->tokens.get_prefix(tokens_new, vocab);
 
-            const float f_keep_cur = float(lcp_cur) / p->tokens.size();
-            const float sim_cur    = float(lcp_cur) / tokens_new.size();
+            const float f_keep_cur = float(lcp_cur.n_old) / p->tokens.size();
+            const float sim_cur    = float(lcp_cur.n_new) / tokens_new.size();
 
             if (f_keep_cur < 0.25f) {
                 continue;
@@ -2738,10 +2740,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         auto it_disk = disk_states.end();
 
         for (auto it = disk_states.begin(); it != disk_states.end(); ++it) {
-            const int lcp_cur = (int) prompt_tokens_lcp(it->tokens, tokens_new.get_tokens());
+            const auto lcp_cur = server_tokens::get_prefix(it->tokens, tokens_new, vocab);
 
-            const float f_keep_cur = float(lcp_cur) / it->tokens.size();
-            const float sim_cur    = float(lcp_cur) / tokens_new.size();
+            const float f_keep_cur = float(lcp_cur.n_old) / it->tokens.size();
+            const float sim_cur    = float(lcp_cur.n_new) / tokens_new.size();
 
             if (f_keep_cur < 0.25f) {
                 continue;

@@ -121,12 +121,27 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 // server_tokens
 //
 
+// R229: LLAMA_SERVER_KEEP_TOKENS=0 compares prompts by token ids only
+bool server_keep_tokens_enabled();
+
+// R229: how far a cached prompt and a new one hold the same text. A model sometimes writes a word in other tokens than the
+// tokenizer cuts it into, and a client sends the text back, so the two counts may differ
+struct server_tokens_prefix {
+    size_t n_old  = 0; // tokens of the cached prompt
+    size_t n_new  = 0; // tokens of the new prompt
+    size_t n_diff = 0; // places with the same text in other tokens
+};
+
 /**
  * server_tokens is a helper to manage the input tokens and image for the server.
  * it is made this way to simplify the logic of KV cache management.
  */
 struct server_tokens {
     bool has_mtmd = false;
+
+    // R229: this prompt came as text, so the tokens of a cached prompt with the same text may take the place of its own.
+    // Not for token ids that a client chose itself
+    bool as_text = false;
 
 private: // disallow accessing these members directly, risking out-of-sync
 
@@ -216,6 +231,14 @@ public:
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
+
+    // R229: the common prefix of a cached prompt (this, or old) and a new one: by text if next.as_text, else by token ids.
+    // Whatever decides about the rows of a cached prompt has to use the same of the two
+    server_tokens_prefix get_prefix(const server_tokens & next, const llama_vocab * vocab) const;
+    static server_tokens_prefix get_prefix(const llama_tokens & old, const server_tokens & next, const llama_vocab * vocab);
+
+    // R229: put the tokens of the cached prompt in the place of the own ones with the same text
+    void take_prefix(const server_tokens & old, const server_tokens_prefix & prefix);
 
     // make sure all text tokens are within the vocab range
     bool validate(const struct llama_context * ctx) const;

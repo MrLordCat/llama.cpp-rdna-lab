@@ -534,6 +534,129 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     return max_idx; // all tokens are equal
 }
 
+bool server_keep_tokens_enabled() {
+    static const bool enabled = server_env_flag_enabled("LLAMA_SERVER_KEEP_TOKENS", true);
+    return enabled;
+}
+
+// The text of a token that is nothing but text, else an empty string. Control and user defined tokens (<|im_end|>, <think>)
+// are the same only by their id: text that spells one of them is something else
+static std::string plain_piece(const llama_vocab * vocab, const llama_tokens & tokens, size_t i) {
+    if (i >= tokens.size() || tokens[i] == LLAMA_TOKEN_NULL) {
+        return {};
+    }
+    const int attr = llama_vocab_get_attr(vocab, tokens[i]);
+    if (!(attr & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE)) ||
+         (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_UNUSED))) {
+        return {};
+    }
+    return common_token_to_piece(vocab, tokens[i], false);
+}
+
+// From a place where the tokens differ to the next one where both sides have spelled the same bytes. False, and the indices
+// stay, if the text differs or one side ends inside a token of the other
+static bool skip_same_text(const llama_vocab * vocab, const llama_tokens & a, const llama_tokens & b, size_t & ia, size_t & ib) {
+    size_t ja = ia;
+    size_t jb = ib;
+
+    std::string sa; // bytes that the other side has not spelled yet, one of the two is empty
+    std::string sb;
+
+    do {
+        // both are empty at the start only
+        if (sa.empty()) {
+            sa = plain_piece(vocab, a, ja++);
+            if (sa.empty()) {
+                return false;
+            }
+        }
+        if (sb.empty()) {
+            sb = plain_piece(vocab, b, jb++);
+            if (sb.empty()) {
+                return false;
+            }
+        }
+
+        const size_t n = std::min(sa.size(), sb.size());
+        if (sa.compare(0, n, sb, 0, n) != 0) {
+            return false;
+        }
+        sa.erase(0, n);
+        sb.erase(0, n);
+    } while (!sa.empty() || !sb.empty());
+
+    ia = ja;
+    ib = jb;
+
+    return true;
+}
+
+// n_media(ia, ib): the number of tokens of the media chunk that starts at both places, 0 if they are not the same chunk
+template <typename F>
+static server_tokens_prefix tokens_prefix(const llama_tokens & a, const llama_tokens & b, bool as_text, const llama_vocab * vocab, F && n_media) {
+    server_tokens_prefix res;
+
+    while (res.n_old < a.size() && res.n_new < b.size()) {
+        if (a[res.n_old] == b[res.n_new]) {
+            const size_t n = a[res.n_old] == LLAMA_TOKEN_NULL ? n_media(res.n_old, res.n_new) : 1;
+            if (n == 0) {
+                break;
+            }
+            res.n_old += n;
+            res.n_new += n;
+        } else if (as_text && skip_same_text(vocab, a, b, res.n_old, res.n_new)) {
+            res.n_diff++;
+        } else {
+            break;
+        }
+    }
+
+    return res;
+}
+
+server_tokens_prefix server_tokens::get_prefix(const server_tokens & next, const llama_vocab * vocab) const {
+    return tokens_prefix(tokens, next.tokens, next.as_text, vocab, [&](size_t ia, size_t ib) -> size_t {
+        const auto & chunk_a =      find_chunk(ia);
+        const auto & chunk_b = next.find_chunk(ib);
+
+        const size_t n_a = mtmd_input_chunk_get_n_tokens(chunk_a.get());
+        const size_t n_b = mtmd_input_chunk_get_n_tokens(chunk_b.get());
+
+        const std::string id_a = mtmd_input_chunk_get_id(chunk_a.get());
+        const std::string id_b = mtmd_input_chunk_get_id(chunk_b.get());
+
+        return id_a == id_b && n_a == n_b ? n_a : 0;
+    });
+}
+
+server_tokens_prefix server_tokens::get_prefix(const llama_tokens & old, const server_tokens & next, const llama_vocab * vocab) {
+    return tokens_prefix(old, next.get_tokens(), next.as_text, vocab, [](size_t, size_t) -> size_t { return 0; });
+}
+
+void server_tokens::take_prefix(const server_tokens & old, const server_tokens_prefix & prefix) {
+    GGML_ASSERT(prefix.n_old <= old.tokens.size() && prefix.n_new <= tokens.size());
+
+    llama_tokens res;
+    res.reserve(prefix.n_old + tokens.size() - prefix.n_new);
+    res.insert(res.end(), old.tokens.begin(), old.tokens.begin() + prefix.n_old);
+    res.insert(res.end(), tokens.begin() + prefix.n_new, tokens.end());
+
+    std::map<size_t, mtmd::input_chunk_ptr> media;
+    for (const auto & it : old.map_idx_to_media) {
+        if (it.first < prefix.n_old) {
+            media[it.first] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(it.second.get()));
+        }
+    }
+    for (auto & it : map_idx_to_media) {
+        if (it.first >= prefix.n_new) {
+            media[it.first - prefix.n_new + prefix.n_old] = std::move(it.second);
+        }
+    }
+
+    tokens           = std::move(res);
+    map_idx_to_media = std::move(media);
+}
+
 bool server_tokens::validate(const struct llama_context * ctx) const {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -590,6 +713,7 @@ int32_t server_tokens::process_chunk(
 server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
+    res.as_text  = as_text;
     res.tokens   = tokens;
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;

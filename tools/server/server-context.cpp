@@ -467,7 +467,7 @@ struct server_slot {
             return;
         }
 
-        const int64_t n_shared = tokens_next ? (int64_t) prompt.tokens.get_common_prefix(*tokens_next) : INT64_MAX;
+        const int64_t n_shared = tokens_next ? (int64_t) prompt.tokens.get_prefix(*tokens_next, llama_model_get_vocab(llama_get_model(ctx))).n_old : INT64_MAX;
 
         const int32_t park_id   = can_park ? llama_state_park(ctx, id, tokens_next ? prompt.tokens.pos_next(n_shared) : 0) : 0;
         const size_t  park_size = park_id > 0 ? llama_state_park_size(ctx, park_id, UINT32_MAX) : 0;
@@ -768,6 +768,17 @@ struct server_slot {
                 const bool trace_spec_phase = server_env_enabled("LLAMA_SPEC_SERVER_PHASE_TIMING");
                 const int64_t t_draft_start = trace_spec_phase || step_log ? ggml_time_us() : 0;
                 common_speculative_draft(spec);
+
+                // R229: nothing behind the end of an answer. The model agreed with such tokens (a new line, the start of the next
+                // message), they stayed in the cache, and the next request had to read the whole answer again
+                {
+                    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+                    const auto it = std::find_if(spec_draft.begin(), spec_draft.end(), [&](llama_token id) { return llama_vocab_is_eog(vocab, id); });
+                    if (it != spec_draft.end()) {
+                        spec_draft.erase(it + 1, spec_draft.end());
+                    }
+                }
+
                 if (step_log) {
                     step_draft_ms = (ggml_time_us() - t_draft_start) / 1000.0;
                     if (!spec_draft.empty()) {
@@ -1701,6 +1712,8 @@ private:
         if (ret == nullptr && slot_prompt_similarity != 0.0f) {
             float sim_best = 0;
 
+            server_tokens_prefix prefix_best;
+
             for (server_slot & slot : slots) {
                 // skip the slot if it is not available
                 if (slot.is_processing()) {
@@ -1715,18 +1728,20 @@ private:
                 }
 
                 // fraction of the Longest Common Prefix length with respect to the input prompt length
-                const float sim_cur = float(tokens.get_common_prefix(task.tokens)) / task.tokens.size();
+                const auto  prefix  = tokens.get_prefix(task.tokens, vocab);
+                const float sim_cur = float(prefix.n_new) / task.tokens.size();
 
                 // select the current slot if the criteria match
                 if (sim_cur > sim_best && sim_cur > slot_prompt_similarity) {
-                    sim_best = sim_cur;
+                    sim_best    = sim_cur;
+                    prefix_best = prefix;
 
                     ret = &slot;
                 }
             }
 
             if (ret != nullptr) {
-                const float f_keep = (sim_best*task.tokens.size()) / ret->prompt.tokens.size();
+                const float f_keep = float(prefix_best.n_old) / ret->prompt.tokens.size();
 
                 SLT_INF(*ret, "selected slot by LCP similarity, sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
                         sim_best, slot_prompt_similarity, f_keep);
@@ -1855,6 +1870,22 @@ private:
             }
         } else {
             slot.lora = params_base.lora_adapters;
+        }
+
+        // R229: where the cached prompt holds the same text, go on with its tokens. They are what the model wrote, and the cache
+        // would end at the first one that the tokenizer cuts in another way. An alora is found by its token ids, so not with one
+        if (task.tokens.as_text && !lora_all_alora(slot.lora)) {
+            const auto   prefix   = slot.prompt.tokens.get_prefix(task.tokens, vocab);
+            const size_t n_before = task.tokens.size();
+            const size_t n_after  = prefix.n_old + n_before - prefix.n_new;
+
+            // the same text may take more tokens, but not more than the context holds
+            if (prefix.n_diff > 0 && n_after < (size_t) slot.n_ctx) {
+                task.tokens.take_prefix(slot.prompt.tokens, prefix);
+
+                SLT_INF(slot, "the cached prompt has the same text in other tokens at %zu places, keeping its tokens, prompt size %zu -> %zu\n",
+                        prefix.n_diff, n_before, n_after);
+            }
         }
 
         // if using alora, make sure it's only a single one requested and active
@@ -2368,6 +2399,7 @@ private:
             } else {
                 task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true)[0]);
             }
+            task.tokens.as_text = server_keep_tokens_enabled() && task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt && task.params.n_cmpl == 1;
             task.cli_prompt.clear();
             task.cli_files.clear();
         } catch (const std::exception & e) {
@@ -3869,7 +3901,6 @@ private:
 
                 const auto ids = std::move(slot.spec_draft);
 
-                slot.n_decoded += ids.size();
                 slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
 
                 // update how many tokens out of those tested were accepted
@@ -3913,6 +3944,10 @@ private:
 
                 for (size_t i = 0; i < ids.size(); ++i) {
                     completion_token_output result;
+
+                    // R229: one by one. All at once, a draft that reached the token limit ended the answer at its first token: the
+                    // client did not get the others, and the cache kept them
+                    slot.n_decoded += 1;
 
                     result.tok          = ids[i];
                     result.text_to_send = common_token_to_piece(slot.ctx, result.tok, accept_special_token(slot, result.tok));
@@ -4102,6 +4137,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
+
+            // R229: a prompt of token ids stays as it is. The children of a task share the tokens of their parent
+            {
+                const auto is_text = [](const json & p) {
+                    return p.is_string() || (p.is_object() && p.contains("prompt_string") && p.at("prompt_string").is_string());
+                };
+                const bool text = is_text(prompt) || (prompt.is_array() && prompt.size() == inputs.size() && is_text(prompt.at(i)));
+
+                task.tokens.as_text = server_keep_tokens_enabled() && text && type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt && task.params.n_cmpl == 1;
+            }
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {

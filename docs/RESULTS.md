@@ -358,7 +358,7 @@ All rows above are at temperature 0, and Qwen does not think in them. The same s
 | Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,637 in 30.8 s | 1515 t/s | 0.85 / 19.74 s | 3.81 s | 44 / 33 t/s | 109 t/s | 8,182 | 493 s |
 
 - With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 2,048 tokens more. The work times of the two tables do not compare.
-- Qwen3.8 missed one limit, the tokens read again: two answers ran into the token limit of the bench, one was cut into other tokens than the model wrote (R226 §5).
+- Qwen3.8 missed one limit, the tokens read again: two answers ran into the token limit of the bench, one was cut into other tokens than the model wrote (R226 §5). The server keeps such answers since [R229](research/experiments/R229_answers_read_again.md); the session was not run again.
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
 - MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs
