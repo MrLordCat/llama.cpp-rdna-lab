@@ -84,6 +84,10 @@ only the last of its 5,197 tokens was another one in the next prompt. Its id was
 (`keep.py 30000 end`, `<|im_end|>` forbidden for one answer): the cache holds `<|endoftext|>`, the next prompt `<|im_end|>`, everything before is equal, and the answer is read again. With the end out of the drafts that request takes 35,846 tokens from the
 cache and reads 34 (before: 35,805 and 75).
 
+**The wait of 20 s that is left** comes when the client replaces old tool results by a placeholder. It is not a fault of the cache. The common part ended at token 47,562, the server went on from its checkpoint at 47,416, so 146 of the 25,455 tokens were read
+without need (0.1 s). The others stand behind the change, and the recurrent state and the attention of all of them depend on it. They were read at 1,286 t/s; the speeds of R223 give about 1,320 at that depth, so half a second at most is lost elsewhere.
+Only a server that keeps the old results in the prompt while the context has room would avoid the wait, and then the model sees what the client took out. The user decided against that, 2026-12-30 (`DEFERRED.md`).
+
 ## 5. Checks
 
 - **The same tokens as if the client had sent them itself.** The chat of 30K tokens with three turns and side requests between them, once as text and once as token ids with the very tokens the model wrote, each on a fresh server at temperature 0: all three
