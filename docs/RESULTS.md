@@ -134,6 +134,16 @@ One RX 9070 XT, 8-bit KV, the plans of `serve.ps1 <model> -Ctx 486400 -Devices R
 
 Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 48 tokens on groups of KV cells, and one pass over the full KV checks them ([R216](research/experiments/R216_drafts_by_groups_in_the_server.md), 2026-12-29; before that 5-6 t/s behind 200K and more, [R213](research/experiments/R213_kv_in_ram_small_batches.md)). That pass takes the KV in pieces, as fast as the link brings it ([R220](research/experiments/R220_kv_in_pieces.md)), and packed without loss to 0.83 of its bytes ([R221](research/experiments/R221_packed_kv.md)). Prompts are read with an own attention kernel ([R222](research/experiments/R222_prompt_attention.md), 625 t/s before it). Where the model repeats a file with changes, the earlier text is the draft ([R218](research/experiments/R218_copies_next_to_groups.md)): 57 t/s over three edits behind 250K tokens and 139 over four behind 62K. Up to 48K of context the KV stays in VRAM. Muse Glimmer Q6 does not fit on one card. The one-card rows of the [L3 table](#l3-64k-prompt-every-plan-rocm-2026-12-27) are older than these plans.
 
+**All of this is at temperature 0.** With the sampling that the model files ask for (temperature 1.0, top-k 20, top-p 0.95, and the server's min-p 0.05), 2026-12-30, three questions of 384 tokens each behind the same 62K tokens, writing in t/s:
+
+| One card, MTP | Temperature 0 | Sampled, seed 1 | Sampled, seed 2 |
+| --- | ---: | ---: | ---: |
+| Qwen3.8-27B IQ4_XS, 128K of context | 44.0 | **17.2** | **14.5** |
+| tokens per check, its drafts | 26 | 7 | 6 |
+| Qwen4-35B-A3B Q4, 475K of context | 122.7 | 114.4 | 121.6 |
+
+A draft holds the most probable tokens, and the full model draws its own. With one or two tokens per draft that costs little; a draft of 48 breaks at the first token that was drawn otherwise. Two cards and Qwen3.8 at 250K were not measured with sampling. What would help: [DEFERRED.md](../DEFERRED.md), first row.
+
 ### Long context, older measurements (2026-12-22)
 
 | Model | Machine | Context | Prompt | Reading | Writing |

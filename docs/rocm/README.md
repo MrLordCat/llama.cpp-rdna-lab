@@ -1,69 +1,59 @@
-# ROCm runtime layout
+# The ROCm backend from inside
 
-The Windows ROCm backend reuses the CUDA-compatible runtime under
-`ggml/src/ggml-cuda`. The directory name is historical: CMake compiles the
-same source with HIP/Clang through `ggml/src/ggml-hip`.
+The ROCm backend is built from `ggml/src/ggml-cuda`: CMake compiles these sources with HIP and Clang through `ggml/src/ggml-hip`. The name of the folder is
+historical. The fork has no CUDA build.
 
-## Module map
+- Building it: [docs/build.md](../build.md#rocmhip-on-windows-rdna4-rocm-102-python-sdk-reference)
+- What its parts bring and how to turn them off: [docs/HOW_IT_WORKS.md](../HOW_IT_WORKS.md)
+- Traps: [docs/LESSONS.md](../LESSONS.md)
 
-`ggml-cuda.cu` is an ordered aggregator. Its implementation is split into
-`ggml/src/ggml-cuda/runtime` without creating additional translation units:
+## Modules of the runtime
 
-| Module | Responsibility |
+`ggml-cuda.cu` only includes the files of `ggml/src/ggml-cuda/runtime`, in this order. A file may use what an earlier one declares, so the order matters.
+
+| Module | What it does |
 | --- | --- |
-| `runtime_prelude.inc` | Includes, global helpers, error handling, and shared declarations |
-| `runtime_device.inc` | Device discovery, initialization, capabilities, streams, and handles |
-| `runtime_buffers.inc` | Device, host, and split buffers plus transfer paths |
-| `runtime_compute.inc` | Operation dispatch, matrix multiplication routing, and compute helpers |
-| `runtime_backend.inc` | Backend tensor I/O and copy operations |
-| `runtime_graph.inc` | Graph execution, graph replay, fusion, synchronization, and backend interface |
-| `runtime_device_api.inc` | Public device-facing backend API |
-| `runtime_registry.inc` | Backend registration and exported entry points |
+| `runtime_prelude.inc` | includes, helpers, error handling, shared declarations |
+| `runtime_device.inc` | finding and starting the cards, their abilities, streams |
+| `runtime_host_io.inc` | results of a graph and its end reach the host through coherent memory (R200) |
+| `runtime_buffers.inc` | buffers on the card, in RAM and split ones, transfers |
+| `runtime_weights_check.inc` | checksums of the loaded weights (R186) |
+| `runtime_compute.inc` | which kernel computes an operation, matrix routes |
+| `runtime_expert_feed.inc` | missing experts on their way from RAM or the drive into VRAM (R184) |
+| `runtime_expert_cpu.inc` | missing experts of NemoChonk computed on the CPU (R185) |
+| `runtime_expert_prompt.inc` | the same for short prompts (R195) |
+| `runtime_kv_groups.inc` | attention over groups of KV cells for drafts (R215, R216) |
+| `runtime_score.inc` | statistics of logits for `llama-perplexity` (R219) |
+| `runtime_backend.inc` | reading, writing and copying tensors |
+| `runtime_graph.inc` | running a graph, replay, fusions, synchronisation. Includes `runtime_decode_rows.inc` (fusions for 1 to 8 rows, R199) and `runtime_expert_pool.inc` (one pool of cached experts, R198) |
+| `runtime_kv_stream.inc` | a KV in RAM that comes in pieces while the card computes (R220) |
+| `runtime_device_api.inc` | the public interface of a device |
+| `runtime_registry.inc` | registration and exported functions |
 
-The include order in `ggml-cuda.cu` is significant. Modules may use private
-symbols declared by an earlier module. Keep code in the narrowest owning
-module, but do not reorder the includes without a full dependency review.
+They are one translation unit on purpose: symbols stay internal and the compiler can inline across them. Splitting it into separate `.cu` files would have to be measured.
 
-## Why one translation unit
+## Kernels of this fork
 
-The split is for navigation and ownership, not a runtime optimization. Keeping
-one translation unit preserves internal symbol visibility, inlining, template
-instantiation behavior, and generated HIP code. A conversion to separately
-compiled `.cu` files would be a different architectural change and needs its
-own performance validation.
+| File | For |
+| --- | --- |
+| `fattn-prompt.cu` | attention of many tokens over an f8 KV (R222) |
+| `dense-prompt.cu`, `prompt-mma.cuh` | weights of a dense model in prompts, with f16 activations (R196, R223) |
+| `moe-prompt.cu`, `hc-prompt.cu` | experts and hyper-connections of Qwen4 in prompts (R196) |
+| `moe-decode.cu` | a MoE layer in two launches while writing (R199) |
+| `latent-moe.cu`, `latent-moe-cpu.cpp` | the experts of NemoChonk, the same arithmetic on the card and the CPU (R185) |
+| `kv-groups.cu`, `kv-groups-cpu.cpp` | groups of KV cells (R215) |
+| `kv-pack.cu`, `kv-pack-cpu.cpp` | f8 KV packed without loss for the link (R221) |
+| `mmvq-grid.cuh` | weights under four bits times 1 to 4 tokens (R224) |
+| `xchg.cu` | two cards that compute halves of one layer (R191) |
 
-## Windows HIP toolset
+The notes are in [docs/research/experiments/](../research/experiments/).
 
-ROCm 7.1 for Windows currently needs compatible MSVC 14.44 standard library
-headers when newer MSVC `<cmath>` declarations conflict with HIP device
-overloads. CMake discovers installed 14.44 toolsets automatically. Set
-`GGML_HIP_MSVC_COMPAT_DIR` only when the toolset is installed in a location
-outside the normal Visual Studio layout.
+## MSVC headers
 
-## Validation
+HIP headers have clashed with the `<cmath>` of newer MSVC versions. CMake therefore looks for an installed 14.44 toolset, uses its headers first and warns if there is none.
+`GGML_HIP_MSVC_COMPAT_DIR` names one outside the usual Visual Studio folders.
 
-Configure the ROCm build for the target GPU, then build the complete server:
+## After a change
 
-```powershell
-cmake -B build-rocm-full -G Ninja -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 -DCMAKE_BUILD_TYPE=Release
-cmake --build build-rocm-full --target llama-server -j 4
-```
-
-For the initial split, concatenating the eight modules in aggregator order was
-verified byte-for-byte against the previous `ggml-cuda.cu` Git blob. The full
-ROCm `llama-server` build also passed.
-
-## Performance work
-
-The layout gives ROCm profiling findings a clear owner:
-
-1. Prompt-evaluation matrix route selection belongs in `runtime_compute.inc`
-   and the selected MMQ/rocBLAS kernels.
-2. Decode dispatch, graph replay, and synchronization belong in
-   `runtime_graph.inc` and `runtime_compute.inc`.
-3. Dual-GPU staging and transfer behavior belongs in `runtime_buffers.inc` and
-   the scheduler/backend copy path.
-4. Device capability gates belong in `runtime_device.inc`.
-
-Always measure prompt evaluation and decode separately. A routing change that
-helps broad prompt matrices can regress the small-matrix decode path.
+Build with `pwsh -NoProfile -File scripts/lab/build.ps1 -Profile rocm`, test the operation with `test-backend-ops -o <OP>` and run `python -I scripts/lab/lab.py gate rocm` once before the
+commit. Measure reading and writing separately: a route that helps wide prompt batches can slow down the small ones.

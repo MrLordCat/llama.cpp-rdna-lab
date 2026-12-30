@@ -67,7 +67,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   tokens. Also try a short prompt first, it leaves other buffer layouts behind (R180).
 - The first run after a model switch or a new binary is slower (cold file mapping, on Vulkan also shader compilation: 4.2 s
   against 0.04). Discard it.
-- Sampling as a model card recommends it (temp 1.0) costs MTP up to 18% of decode against the bench default.
+- Sampling as a model card recommends it (temp 1.0) costs MTP up to 18% of decode against the bench default, and the long drafts of Qwen3.8 on one card two thirds:
+  44 -> 15-17 t/s behind 62K (2026-12-30). The server takes temp 1.0 from the model file when a client sends none; `deep.py`, `twice.py` and `lab agent` send 0. Measure drafts with both.
 - `llama-bench`: `-fa` takes 0 or 1, `-dev` and `-ts` separate with `/` (a comma starts a sweep), traces need `-v`. It is
   useless for Qwen4 Q6, which spills there.
 - ROCm trace per node: `GGML_HIP_DISABLE_GRAPHS=1 GGML_TRACE_CUDA_NODE_TIMING=1` plus `_EVENTS=1`. `GGML_TRACE_CUDA_TIMELINE=1`

@@ -11,7 +11,8 @@ and a 95B MoE model, two cards make it fast. One script picks the settings for y
 | Qwen3.8-27B, a dense model | 262K of context, writes 23-32 t/s behind 250K tokens | 262K of context, writes 74 t/s behind 233K |
 | Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 37 t/s |
 
-ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, with MTP except for NemoChonk on one card and Muse Glimmer. The conditions are under [Results](#results).
+ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, temperature 0, with MTP except for NemoChonk on one card and Muse Glimmer. The conditions are under [Results](#results);
+Qwen3.8 on one card writes slower with a higher temperature.
 
 ## What is different
 
@@ -46,8 +47,10 @@ Windows 11, Ryzen 7 5800X3D, 64 GB DDR4, RX 9070 XT 16 GB at stock settings (PCI
 | Qwen4-35B-A3B Q6, 475K | `q6 -Mtp -Cards 1 -Ctx 475136` | 457K | 3037 | 2 min 30 s | 76-80 | 31 GiB |
 | NemoChonk Nano 95B-A7B Q4_K_XL, 475K | `nemochonk -Cards 1 -Ctx 475136` | 429K | 1337 | 5 min 21 s | 45-46 | 47 GiB |
 | Qwen3.8-27B IQ4_XS, 262K | `qwen38 -Cards 1 -Ctx 262144` | 250K | 1067 | 3 min 54 s | 23-32 | 24 GiB |
-| Qwen3.8-27B IQ4_XS, 128K | `qwen38 -Cards 1 -Ctx 131072` | 62K | 1468 | 43 s | 40-47 | |
+| Qwen3.8-27B IQ4_XS, 128K | `qwen38 -Cards 1 -Ctx 131072` | 62K | 1468 | 43 s | 40-47 | 11 GiB |
 
+- **Writing was measured at temperature 0**, here and in the sessions below. With the sampling the model file asks for (temperature 1.0) Qwen4 Q4 stays about as fast, 114-122 against
+  123 t/s behind 62K tokens. **Qwen3.8 on one card falls from 44 to 15-17 t/s there**: its long drafts break off sooner. Set temperature 0 in the client for the speed of the table ([numbers](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
 - Behind short prompts Qwen4 writes 131 t/s (Q4) and 90 (Q6), NemoChonk 55.
 - Qwen3.8 writes faster where it repeats a file with changes: 109-158 t/s behind 62K and 45-61 behind 250K ([R221](docs/research/experiments/R221_packed_kv.md)). 262K is its largest context.
 - The long prompt is read once. After it the prompt cache works, and a request reads only what is new.

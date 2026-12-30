@@ -16,7 +16,8 @@
 - `UPSTREAM_SYNC.md` — как догонять upstream без импорта чужих docs/actions.
 - `MTP.md` — заметки по Multi-Token Prediction.
 - `QWEN_SPEED_RESEARCH.md` — план ускорений Qwen и внедрения MTP.
-- `docs/research/README.md` — research hub для новых гипотез ускорения (после ngram/FlashAttention).
+- `docs/research/README.md` — где лежат исследования, как их называть и какие есть инструменты.
+- `docs/rocm/README.md`, `docs/vulkan/README.md` — устройство двух бэкендов по модулям.
 - `docs/local/BUILD_CHEATSHEET.md` — короткие команды сборки и минимальной
 	проверки поддерживаемых бэкендов.
 
