@@ -147,7 +147,7 @@ Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 48 tokens on 
 | Qwen3.8-27B Q4_K_M, two cards | 62K | 6 | 82 | 77-89 |
 | Qwen4-35B-A3B Q4, two cards | 62K | 6 | 182 | 172-191 |
 | NemoChonk Nano 95B-A7B Q4_K_XL, two cards (1.0 / top-p 1.0 / min-p 0.005) | 62K | 6 | 83 | 72-94 |
-| Muse Glimmer 1.5 30B Q6_K_XL, two cards, ngram drafts only (1.0 / top-p 0.95 / top-k 64) | 62K, read at 2016 | 6 | 44 | 43-45 |
+| Muse Glimmer 1.5 30B Q6_K_XL, two cards, ngram drafts only (1.0 / top-p 0.95 / top-k 64), before [R236](research/experiments/R236_muse_reads_less.md) | 62K, read at 2016 | 6 | 44 | 43-45 |
 
 Since R225 the draft draws its tokens with the same random numbers as the full model that checks it, so a long draft no longer breaks at the first token that is not the most probable one. The full model draws from its own distribution as before. Qwen4 Q4 on one card, not thinking, at temperature 1.0: 114-122 against 123 t/s at temperature 0 (before R225).
 
@@ -368,15 +368,17 @@ Muse Glimmer xhigh), [the recommended sampling](#one-card-475k-of-context-rocm-2
 | Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,637 in 29.9 s | 1564 t/s | 0.56 / 19.82 s | 3.78 s | 43 / 37 t/s | 106 t/s | 5,386 | 524 s, 20,834 |
 | NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 46,798 in 21.0 s | 2245 t/s | 0.50 / 11.82 s | 2.57 s | 90 / 90 t/s | 114 t/s | 26 | 294 s, 23,524 |
 | NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178,150 in 76.6 s | 2332 t/s | 0.56 / 13.27 s | 3.19 s | 68 / 68 t/s | 67 t/s | 708 | 351 s, 21,105 |
-| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 46,686 in 23.1 s | 2034 t/s | 0.41 / 13.99 s | 3.74 s | 43 / 42 t/s | 144 t/s | 24 | 527 s, 22,533 |
-| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395,196 in 219.5 s | 1802 t/s | 0.58 / 15.16 s | 3.81 s | 39 / 38 t/s | 116 t/s | 24 | 438 s, 16,918 |
+| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 46,862 in 22.1 s | 2136 t/s | 0.36 / 13.61 s | 2.83 s | 50 / 50 t/s | 146 t/s | 24 | 437 s, 21,883 |
+| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395,275 in 220.3 s | 1799 t/s | 0.56 / 15.95 s | 3.00 s | 44 / 44 t/s | 217 t/s | 24 | 439 s, 19,679 |
 
 - With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 8,192 tokens more (Qwen4 at 128K: 2,048). The work times of the two tables do not compare, and shorter prompts are read faster.
-- All 13 tool calls were right in every row, and so were the 8 records and the recall in the middle. The last recall asks for two facts. Five rows miss the second one, a "deployment token" in the result of a tool: Qwen3.8 at 128K, both of NemoChonk
-  and both of Muse Glimmer. The bench counted these sessions as failed, but the models were right to be careful: it looked like a secret or an injection ([R231](research/experiments/R231_as_a_user.md) §3). Sessions after 2026-12-30 ask for an
+- All 13 tool calls were right in every row, and so were the 8 records and the recall in the middle. The last recall asks for two facts. Three rows miss the second one, a "deployment token" in the result of a tool: Qwen3.8 at 128K and both
+  of NemoChonk. The bench counted these sessions as failed, but the models were right to be careful: it looked like a secret or an injection ([R231](research/experiments/R231_as_a_user.md) §3). Sessions after 2026-12-30 ask for an
   ordinary comment in the code instead. One line of the text differs, so the speeds stay comparable.
 - Two rows of Qwen3.8 missed the limit for tokens read again. On one card it was the longest answer, 5,197 tokens; the cause is fixed since, that session was not run again ([R229](research/experiments/R229_answers_read_again.md) §4). At 262K it was an answer of
   9,216 tokens, read again in 7.6 s, most likely for a control token inside the text ([R231](research/experiments/R231_as_a_user.md) §4). Since [R232](research/experiments/R232_text_stays_text.md) such tokens in a file reach the model as text; the session was not run again.
+- **Muse Glimmer ran again** in the evening of 2026-12-30, with short drafts from its own text ([R236](research/experiments/R236_muse_reads_less.md)) and the ordinary comment, which it repeated in both sessions. Before, on the same day: 43 / 42 t/s and a file written back at 144
+  at 128K, 39 / 38 and 116 at 475K.
 - The rows of Qwen4 at 128K and of Qwen3.8 on one card ran before the last changes of the server (R229).
 - Qwen4 at 475K fills both cards: 15,464 and 15,348 MiB at the peak, and Windows moved about 460 MiB to shared memory, inside the limit of the bench.
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.

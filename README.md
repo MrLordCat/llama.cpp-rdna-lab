@@ -9,7 +9,7 @@ and a 95B MoE model, two cards make it fast. One script picks the settings for y
 | Qwen4-35B-A3B Q4, 475K of context | reads 456K tokens in 135 s, then writes about 100 t/s | reads 401K in 72 s, writes 151-156 t/s |
 | NemoChonk Nano 95B-A7B Q4, 50 GB of weights | 475K of context, writes 45 t/s behind 468K tokens | 128K of context, writes 90 t/s |
 | Qwen3.8-27B, a dense model | 262K of context, writes 18-29 t/s behind 250K tokens | 262K of context, writes 78-86 t/s behind 200K |
-| Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 38-39 t/s behind 400K |
+| Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 44 t/s behind 400K |
 
 ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, with MTP except for NemoChonk on one card and Muse Glimmer. The conditions are under [Results](#results).
 Measured on 2026-12-30 as the models are meant to run: thinking, and with the sampling that their authors recommend.
@@ -26,6 +26,8 @@ Measured on 2026-12-30 as the models are meant to run: thinking, and with the sa
   (Qwen4 Q4, 2026-12-04, [details](docs/RESULTS.md)).
 - **Both cards work on every layer of a dense model** at the same time instead of taking turns: Muse Glimmer writes 42 t/s instead of 23
   ([R191](docs/research/experiments/R191_two_cards_one_layer.md)), Qwen3.8 48 instead of 29 ([R192](docs/research/experiments/R192_qwen38_both_cards.md)).
+- **Guesses from the text itself for a model without a draft head.** Muse Glimmer checks up to three guessed tokens in the time of one, and no second model is needed: 50 t/s instead of 43 in an agent
+  session, 44 instead of 39 behind 400K tokens ([R236](docs/research/experiments/R236_muse_reads_less.md)).
 - **8-bit KV cache** (`f8_e4m3`) on ROCm and Vulkan, half the size of f16. Upstream aborts with it on Vulkan
   ([#32315](https://github.com/ggml-org/llama.cpp/issues/32315), open on 2026-12-29).
 - **Sized to your machine.** `serve.ps1` / `serve.sh` decide where the weights, the KV and the experts go. On Windows the script sees what the desktop and other programs hold on
@@ -76,12 +78,12 @@ old tool results cleared. It thinks before its answers and gets its earlier thin
 | Qwen3.8-27B IQ4_XS | **1** | yes | 128K | 47K | 1564 | 30 s | 0.6 s / 20 s | 43 / 37 | 8 min 44 s, 21K |
 | NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 47K | 2245 | 21 s | 0.5 s / 12 s | 90 / 90 | 4 min 54 s, 24K |
 | NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178K | 2332 | 77 s | 0.6 s / 13 s | 68 / 68 | 5 min 51 s, 21K |
-| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 47K | 2034 | 23 s | 0.4 s / 14 s | 43 / 42 | 8 min 47 s, 23K |
-| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395K | 1802 | 3 min 40 s | 0.6 s / 15 s | 39 / 38 | 7 min 18 s, 17K |
+| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 47K | 2136 | 22 s | 0.4 s / 14 s | 50 / 50 | 7 min 17 s, 22K |
+| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395K | 1799 | 3 min 40 s | 0.6 s / 16 s | 44 / 44 | 7 min 19 s, 20K |
 
 - **Tool calls and memory.** All ten sessions made all 13 tool calls as asked and answered every question about the hidden records. The last question asked for a "deployment token" on a stray line in a
-  source file, and in five sessions the model would not repeat it: Qwen3.8 at 128K, NemoChonk and Muse Glimmer. That is sensible caution with something that looks like a secret or an injection, not a lost context, so later sessions
-  ask for an ordinary comment instead ([R231](docs/research/experiments/R231_as_a_user.md)).
+  source file, and in three sessions of this table the model would not repeat it: Qwen3.8 at 128K and both of NemoChonk. That is sensible caution with something that looks like a secret or an injection, not a lost context, so later sessions
+  ask for an ordinary comment instead ([R231](docs/research/experiments/R231_as_a_user.md)). The two of Muse Glimmer are such later ones, and it answered.
 - **The work takes as long as the model thinks.** Qwen4 thought in about a third of its requests, the others in every one. With another draw of the words the same session can take longer or shorter.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the client cleared three old tool
   results, when 20-25K tokens have to be read again. A side request, such as a chat title, does not push the main chat out ([R183](docs/research/experiments/R183_side_requests.md)).

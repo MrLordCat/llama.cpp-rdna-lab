@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | short drafts from the own text are in and on for `muse`; reading fewer weights is measured and not built |
-| Best result | **six tasks 52.9 -> 57.3 t/s, behind 50K tokens 45.0 -> 51.8 (+15%)**, no second model, 70-270 MiB of VRAM per card |
+| State | closed (2026-12-30): short drafts from the own text are in and on for `muse`; reading fewer weights is measured and not built |
+| Best result | **agent sessions 43 -> 50 t/s at 128K, 39 -> 44 at 475K**; six tasks 52.9 -> 57.3 t/s; no second model, 70-270 MiB of VRAM per card |
 | Open question | none |
-| Next step | "Next", item 1, with the next agent session |
+| Next step | none |
 
 Harness: `build_logs/r236-read-less/` (git-ignored): `norms.py`, `ffnsim.cpp`, `toplog.cpp`, `recycle.py`, `short.py`, `speed.py`, `exact.py`, `clean.py`, `run.ps1`. Related: [R191](R191_two_cards_one_layer.md) (both cards on
 every layer), [R235](R235_drafts_for_muse.md) (drafting models, closed by the user), [R204](R204_short_ngram_drafts.md) (shorter ngram drafts for Qwen4, rejected).
@@ -101,9 +101,23 @@ A draft is only kept where Muse draws the same token itself, so quality cannot c
 
 For models where a second row is expensive (MoE: other experts for each token) or that have MTP the default stays off.
 
-## Next
+## 6. Agent sessions
 
-1. The agent session of Muse on command of the user: the numbers in the README (43 / 42 t/s at 128K) are from before.
+`lab agent agent-muse-think-rocm`, the same day before (R231) and after, one run each. All checks passed: 13 of 13 tool calls, 8 of 8 records, 3 of 3 recalls, no spill.
+
+| | 128K before | 128K now | 475K before | 475K now |
+| --- | ---: | ---: | ---: | ---: |
+| Writing: short / long answer, t/s | 43 / 42 | **50 / 50** | 39 / 38 | **44 / 44** |
+| A file written back, t/s | 144 | 146 | 116 | 217 |
+| All written tokens, t/s | 45.6 | **54.0** | 42.4 | **49.3** |
+| Question, tool call, first word of the answer, s | 3.74 | **2.83** | 3.81 | **3.00** |
+| Right / drafted tokens | 1,985 / 7,791 | 6,435 / 28,075 | 1,824 / 6,399 | 6,000 / 24,239 |
+| Peak of the cards, MiB | 13,057 / 13,393 | 13,177 / 13,780 | 13,980 / 14,315 | 14,100 / 14,702 |
+
+Tool calls gain most: their form stands in the conversation already. The file written back depends on where the copy breaks, so 116 -> 217 is not a rule.
+The question about an ordinary comment, which replaced the "deployment token" of R231, was answered in both sessions.
+
+## 7. What else was looked at
 
 Calculated afterwards on the texts of five tasks (`levers.py`, 51.8 t/s as built) and dropped:
 
