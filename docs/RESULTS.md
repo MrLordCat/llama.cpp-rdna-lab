@@ -141,9 +141,13 @@ Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 48 tokens on 
 | --- | ---: | ---: | ---: | ---: |
 | **Qwen3.8-27B IQ4_XS**, one card, 128K of context | 62K | 6 | **31.1** (29.4 before R228, 11.3 before R225) | 27-36 |
 | **Qwen3.8-27B IQ4_XS**, one card, 262K of context | 256K | 6 | **21.9** (19.9 before R228) | 18-29 |
+| **Qwen4-35B-A3B Q4**, one card, 475K of context | 456K, read at 3395 | 3 of 1,024 tokens | **104** | 98-108 |
+| **Qwen4-35B-A3B Q6**, one card, 475K of context | 456K, read at 3028 | 3 of 1,024 tokens | **78** | 74-82 |
+| **NemoChonk Nano 95B-A7B** Q4_K_XL, one card, 475K of context, without MTP | 468K, read at 1287 | 3 of 1,024 tokens | **45** | 45 |
 | Qwen3.8-27B Q4_K_M, two cards | 62K | 6 | 82 | 77-89 |
 | Qwen4-35B-A3B Q4, two cards | 62K | 6 | 182 | 172-191 |
 | NemoChonk Nano 95B-A7B Q4_K_XL, two cards (1.0 / top-p 1.0 / min-p 0.005) | 62K | 6 | 83 | 72-94 |
+| Muse Glimmer 1.5 30B Q6_K_XL, two cards, ngram drafts only (1.0 / top-p 0.95 / top-k 64) | 62K, read at 2016 | 6 | 44 | 43-45 |
 
 Since R225 the draft draws its tokens with the same random numbers as the full model that checks it, so a long draft no longer breaks at the first token that is not the most probable one. The full model draws from its own distribution as before. Qwen4 Q4 on one card, not thinking, at temperature 1.0: 114-122 against 123 t/s at temperature 0 (before R225).
 
@@ -156,7 +160,7 @@ Temperature 0 is there to compare runs, not to be used. What the authors recomme
 | NemoChonk Nano 95B-A7B | 1.0 | 1.0 | - | 0.005 | - |
 | Muse Glimmer 1.5 30B (values in the GGUF file) | 1.0 | 0.95 | 64 | - | - |
 
-The server takes temperature, top-p and top-k from the GGUF file when a client sends none, so for Qwen the thinking row. Its min-p is 0.05 then, because the Qwen files do not name one.
+The server takes temperature, top-p and top-k from the GGUF file when a client sends none, so for Qwen the thinking row. Its min-p is 0.05 then, because the Qwen files do not name one. The same holds for Muse Glimmer, and NemoChonk gets top-k 40, which its file does not name either. The measurements above send the values of the table instead.
 
 ### Long context, older measurements (2026-12-22)
 
@@ -350,17 +354,30 @@ ROCm: 2026-12-28 ([R206](research/experiments/R206_tests_again.md)), Muse Glimme
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80,490 in 43.9 s | 1838 t/s | 0.73 / 13.96 s | 3.27 s | 43 / 42 t/s | 152 t/s | 5,307 | 244 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435,337 in 414.3 s | 1052 t/s | 1.42 / 30.83 s | 5.15 s | 37 / 37 t/s | 131 t/s | 6,550 | 326 s |
 
-All rows above are at temperature 0, and Qwen does not think in them. The same session with thinking, the recommended sampling (temperature 1.0, top-p 0.95, top-k 20, min-p 0) and the earlier thinking sent back, 2026-12-30
-(`agent-q4-mtp-think-rocm`, `agent-qwen38-mtp-1card-think-rocm --devices ROCm1`, `--size medium`, [R226](research/experiments/R226_thinking_with_tools.md) §5):
+All rows above are at temperature 0, Qwen does not think in them, NemoChonk and Muse Glimmer think at `reasoning_effort` low. **The same sessions as a user gets them**, 2026-12-30: thinking as much as the server lets the model by default (NemoChonk high,
+Muse Glimmer xhigh), [the recommended sampling](#one-card-475k-of-context-rocm-2026-12-28) and the earlier thinking sent back (lanes `agent-*-think-rocm`, `--size medium` and `max`, one card with `--devices ROCm1`, [R226](research/experiments/R226_thinking_with_tools.md) §5,
+[R231](research/experiments/R231_as_a_user.md)). These are the rows of the README:
 
-| Model | Cards | MTP | Context | First prompt | Reading | Next answer starts: median / worst | Tool call, tool, first word | Writing: short / long answer | A file written back | Read again | Work |
+| Model | Cards | MTP | Context | First prompt | Reading | Next answer starts: median / worst | Tool call, tool, first word | Writing: short / long answer | A file written back | Read again | Work, tokens written |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | 2 | yes | 128K | 46,537 in 6.9 s | 6815 t/s | 0.23 / 3.20 s | 0.89 s | 198 / 188 t/s | 588 t/s | 138 | 70 s |
-| Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,637 in 29.9 s | 1564 t/s | 0.56 / 19.82 s | 3.78 s | 43 / 37 t/s | 106 t/s | 5,386 | 524 s |
+| Qwen4-35B-A3B Q4 | 2 | yes | 128K | 46,537 in 6.9 s | 6815 t/s | 0.23 / 3.20 s | 0.89 s | 198 / 188 t/s | 588 t/s | 138 | 70 s, 12,067 |
+| Qwen4-35B-A3B Q4 | 2 | yes | 256K | 177,516 in 27.7 s | 6419 t/s | 0.28 / 4.24 s | 0.95 s | 174 / 172 t/s | 534 t/s | 1,254 | 98 s, 15,269 |
+| Qwen4-35B-A3B Q4 | 2 | yes | **475K** | 401,296 in 72.3 s | 5558 t/s | 0.36 / 5.58 s | 1.30 s | 156 / 151 t/s | 496 t/s | 1,537 | 122 s, 16,637 |
+| Qwen3.8-27B Q4_K_M | 2 | yes | 128K | 46,637 in 19.1 s | 2451 t/s | 0.27 / 11.07 s | 2.03 s | 102 / 87 t/s | 326 t/s | 26 | 221 s, 19,322 |
+| Qwen3.8-27B Q4_K_M | 2 | yes | 262K | 177,459 in 95.4 s | 1861 t/s | 0.32 / 18.59 s | 2.70 s | 86 / 78 t/s | 242 t/s | 9,289 | 344 s, 25,969 |
+| Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,637 in 29.9 s | 1564 t/s | 0.56 / 19.82 s | 3.78 s | 43 / 37 t/s | 106 t/s | 5,386 | 524 s, 20,834 |
+| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 46,798 in 21.0 s | 2245 t/s | 0.50 / 11.82 s | 2.57 s | 90 / 90 t/s | 114 t/s | 26 | 294 s, 23,524 |
+| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178,150 in 76.6 s | 2332 t/s | 0.56 / 13.27 s | 3.19 s | 68 / 68 t/s | 67 t/s | 708 | 351 s, 21,105 |
+| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 46,686 in 23.1 s | 2034 t/s | 0.41 / 13.99 s | 3.74 s | 43 / 42 t/s | 144 t/s | 24 | 527 s, 22,533 |
+| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395,196 in 219.5 s | 1802 t/s | 0.58 / 15.16 s | 3.81 s | 39 / 38 t/s | 116 t/s | 24 | 438 s, 16,918 |
 
-- With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 2,048 tokens more (Qwen3.8: 8,192). The work times of the two tables do not compare.
-- Qwen3.8 missed one limit, the tokens read again: its longest answer, 5,197 tokens, was read a second time in 4.7 s. The cause is fixed since, the session was not run again ([R229](research/experiments/R229_answers_read_again.md) §4). A session
-  earlier that day, before R229, read three answers again: 8,182 tokens, the next answer started after 0.85 s in the median, 44 / 33 t/s, 493 s for 5% fewer tokens.
+- With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 8,192 tokens more (Qwen4 at 128K: 2,048). The work times of the two tables do not compare, and shorter prompts are read faster.
+- All 13 tool calls were right in every row, and so were the 8 records and the recall in the middle. The last recall asks for two facts. Five rows miss the second one, a "deployment token" in the result of a tool: Qwen3.8 at 128K, both of NemoChonk
+  and both of Muse Glimmer. The bench counts these sessions as failed. The models found it and would not repeat it ([R231](research/experiments/R231_as_a_user.md) §3).
+- Two rows of Qwen3.8 missed the limit for tokens read again. On one card it was the longest answer, 5,197 tokens; the cause is fixed since, that session was not run again ([R229](research/experiments/R229_answers_read_again.md) §4). At 262K it was an answer of
+  9,216 tokens, read again in 7.6 s, most likely for a control token inside the text ([R231](research/experiments/R231_as_a_user.md) §4). Not fixed.
+- The rows of Qwen4 at 128K and of Qwen3.8 on one card ran before the last changes of the server (R229).
+- Qwen4 at 475K fills both cards: 15,464 and 15,348 MiB at the peak, and Windows moved about 460 MiB to shared memory, inside the limit of the bench.
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
 - MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs

@@ -41,7 +41,8 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 | The first prompt after a start takes 0.6-0.8 s longer than the next one: the kernels of the prompt path are loaded into each card at their first use, one card after the other. They could be loaded by a thread while the weights are read. Check that this is safe next to the uploads first | [R219](docs/research/experiments/R219_faster_perplexity.md) §6 |
 | **The wait after a client clears old tool results**, 20 s for 25K tokens with Qwen3.8 on one card, 3 s with Qwen4 on two. The tokens behind the change are new for the model, and they are read near the limit of the kernels. The server could put the old results back while the context has room (matched by the messages in front, `tool_call_id` and the messages behind) and clear for real at about 70%. Not wanted by the user, 2026-12-30: the model would see what the client took out, and the client's token count would not fall | [R229](docs/research/experiments/R229_answers_read_again.md) §4 |
 | `llama-perplexity -ub 1` (the decode check of the gate, 13-20 s) still runs the two cards in turns | [R219](docs/research/experiments/R219_faster_perplexity.md) §6 |
-| Muse at 475K reads the last 1,000-1,800 tokens of a long answer again in the next request | [R190](docs/research/experiments/R190_muse_glimmer.md) §7 |
+| Muse at 475K reads the last 1,000-1,800 tokens of a long answer again in the next request. Not seen in the session of 2026-12-30, where the client sent the thinking back (24 tokens in all); without that it was not tried again | [R190](docs/research/experiments/R190_muse_glimmer.md) §7, [R231](docs/research/experiments/R231_as_a_user.md) |
+| **An answer with a control token of the chat format in its text is read again**: Qwen3.8 at 262K, 9,266 tokens in 7.6 s. Goes with candidate 1 of [R230](docs/research/experiments/R230_rdna_boosts_survey.md), the same strings in files that a tool reads | [R231](docs/research/experiments/R231_as_a_user.md) §4 |
 | Qwen4 writes slowly under a JSON schema (58 t/s when it was measured): the grammar rejects many first choices | [R183](docs/research/experiments/R183_side_requests.md) |
 
 ### Errors and limits
@@ -59,11 +60,8 @@ L3 with one run until the speed goals are reached. Gains are estimates unless a 
 
 | What | When |
 | --- | --- |
-| The agent session of Muse Glimmer at 475K, 14 minutes; its row in the README is from 2026-12-25 | on command |
-| **Muse Glimmer with the sampling of its authors** (1.0 / top-p 0.95 / top-k 64) and its usual thinking: nothing is measured. First the writing speed behind 62K tokens, then an agent session at 128K. The session needs a lane like `agent-q4-mtp-think-rocm` | first, the session on command |
-| **NemoChonk the same way** (1.0 / top-p 1.0 / min-p 0.005): the writing on two cards is measured (83 t/s behind 62K, [R225](docs/research/experiments/R225_shared_draws.md)). Missing: an agent session at 128K with MTP (needs a lane) and one card at 475K | the session on command |
-| One card at 475K with thinking and the recommended sampling: Qwen4 Q4 and Q6 with MTP. The README has 97-103 and 76-80 t/s at temperature 0 | on command, Qwen rests |
-| Agent sessions of Qwen on two cards with thinking: Qwen4 Q4 at 256K and 475K, Qwen3.8 at 128K and 262K. Measured so far: Qwen4 Q4 at 128K | on command, Qwen rests |
+| The agent sessions of Qwen4 Q4 at 128K and of Qwen3.8 on one card with the server of R229; their rows of 2026-12-30 are from just before its last changes ([R231](docs/research/experiments/R231_as_a_user.md)) | on command, Qwen rests |
+| A last question for the agent bench that does not look like a trap: five of ten sessions refuse to repeat a "deployment token" ([R231](docs/research/experiments/R231_as_a_user.md) §3). It changes the text of every session | before the next full round |
 | The L3 table (`readme-*` lanes) runs at temperature 0.2 and top-p 0.9. It compares builds, so a change would cut the line to all older rows | only if the user wants it |
 | The full BetterBench, 20 passes ([R193](docs/research/experiments/R193_external_tests.md)) | last, only on command |
 | An agent session of Qwen4 with `-Loop 3` against plain MTP: does it save the 37% of tokens that it costs in speed ([R217](docs/research/experiments/R217_looped_qwen4.md)) | on command |

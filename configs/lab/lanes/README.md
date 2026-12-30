@@ -97,9 +97,10 @@ reasons, so its lane adds room for that to every answer. `agent-q4-mtp-rocm`, `a
 `agent-qwen38-mtp-rocm` are the same sessions on the `-Mtp` plans; their `max` is 486,400 (Qwen4 on ROCm,
 since R207), and 262,144 (Qwen4 on Vulkan, Qwen3.8).
 Where MTP does not fit, a lane goes one context tier lower instead of close to the VRAM limit.
-`agent-q4-mtp-think-rocm` and `agent-qwen38-mtp-1card-think-rocm` (one card: `--devices ROCm1`) are sessions as a user gets
-them: the model thinks, samples with the recommended values and gets its earlier reasoning back. The others run at
-temperature 0 and, for Qwen, without thinking.
+The lanes with `think` in their name are sessions as a user gets them: the model thinks as much as the server lets it by
+default, samples with the recommended values and gets its earlier reasoning back. There is one for Qwen4, Qwen3.8 (also on
+one card: `--devices ROCm1`), NemoChonk with and without MTP, and Muse Glimmer. The others run at temperature 0, Qwen without
+thinking, NemoChonk and Muse Glimmer at `reasoning_effort` low.
 
 ## Running
 

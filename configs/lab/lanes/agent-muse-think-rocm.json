@@ -1,0 +1,39 @@
+{
+  "lane": "agent-muse-think-rocm",
+  "description": "Agent session (lab agent) as a user gets it, at 128K and 475K: Muse Glimmer 1.5 30B UD-Q6_K_XL at the reasoning effort the server takes by default (xhigh), recommended sampling, its reasoning is sent back. Two cards, both on every layer (R191), ROCm build-rocm102, serve plan muse.",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "muse",
+      "mtp": false,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "env": {
+    "LLAMA_ARG_THREADS": "8"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "kv": "any",
+    "thinking": true,
+    "keep_reasoning": true,
+    "reasoning_tokens": 2048,
+    "reasoning_limit": 8192,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 64,
+      "min_p": 0.0
+    },
+    "thresholds": {
+      "fill_tps": 1000,
+      "decode_tps": 32
+    }
+  }
+}

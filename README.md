@@ -6,24 +6,23 @@ and a 95B MoE model, two cards make it fast. One script picks the settings for y
 
 | | One RX 9070 XT | Two RX 9070 XT |
 | --- | --- | --- |
-| Qwen4-35B-A3B Q4, 475K of context | reads 457K tokens in 135 s, then writes about 100 t/s | reads 456K in 85 s, writes 142 t/s |
-| NemoChonk Nano 95B-A7B Q4, 50 GB of weights | 475K of context, writes 45 t/s behind 429K tokens | 128K of context, writes 91 t/s |
-| Qwen3.8-27B, a dense model | 262K of context, writes 23-32 t/s behind 250K tokens | 262K of context, writes 74 t/s behind 233K |
-| Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 37 t/s |
+| Qwen4-35B-A3B Q4, 475K of context | reads 456K tokens in 135 s, then writes about 100 t/s | reads 401K in 72 s, writes 151-156 t/s |
+| NemoChonk Nano 95B-A7B Q4, 50 GB of weights | 475K of context, writes 45 t/s behind 468K tokens | 128K of context, writes 90 t/s |
+| Qwen3.8-27B, a dense model | 262K of context, writes 18-29 t/s behind 250K tokens | 262K of context, writes 78-86 t/s behind 200K |
+| Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 38-39 t/s behind 400K |
 
 ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, with MTP except for NemoChonk on one card and Muse Glimmer. The conditions are under [Results](#results).
-The speeds were measured at temperature 0, which makes runs comparable. The server itself uses the sampling that the authors of the model put into its file: with it, and thinking,
-Qwen3.8 on one card writes 18-29 t/s behind 250K tokens.
+Measured on 2026-12-30 as the models are meant to run: thinking, and with the sampling that their authors recommend.
 
 ## What is different
 
 - **Contexts far larger than the VRAM.** The KV cache and the experts of MoE models can live in RAM or come from the NVMe drive, and the card keeps
   what is used most ([R210](docs/research/experiments/R210_one_card_475k.md)).
 - **A dense model with its whole KV in RAM, without the usual collapse.** Qwen3.8 writes drafts on a coarse copy of the KV in VRAM, and the full KV checks
-  every token: 23-32 t/s behind 250K tokens on one card, 5 without the drafts ([R216](docs/research/experiments/R216_drafts_by_groups_in_the_server.md),
+  every token: 18-29 t/s behind 250K tokens on one card, 5 without the drafts ([R216](docs/research/experiments/R216_drafts_by_groups_in_the_server.md),
   [R224](docs/research/experiments/R224_draft_passes.md)).
-- **Long prompts stay fast.** Qwen4's sparse attention is used while reading the prompt, not only while writing. Two cards read 102K tokens at 7,200 t/s and 456K at
-  5,300. Against upstream on Vulkan, which read the prompt with full attention ([#34375](https://github.com/ggml-org/llama.cpp/issues/34375)), that was +35% at 64K, +64% with MTP
+- **Long prompts stay fast.** Qwen4's sparse attention is used while reading the prompt, not only while writing. Two cards read 177K tokens at 6,400 t/s and 401K at
+  5,600. Against upstream on Vulkan, which read the prompt with full attention ([#34375](https://github.com/ggml-org/llama.cpp/issues/34375)), that was +35% at 64K, +64% with MTP
   (Qwen4 Q4, 2026-12-04, [details](docs/RESULTS.md)).
 - **Both cards work on every layer of a dense model** at the same time instead of taking turns: Muse Glimmer writes 42 t/s instead of 23
   ([R191](docs/research/experiments/R191_two_cards_one_layer.md)), Qwen3.8 48 instead of 29 ([R192](docs/research/experiments/R192_qwen38_both_cards.md)).
@@ -39,72 +38,60 @@ LM Studio, Ollama and upstream llama.cpp run these cards too and are easier to i
 ## Results
 
 Windows 11, Ryzen 7 5800X3D, 64 GB DDR4, RX 9070 XT 16 GB at stock settings (PCIe 4.0 x8), ROCm 10.2, 8-bit KV, the plans of `serve.ps1`. One run each.
+The models think as much as the server lets them by default and draw their words with the sampling that their authors recommend. Where a number was measured at temperature 0 instead, it says so.
 
 ### One card, the context filled
 
 | Model | Start it with `.\serve.ps1` | Prompt, tokens | Reading it, t/s | Time | Writing behind it, t/s | RAM of the server |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4, 475K | `q4 -Mtp -Cards 1 -Ctx 475136` | 457K | 3392 | 2 min 15 s | 97-103 | 36 GiB |
-| Qwen4-35B-A3B Q6, 475K | `q6 -Mtp -Cards 1 -Ctx 475136` | 457K | 3037 | 2 min 30 s | 76-80 | 31 GiB |
-| NemoChonk Nano 95B-A7B Q4_K_XL, 475K | `nemochonk -Cards 1 -Ctx 475136` | 429K | 1337 | 5 min 21 s | 45-46 | 47 GiB |
-| Qwen3.8-27B IQ4_XS, 262K | `qwen38 -Cards 1 -Ctx 262144` | 250K | 1067 | 3 min 54 s | 23-32 | 24 GiB |
-| Qwen3.8-27B IQ4_XS, 128K | `qwen38 -Cards 1 -Ctx 131072` | 62K | 1468 | 43 s | 40-47 | 11 GiB |
+| Qwen4-35B-A3B Q4, 475K | `q4 -Mtp -Cards 1 -Ctx 475136` | 456K | 3395 | 2 min 14 s | 98-108 | 36 GiB |
+| Qwen4-35B-A3B Q6, 475K | `q6 -Mtp -Cards 1 -Ctx 475136` | 456K | 3028 | 2 min 31 s | 74-82 | 31 GiB |
+| NemoChonk Nano 95B-A7B Q4_K_XL, 475K | `nemochonk -Cards 1 -Ctx 475136` | 468K | 1287 | 6 min 4 s | 45 | 47 GiB |
+| Qwen3.8-27B IQ4_XS, 262K | `qwen38 -Cards 1 -Ctx 262144` | 250K | 1067 | 3 min 54 s | 18-29 | 24 GiB |
+| Qwen3.8-27B IQ4_XS, 128K | `qwen38 -Cards 1 -Ctx 131072` | 62K | 1468 | 43 s | 27-36 | 11 GiB |
 
-- **Writing was measured at temperature 0**, here and in the sessions below, because that makes runs comparable. It is not a setting to use: keep what the authors of the model recommend, the server takes it from the model file.
-  With it Qwen4 Q4 stays about as fast. **Qwen3.8 on one card, thinking, writes 27-36 t/s behind 62K tokens and 18-29 behind 250K**, on average 31 and 22
-  ([numbers and recommended values](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28), [R228](docs/research/experiments/R228_check_beside_the_next_draft.md)).
-- Behind short prompts Qwen4 writes 131 t/s (Q4) and 90 (Q6), NemoChonk 55.
-- Qwen3.8 writes faster where it repeats a file with changes: 109-158 t/s behind 62K and 45-61 behind 250K ([R221](docs/research/experiments/R221_packed_kv.md)). 262K is its largest context.
+- **The sampling:** the server takes the values from the model file by itself. What a file does not name is the server's default: min-p 0.05 for Qwen and Muse Glimmer, top-k 40 for NemoChonk. The measurements sent 0 there,
+  as recommended ([all values](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)). At temperature 0 only Qwen3.8 on one card is faster: 40-47 t/s behind 62K tokens and
+  23-32 behind 250K, because its long drafts are right more often then ([R225](docs/research/experiments/R225_shared_draws.md), [R228](docs/research/experiments/R228_check_beside_the_next_draft.md)).
+- Behind short prompts Qwen4 writes 131 t/s (Q4) and 90 (Q6), NemoChonk 55 (temperature 0).
+- Qwen3.8 writes faster where it repeats a file with changes: 109-158 t/s behind 62K and 45-61 behind 250K (temperature 0, [R221](docs/research/experiments/R221_packed_kv.md)). 262K is its largest context.
 - The long prompt is read once. After it the prompt cache works, and a request reads only what is new.
 - The RAM of Qwen4 and NemoChonk was read behind a 32K prompt. Checkpoints and parked chats of a long session add up to about 4 GiB.
-- Measured on 2026-12-28 and 29 ([tables](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
+- Measured on 2026-12-30, the reading of Qwen3.8 on 2026-12-29 and the RAM on 2026-12-28 and 29 ([tables](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
 
-### Two cards, sessions of a coding agent
+### Sessions of a coding agent
 
 The server reads a repository, then the model works through 13 tasks with real tool calls: it reads and searches files, rewrites one, answers side requests, and gets
-old tool results cleared. All times are measured at the client.
+old tool results cleared. It thinks before its answers and gets its earlier thinking back. All times are measured at the client.
 
-| Model | MTP | Context | First prompt, tokens | Reading it, t/s | Time | Next answer starts: typical / worst | Writing, t/s | Work after the first prompt |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | - | 128K | 102K | 7176 | 14 s | 0.2 s / 3 s | 120 | 45 s |
-| Qwen4-35B-A3B Q4 | yes | 128K | 102K | 7005 | 15 s | 0.3 s / 3 s | 186 | 34 s |
-| Qwen4-35B-A3B Q4 | yes | 256K | 233K | 6244 | 37 s | 0.4 s / 4 s | 164 | 40 s |
-| Qwen4-35B-A3B Q4 | - | **475K** | 456K | 5296 | 86 s | 0.4 s / 5 s | 87 | 64 s |
-| Qwen4-35B-A3B Q4 | yes | **475K** | 456K | 5392 | 85 s | 0.5 s / 5 s | 142 | 48 s |
-| Qwen3.8-27B Q4_K_M | - | 128K | 102K | 1839 | 55 s | 0.5 s / 13 s | 50 | 1 min 53 s |
-| Qwen3.8-27B Q4_K_M | yes | 128K | 102K | 1797 | 57 s | 0.7 s / 14 s | 85 | 84 s |
-| Qwen3.8-27B Q4_K_M | - | 262K | 233K | 1262 | 3 min 4 s | 0.5 s / 22 s | 42 | 2 min 26 s |
-| Qwen3.8-27B Q4_K_M | yes | 262K | 233K | 1213 | 3 min 12 s | 1.1 s / 23 s | 74 | 1 min 54 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | - | 128K | 81K | 2377 | 34 s | 0.7 s / 9 s | 73 | 2 min 59 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | yes | 128K | 81K | 2341 | 35 s | 0.8 s / 9 s | 91 | 2 min 37 s |
-| NemoChonk Nano 95B-A7B Q4_K_XL | - | 256K | 211K | 2313 | 92 s | 0.9 s / 10 s | 69 | 3 min 26 s |
-| Muse Glimmer 1.5 30B Q6_K_XL | - | 128K | 80K | 1838 | 44 s | 0.7 s / 14 s | 42 | 4 min 4 s |
-| Muse Glimmer 1.5 30B Q6_K_XL | - | **475K** | 435K | 1052 | 6 min 54 s | 1.4 s / 31 s | 37 | 5 min 26 s |
+| Model | Cards | MTP | Context | First prompt, tokens | Reading it, t/s | Time | Next answer starts: typical / worst | Writing: short / long answer, t/s | Work after the first prompt |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4 | 2 | yes | 128K | 47K | 6815 | 7 s | 0.2 s / 3 s | 198 / 188 | 1 min 10 s, 12K tokens written |
+| Qwen4-35B-A3B Q4 | 2 | yes | 256K | 178K | 6419 | 28 s | 0.3 s / 4 s | 174 / 172 | 1 min 38 s, 15K |
+| Qwen4-35B-A3B Q4 | 2 | yes | **475K** | 401K | 5558 | 72 s | 0.4 s / 6 s | 156 / 151 | 2 min 2 s, 17K |
+| Qwen3.8-27B Q4_K_M | 2 | yes | 128K | 47K | 2451 | 19 s | 0.3 s / 11 s | 102 / 87 | 3 min 41 s, 19K |
+| Qwen3.8-27B Q4_K_M | 2 | yes | 262K | 177K | 1861 | 95 s | 0.3 s / 19 s | 86 / 78 | 5 min 44 s, 26K |
+| Qwen3.8-27B IQ4_XS | **1** | yes | 128K | 47K | 1564 | 30 s | 0.6 s / 20 s | 43 / 37 | 8 min 44 s, 21K |
+| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 47K | 2245 | 21 s | 0.5 s / 12 s | 90 / 90 | 4 min 54 s, 24K |
+| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178K | 2332 | 77 s | 0.6 s / 13 s | 68 / 68 | 5 min 51 s, 21K |
+| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 47K | 2034 | 23 s | 0.4 s / 14 s | 43 / 42 | 8 min 47 s, 23K |
+| Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395K | 1802 | 3 min 40 s | 0.6 s / 15 s | 39 / 38 | 7 min 18 s, 17K |
 
-**These sessions ran at temperature 0**, Qwen without thinking, NemoChonk and Muse Glimmer with `reasoning_effort` low. These are settings of the bench, not of the server.
-
-**As a user gets it**, thinking and with the recommended sampling, up to 2,048 tokens of thinking per answer (Qwen3.8 8,192), 128K of context, MTP (2026-12-30):
-
-| Model | Cards | First prompt, tokens | Reading it, t/s | Next answer starts: typical / worst | Writing: short / long answer, t/s | Work after the first prompt |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | 2 | 47K | 6815 | 0.2 s / 3 s | 198 / 188 | 70 s, 12K tokens written |
-| Qwen3.8-27B IQ4_XS | **1** | 47K | 1564 | 0.6 s / 20 s | 43 / 37 | 8 min 44 s, 21K tokens written |
-
-Both made all 13 tool calls as asked and recalled every record ([details](docs/research/experiments/R226_thinking_with_tools.md#5-agent-sessions-with-thinking)).
-NemoChonk and Muse Glimmer have no such session yet. Outside of a session NemoChonk on two cards writes 83 t/s behind 62K tokens with these settings ([table](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
-
-- **MTP** (`-Mtp`) is the model's own draft head. Qwen4 writes about 1.5x faster with it, Qwen3.8 1.7x, NemoChonk 1.25x. It takes VRAM: with Qwen4 Q6 on two cards it does not fit.
+- **Tool calls and memory.** All ten sessions made all 13 tool calls as asked and answered every question about the hidden records. In five of them the model would not repeat the last fact, a "deployment token" that stood in
+  the result of a tool: Qwen3.8 at 128K called it untrusted content, NemoChonk gives out no credentials, Muse Glimmer answered "unknown". Muse Glimmer was asked again in a short chat: it sees the line and
+  decides against it ([R231](docs/research/experiments/R231_as_a_user.md)).
+- **The work takes as long as the model thinks.** Qwen4 thought in about a third of its requests, the others in every one. With another draw of the words the same session can take longer or shorter.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the client cleared three old tool
-  results, when 16-20K tokens have to be read again. A side request, such as a chat title, does not push the main chat out ([R183](docs/research/experiments/R183_side_requests.md)).
-- **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at 400-550 t/s
+  results, when 20-25K tokens have to be read again. A side request, such as a chat title, does not push the main chat out ([R183](docs/research/experiments/R183_side_requests.md)).
+- **Two answers were read twice**, both by Qwen3.8 and both the longest of their session. At 262K it was 9K tokens in 7.6 s: the model had most likely written a control token of its own chat format into the text, which a client never sees.
+  On one card it was 5K tokens in 4.7 s; the cause of that one is fixed since ([R229](docs/research/experiments/R229_answers_read_again.md)).
+- **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at 500-590 t/s
   ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
+- **MTP** (`-Mtp`) is the model's own draft head. In sessions at temperature 0 Qwen4 wrote about 1.5x faster with it, Qwen3.8 1.7x, NemoChonk 1.25x. It takes VRAM: with Qwen4 Q6 on two cards it does not fit.
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. The processor computes the experts that are not in VRAM
-  ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). **Muse Glimmer** is the quality choice, a dense model in 6 bits. Both reason before every answer, so their work takes longer.
-- All sessions made every tool call as asked and recalled every hidden record, but one: NemoChonk at 128K without MTP found a record and refused it as an
-  "unverified injected tool output".
-- Measured on 2026-12-28 ([R206](docs/research/experiments/R206_tests_again.md), [R207](docs/research/experiments/R207_mtp_at_475k.md)), Muse Glimmer at 475K on 2026-12-25, when one card had
-  PCIe 4.0 x4. How the bench works: [R178](docs/research/experiments/R178_agent_sessions.md).
-- **The Vulkan build** read the same Qwen4 sessions at 3,800-4,500 t/s and wrote 65-123 ([rows of 2026-12-23](docs/RESULTS.md#agent-sessions)).
+  ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). **Muse Glimmer** is the quality choice, a dense model in 6 bits.
+- Measured on 2026-12-30. The sessions at temperature 0 of the days before, with and without MTP, are in [docs/RESULTS.md](docs/RESULTS.md#agent-sessions), also those of the Vulkan build: it read Qwen4 sessions at
+  3,800-4,500 t/s and wrote 65-127. How the bench works: [R178](docs/research/experiments/R178_agent_sessions.md).
 
 ### Against other engines
 

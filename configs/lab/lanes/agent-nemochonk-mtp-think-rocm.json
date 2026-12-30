@@ -1,0 +1,44 @@
+{
+  "lane": "agent-nemochonk-mtp-think-rocm",
+  "description": "Agent session (lab agent) as a user gets it, at 128K, also its max: NemoChonk-Nano-95B-A7B UD-Q4_K_XL at the reasoning effort the server takes by default (high), recommended sampling, its reasoning is sent back. Two cards, ROCm build-rocm102, serve plan nemochonk -Mtp.",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "nemochonk",
+      "mtp": true,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "env": {
+    "LLAMA_ARG_THREADS": "8"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "sizes": {
+      "max": {
+        "ctx": 131072
+      }
+    },
+    "thinking": true,
+    "keep_reasoning": true,
+    "reasoning_tokens": 2048,
+    "reasoning_limit": 8192,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "top_k": 0,
+      "min_p": 0.005
+    },
+    "thresholds": {
+      "decode_tps": 30,
+      "first_word_base_s": 5,
+      "spill_mib": 800
+    }
+  }
+}
