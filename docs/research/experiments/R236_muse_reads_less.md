@@ -104,4 +104,8 @@ For models where a second row is expensive (MoE: other experts for each token) o
 ## Next
 
 1. The agent session of Muse on command of the user: the numbers in the README (43 / 42 t/s at 128K) are from before.
-2. A pass over 5 to 8 rows takes 30-40 ms, over 4 rows 26: from the fifth row on another kernel works. Longer short drafts bring nothing by simulation, so only copies would gain.
+
+Calculated afterwards on the texts of five tasks (`levers.py`, 51.8 t/s as built) and dropped:
+
+- An index that keeps what Muse wrote in earlier conversations (7,600 tokens): 51.8 t/s.
+- Passes over 5 to 8 rows as cheap per row as those over 2 to 4 (today 30-40 ms, another kernel works from the fifth row on): 51.9 t/s.
