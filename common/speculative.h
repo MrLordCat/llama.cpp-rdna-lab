@@ -4,6 +4,7 @@
 #include "common.h"
 
 struct common_speculative;
+struct common_sampler;
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -52,6 +53,9 @@ struct common_speculative_draft_params {
 
     // the generated draft from the last _draft() call
     llama_tokens * result;
+
+    // R225: the sampler that will check the draft, as it is after id_last. MTP drafts pick their tokens with a copy of it
+    const common_sampler * smpl = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

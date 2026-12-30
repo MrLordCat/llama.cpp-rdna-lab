@@ -201,6 +201,15 @@ std::string common_params_sampling::print() const {
     return std::string(result);
 }
 
+// R225: see llama_sampler_init_dist_pos and common_sampler_clone_draft
+static bool common_sampler_shared_draws() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_SHARED_DRAWS");
+        return !v || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 struct common_sampler * common_sampler_init(const struct llama_model * model, struct common_params_sampling & params) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -387,7 +396,8 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
             samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
         } else {
             // default: sample from distribution
-            samplers.push_back(llama_sampler_init_dist(params.seed));
+            samplers.push_back(params.backend_sampling || !common_sampler_shared_draws() ?
+                    llama_sampler_init_dist(params.seed) : llama_sampler_init_dist_pos(params.seed));
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -496,6 +506,31 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
     };
+}
+
+struct common_sampler * common_sampler_clone_draft(const struct common_sampler * gsmpl) {
+    if (!gsmpl || gsmpl->params.backend_sampling || !common_sampler_shared_draws()) {
+        return nullptr;
+    }
+    return new common_sampler {
+        /* .params  = */ gsmpl->params,
+        /* .grmr    = */ nullptr,
+        /* .rbudget = */ nullptr,
+        /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+        /* .prev    = */ gsmpl->prev,
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
+    };
+}
+
+llama_token common_sampler_draw(struct common_sampler * gsmpl, const llama_token_data * cand, size_t n_cand) {
+    gsmpl->cur.assign(cand, cand + n_cand);
+    gsmpl->cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, false };
+    llama_sampler_apply(gsmpl->chain, &gsmpl->cur_p);
+    GGML_ASSERT(gsmpl->cur_p.selected != -1);
+    const llama_token id = gsmpl->cur_p.data[gsmpl->cur_p.selected].id;
+    common_sampler_accept(gsmpl, id, true);
+    return id;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {

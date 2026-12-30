@@ -46,6 +46,14 @@ void                    common_sampler_accept(struct common_sampler * gsmpl, lla
 void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
 
+// R225: a copy that picks the tokens of a draft: the filters, the penalties and the random numbers that gsmpl has for the next tokens, without
+// its grammar and reasoning budget. The check then picks the same token wherever its logits are about the same. nullptr: the draft has to take
+// the most probable tokens (LLAMA_SHARED_DRAWS=0, or the backend samples)
+struct common_sampler * common_sampler_clone_draft(const struct common_sampler * gsmpl);
+
+// picks one of the given candidates (their logits count) and accepts it
+llama_token common_sampler_draw(struct common_sampler * gsmpl, const llama_token_data * cand, size_t n_cand);
+
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
 

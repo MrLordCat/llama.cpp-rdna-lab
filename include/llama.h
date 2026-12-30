@@ -1362,6 +1362,11 @@ extern "C" {
     /// seed == LLAMA_DEFAULT_SEED to use a random seed.
     LLAMA_API struct llama_sampler * llama_sampler_init_dist(uint32_t seed);
 
+    /// @details R225: the same distribution, but the random number of a token depends only on the seed, the number of accepted tokens and the
+    /// token itself. Two chains that see nearly the same logits at the same position then pick the same token nearly always (a draft and its
+    /// check). Every pick has to be accepted, or the next one repeats the same numbers.
+    LLAMA_API struct llama_sampler * llama_sampler_init_dist_pos(uint32_t seed);
+
     /// @details Top-K sampling described in academic paper "The Curious Case of Neural Text Degeneration" https://arxiv.org/abs/1904.09751
     /// Setting k <= 0 makes this a noop
     LLAMA_API struct llama_sampler * llama_sampler_init_top_k      (int32_t k);

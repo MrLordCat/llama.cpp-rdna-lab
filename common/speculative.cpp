@@ -1723,6 +1723,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
         const int32_t       n_max   = params.n_max;
         params.n_max = std::min(n_max, 3);  // batches of up to 4 tokens run on groups
+        const common_sampler_ptr draw(common_sampler_clone_draft(dp.smpl));
 
         llama_tokens & out = *dp.result;
         llama_tokens   small;
@@ -1745,6 +1746,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             inner[0].id_last  = id_last;
             inner[0].prompt   = dp.prompt;
             inner[0].result   = &small;
+            inner[0].smpl     = draw.get();
             draft_mtp(inner);
 
             common_batch_clear(groups_batch);
@@ -1762,14 +1764,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             size_t      n_acc = 0;
             llama_token next  = LLAMA_TOKEN_NULL;
             for (;; n_acc++) {
-                const llama_token * ids  = nullptr;  // nullptr: the sampler of the server reads all of them
-                const float *       vals = nullptr;
-                const int32_t       k    = llama_get_logits_topk_ith(ctx_tgt, (int32_t) n_acc, &ids, &vals);
-                if (k <= 0) {
-                    vals = llama_get_logits_ith(ctx_tgt, (int32_t) n_acc);
+                if (draw) {
+                    next = common_sampler_sample(draw.get(), ctx_tgt, (int) n_acc);
+                    common_sampler_accept(draw.get(), next, true);
+                } else {
+                    const llama_token * ids  = nullptr;  // nullptr: the sampler of the server reads all of them
+                    const float *       vals = nullptr;
+                    const int32_t       k    = llama_get_logits_topk_ith(ctx_tgt, (int32_t) n_acc, &ids, &vals);
+                    if (k <= 0) {
+                        vals = llama_get_logits_ith(ctx_tgt, (int32_t) n_acc);
+                    }
+                    const int64_t best = std::max_element(vals, vals + (k > 0 ? k : n_vocab)) - vals;
+                    next = k > 0 ? ids[best] : (llama_token) best;
                 }
-                const int64_t best = std::max_element(vals, vals + (k > 0 ? k : n_vocab)) - vals;
-                next = k > 0 ? ids[best] : (llama_token) best;
                 if (n_acc == small.size() || next != small[n_acc]) {
                     break;
                 }
@@ -1849,6 +1856,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
         std::vector<float> chance(n_seq, 1.0f);
+        std::vector<common_sampler_ptr> draw(n_seq);  // R225
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
@@ -1862,6 +1870,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             n_drafting++;
             drafting[seq_id] = true;
             common_sampler_reset(smpls[seq_id].get());
+            draw[seq_id].reset(common_sampler_clone_draft(dp.smpl));
 
             common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
             if (!device_handoff) {
@@ -1949,7 +1958,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = cur_p->data[0].id;
+                const llama_token id = draw[seq_id] ? common_sampler_draw(draw[seq_id].get(), cur_p->data, cur_p->size) : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
                 chance[seq_id] *= common_mtp_draft_cost::accepted(cur_p->data[0].p);

@@ -1225,6 +1225,107 @@ struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
     );
 }
 
+// dist-pos (R225)
+
+struct llama_sampler_dist_pos {
+    const uint32_t seed;
+          uint32_t seed_cur;
+          uint64_t n_accepted;
+};
+
+static const char * llama_sampler_dist_pos_name(const struct llama_sampler * /*smpl*/) {
+    return "dist-pos";
+}
+
+static void llama_sampler_dist_pos_accept(struct llama_sampler * smpl, llama_token /*token*/) {
+    ((llama_sampler_dist_pos *) smpl->ctx)->n_accepted++;
+}
+
+// splitmix64
+static uint64_t llama_sampler_mix(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+static void llama_sampler_dist_pos_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    const auto * ctx = (const llama_sampler_dist_pos *) smpl->ctx;
+
+    if (cur_p->size == 0) {
+        cur_p->selected = -1;
+        return;
+    }
+
+    float max_l = cur_p->data[0].logit;
+    if (!cur_p->sorted) {
+        for (size_t i = 1; i < cur_p->size; ++i) {
+            max_l = std::max(max_l, cur_p->data[i].logit);
+        }
+    }
+
+    // With u uniform in (0, 1) per token the token with the smallest -log(u)/p is one drawn from p (Gumbel-max)
+    const uint64_t base = llama_sampler_mix(llama_sampler_mix(ctx->seed_cur) + ctx->n_accepted);
+
+    double sum  = 0.0;
+    double best = INFINITY;
+    cur_p->selected = 0;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float p = expf(cur_p->data[i].logit - max_l);
+        cur_p->data[i].p = p;
+        sum += p;
+        if (p <= 0.0f) {
+            continue;
+        }
+        const double u = ((llama_sampler_mix(base ^ (uint64_t) (uint32_t) cur_p->data[i].id) >> 11) + 0.5) * 0x1p-53;
+        if (1.0 - u >= best*p) {
+            continue; // -log(u) >= 1 - u: no need for the logarithm
+        }
+        const double e = -std::log(u)/p;
+        if (e < best) {
+            best = e;
+            cur_p->selected = i;
+        }
+    }
+
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        cur_p->data[i].p /= sum;
+    }
+}
+
+static void llama_sampler_dist_pos_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_dist_pos *) smpl->ctx;
+    ctx->seed_cur   = get_rng_seed(ctx->seed);
+    ctx->n_accepted = 0;
+}
+
+static struct llama_sampler * llama_sampler_dist_pos_clone(const struct llama_sampler * smpl);
+
+static void llama_sampler_dist_pos_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_dist_pos *) smpl->ctx;
+}
+
+static struct llama_sampler_i llama_sampler_dist_pos_i = {
+    /* .name              = */ llama_sampler_dist_pos_name,
+    /* .accept            = */ llama_sampler_dist_pos_accept,
+    /* .apply             = */ llama_sampler_dist_pos_apply,
+    /* .reset             = */ llama_sampler_dist_pos_reset,
+    /* .clone             = */ llama_sampler_dist_pos_clone,
+    /* .free              = */ llama_sampler_dist_pos_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+};
+
+static struct llama_sampler * llama_sampler_dist_pos_clone(const struct llama_sampler * smpl) {
+    return llama_sampler_init(&llama_sampler_dist_pos_i, new llama_sampler_dist_pos(*(const llama_sampler_dist_pos *) smpl->ctx));
+}
+
+struct llama_sampler * llama_sampler_init_dist_pos(uint32_t seed) {
+    return llama_sampler_init(&llama_sampler_dist_pos_i, new llama_sampler_dist_pos { seed, get_rng_seed(seed), 0 });
+}
+
 // top-k
 
 struct llama_sampler_top_k : public llama_sampler_backend {
@@ -3802,6 +3903,10 @@ struct llama_sampler * llama_sampler_init_infill(const struct llama_vocab * voca
 uint32_t llama_sampler_get_seed(const struct llama_sampler * smpl) {
     if (smpl->iface == &llama_sampler_dist_i) {
         return ((const llama_sampler_dist *) smpl->ctx)->seed_cur;
+    }
+
+    if (smpl->iface == &llama_sampler_dist_pos_i) {
+        return ((const llama_sampler_dist_pos *) smpl->ctx)->seed_cur;
     }
 
     if (smpl->iface == &llama_sampler_mirostat_i) {

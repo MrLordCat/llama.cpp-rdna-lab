@@ -98,8 +98,11 @@ text. `serve.ps1 qwen38 -Cards 1 -Ctx 262144` turns this on:
 
 - **Drafts on groups** (`LLAMA_SPEC_KV_GROUPS`, 0 = off): 20 instead of 5 t/s behind 250K tokens
   ([R216](research/experiments/R216_drafts_by_groups_in_the_server.md)); passes of a draft made shorter in
-  [R224](research/experiments/R224_draft_passes.md), 23-32 t/s now. Where the text repeats an earlier one, that is the draft
+  [R224](research/experiments/R224_draft_passes.md), 23-32 t/s now at temperature 0. Where the text repeats an earlier one, that is the draft
   ([R218](research/experiments/R218_copies_next_to_groups.md)).
+- **The same random numbers for draft and check** (`LLAMA_SHARED_DRAWS=0` = off, [R225](research/experiments/R225_shared_draws.md)): above temperature 0
+  the full model draws its tokens. The draft draws with the same numbers, so it guesses the draw itself, and the text still follows the distribution
+  of the full model exactly. Thinking, behind 62K tokens: 29 instead of 11 t/s. This part works for every model with MTP; short drafts gain little.
 - **The KV on the link**: in pieces while the card computes ([R220](research/experiments/R220_kv_in_pieces.md)), and packed
   without loss to 0.83 of its bytes for 6.9 GiB more RAM (`GGML_CUDA_KV_PACK=0` = off, [R221](research/experiments/R221_packed_kv.md)).
 - **Prompts**: an attention kernel of our own (`GGML_ROCM_FATTN_PROMPT=0` = off, [R222](research/experiments/R222_prompt_attention.md)) and the

@@ -763,6 +763,7 @@ struct server_slot {
                     /* .id_last  = */ sampled,
                     /* .prompt   = */ &tokens,
                     /* .result   = */ &spec_draft,
+                    /* .smpl     = */ smpl.get(),
                 };
                 const bool trace_spec_phase = server_env_enabled("LLAMA_SPEC_SERVER_PHASE_TIMING");
                 const int64_t t_draft_start = trace_spec_phase || step_log ? ggml_time_us() : 0;

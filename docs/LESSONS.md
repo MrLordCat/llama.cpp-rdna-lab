@@ -67,8 +67,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
   tokens. Also try a short prompt first, it leaves other buffer layouts behind (R180).
 - The first run after a model switch or a new binary is slower (cold file mapping, on Vulkan also shader compilation: 4.2 s
   against 0.04). Discard it.
-- Sampling as a model card recommends it (temp 1.0) costs MTP up to 18% of decode against the bench default, and the long drafts of Qwen3.8 on one card two thirds:
-  44 -> 15-17 t/s behind 62K (2026-12-30). The server takes temp 1.0 from the model file when a client sends none; `deep.py`, `twice.py` and `lab agent` send 0. Measure drafts with both.
+- **Measure writing as a user gets it: thinking, with the sampling the model card recommends.** At temperature 0 without thinking Qwen3.8 on one card wrote 44 t/s behind 62K, as a user starts it 11 (29 since
+  [R225](research/experiments/R225_shared_draws.md)), and no note before 2026-12-30 saw it. Short drafts on two cards lost up to 18%. `deep.py`, `twice.py` and `lab agent` send temperature 0; `build_logs/serve-one-card/recommended.py` does not.
+- After Ctrl+C PowerShell drops the rest of the line. `$env:X = 1; server; Remove-Item env:X` leaves X behind, and it cost the next run 4%. Set such variables in a script that starts the server as its own process (R225).
   Temperature 0 is for comparing runs and never advice to a user: the recommended values are in [RESULTS](RESULTS.md#one-card-475k-of-context-rocm-2026-12-28).
 - `llama-bench`: `-fa` takes 0 or 1, `-dev` and `-ts` separate with `/` (a comma starts a sweep), traces need `-v`. It is
   useless for Qwen4 Q6, which spills there.
