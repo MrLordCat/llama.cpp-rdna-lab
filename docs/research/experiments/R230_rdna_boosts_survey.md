@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| State | open: read and compared, nothing ported or measured here |
+| State | open: candidate 1 is in, written new ([R232](R232_text_stays_text.md)); the others are read and compared, not ported or measured here |
 | Best result | five candidates (section 1), two of them with the same bits and a measured gain at the neighbour |
 | Open question | whether DFlash is opened again for Muse Glimmer. It is closed by decision of the user, and nothing else found here makes that model much faster |
 | Next step | "Next", item 1 |
@@ -49,7 +49,7 @@ On one R9700, UD-Q4_K_XL, q8_0 KV, the neighbour writes 37 t/s without a drafter
 
 ## Next
 
-1. Candidates 1 and 2. Closes with a chat whose tool result holds `<|im_end|>`, and the ROCm gate.
+1. Candidate 2, with the ROCm gate. Candidate 1 is done ([R232](R232_text_stays_text.md)).
 2. Candidates 3 and 4, with the same texts before and after.
 3. The share of the indexer in a NemoChonk step behind 256K and more. Candidate 5 only if it is worth it.
 4. DFlash only after a decision of the user.

@@ -6,7 +6,7 @@
 | --- | --- |
 | State | adopted, on by default |
 | Best result | Qwen3.8 on one card: a follow-up in a chat reads its 19-24 new tokens only. Before, most of them read the last answer again, up to 3,000 tokens |
-| Open question | an answer with a control token of the chat format in its text is still read again: seen once, 9,266 tokens ([R231](R231_as_a_user.md) §4). The agent session of §4 ran before the last fix and was not run again |
+| Open question | an answer in which the model itself writes a control token is still read again: 9,266 tokens once ([R231](R231_as_a_user.md) §4). Rarer since files keep such strings as text ([R232](R232_text_stays_text.md)). The agent session of §4 ran before the last fix and was not run again |
 | Next step | none |
 
 Harness: `build_logs/r229-keep-tokens/` (git-ignored; `run.ps1` starts and stops the server, `keep.py` asks). Related: [R226](R226_thinking_with_tools.md) §5, where it was seen, [R178](R178_agent_sessions.md).

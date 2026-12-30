@@ -87,6 +87,9 @@ struct cli_context {
             task.index      = 0;
             task.params     = defaults;           // copy
             task.cli_prompt = chat_params.prompt; // copy
+            if (server_plain_input_enabled()) {
+                task.cli_prompt_input = chat_params.prompt_input;
+            }
             task.cli_files  = input_files;        // copy
             task.cli        = true;
 
@@ -216,6 +219,7 @@ struct cli_context {
         inputs.add_generation_prompt = true;
         inputs.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
         inputs.force_pure_content    = chat_params.force_pure_content;
+        inputs.plain_input           = server_plain_input_enabled() && input_files.empty();
         inputs.enable_thinking       = chat_params.enable_thinking ? common_chat_templates_support_enable_thinking(chat_params.tmpls.get()) : false;
 
         // Apply chat template to the list of messages

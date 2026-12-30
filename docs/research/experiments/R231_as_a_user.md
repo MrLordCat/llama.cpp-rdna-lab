@@ -6,8 +6,8 @@
 | --- | --- |
 | State | done: the README holds only speeds with thinking and the recommended sampling, or says that a number is from temperature 0 |
 | Best result | temperature 0 had not flattered the speeds. Only Qwen3.8 on one card is slower in normal use (R225, R228) |
-| Open question | an answer with a control token of the chat format in its text is read again by the next request (section 4) |
-| Next step | "Next", item 1 |
+| Open question | none here. Control tokens in files and answers went to [R232](R232_text_stays_text.md) |
+| Next step | none |
 
 Harness: `build_logs/r231-as-a-user/` (git-ignored: `session.ps1`, `table.py`, `fact.py`, `refuse.py`), `build_logs/serve-one-card/recommended.py`, `build_logs/r210-one-card/deep.py` (`DEEP_BODY` = settings of the request).
 Related: [R225](R225_shared_draws.md), [R226](R226_thinking_with_tools.md), [R229](R229_answers_read_again.md), [R230](R230_rdna_boosts_survey.md). ROCm, build of commit `58c759552`, stock cards, one run each.
@@ -80,5 +80,5 @@ It is the other side of candidate 1 in [R230](R230_rdna_boosts_survey.md): a fil
 
 ## Next
 
-1. Control tokens in files and answers: together with candidate 1 of R230. Closes with this file read by a tool, described by the model and a next request that reads only its new tokens.
+1. Done in [R232](R232_text_stays_text.md): control tokens in files. This session was not run again.
 2. Done: a last fact for the bench that does not look like a secret (section 3).

@@ -276,7 +276,14 @@ json json_get_nested_values(const std::vector<std::string> & paths, const json &
  * - only string, example: "string"
  * - mixed string and tokens, example: [12, 34, "string", 56, 78]
  */
-llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special);
+llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special, const std::vector<llama_text_range> & plain = {});
+
+// R232: what a client sends in a chat (messages, files that a tool read, arguments, tool definitions) stays text, also where it spells a
+// special token such as <|im_end|>. LLAMA_SERVER_PLAIN_INPUT=0 makes tokens of it again
+bool server_plain_input_enabled();
+
+// the places of such text in data["prompt"]: data["prompt_plain_ranges"], pairs of bytes. Throws if they do not fit the prompt
+std::vector<llama_text_range> prompt_plain_ranges(const json & data);
 
 // return the last index of character that can form a valid string
 // if the last character is potentially cut in half, return the index before the cut
@@ -304,7 +311,8 @@ std::vector<server_tokens> tokenize_input_prompts(
                                         mtmd_context * mctx,
                                         const json & json_prompt,
                                         bool add_special,
-                                        bool parse_special);
+                                        bool parse_special,
+     const std::vector<llama_text_range> & plain = {});
 
 //
 // OAI utils
@@ -330,10 +338,12 @@ struct server_chat_params {
 json oaicompat_completion_params_parse(const json & body);
 
 // used by /chat/completions endpoint
+// plain_input: the caller tokenizes with prompt_plain_ranges(). False for a prompt that leaves the server as text only
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files);
+    std::vector<raw_buffer> & out_files,
+    bool plain_input = true);
 
 // TODO: move it to server-task.cpp
 json format_embeddings_response_oaicompat(

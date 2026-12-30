@@ -2395,13 +2395,14 @@ private:
     bool tokenize_cli_input(server_task & task) {
         try {
             auto & prompt = task.cli_prompt;
-            if (mctx != nullptr) {
+            if (mctx != nullptr && !task.cli_files.empty()) {
                 task.tokens = process_mtmd_prompt(mctx, prompt, task.cli_files);
             } else {
-                task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true)[0]);
+                task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true, task.cli_prompt_input)[0]);
             }
             task.tokens.as_text = server_keep_tokens_enabled() && task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt && task.params.n_cmpl == 1;
             task.cli_prompt.clear();
+            task.cli_prompt_input.clear();
             task.cli_files.clear();
         } catch (const std::exception & e) {
             send_error(task, std::string("Failed to format input: ") + e.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -4110,12 +4111,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && !files.empty()) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+            // TODO R232: mtmd_tokenize() does not know the plain ranges, a request with an image or audio is read as before
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files));
         } else {
             // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, prompt_plain_ranges(data));
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
@@ -4784,7 +4786,7 @@ void server_routes::init_routes() {
             files);
 
         json prompt = body_parsed.at("prompt");
-        llama_tokens tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true);
+        llama_tokens tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true, prompt_plain_ranges(body_parsed));
         res->ok({{"input_tokens", static_cast<int>(tokens.size())}});
         return res;
     };
@@ -4797,7 +4799,8 @@ void server_routes::init_routes() {
         json data = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
-            files);
+            files,
+            /* plain_input */ false);
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
     };

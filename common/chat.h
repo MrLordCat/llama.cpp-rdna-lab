@@ -172,11 +172,18 @@ struct common_chat_templates_inputs {
     bool                                  add_bos = false;
     bool                                  add_eos = false;
     bool                                  force_pure_content = false;
+    // R232: the caller gives common_chat_params::prompt_input to the tokenizer. A template that breaks "<|" in the text of a message
+    // to keep it from becoming a token (Muse Glimmer) leaves it as it is then
+    bool                                  plain_input = false;
 };
 
 struct common_chat_params {
     common_chat_format                  format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     std::string                         prompt;
+    // R232: the bytes of the prompt that came with the request (messages, tool results, arguments, tool definitions), in order.
+    // What spells a special token there is text, see common_tokenize() with plain ranges. Empty without jinja.
+    // The problem was found by @overdoingism and the idea of ranges is stew675's (llama-cpp-rdna-boosts, PR #360 and r499, MIT)
+    std::vector<llama_text_range>       prompt_input;
     std::string                         grammar;
     bool                                grammar_lazy         = false;
     std::string                         generation_prompt;
@@ -272,9 +279,11 @@ nlohmann::ordered_json common_chat_tools_to_json_oaicompat(const std::vector<com
 // get template caps, useful for reporting to server /props endpoint
 std::map<std::string, bool> common_chat_templates_get_caps(const common_chat_templates * chat_templates);
 
+// input_ranges: see common_chat_params::prompt_input
 std::string common_chat_template_direct_apply(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs);
+    const autoparser::generation_params & inputs,
+    std::vector<llama_text_range> * input_ranges = nullptr);
 
 std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,

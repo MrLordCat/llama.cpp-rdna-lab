@@ -376,7 +376,7 @@ Muse Glimmer xhigh), [the recommended sampling](#one-card-475k-of-context-rocm-2
   and both of Muse Glimmer. The bench counted these sessions as failed, but the models were right to be careful: it looked like a secret or an injection ([R231](research/experiments/R231_as_a_user.md) §3). Sessions after 2026-12-30 ask for an
   ordinary comment in the code instead. One line of the text differs, so the speeds stay comparable.
 - Two rows of Qwen3.8 missed the limit for tokens read again. On one card it was the longest answer, 5,197 tokens; the cause is fixed since, that session was not run again ([R229](research/experiments/R229_answers_read_again.md) §4). At 262K it was an answer of
-  9,216 tokens, read again in 7.6 s, most likely for a control token inside the text ([R231](research/experiments/R231_as_a_user.md) §4). Not fixed.
+  9,216 tokens, read again in 7.6 s, most likely for a control token inside the text ([R231](research/experiments/R231_as_a_user.md) §4). Since [R232](research/experiments/R232_text_stays_text.md) such tokens in a file reach the model as text; the session was not run again.
 - The rows of Qwen4 at 128K and of Qwen3.8 on one card ran before the last changes of the server (R229).
 - Qwen4 at 475K fills both cards: 15,464 and 15,348 MiB at the peak, and Windows moved about 460 MiB to shared memory, inside the limit of the bench.
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.

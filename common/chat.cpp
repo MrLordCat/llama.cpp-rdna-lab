@@ -215,6 +215,7 @@ struct common_chat_templates {
     bool has_explicit_template;  // Model had builtin template or template overridden was specified.
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
+    std::unique_ptr<common_chat_template> template_plain_input; // for inputs.plain_input, null = the same as template_default
 };
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
@@ -656,6 +657,21 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         LOG_ERR("%s: please consider disabling jinja via --no-jinja, or using another chat template\n", __func__);
         throw e;
     }
+    {
+        // Muse Glimmer: a file with <|eot|>, with the operator <| of F# or an <image> of SVG reaches the model changed, and it writes
+        // the file back that way
+        std::string plain_src = tmpls->template_default->source();
+        for (const char * filter : { "| replace('<|', '< |')", "| replace('<image>', '< image>')", "| replace('<video>', '< video>')" }) {
+            string_replace_all(plain_src, filter, "");
+        }
+        if (plain_src != tmpls->template_default->source()) {
+            try {
+                tmpls->template_plain_input = std::make_unique<common_chat_template>(plain_src, token_bos, token_eos);
+            } catch (const std::exception & e) {
+                LOG_WRN("%s: the template keeps breaking special tokens in messages: %s\n", __func__, e.what());
+            }
+        }
+    }
     if (!template_tool_use_src.empty()) {
         try {
             tmpls->template_tool_use = std::make_unique<common_chat_template>(template_tool_use_src, token_bos, token_eos);
@@ -747,7 +763,8 @@ static std::string common_chat_template_direct_apply_impl(
     const autoparser::generation_params & inputs,
     const std::optional<json> & messages_override = std::nullopt,
     const std::optional<json> & tools_override = std::nullopt,
-    const std::optional<json> & additional_context = std::nullopt) {
+    const std::optional<json> & additional_context = std::nullopt,
+    std::vector<llama_text_range> * input_ranges = nullptr) {
     jinja::context ctx(tmpl.source());
 
     nlohmann::ordered_json inp = nlohmann::ordered_json{
@@ -777,6 +794,13 @@ static std::string common_chat_template_direct_apply_impl(
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
 
+    // these two are the template's own, whatever they spell has to become the token
+    for (const auto & [name, token] : { std::make_pair("bos_token", tmpl.bos_token()), std::make_pair("eos_token", tmpl.eos_token()) }) {
+        if (inp.at(name) == token) {
+            ctx.set_val(name, jinja::mk_val<jinja::value_string>(token));
+        }
+    }
+
     // render
     jinja::runtime runtime(ctx);
     const jinja::value results = runtime.execute(tmpl.prog);
@@ -784,20 +808,45 @@ static std::string common_chat_template_direct_apply_impl(
 
     std::string result = parts->as_string().str();
 
+    size_t n_cut = 0; // bytes taken from the front
+
     // TODO: improve this later
     if (inputs.add_bos && string_starts_with(result, tmpl.bos_token())) {
-        result = result.substr(tmpl.bos_token().size());
+        n_cut  = tmpl.bos_token().size();
+        result = result.substr(n_cut);
     }
     if (inputs.add_eos && string_ends_with(result, tmpl.eos_token())) {
         result = result.substr(0, result.size() - tmpl.eos_token().size());
+    }
+    if (input_ranges) {
+        input_ranges->clear();
+        size_t pos = 0;
+        for (const auto & part : parts->val_str.parts) {
+            const size_t begin = std::max(pos, n_cut) - n_cut;
+            pos += part.val.size();
+            const size_t end   = std::min(std::max(pos, n_cut) - n_cut, result.size());
+            if (part.is_input && begin < end) {
+                input_ranges->push_back({ begin, end });
+            }
+        }
     }
     return result;
 }
 
 std::string common_chat_template_direct_apply(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs) {
-    return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
+    const autoparser::generation_params & inputs,
+    std::vector<llama_text_range> * input_ranges) {
+    return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, input_ranges);
+}
+
+// the prompt of a request, with the places of the text that came with it
+static void common_chat_render_prompt(
+    common_chat_params & data,
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::optional<json> & messages_override = std::nullopt) {
+    data.prompt = common_chat_template_direct_apply_impl(tmpl, inputs, messages_override, std::nullopt, std::nullopt, &data.prompt_input);
 }
 
 static common_chat_params common_chat_params_init_ministral_3(const common_chat_template &    tmpl,
@@ -851,7 +900,7 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tag   = "[/THINK]";
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
+    common_chat_render_prompt(data, tmpl, inputs, /* messages_override = */ adjusted_messages);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = {
         "[THINK]",
@@ -938,7 +987,8 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
         adjusted_messages.push_back(msg);
     }
 
-    auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override= */ adjusted_messages);
+    common_chat_render_prompt(data, tmpl, inputs, /* messages_override= */ adjusted_messages);
+    auto & prompt = data.prompt;
 
     // Check if we need to replace the return token with end token during
     // inference and without generation prompt. For more details see:
@@ -948,10 +998,15 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
         static constexpr std::string_view end_token    = "<|end|>";
         if (size_t pos = prompt.rfind(return_token); pos != std::string::npos) {
             prompt.replace(pos, return_token.length(), end_token);
+            for (auto & range : data.prompt_input) {
+                if (range.begin > pos) {
+                    range.begin -= return_token.length() - end_token.length();
+                    range.end   -= return_token.length() - end_token.length();
+                }
+            }
         }
     }
 
-    data.prompt            = prompt;
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
@@ -1068,7 +1123,7 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
                                                          const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    common_chat_render_prompt(data, tmpl, inputs);
 
     if (inputs.add_generation_prompt && string_ends_with(data.prompt, "<turn|>\n")) {
         // This may happen if the model generates content + tool_call, the
@@ -1213,7 +1268,7 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
                                                                    const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt           = common_chat_template_direct_apply_impl(tmpl, inputs);
+    common_chat_render_prompt(data, tmpl, inputs);
     data.format           = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens = {
         ">>>all",
@@ -1307,7 +1362,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
                                                           const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    common_chat_render_prompt(data, tmpl, inputs);
     data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking  = true;
     data.preserved_tokens  = {
@@ -1430,7 +1485,7 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
                                                        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    common_chat_render_prompt(data, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
     data.preserved_tokens  = {
@@ -1509,7 +1564,7 @@ static common_chat_params common_chat_params_init_lfm2_5(const common_chat_templ
                                                          const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    common_chat_render_prompt(data, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
     data.preserved_tokens  = {
@@ -1580,7 +1635,7 @@ static common_chat_params common_chat_params_init_gigachat_v3(
 
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    common_chat_render_prompt(data, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = false;
     data.preserved_tokens  = {
@@ -1658,7 +1713,7 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
                                                                const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    common_chat_render_prompt(data, tmpl, inputs);
     data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking  = true;
     data.thinking_start_tag = " to=self<|message|>";
@@ -1777,7 +1832,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                                                                  const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    common_chat_render_prompt(data, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
     data.thinking_start_tag = "<think>";
@@ -2263,13 +2318,14 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     return std::nullopt;
 }
 
-// the prompt with the generation prompt is returned in gen_prompt
-static std::string common_chat_templates_generation_prompt(const common_chat_template & tmpl, const autoparser::generation_params & inputs, std::string & gen_prompt) {
+// the prompt with the generation prompt is returned in gen_prompt, the places of the input in it in gen_prompt_input
+static std::string common_chat_templates_generation_prompt(const common_chat_template & tmpl, const autoparser::generation_params & inputs,
+        std::string & gen_prompt, std::vector<llama_text_range> & gen_prompt_input) {
     autoparser::generation_params params = inputs;
     params.add_generation_prompt = false;
     std::string no_gen_prompt    = common_chat_template_direct_apply_impl(tmpl, params);
     params.add_generation_prompt = true;
-    gen_prompt                   = common_chat_template_direct_apply_impl(tmpl, params);
+    gen_prompt                   = common_chat_template_direct_apply(tmpl, params, &gen_prompt_input);
 
     size_t prefix_len = 0;
     size_t min_size = std::min(no_gen_prompt.size(), gen_prompt.size());
@@ -2303,7 +2359,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     autoparser::generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
     const auto & tmpl =
-        params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+        params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use :
+        inputs.plain_input && tmpls->template_plain_input   ? *tmpls->template_plain_input : *tmpls->template_default;
     const auto & src             = tmpl.source();
     const auto & caps            = tmpl.original_caps();
     params.messages              = render_message_to_json(inputs.messages, tmpl.original_caps());
@@ -2341,7 +2398,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     std::string gen_prompt;
-    params.generation_prompt = common_chat_templates_generation_prompt(tmpl, params, gen_prompt);
+    std::vector<llama_text_range> gen_prompt_input;
+    params.generation_prompt = common_chat_templates_generation_prompt(tmpl, params, gen_prompt, gen_prompt_input);
 
     params.extra_context = common_chat_extra_context();
     for (auto el : inputs.chat_template_kwargs) {
@@ -2356,7 +2414,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             same = same && (src.find(name) == std::string::npos || (name == "enable_thinking" && val == json(params.enable_thinking)));
         }
         if (same) {
-            params.rendered_prompt = std::move(gen_prompt);
+            params.rendered_prompt       = std::move(gen_prompt);
+            params.rendered_prompt_input = std::move(gen_prompt_input);
         }
     }
 
@@ -2383,7 +2442,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         common_chat_params data;
         auto params_copy               = params;
         params_copy.reasoning_format   = COMMON_REASONING_FORMAT_NONE;
-        data.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
+        common_chat_render_prompt(data, tmpl, params_copy);
         data.format                    = COMMON_CHAT_FORMAT_PEG_NATIVE;
         data.generation_prompt         = params.generation_prompt;
         auto parser                    = build_chat_peg_parser([&params](common_chat_peg_builder &p) {

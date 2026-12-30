@@ -1717,7 +1717,7 @@ struct llama_vocab::impl {
 
     void init_tokenizer(enum llama_vocab_type type);
 
-    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const;
+    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special, const llama_text_range * plain, size_t n_plain) const;
 
     std::string token_to_piece_for_cache(
                   llama_token   token,
@@ -1727,7 +1727,9 @@ struct llama_vocab::impl {
     std::vector<llama_token> tokenize(
             const std::string & raw_text,
                          bool   add_special,
-                         bool   parse_special = false) const;
+                         bool   parse_special = false,
+       const llama_text_range * plain         = nullptr,
+                       size_t   n_plain       = 0) const;
 
     int32_t tokenize(
                    const char * text,
@@ -2943,7 +2945,21 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
 
 // #define PRETOKENIZERDEBUG
 
-void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const {
+void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special, const llama_text_range * plain, size_t n_plain) const {
+    // the next place of a special token's text that has no byte in a plain range
+    const auto find_special = [plain, n_plain](std::string_view view, const std::string & text, size_t pos) {
+        size_t match = view.find(text, pos);
+        while (n_plain > 0 && match != std::string::npos) {
+            const auto * range = std::upper_bound(plain, plain + n_plain, match, [](size_t at, const llama_text_range & r) { return at < r.end; });
+            if (range == plain + n_plain || range->begin >= match + text.length()) {
+                break;
+            }
+            // every match that starts before the end of this range has a byte in it
+            match = view.find(text, range->end);
+        }
+        return match;
+    };
+
     // for each special token
     for (const llama_token special_id : cache_special_tokens) {
         const auto & data = vocab.get_token_data(special_id);
@@ -2975,7 +2991,7 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
                     //  passing offset argument only limit the "search area" but match coordinates
                     //  are still relative to the source full raw_text
                     //  string_view begins at pos 0 for the same reason
-                    auto match = std::string_view(raw_text.data(), raw_text_base_offset + raw_text_base_length).find(text, raw_text_base_offset);
+                    auto match = find_special(std::string_view(raw_text.data(), raw_text_base_offset + raw_text_base_length), text, raw_text_base_offset);
 
                     // no occurrences found, stop processing this fragment for a given special token
                     if (match == std::string::npos) break;
@@ -3109,7 +3125,9 @@ static std::string llama_decode_text(const std::string & text) {
 std::vector<llama_token> llama_vocab::impl::tokenize(
         const std::string & raw_text,
         bool add_special,
-        bool parse_special) const {
+        bool parse_special,
+        const llama_text_range * plain,
+        size_t n_plain) const {
     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
 
     std::vector<llama_token> output;
@@ -3117,7 +3135,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
     if (!raw_text.empty()) {
         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
-        tokenizer_st_partition(fragment_buffer, parse_special);
+        tokenizer_st_partition(fragment_buffer, parse_special, plain, n_plain);
     }
 
     switch (get_type()) {
@@ -3837,8 +3855,10 @@ int32_t llama_vocab::tokenize(
                  llama_token * tokens,
                      int32_t   n_tokens_max,
                         bool   add_special,
-                        bool   parse_special) const {
-    auto res = tokenize(std::string(text, text_len), add_special, parse_special);
+                        bool   parse_special,
+      const llama_text_range * plain,
+                      size_t   n_plain) const {
+    auto res = tokenize(std::string(text, text_len), add_special, parse_special, plain, n_plain);
     if (res.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         LLAMA_LOG_ERROR("%s: tokenization result size %zu exceeds int32_t limit\n", __func__, res.size());
         return std::numeric_limits<int32_t>::min();
@@ -3859,8 +3879,10 @@ int32_t llama_vocab::tokenize(
 std::vector<llama_token> llama_vocab::tokenize(
         const std::string & raw_text,
         bool add_special,
-        bool parse_special) const {
-    return pimpl->tokenize(raw_text, add_special, parse_special);
+        bool parse_special,
+        const llama_text_range * plain,
+        size_t n_plain) const {
+    return pimpl->tokenize(raw_text, add_special, parse_special, plain, n_plain);
 }
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
@@ -4121,6 +4143,19 @@ int32_t llama_tokenize(
                         bool   add_special,
                         bool   parse_special) {
     return vocab->tokenize(text, text_len, tokens, n_tokens_max, add_special, parse_special);
+}
+
+int32_t llama_tokenize_plain_ranges(
+    const struct llama_vocab * vocab,
+                  const char * text,
+                     int32_t   text_len,
+                 llama_token * tokens,
+                     int32_t   n_tokens_max,
+                        bool   add_special,
+                        bool   parse_special,
+const struct llama_text_range * plain,
+                      size_t   n_plain) {
+    return vocab->tokenize(text, text_len, tokens, n_tokens_max, add_special, parse_special, plain, n_plain);
 }
 
 int32_t llama_token_to_piece(

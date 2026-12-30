@@ -66,6 +66,7 @@ struct generation_params {
     std::string                           generation_prompt;
     // the prompt when it is already rendered from these parameters (R178), else empty
     std::string                           rendered_prompt;
+    std::vector<llama_text_range>         rendered_prompt_input;
     json                                  extra_context;
     bool                                  add_bos       = false;
     bool                                  add_eos       = false;

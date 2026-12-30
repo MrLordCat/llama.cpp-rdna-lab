@@ -1183,6 +1183,26 @@ extern "C" {
                             bool   add_special,
                             bool   parse_special);
 
+    // bytes [begin, end) of a text
+    struct llama_text_range {
+        size_t begin;
+        size_t end;
+    };
+
+    /// @details llama_tokenize() for a text with parts that somebody else wrote, such as a rendered chat (R232).
+    /// @param plain Ranges in the order of the text that do not overlap. A string that spells a special token, user defined
+    ///              ones included, and has a byte in one of them stays text. All other tokens are those of llama_tokenize().
+    LLAMA_API int32_t llama_tokenize_plain_ranges(
+            const struct llama_vocab * vocab,
+                          const char * text,
+                             int32_t   text_len,
+                         llama_token * tokens,
+                             int32_t   n_tokens_max,
+                                bool   add_special,
+                                bool   parse_special,
+       const struct llama_text_range * plain,
+                              size_t   n_plain);
+
     // Token Id -> Piece.
     // Uses the vocabulary in the provided context.
     // Does not write null terminator to the buffer.

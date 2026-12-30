@@ -30,6 +30,8 @@ Measured on 2026-12-30 as the models are meant to run: thinking, and with the sa
   ([#32315](https://github.com/ggml-org/llama.cpp/issues/32315), open on 2026-12-29).
 - **Sized to your machine.** `serve.ps1` / `serve.sh` decide where the weights, the KV and the experts go. On Windows the script sees what the desktop and other programs hold on
   each card, and the server warns when a card is so full that Windows would silently move memory to shared RAM.
+- **Files about chat formats stay intact.** A file, message or tool argument that spells a token such as `<|im_end|>` is only text for the model. Before, it cut answers short, damaged files that the model wrote back, and could pose as a message of the user
+  ([R232](docs/research/experiments/R232_text_stays_text.md)).
 - **Damaged weights are found.** The ROCm build compares the loaded weights with checksums and reads damaged parts again
   ([R186](docs/research/experiments/R186_weights_check.md)).
 
@@ -83,7 +85,7 @@ old tool results cleared. It thinks before its answers and gets its earlier thin
 - **The work takes as long as the model thinks.** Qwen4 thought in about a third of its requests, the others in every one. With another draw of the words the same session can take longer or shorter.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the client cleared three old tool
   results, when 20-25K tokens have to be read again. A side request, such as a chat title, does not push the main chat out ([R183](docs/research/experiments/R183_side_requests.md)).
-- **Two answers were read twice**, both by Qwen3.8 and both the longest of their session. At 262K it was 9K tokens in 7.6 s: the model had most likely written a control token of its own chat format into the text, which a client never sees.
+- **Two answers were read twice**, both by Qwen3.8 and both the longest of their session. At 262K it was 9K tokens in 7.6 s: the model had most likely written a control token of its own chat format into the text, which it no longer copies from files ([R232](docs/research/experiments/R232_text_stays_text.md)).
   On one card it was 5K tokens in 4.7 s; the cause of that one is fixed since ([R229](docs/research/experiments/R229_answers_read_again.md)).
 - **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at 500-590 t/s
   ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).

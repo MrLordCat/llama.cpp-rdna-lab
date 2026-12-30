@@ -232,6 +232,23 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
     return output;
 }
 
+// R232: does the value hold a string, or a part of one, that came with the request
+static bool holds_input(const value & val) {
+    if (is_val<value_string>(val)) {
+        const auto & parts = cast_val<value_string>(val)->val_str.parts;
+        return std::any_of(parts.begin(), parts.end(), [](const string_part & part) { return part.is_input; });
+    }
+    if (is_val<value_array>(val)) {
+        const auto & arr = val->as_array();
+        return std::any_of(arr.begin(), arr.end(), holds_input);
+    }
+    if (is_val<value_object>(val)) {
+        const auto & obj = val->as_ordered_object();
+        return std::any_of(obj.begin(), obj.end(), [](const auto & item) { return holds_input(item.second); });
+    }
+    return false;
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -258,7 +275,12 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    // tool definitions, arguments of tool calls: a template does not put its own special tokens into JSON
+    auto res = mk_val<value_string>(json_str);
+    if (holds_input(args.get_pos(0))) {
+        res->mark_input();
+    }
+    return res;
 }
 
 template<bool is_reject>
@@ -687,7 +709,9 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
                 token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                auto part = mk_val<value_string>(token);
+                part->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+                result->push_back(std::move(part));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
@@ -711,7 +735,9 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
                 token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                auto part = mk_val<value_string>(token);
+                part->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+                result->push_back(std::move(part));
                 str.erase(pos);
                 --maxsplit;
             }
@@ -974,8 +1000,8 @@ const func_builtins & value_array_t::get_builtins() const {
                 throw raised_exception("join() attribute must be string or integer");
             }
             const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            string result; // every part keeps its mark
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -988,9 +1014,9 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                result.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    result.append(delim);
                 }
             }
             return mk_val<value_string>(result);
