@@ -360,6 +360,8 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 //   SCALE_TANH_SCALE       ggml_cuda_can_fuse / try_fuse: SCALE -> TANH -> SCALE softcap (ggml_cuda_op_softcap)
 //   SOFTCAP_RELU_SQR       try_fuse (R246): the same with RELU -> SQR behind it (ggml_cuda_op_softcap_relu_sqr)
 //   HC_STREAMS_TWO         ggml_cuda_try_hc_streams_fuse (R246): the second read of the streams in the same launch
+//   PROMPT_SOFTCAP         ggml_cuda_try_dense_prompt_softcap (R249): MUL_MAT with the SOFTCAP_RELU_SQR behind it, GGML_CUDA_PROMPT_HALF
+//   HC_STREAMS_HALF        ggml_cuda_prompt_half (R249): an input read from the streams as f16, GGML_CUDA_PROMPT_HALF
 //   SCALE_SILU             ggml_cuda_can_fuse / try_fuse: SCALE -> SILU (ggml_cuda_op_unary_scaled)
 //   SCALE_SIGMOID          ggml_cuda_can_fuse / try_fuse: SCALE -> SIGMOID (ggml_cuda_op_unary_scaled)
 //   ROPE_VIEW_SET_ROWS     ggml_cuda_should_fuse_rope_set_rows / try_fuse: ROPE(NORMAL/NEOX) -> VIEW -> SET_ROWS
@@ -2144,6 +2146,74 @@ static bool ggml_cuda_dense_prompt_f32(const ggml_tensor * t, int64_t ne0, int64
     return t->type == GGML_TYPE_F32 && t->data != nullptr && t->ne[0] == ne0 && ggml_nelements(t) == ne0 * n && ggml_is_contiguous(t);
 }
 
+static const char * ggml_cuda_node_hash_prefix();
+
+// R249: may the kernel of node i write t, activations of a prompt batch, as f16 rows? If all readers are q8_0 matrices of dense-prompt.cu,
+// which round them to f16 anyway: the same bits, half the memory traffic. Then t is noted for them. GGML_CUDA_PROMPT_HALF=0 turns it off.
+static bool ggml_cuda_prompt_half(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg, int i, const ggml_tensor * t) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_PROMPT_HALF");
+        return (v == nullptr || atoi(v) != 0) && getenv("GGML_CUDA_ABLATE") == nullptr;
+    }();
+    const int uses = !enabled || ggml_nrows(t) <= 256 ? 0 : ggml_cuda_gdn_use_count(cg, t);
+    if (uses < 1 || t->view_src != nullptr || (t->flags & GGML_TENSOR_FLAG_OUTPUT) || ctx.curr_stream_no != 0 || ggml_cuda_node_hash_prefix() != nullptr) {
+        return false;
+    }
+    int found = 0;
+    for (int j = i + 1; j < cg->n_nodes && found < uses; j++) {
+        const ggml_tensor * n = cg->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            if (n->src[s] != t) {
+                continue;
+            }
+            if (n->op != GGML_OP_MUL_MAT || s != 1 || n->src[0]->type != GGML_TYPE_Q8_0 || !ggml_cuda_mul_mat_prompt_ok(ctx, n->src[0], t, n)) {
+                return false;
+            }
+            found++;
+        }
+    }
+    if (found != uses) {
+        return false;
+    }
+    ctx.half_rows.push_back({ t, uses });
+    return true;
+}
+
+// R249: MUL_MAT -> SCALE -> TANH -> SCALE -> RELU -> SQR (the feed-forward of NemoChonk) in the launch of the matrix, for a next matrix
+// that reads f16
+static int ggml_cuda_try_dense_prompt_softcap(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    const ggml_tensor * mm = cg->nodes[i];
+    const ggml_tensor * x  = mm->src[1];
+    if (i + 5 >= cg->n_nodes || cg->nodes[i + 5]->op != GGML_OP_SQR || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->ne[0] % 8 != 0 || ggml_nrows(mm) <= 256 ||
+            ggml_cuda_fusion_skipped("PROMPT_SOFTCAP") || !ggml_cuda_can_fuse(cg, i + 1, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH }) ||
+            !ggml_cuda_can_fuse(cg, i + 4, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU }) || !ggml_cuda_mul_mat_prompt_ok(*ctx, mm->src[0], x, mm)) {
+        return 0;
+    }
+    const ggml_tensor * scale = cg->nodes[i + 1], * cap = cg->nodes[i + 3], * sqr = cg->nodes[i + 5];
+    const int64_t k = ggml_nelements(mm);
+    if (scale->src[0] != mm || cg->nodes[i + 4]->src[0] != cap || !ggml_cuda_gdn_single_use(cg, mm) || !ggml_cuda_gdn_single_use(cg, cap) ||
+            !ggml_cuda_gdn_f32_vec(sqr, k) || sqr->ne[0] != mm->ne[0] || !ggml_cuda_dense_prompt_apart(sqr->data, ggml_nbytes(sqr), x->data, ggml_nbytes(x)) ||
+            !ggml_cuda_prompt_half(*ctx, cg, i + 5, sqr)) {
+        return 0;
+    }
+    ggml_dense_prompt_mul m;
+    m.type     = mm->src[0]->type;
+    m.w        = mm->src[0]->data;
+    m.x        = x->data;
+    m.x_stride = x->nb[1];
+    m.x_half   = ggml_cuda_half_rows(*ctx, x, true);
+    m.out      = sqr->data;
+    m.out_kind = GGML_DENSE_PROMPT_OUT_SOFTCAP_SQR;
+    m.scale    = ggml_get_op_params_f32(scale, 0);
+    m.cap      = ggml_get_op_params_f32(cap, 0);
+    m.n_col    = (int) mm->src[0]->ne[0];
+    m.n_row    = (int) mm->ne[0];
+    m.n_tok    = (int) ggml_nrows(mm);
+    ggml_dense_prompt_mul_launch(m, ctx->stream());
+    ggml_cuda_fusion_trace("PROMPT_SOFTCAP");
+    return 5;
+}
+
 // nobody but the nodes i ... j reads what they leave out: all but node j and the views of tensors from outside
 static bool ggml_cuda_dense_prompt_closed(ggml_cgraph * cg, int i, int j) {
     std::vector<ggml_op> ops;
@@ -2492,7 +2562,11 @@ static int ggml_cuda_try_dense_prompt(ggml_backend_cuda_context * ctx, ggml_cgra
         if (ggml_nelements(n) / n->ne[0] <= 32) {
             return 0;
         }
-        int k = ggml_cuda_fusion_skipped("DENSE_PROMPT_SHEXP") ? 0 : ggml_cuda_try_dense_prompt_shexp(ctx, cg, i);
+        int k = ggml_cuda_try_dense_prompt_softcap(ctx, cg, i);
+        if (k > 0 || ggml_cuda_half_rows(*ctx, n->src[1], false)) {
+            return k;
+        }
+        k = ggml_cuda_fusion_skipped("DENSE_PROMPT_SHEXP") ? 0 : ggml_cuda_try_dense_prompt_shexp(ctx, cg, i);
         if (k == 0 && !ggml_cuda_fusion_skipped("DENSE_PROMPT_FFN")) {
             k = ggml_cuda_try_dense_prompt_ffn(ctx, cg, i);
         }
@@ -3307,6 +3381,15 @@ static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_c
         a.q8_2_ne10        = q8_2.ne10;
         a.q8_2_ne10_padded = q8_2.ne10_padded;
     }
+#if defined(GGML_USE_HIP)
+    if (!one_block) {
+        a.x_half  = ggml_cuda_prompt_half(*ctx, cg, jm, ml);
+        a.x2_half = second && ggml_cuda_prompt_half(*ctx, cg, jm, two.ml);
+        if (a.x_half || a.x2_half) {
+            ggml_cuda_fusion_trace("HC_STREAMS_HALF");
+        }
+    }
+#endif
     ggml_cuda_hc_streams(a, n_tok, one_block, ctx->stream());
     ggml_cuda_moe_tail_trace(one_block ? "HC_STREAMS fused (one block)" : u ? "HC_STREAMS fused (write)" : "HC_STREAMS fused (read)", ml);
     ggml_cuda_fusion_trace(second ? (a.s_out ? "HC_STREAMS_TWO (streams written)" : "HC_STREAMS_TWO") : a.s_out ? "HC_STREAMS (streams written)" : "HC_STREAMS");
@@ -3498,6 +3581,9 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
     a.q8             = q8.y;
     a.q8_ne10        = q8.ne10;
     a.q8_ne10_padded = q8.ne10_padded;
+#if defined(GGML_USE_HIP)
+    a.dst_half = !one_block && ggml_cuda_prompt_half(*ctx, cg, idx[4], dst);
+#endif
     ggml_cuda_gdp_output(a, (int) T, one_block, ctx->stream());
     ggml_cuda_moe_tail_trace("GDP_OUTPUT fused", dst);
     ggml_cuda_fusion_trace("GDP_OUTPUT");
@@ -4237,6 +4323,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_ablate_match(node)) {
         return 0;
     }
+
+#if defined(GGML_USE_HIP)
+    // R249: no other fusion reads f16 rows
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_half_rows(*cuda_ctx, node->src[1], false)) {
+        return ggml_cuda_try_dense_prompt(cuda_ctx, cgraph, i);
+    }
+#endif
 
     // R172 K10: the whole decode hc segment as one persistent kernel
     if (const int seg = ggml_cuda_hc_seg_try(cuda_ctx, cgraph, i); seg > 0) {
@@ -8801,6 +8894,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         ggml_cuda_node_hash_flush(cuda_ctx);  // a replay: the stream is not capturing, so the host may wait for it
     }
     cuda_ctx->q8_epoch++;  // R172 K8: q8_1 copies of src1 are reused only inside one evaluation
+    GGML_ASSERT(cuda_ctx->half_rows.empty());  // R249: every reader of the last evaluation came
     struct q8_scope_t {
         ggml_backend_cuda_context * c;
         ~q8_scope_t() { c->q8_cgraph = nullptr; c->q8_node = -1; }

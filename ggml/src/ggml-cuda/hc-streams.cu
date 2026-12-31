@@ -1,4 +1,5 @@
 #include "hc-streams.cuh"
+#include "prompt-mma.cuh"
 
 // Bit-identical to the launches it replaces: mul_mat_small_k (sums in the order of k), ADD, and rms_norm_f32<1024> with its
 // multiplication. The empty asm keeps values opaque where the separate kernels read them from memory, so the compiler cannot contract
@@ -21,6 +22,16 @@ static __device__ __forceinline__ float hc_streams_dot(const float * w, const fl
     acc = fmaf(w[2], v[2], acc);
     hc_streams_opaque(acc);
     return acc;
+}
+
+static __device__ __forceinline__ void hc_streams_store(float * row, int col, float v, bool f16) {
+#if defined(GGML_USE_HIP)
+    if (f16) {
+        ((_Float16 *) row)[col] = pm_half(v);
+        return;
+    }
+#endif
+    row[col] = v;
 }
 
 // A block takes NT tokens. Every thread reads its columns of all of them before the first barrier and writes after it, so an output
@@ -108,13 +119,13 @@ static __global__ void __launch_bounds__(HC_STREAMS_BLOCK, 1) hc_streams_kernel(
             const int     col = tid + c*HC_STREAMS_BLOCK;
             const int64_t f   = (int64_t) (tok + t)*a.n_embd + col;
             const float   v   = scale[0][t] * y[0][t][c] * a.norm[col];
-            a.x_out[f] = v;
+            hc_streams_store(a.x_out + (f - col), col, v, a.x_half);
             if (a.q8 != nullptr) {
                 ggml_cuda_q8_1_store_warp(v, ggml_cuda_q8_1_block(a.q8, f, a.q8_ne10, a.q8_ne10_padded), lane);
             }
             if constexpr (NR == 2) {
                 const float v2 = scale[1][t] * y[1][t][c] * a.norm2[col];
-                a.x2_out[f] = v2;
+                hc_streams_store(a.x2_out + (f - col), col, v2, a.x2_half);
                 if (a.q8_2 != nullptr) {
                     ggml_cuda_q8_1_store_warp(v2, ggml_cuda_q8_1_block(a.q8_2, f, a.q8_2_ne10, a.q8_2_ne10_padded), lane);
                 }

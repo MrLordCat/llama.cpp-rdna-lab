@@ -84,5 +84,5 @@ No KLD: the bits are the same. Agent sessions were not run, the NemoChonk number
    - Memory: the streams of all parts (1.1 GiB) and the working set of 8192 tokens, about 3 GiB instead of 4.4 (estimated).
    - Needed: `nemochonk.cpp` builds mixers for a part (state and convolution of the next part from the cell just written, indices of the cache as a view), the ring keeps a slot for all nodes that read the same tensor, and a part below 8192 tokens has to take the way of a full batch.
    - Price: checkpoints lie at the ends of batches, so a chat changed in the middle is read again from up to 32K tokens before the change instead of 16K.
-2. Two cards: the link carries half as much per card, and the kernels are the limit from 50K on. The matrices in q8_0 are about a third of them and run near the peak of the cards.
+2. Two cards: the link carries half as much per card, and the kernels are the limit from 50K on. The matrices in q8_0 are about a third of them and run near the peak of the cards. Done in [R249](R249_nemochonk_matrices_read_f16.md): they were not at the peak, but two cards wait for the experts, so only one card gains much.
 3. Last: the search for the error of the early transfer (R242, section 6), 15 to 20 minutes of runs.

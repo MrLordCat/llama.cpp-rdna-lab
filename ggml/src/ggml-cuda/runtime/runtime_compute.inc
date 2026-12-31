@@ -1665,17 +1665,39 @@ static bool ggml_cuda_mul_mat_slices(ggml_backend_cuda_context & ctx, const ggml
 
 // R197: a quantized matrix in this device's VRAM times a prompt batch, both as f16 (dense-prompt.cu). It takes the place of
 // dequantizing the matrix to a scratch buffer and hipBLAS. For short prompts the kernels with 8-bit activations are faster.
-static bool ggml_cuda_mul_mat_prompt(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static bool ggml_cuda_mul_mat_prompt_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 #if defined(GGML_USE_HIP)
     static const bool enabled = [] {
         const char * v = getenv("GGML_CUDA_DENSE_PROMPT");
         return v == nullptr || atoi(v) != 0;
     }();
-    const int64_t n_col = src0->ne[0], n_row = src0->ne[1], n_tok = ggml_nrows(src1);
-    if (!enabled || n_tok <= 32 || n_col % 256 != 0 || !ggml_dense_prompt_type_ok(src0->type) || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
+    const int64_t n_col = src0->ne[0], n_tok = ggml_nrows(src1);
+    return !(!enabled || n_tok <= 32 || n_col % 256 != 0 || !ggml_dense_prompt_type_ok(src0->type) || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
             src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0) || src0->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
             src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
-            ggml_get_op_params_i32(dst, 0) != GGML_PREC_DEFAULT) {
+            ggml_get_op_params_i32(dst, 0) != GGML_PREC_DEFAULT);
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
+// R249: is t written as f16 rows (half_rows)? read: this launch is one of its readers
+static bool ggml_cuda_half_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * t, bool read) {
+    for (size_t k = 0; k < ctx.half_rows.size(); k++) {
+        if (ctx.half_rows[k].t == t) {
+            if (read && --ctx.half_rows[k].readers == 0) {
+                ctx.half_rows.erase(ctx.half_rows.begin() + k);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ggml_cuda_mul_mat_prompt(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    if (!ggml_cuda_mul_mat_prompt_ok(ctx, src0, src1, dst)) {
         return false;
     }
     ggml_dense_prompt_mul m;
@@ -1683,10 +1705,11 @@ static bool ggml_cuda_mul_mat_prompt(ggml_backend_cuda_context & ctx, const ggml
     m.w        = src0->data;
     m.x        = src1->data;
     m.x_stride = src1->nb[1];
+    m.x_half   = ggml_cuda_half_rows(ctx, src1, true);
     m.out      = (float *) dst->data;
-    m.n_col    = (int) n_col;
-    m.n_row    = (int) n_row;
-    m.n_tok    = (int) n_tok;
+    m.n_col    = (int) src0->ne[0];
+    m.n_row    = (int) src0->ne[1];
+    m.n_tok    = (int) ggml_nrows(src1);
     ggml_dense_prompt_mul_launch(m, ctx.stream());
     return true;
 #else
@@ -1696,6 +1719,10 @@ static bool ggml_cuda_mul_mat_prompt(ggml_backend_cuda_context & ctx, const ggml
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_cuda_half_rows(ctx, src1, false)) {
+        GGML_ASSERT(ggml_cuda_mul_mat_prompt(ctx, src0, src1, dst));
+        return;
+    }
     const bool split = ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
@@ -2114,6 +2141,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             GGML_LOG_INFO("GGML_CUDA_ABLATE: skip op=%s name=%s\n", ggml_op_name(dst->op), dst->name);
         }
         return true;
+    }
+    for (int s = 0; !ctx.half_rows.empty() && s < GGML_MAX_SRC; s++) {
+        GGML_ASSERT(dst->src[s] == nullptr || (dst->op == GGML_OP_MUL_MAT && s == 1) || !ggml_cuda_half_rows(ctx, dst->src[s], false));
     }
     switch (dst->op) {
         case GGML_OP_ARGMAX:

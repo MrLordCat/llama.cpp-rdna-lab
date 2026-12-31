@@ -26,6 +26,9 @@ struct ggml_cuda_hc_streams_args {
     block_q8_1 *  q8_2           = nullptr;
     int64_t       q8_2_ne10        = 0;
     int64_t       q8_2_ne10_padded = 0;
+    // R249: that input as f16, each row where its f32 row would begin
+    bool          x_half  = false;
+    bool          x2_half = false;
     int           n_embd = 0;
     float         eps    = 0.0f;
 };

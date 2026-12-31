@@ -11,6 +11,7 @@ enum ggml_dense_prompt_out {
     GGML_DENSE_PROMPT_OUT_F32,
     GGML_DENSE_PROMPT_OUT_SILU,   // f16: silu(w * x), n_row a multiple of 8
     GGML_DENSE_PROMPT_OUT_TIMES,  // f16: out * (w * x) in place, n_row a multiple of 8
+    GGML_DENSE_PROMPT_OUT_SOFTCAP_SQR,  // R249: f16 rows with the stride of f32 ones: relu(cap * tanh(scale * (w * x)))^2, q8_0, n_row a multiple of 8
 };
 
 // out = w * x, or out = add + gate[token] * (w * x). w: [n_col, n_row]; x: f32 with a stride in bytes, or contiguous f16
@@ -19,10 +20,13 @@ struct ggml_dense_prompt_mul {
     const void *  w        = nullptr;
     const void *  x        = nullptr;
     size_t        x_stride = 0;        // f32 rows; 0: f16
+    bool          x_half   = false;    // R249: f16 rows with that stride
     void *        out      = nullptr;  // [n_row, n_tok]
     const float * add      = nullptr;  // [n_row, n_tok], may be out
     const float * gate     = nullptr;  // [n_tok], none: 1
-    ggml_dense_prompt_out out_kind = GGML_DENSE_PROMPT_OUT_F32;  // the others need an f32 x and no add
+    ggml_dense_prompt_out out_kind = GGML_DENSE_PROMPT_OUT_F32;  // the others need no add, SILU and TIMES an f32 x
+    float         scale    = 1.0f;     // of SOFTCAP_SQR
+    float         cap      = 1.0f;
     int           n_col    = 0;        // a multiple of 256
     int           n_row    = 0;
     int           n_tok    = 0;

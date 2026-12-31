@@ -43,6 +43,7 @@ struct ggml_cuda_gdp_output_args {
     const float * gate = nullptr;   // [v*h, n_tok]
     const float * norm = nullptr;   // [v*h]
     float *       dst  = nullptr;   // [v*h, n_tok]
+    bool          dst_half = false; // R249: as f16, each row where its f32 row would begin
     block_q8_1 *  q8   = nullptr;   // its q8_1 copy (q8-reuse.cuh)
     int64_t       q8_ne10 = 0, q8_ne10_padded = 0;
     int   ncols = 0;  // v

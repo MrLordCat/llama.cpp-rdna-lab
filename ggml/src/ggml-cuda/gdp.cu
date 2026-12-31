@@ -1,4 +1,5 @@
 #include "gdp.cuh"
+#include "prompt-mma.cuh"
 #include "unary.cuh"
 
 // keeps a value as it would be after a trip through memory: the compiler must not contract or reassociate across it
@@ -253,6 +254,13 @@ static __global__ void gdp_output_kernel(const ggml_cuda_gdp_output_args a, cons
 #pragma unroll
         for (int p = 0; p < parts; ++p) {
             const int64_t f = ((int64_t) tok*a.h + e)*v + p*WARP_SIZE + lane;
+#if defined(GGML_USE_HIP)
+            if (a.dst_half) {
+                const int64_t row = (int64_t) tok*a.h*v;
+                ((_Float16 *) (a.dst + row))[f - row] = pm_half(y[t][p]);
+                continue;
+            }
+#endif
             a.dst[f] = y[t][p];
             if (a.q8 != nullptr) {
                 ggml_cuda_q8_1_store_warp(y[t][p], ggml_cuda_q8_1_block(a.q8, f, a.q8_ne10, a.q8_ne10_padded), lane);

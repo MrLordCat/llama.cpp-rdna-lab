@@ -1606,6 +1606,13 @@ struct ggml_backend_cuda_context {
     // nodes[q8_node .. q8_node + 7] (the node and its fused group), never to temporaries built on the stack
     const struct ggml_cgraph * q8_cgraph = nullptr;
     int                        q8_node   = -1;
+    // R249: activations of a prompt batch that a kernel wrote as f16, each row where its f32 row would begin, because all their
+    // readers are q8_0 matrices of dense-prompt.cu, and how many of these are still to come
+    struct half_rows_entry {
+        const ggml_tensor * t;
+        int                 readers;
+    };
+    std::vector<half_rows_entry> half_rows;
     // R172 K11: set by the graph loop for a GATED_DELTA_NET whose state CPY is fused: the kernel writes the
     // final state here (the CPY destination) instead of into its result; consumed (reset) by the op
     float * gdn_state_out = nullptr;

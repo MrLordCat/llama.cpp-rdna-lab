@@ -75,8 +75,9 @@ constexpr int DP_R  = DP_NR * 16 * 8;   // rows of a block
 // All tokens meet n_chunk blocks of rows before the next rows come, so the weights are read from the L2 cache and not once
 // per block from the VRAM.
 constexpr int DP_CHUNK = 4600 * 1024;  // of the 8 MiB
+constexpr int DP_CHUNK_TWO = 6600 * 1024;  // R249: two blocks may take more, one alone reads all activations twice as often
 
-enum dp_out { DP_OUT, DP_ADD, DP_SILU, DP_TIMES };
+enum dp_out { DP_OUT, DP_ADD, DP_SILU, DP_TIMES, DP_SOFTCAP_SQR };
 
 // y: the rows r ... r + 7 of a token, rows behind the last one are dropped
 template <bool add>
@@ -143,7 +144,21 @@ static __global__ void __launch_bounds__(256) dp_mul_kernel(const ggml_dense_pro
             for (int i = 0; i < NR; i++) {
                 const int r = r0 + i * 16 + side * 8;
                 pm_f8 y = acc[0][i][j] * g;
-                if constexpr (mode == DP_SILU || mode == DP_TIMES) {
+                if constexpr (mode == DP_SOFTCAP_SQR) {
+                    // the bits of softcap_relu_sqr_f32 behind this kernel, rounded as dp_load would do it
+                    if (r < c.n_row) {
+#pragma unroll
+                        for (int k = 0; k < 8; k++) {
+                            float v = y[k];
+                            asm volatile("" : "+v"(v));
+                            v = tanhf(c.scale * v) * c.cap;
+                            asm volatile("" : "+v"(v));
+                            v    = fmaxf(v, 0.0f);
+                            y[k] = v * v;
+                        }
+                        pm_store((_Float16 *) ((float *) c.out + to) + r, pm_half8(y));
+                    }
+                } else if constexpr (mode == DP_SILU || mode == DP_TIMES) {
                     _Float16 * h = (_Float16 *) c.out + to + r;
                     if (r < c.n_row) {
                         if constexpr (mode == DP_TIMES) {
@@ -169,7 +184,7 @@ constexpr int DP_PARTS  = 4;
 
 // A matrix of a few rows, as the rates of a GDN with 48: in blocks of 256 rows eight warps would do all the work and the rest
 // of the card nothing. blockIdx.x: 32 tokens. Four warps share the columns of 16 tokens and add their sums up.
-template <ggml_type type>
+template <ggml_type type, bool f32>
 static __global__ void __launch_bounds__(256) dp_narrow_kernel(const ggml_dense_prompt_mul c) {
     using Q = pm_q<type>;
     constexpr int NR = DP_NARROW / 16;
@@ -190,7 +205,12 @@ static __global__ void __launch_bounds__(256) dp_narrow_kernel(const ggml_dense_
         pm_h8 a[16];
 #pragma unroll
         for (int k = 0; k < 16; k++) {
-            a[k] = pm_half8(pm_load<pm_f8>(x + (size_t) (kb * PM_K + pm_col<Q::run>(k, side)) * sizeof(float)));
+            const size_t col = kb * PM_K + pm_col<Q::run>(k, side);
+            if constexpr (f32) {
+                a[k] = pm_half8(pm_load<pm_f8>(x + col * sizeof(float)));
+            } else {
+                a[k] = pm_load<pm_h8>(x + col * sizeof(_Float16));
+            }
         }
 #pragma unroll
         for (int i = 0; i < NR; i++) {
@@ -340,8 +360,23 @@ static_assert(DP_PARTS * 2 * (DP_NARROW / 16) * 32 * sizeof(pm_f8) <= DP_X * siz
 template <ggml_type type>
 static void dp_mul_launch(const ggml_dense_prompt_mul & c, cudaStream_t stream) {
     const int grid = ((c.n_row + DP_R - 1) / DP_R) * ((c.n_tok + DP_T - 1) / DP_T);
-    const int n_chunk = std::max<int>(1, DP_CHUNK / (DP_R * (c.n_col / PM_K) * pm_q<type>::size));
-    const bool f32 = c.x_stride != 0;
+    const int block   = DP_R * (c.n_col / PM_K) * pm_q<type>::size;
+    const int n_chunk = std::max<int>(2 * block <= DP_CHUNK_TWO ? 2 : 1, DP_CHUNK / block);
+    const bool f32 = c.x_stride != 0 && !c.x_half;
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (c.out_kind == GGML_DENSE_PROMPT_OUT_SOFTCAP_SQR) {
+            if (f32) {
+                dp_mul_kernel<type, true, DP_SOFTCAP_SQR><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+            } else {
+                dp_mul_kernel<type, false, DP_SOFTCAP_SQR><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
+            }
+            return;
+        }
+        if (c.x_half && c.add == nullptr && c.n_row <= DP_NARROW) {
+            dp_narrow_kernel<type, false><<<(c.n_tok + 31) / 32, 256, DP_SMEM<type>, stream>>>(c);
+            return;
+        }
+    }
     if (c.out_kind == GGML_DENSE_PROMPT_OUT_SILU) {
         dp_mul_kernel<type, true, DP_SILU><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
     } else if (c.out_kind == GGML_DENSE_PROMPT_OUT_TIMES) {
@@ -353,7 +388,7 @@ static void dp_mul_launch(const ggml_dense_prompt_mul & c, cudaStream_t stream) 
     } else if (!f32) {
         dp_mul_kernel<type, false, DP_OUT><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
     } else if (c.n_row <= DP_NARROW) {
-        dp_narrow_kernel<type><<<(c.n_tok + 31) / 32, 256, DP_SMEM<type>, stream>>>(c);
+        dp_narrow_kernel<type, true><<<(c.n_tok + 31) / 32, 256, DP_SMEM<type>, stream>>>(c);
     } else {
         dp_mul_kernel<type, true, DP_OUT><<<grid, 256, DP_SMEM<type>, stream>>>(c, n_chunk);
     }
@@ -361,6 +396,7 @@ static void dp_mul_launch(const ggml_dense_prompt_mul & c, cudaStream_t stream) 
 
 void ggml_dense_prompt_mul_launch(const ggml_dense_prompt_mul & c, cudaStream_t stream) {
     GGML_ASSERT(c.n_col % PM_K == 0 && (c.out_kind == GGML_DENSE_PROMPT_OUT_F32 || (c.x_stride != 0 && c.add == nullptr && c.n_row % 8 == 0)));
+    GGML_ASSERT(c.out_kind == GGML_DENSE_PROMPT_OUT_SOFTCAP_SQR ? c.type == GGML_TYPE_Q8_0 : (c.out_kind == GGML_DENSE_PROMPT_OUT_F32 || !c.x_half));
     switch (c.type) {
 #define X(T) case T: dp_mul_launch<T>(c, stream); break;
         DP_TYPES(X)
