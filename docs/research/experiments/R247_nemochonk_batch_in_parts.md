@@ -73,10 +73,26 @@ The repeat check reports 112 MiB of memory spill with MTP on one card. That is n
 
 A review of the change found a case that no run had hit: with 256K of context a batch of 18,433 tokens would have left a part of one token and stopped the server at an assert. The same review led to: no parts without flash attention or with attention that looks ahead, a copy per part with adapters, and a ring that never hands out a kept slot.
 
-Not run: agent sessions. The NemoChonk numbers of the README are older.
+## 5. Agent sessions and the README (2026-12-31)
+
+The lanes of [R231](R231_as_a_user.md) again, with thinking and the recommended sampling, one run each. They measure everything since R237, not only this note; two cards are the same here as in R246.
+
+| | 2026-12-30 | now |
+| --- | ---: | ---: |
+| two cards, MTP, 128K: first prompt of 47K tokens | 2245 t/s, 21.0 s | **4711 t/s, 10.2 s** |
+| worst start of an answer (20-24K new tokens) | 11.8 s | **7.0 s** |
+| writing, short / long answer | 90 / 90 | **97 / 96** |
+| two cards, 256K: first prompt of 178K tokens | 2332 t/s, 76.6 s | **6169 t/s, 29.2 s** |
+| worst start of an answer | 13.3 s | **6.7 s** |
+| writing, short / long answer | 68 / 68 | **73 / 72** |
+| one card, 475K: a prompt that fills the context | 468K at 1287 t/s | **451K at 3364 t/s**, 483K at 3258 |
+| writing behind it | 45 | **52-53** |
+
+- All 13 tool calls, the 8 records and all recalls were right in both sessions, the ordinary comment of R231 §3 too. The hidden record was found behind 451K and 483K tokens.
+- The session at 128K is marked as failed: 916 MiB of shared memory growth, 800 are allowed. Both cards grew at the same moments by 916 and 911 MiB, and neither lost dedicated memory, so it is most likely pinned RAM. The limit was left as it is.
+- One card takes 48 GiB of RAM behind a 32K prompt, 47 before.
 
 ## Next
 
 1. One card needs about 7 s for 32768 tokens, and the experts cross the link in 3.5 of them. Longer batches would bring little: the kernels are the limit now. The q8_0 matrices are about a third of them (R246, "Next", item 2).
-2. The agent sessions of NemoChonk and its README numbers, which are older than R245.
-3. Last: the search for the error of the early transfer (R242, section 6), 15 to 20 minutes of runs.
+2. Last: the search for the error of the early transfer (R242, section 6), 15 to 20 minutes of runs.

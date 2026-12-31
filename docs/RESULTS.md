@@ -152,7 +152,7 @@ Qwen3.8 keeps its whole KV in RAM there. It writes drafts of up to 48 tokens on 
 | **Qwen3.8-27B IQ4_XS**, one card, 262K of context | 256K | 6 | **21.9** (19.9 before R228) | 18-29 |
 | **Qwen4-35B-A3B Q4**, one card, 475K of context | 456K, read at 3395 | 3 of 1,024 tokens | **104** | 98-108 |
 | **Qwen4-35B-A3B Q6**, one card, 475K of context | 456K, read at 3028 | 3 of 1,024 tokens | **78** | 74-82 |
-| **NemoChonk Nano 95B-A7B** Q4_K_XL, one card, 475K of context, without MTP | 468K, read at 1287 | 3 of 1,024 tokens | **45** | 45 |
+| **NemoChonk Nano 95B-A7B** Q4_K_XL, one card, 475K of context, without MTP, 2026-12-31 ([R247](research/experiments/R247_nemochonk_batch_in_parts.md)) | 451K, read at 3364 (134 s) | 3 of 1,024 tokens | **53** (45 on 2026-12-30, behind 468K read at 1287) | 52-53 |
 | Qwen3.8-27B Q4_K_M, two cards | 62K | 6 | 82 | 77-89 |
 | Qwen4-35B-A3B Q4, two cards | 62K | 6 | 182 | 172-191 |
 | NemoChonk Nano 95B-A7B Q4_K_XL, two cards (1.0 / top-p 1.0 / min-p 0.005) | 62K | 6 | 83 | 72-94 |
@@ -363,7 +363,7 @@ ROCm: 2026-12-28 ([R206](research/experiments/R206_tests_again.md)), Muse Glimme
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | 128K | 80,490 in 43.9 s | 1838 t/s | 0.73 / 13.96 s | 3.27 s | 43 / 42 t/s | 152 t/s | 5,307 | 244 s |
 | Muse Glimmer 1.5 30B Q6_K_XL | ROCm | - | **475K** | 435,337 in 414.3 s | 1052 t/s | 1.42 / 30.83 s | 5.15 s | 37 / 37 t/s | 131 t/s | 6,550 | 326 s |
 
-All rows above are at temperature 0, Qwen does not think in them, NemoChonk and Muse Glimmer think at `reasoning_effort` low. **The same sessions as a user gets them**, 2026-12-30: thinking as much as the server lets the model by default (NemoChonk high,
+All rows above are at temperature 0, Qwen does not think in them, NemoChonk and Muse Glimmer think at `reasoning_effort` low. **The same sessions as a user gets them**, 2026-12-30, NemoChonk 2026-12-31: thinking as much as the server lets the model by default (NemoChonk high,
 Muse Glimmer xhigh), [the recommended sampling](#one-card-475k-of-context-rocm-2026-12-28) and the earlier thinking sent back (lanes `agent-*-think-rocm`, `--size medium` and `max`, one card with `--devices ROCm1`, [R226](research/experiments/R226_thinking_with_tools.md) §5,
 [R231](research/experiments/R231_as_a_user.md)). These are the rows of the README:
 
@@ -375,17 +375,21 @@ Muse Glimmer xhigh), [the recommended sampling](#one-card-475k-of-context-rocm-2
 | Qwen3.8-27B Q4_K_M | 2 | yes | 128K | 46,637 in 19.1 s | 2451 t/s | 0.27 / 11.07 s | 2.03 s | 102 / 87 t/s | 326 t/s | 26 | 221 s, 19,322 |
 | Qwen3.8-27B Q4_K_M | 2 | yes | 262K | 177,459 in 95.4 s | 1861 t/s | 0.32 / 18.59 s | 2.70 s | 86 / 78 t/s | 242 t/s | 9,289 | 344 s, 25,969 |
 | Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,637 in 29.9 s | 1564 t/s | 0.56 / 19.82 s | 3.78 s | 43 / 37 t/s | 106 t/s | 5,386 | 524 s, 20,834 |
-| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 46,798 in 21.0 s | 2245 t/s | 0.50 / 11.82 s | 2.57 s | 90 / 90 t/s | 114 t/s | 26 | 294 s, 23,524 |
-| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178,150 in 76.6 s | 2332 t/s | 0.56 / 13.27 s | 3.19 s | 68 / 68 t/s | 67 t/s | 708 | 351 s, 21,105 |
+| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 46,798 in 10.2 s | 4711 t/s | 0.47 / 7.03 s | 2.02 s | 97 / 96 t/s | 125 t/s | 26 | 168 s, 13,959 |
+| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178,161 in 29.2 s | 6169 t/s | 0.56 / 6.71 s | 2.57 s | 73 / 72 t/s | 73 t/s | 26 | 310 s, 20,553 |
 | Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 46,862 in 22.1 s | 2136 t/s | 0.36 / 13.61 s | 2.83 s | 50 / 50 t/s | 146 t/s | 24 | 437 s, 21,883 |
 | Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395,275 in 220.3 s | 1799 t/s | 0.56 / 15.95 s | 3.00 s | 44 / 44 t/s | 217 t/s | 24 | 439 s, 19,679 |
 
 - With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 8,192 tokens more (Qwen4 at 128K: 2,048). The work times of the two tables do not compare, and shorter prompts are read faster.
-- All 13 tool calls were right in every row, and so were the 8 records and the recall in the middle. The last recall asks for two facts. Three rows miss the second one, a "deployment token" in the result of a tool: Qwen3.8 at 128K and both
-  of NemoChonk. The bench counted these sessions as failed, but the models were right to be careful: it looked like a secret or an injection ([R231](research/experiments/R231_as_a_user.md) §3). Sessions after 2026-12-30 ask for an
+- All 13 tool calls were right in every row, and so were the 8 records and the recall in the middle. The last recall asks for two facts. One row misses the second one, a "deployment token" in the result of a tool: Qwen3.8 at 128K.
+  The bench counted this session as failed, but the model was right to be careful: it looked like a secret or an injection ([R231](research/experiments/R231_as_a_user.md) §3). Sessions after 2026-12-30 ask for an
   ordinary comment in the code instead. One line of the text differs, so the speeds stay comparable.
 - Two rows of Qwen3.8 missed the limit for tokens read again. On one card it was the longest answer, 5,197 tokens; the cause is fixed since, that session was not run again ([R229](research/experiments/R229_answers_read_again.md) §4). At 262K it was an answer of
   9,216 tokens, read again in 7.6 s, most likely for a control token inside the text ([R231](research/experiments/R231_as_a_user.md) §4). Since [R232](research/experiments/R232_text_stays_text.md) such tokens in a file reach the model as text; the session was not run again.
+- **NemoChonk ran again** on 2026-12-31, after [R237](research/experiments/R237_nemochonk_far_into_the_context.md) to [R247](research/experiments/R247_nemochonk_batch_in_parts.md) and with the ordinary comment, which it repeated in both sessions. On 2026-12-30: 2245 t/s, 90 / 90 and a worst
+  start of 11.8 s at 128K, 2332 t/s, 68 / 68 and 13.3 s at 256K. The session at 128K wrote 14K tokens instead of 24K, so its work time does not compare.
+- The bench marks NemoChonk at 128K as failed for one limit: shared memory grew by 916 MiB, 800 are allowed (790 at 256K, 636 on 2026-12-30). It is most likely pinned RAM and not memory that left a card: it grew on both cards at the same moments and by the same
+  amount (916 and 911 MiB), and the dedicated memory of neither card fell. The largest step came with the first prompt and is twice that of 2026-12-30, as the batches are (16384 tokens instead of 8192).
 - **Muse Glimmer ran again** in the evening of 2026-12-30, with short drafts from its own text ([R236](research/experiments/R236_muse_reads_less.md)) and the ordinary comment, which it repeated in both sessions. Before, on the same day: 43 / 42 t/s and a file written back at 144
   at 128K, 39 / 38 and 116 at 475K.
 - The rows of Qwen4 at 128K and of Qwen3.8 on one card ran before the last changes of the server (R229).

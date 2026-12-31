@@ -198,6 +198,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
   to the last part, and check the division for every length on paper (a loop of a few lines); a review found this, not the runs (R247).
 - **Look into the log whether a setting arrived.** `serve.ps1` sets some variables itself and won over the one of the test: a check of the ring with two slots ran with three and passed (R247).
 - **Faster reading can cost writing.** The draft context of MTP got the last 16K tokens of a prompt instead of 30K, the drafts accepted fell from 73% to 67%, and only answers of 400 tokens showed it, not of 100 (R247).
+- **Shared memory that grows by the same amount on both cards is pinned RAM, not a spill.** A spill shows as dedicated memory that falls on one card while its shared memory rises. The benches count all growth of a nearly full card, so look at `memwatch.csv` before
+  blaming a plan (R247).
 - Count the blocks of a launch against the 64 compute units: 48 blocks of 256 threads leave a quarter of the card idle, 192 of 64 do not (R245).
 - **Do not use `hipStreamQuery` to send launches off.** The worker thread of HIP then waits for the end of all work before it encodes the next: 0.15-0.25 ms of idle card. Record an event
   instead (R200). The source of the runtime (ROCm/rocm-systems, `projects/clr/rocclr/device/pal`) explains such things faster than tests.
