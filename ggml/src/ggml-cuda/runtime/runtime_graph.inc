@@ -3452,6 +3452,32 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
     return idx[4] - i;
 }
 
+static const char * ggml_cuda_node_hash_prefix();
+
+// R245: the only reader of node j is a delta net that leaves out the zeros of its q and u
+static bool ggml_cuda_gdp_zeros_unread(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cg, int j) {
+    const ggml_tensor * t = cg->nodes[j];
+    if (ggml_cuda_node_hash_prefix() != nullptr || !ggml_cuda_gdn_single_use(cg, t)) {
+        return false;
+    }
+    for (int k = j + 1; k < std::min(cg->n_nodes, j + 200); k++) {
+        const ggml_tensor * n = cg->nodes[k];
+        if (n->op != GGML_OP_GATED_DELTA_NET) {
+            continue;
+        }
+        for (const ggml_tensor * s : { n->src[0], n->src[2] }) {
+            while (s != t && s != nullptr && s->op == GGML_OP_RESHAPE && ggml_cuda_gdn_single_use(cg, s)) {
+                s = s->src[0];
+            }
+            if (s == t) {
+                return ggml_cuda_gdn_leaves_zeros(n, ctx.device);
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 // R242: q, k or u of the delta net of NemoChonk in a prompt, from the matmul m to the input of the delta net, in one launch:
 //   CONCAT(win, TRANSPOSE(m)) -> SSM_CONV -> UNARY(SILU) -> RMS_NORM -> SCALE [-> PAD]  (k, q)  or  -> PAD  (u)
 // The graph (LLAMA_GDP_APART) keeps m until the chain is over, so the output does not lie on it. Same bits.
@@ -3553,9 +3579,10 @@ static int ggml_cuda_try_gdp_prompt_fuse(ggml_backend_cuda_context * ctx, ggml_c
         ggml_cuda_moe_tail_trace("GDP_PROMPT refused (aliasing)", out);
         return 0;
     }
+    p.zeros = part != GGML_CUDA_GDP_K && !ggml_cuda_gdp_zeros_unread(*ctx, cg, j_out);
     ggml_cuda_gdp_prompt(p, part, ctx->stream());
     ggml_cuda_moe_tail_trace("GDP_PROMPT fused", out);
-    ggml_cuda_fusion_trace("GDP_PROMPT");
+    ggml_cuda_fusion_trace(p.zeros || part == GGML_CUDA_GDP_K ? "GDP_PROMPT" : "GDP_PROMPT_NO_ZEROS");
     return j_out - i;
 }
 

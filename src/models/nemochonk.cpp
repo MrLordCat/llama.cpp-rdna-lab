@@ -965,6 +965,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     }
 
     GGML_ASSERT(ggml_is_contiguous(out) || s == 1);
+    // R245: q and g are padded to r updates, u to d columns, and the view below reads neither the other updates nor the other columns
+    if (out->view_src != nullptr && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
+        ggml_gated_delta_net_set_steps(out->view_src, r, v);
+    }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, gate));

@@ -6406,6 +6406,12 @@ struct ggml_tensor * ggml_gated_delta_net(
     return result;
 }
 
+void ggml_gated_delta_net_set_steps(struct ggml_tensor * gdn, int n_steps, int n_cols) {
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET && gdn->src[0]->ne[2] % n_steps == 0);
+    ggml_set_op_params_i32(gdn, 3, n_steps);
+    ggml_set_op_params_i32(gdn, 4, n_cols);
+}
+
 // D148 (upstream #31669): replay the pending tokens of the previous ubatch before the new ones
 struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_context * ctx,

@@ -455,208 +455,212 @@ gated_delta_net_cuda(const float * __restrict__ q,
     }
 }
 
-// R172 K22: the prefill kernel (non-KDA, S_v 128, no snapshots, no replay) with L lanes per column instead of a
-// wave. The wave-per-column kernel launches H*128 waves (4096 for 32 heads), twice what the GPU holds at once, so its
-// sequential token loop ran in two rounds; here a wave serves 32/L columns. Bit for bit the same values: lane p of a
-// column group holds the rows of the original lanes p + L*j (j < 32/L), each with the original fma chain over its 4
-// rows; warp_reduce_sum's butterfly levels 16 .. L pair original lanes inside one lane (j ^ o/L), so they are done in
-// registers in the same order, the levels below L stay shuffles. The next token's inputs are loaded while the
-// current one is computed.
-template <int L, int NV>
-static __device__ __forceinline__ float gdn_lanes_reduce(float (&x)[NV]) {
-#pragma unroll
-    for (int o = 16; o >= L; o >>= 1) {
-        float y[NV];
-#pragma unroll
-        for (int j = 0; j < NV; j++) {
-            y[j] = gdn_opaque(x[j] + x[j ^ (o / L)]);
-        }
-#pragma unroll
-        for (int j = 0; j < NV; j++) {
-            x[j] = y[j];
-        }
-    }
-    float r = x[0];
-#pragma unroll
-    for (int o = L / 2; o > 0; o >>= 1) {
-        r += __shfl_xor_sync(0xffffffff, r, o, L);
-    }
-    return r;
+// R245: the prompt kernel, S_v 128, no snapshots, no replay. A token has STEPS updates: the first one decays the state, the last one is read out
+// (ggml_gated_delta_net_set_steps), and only COLS columns of v, state and output are in use, the others are zero. 1 and 128 is the plain net.
+// Bit for bit the values of gated_delta_net_cuda: 32 sums of 4 rows each, added in the order of warp_reduce_sum. 8 lanes hold a column, each lane
+// four of its sums: 2 m and 2 m + 1, which it loads as one, and those 16 further on. So the first level of the additions and the last one stay in
+// the lane, and the three between them exchange two values. A wave per column, as above, needs more waves than the card holds at once (R172).
+// The inputs of the next token are on their way while one is computed. No branch around a load: behind it the compiler waits for all loads, also for those that
+// have just been sent. Without it the kernel for 3 updates takes a fifth less time
+struct gdn_prompt_args {
+    const float * q, * k, * v, * g, * b, * s;  // s may be state
+    float *       attn;
+    float *       state;
+    int64_t       sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3;  // floats from head to head, update to update, sequence to sequence
+    uint3         h_k, seq_k;  // to divide by: heads of q and k, sequences per sequence of q and k
+    int           h;
+    int           n_tok;
+    float         scale;
+};
+
+static constexpr int GDN_PROMPT_THREADS = 64;
+static constexpr int GDN_PROMPT_LANES   = 8;
+
+// x + the x of the lane whose index differs in the bit O
+template <int O>
+static __device__ __forceinline__ float gdn_prompt_add(const float x) {
+#if defined(GGML_USE_HIP) && defined(RDNA4)
+    const int v = __builtin_bit_cast(int, x);
+    return gdn_opaque(x + __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xf, 0xf, true)));  // row_xmask: one instruction with the sum
+#else
+    return gdn_opaque(x + __shfl_xor_sync(0xffffffff, x, O, WARP_SIZE));
+#endif
 }
 
-template <int L, bool fast_exp_t>
-__global__ void __launch_bounds__(128, 1)
-gated_delta_net_lanes_cuda(const float * __restrict__ q,
-                           const float * __restrict__ k,
-                           const float * __restrict__ v,
-                           const float * __restrict__ g,
-                           const float * __restrict__ beta,
-                           const float *              curr_state,  // may be state_out (K11)
-                           float *       __restrict__ attn_out,
-                           float *                    state_out,
-                           int64_t H, int64_t n_tokens,
-                           int64_t sq1, int64_t sq2, int64_t sq3,
-                           int64_t sv1, int64_t sv2, int64_t sv3,
-                           int64_t sb1, int64_t sb2, int64_t sb3,
-                           const uint3 neqk1_magic, const uint3 rq3_magic, float scale) {
-    constexpr int S_v = 128;
-    constexpr int NV  = 32 / L;   // original lanes per lane
-    constexpr int R   = S_v / 32; // rows per original lane
-    constexpr int CPB = 4 * 32 / L; // columns per block of 4 waves
-    const uint32_t h_idx    = blockIdx.x;
-    const uint32_t sequence = blockIdx.y;
-    const int      tid      = threadIdx.y * 32 + threadIdx.x;
-    const int      lane     = tid % L;
-    const int      col      = blockIdx.z * CPB + tid / L;
+static __device__ __forceinline__ float gdn_prompt_sum(const float (&x)[4]) {
+    float a = gdn_opaque(x[0] + x[2]);
+    float b = gdn_opaque(x[1] + x[3]);
+    a = gdn_prompt_add<4>(a);
+    b = gdn_prompt_add<4>(b);
+    a = gdn_prompt_add<2>(a);
+    b = gdn_prompt_add<2>(b);
+    a = gdn_prompt_add<1>(a);
+    b = gdn_prompt_add<1>(b);
+    return gdn_opaque(a + b);
+}
 
-    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
-    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
-
-    const int64_t state_offset = (sequence * H + h_idx) * S_v * S_v + col * S_v;
-    const float * cs = curr_state + state_offset;
-    float *       so = state_out + state_offset;
-
-    float s[NV][R];
-#pragma unroll
-    for (int j = 0; j < NV; j++) {
-#pragma unroll
-        for (int r = 0; r < R; r++) {
-            s[j][r] = cs[r * 32 + j * L + lane];
-        }
-    }
-
-    float * attn = attn_out + (sequence * n_tokens * H + h_idx) * S_v;
-
-    const float * q_t  = q + iq3 * sq3 + iq1 * sq1;
-    const float * k_t  = k + iq3 * sq3 + iq1 * sq1;
-    const float * v_t  = v + sequence * sv3 + h_idx * sv1 + col;
-    const int64_t gb   = sequence * sb3 + h_idx * sb1;
-    const float * g_t  = g + gb;
-    const float * b_t  = beta + gb;
-
-    float kn[NV][R];
-    float qn[NV][R];
-    float vn;
-    float gn;
-    float bn;
-    auto load = [&](const int64_t t) {
-#pragma unroll
-        for (int j = 0; j < NV; j++) {
-#pragma unroll
-            for (int r = 0; r < R; r++) {
-                kn[j][r] = k_t[t * sq2 + r * 32 + j * L + lane];
-                qn[j][r] = q_t[t * sq2 + r * 32 + j * L + lane];
-            }
-        }
-        vn = v_t[t * sv2];
-        gn = g_t[t * sb2];
-        bn = b_t[t * sb2];
+template <int STEPS, int COLS, bool fast_exp_t>
+static __global__ void __launch_bounds__(GDN_PROMPT_THREADS, 1) gdn_prompt_kernel(const gdn_prompt_args a) {
+    constexpr int S = 128;
+    constexpr int M = 4;  // sums of a lane
+    constexpr int R = 4;  // rows of a sum
+    struct part { float x[M][R]; };
+    struct inputs {
+        part  k[STEPS], q;
+        float v[STEPS], b[STEPS], g;
     };
-    load(0);
+    const int h    = blockIdx.x;
+    const int seq  = blockIdx.y;
+    const int tid  = threadIdx.y * WARP_SIZE + threadIdx.x;
+    const int lane = tid % GDN_PROMPT_LANES;
+    const int col  = blockIdx.z * (GDN_PROMPT_THREADS / GDN_PROMPT_LANES) + tid / GDN_PROMPT_LANES;
 
-    for (int64_t t = 0; t < n_tokens; t++) {
-        float kc[NV][R];
-        float qc[NV][R];
-#pragma unroll
-        for (int j = 0; j < NV; j++) {
-#pragma unroll
-            for (int r = 0; r < R; r++) {
-                kc[j][r] = kn[j][r];
-                qc[j][r] = qn[j][r];
-            }
-        }
-        const float v_col    = vn;
-        const float g_in     = gn;
-        const float beta_val = bn;
-        if (t + 1 < n_tokens) {
-            load(t + 1);
-        }
-
-        const float g_val = ggml_gdn_exp<fast_exp_t>(g_in);
-
-        float kv[NV];
-#pragma unroll
-        for (int j = 0; j < NV; j++) {
-            float a = 0.0f;
-#pragma unroll
-            for (int r = 0; r < R; r++) {
-                a = fmaf(s[j][r], kc[j][r], a);
-            }
-            kv[j] = gdn_opaque(a);
-        }
-        const float kv_col    = gdn_lanes_reduce<L, NV>(kv);
-        const float delta_col = fmaf(-g_val, kv_col, v_col) * beta_val;
-
-        float at[NV];
-#pragma unroll
-        for (int j = 0; j < NV; j++) {
-            float a = 0.0f;
-#pragma unroll
-            for (int r = 0; r < R; r++) {
-                const float s_next = fmaf(kc[j][r], delta_col, g_val * s[j][r]);
-                s[j][r] = s_next;
-                a = fmaf(s_next, qc[j][r], a);
-            }
-            at[j] = gdn_opaque(a);
-        }
-        const float attn_col = gdn_lanes_reduce<L, NV>(at);
-        if (lane == 0) {
-            attn[col] = attn_col * scale;
-        }
-        attn += S_v * H;
-    }
-
-#pragma unroll
-    for (int j = 0; j < NV; j++) {
+    const auto read = [&](part & y, const float * x) {
 #pragma unroll
         for (int r = 0; r < R; r++) {
-            so[r * 32 + j * L + lane] = s[j][r];
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+                y.x[m][r] = x[r * 32 + m / 2 * 16 + lane * 2 + m % 2];
+            }
         }
+    };
+    const auto write = [&](float * y, const part & x) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+                y[r * 32 + m / 2 * 16 + lane * 2 + m % 2] = x.x[m][r];
+            }
+        }
+    };
+
+    const int64_t at_k = fastdiv((uint32_t) seq, a.seq_k) * a.sq3 + fastmodulo((uint32_t) h, a.h_k) * a.sq1;
+    const int64_t at_v = seq * a.sv3 + h * a.sv1 + col;
+    const int64_t at_b = seq * a.sb3 + h * a.sb1;
+    const auto load = [&](inputs & x, const int t) {
+        const int64_t u = (int64_t) t * STEPS;
+#pragma unroll
+        for (int i = 0; i < STEPS; i++) {
+            read(x.k[i], a.k + at_k + (u + i) * a.sq2);
+            x.v[i] = a.v[at_v + (u + i) * a.sv2];
+            x.b[i] = a.b[at_b + (u + i) * a.sb2];
+        }
+        read(x.q, a.q + at_k + (u + STEPS - 1) * a.sq2);
+        x.g = a.g[at_b + u * a.sb2];
+        asm volatile("" ::: "memory");  // else the compiler moves loads up into the token before, and a third set of inputs fills the registers
+    };
+
+    const int64_t at_s = ((int64_t) (seq * a.h + h) * S + col) * S;
+    part s;
+    read(s, a.s + at_s);
+
+    const auto dot = [&](const part & x) {
+        float y[M];
+#pragma unroll
+        for (int m = 0; m < M; m++) {
+            float z = 0.0f;
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                z = fmaf(s.x[m][r], x.x[m][r], z);
+            }
+            y[m] = gdn_opaque(z);
+        }
+        return gdn_prompt_sum(y);
+    };
+    float * attn = a.attn + (((int64_t) seq * a.n_tok * STEPS + STEPS - 1) * a.h + h) * S + col;
+    const auto token = [&](const inputs & x) {
+        const float g = ggml_gdn_exp<fast_exp_t>(x.g);
+#pragma unroll
+        for (int i = 0; i < STEPS; i++) {
+            const float kv = dot(x.k[i]);
+            const float d  = fmaf(i == 0 ? -g : -1.0f, kv, x.v[i]) * x.b[i];
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    s.x[m][r] = fmaf(x.k[i].x[m][r], d, i == 0 ? g * s.x[m][r] : s.x[m][r]);
+                }
+            }
+        }
+        const float y = dot(x.q);
+        if (lane == 0) {
+            *attn = y * a.scale;
+        }
+        attn += (int64_t) STEPS * a.h * S;
+    };
+
+    // two buffers in turn; behind the last token it is loaded once more
+    const int last = a.n_tok - 1;
+    inputs even, odd;
+    load(even, 0);
+    load(odd, min(1, last));
+    int t = 0;
+#pragma unroll 1
+    for (; t < last; t += 2) {
+        token(even);
+        load(even, min(t + 2, last));
+        token(odd);
+        load(odd, min(t + 3, last));
+    }
+    if (t == last) {
+        token(even);
+    }
+
+    write(a.state + at_s, s);
+    if (COLS < S && a.state != a.s) {
+        part z;
+        read(z, a.s + at_s + (int64_t) COLS * S);
+        write(a.state + at_s + (int64_t) COLS * S, z);
     }
 }
 
-// GGML_CUDA_GDN_LANES: lanes per column of the K22 prefill kernel (4, 8 or 16; default 8), 0 for the old kernel
-static int ggml_cuda_gdn_lanes() {
-    static const int n = [] {
-        const char * e = getenv("GGML_CUDA_GDN_LANES");
-        const int v = e != nullptr ? atoi(e) : 8;
-        return v == 4 || v == 8 || v == 16 ? v : 0;
-    }();
-    return n;
-}
-
-static void launch_gated_delta_net_lanes(int lanes, bool fast_exp,
-        const float * q_d, const float * k_d, const float * v_d, const float * g_d, const float * b_d,
-        const float * s_d, float * attn_d, float * state_d,
-        int64_t H, int64_t n_tokens, int64_t n_seqs,
-        int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
-        int64_t sb1, int64_t sb2, int64_t sb3, int64_t neqk1, int64_t rq3, float scale, cudaStream_t stream) {
-    const uint3 neqk1_magic = init_fastdiv_values(neqk1);
-    const uint3 rq3_magic   = init_fastdiv_values(rq3);
-    const dim3  block_dims(32, 4, 1);
-    const dim3  grid_dims(H, n_seqs, 128 / (4 * 32 / lanes));
-#define R172_GDN_LANES(L, FE) gated_delta_net_lanes_cuda<L, FE><<<grid_dims, block_dims, 0, stream>>>( \
-        q_d, k_d, v_d, g_d, b_d, s_d, attn_d, state_d, H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, \
-        neqk1_magic, rq3_magic, scale)
-    switch (lanes * 2 + (fast_exp ? 1 : 0)) {
-        case  8: R172_GDN_LANES( 4, false); break;
-        case  9: R172_GDN_LANES( 4, true);  break;
-        case 16: R172_GDN_LANES( 8, false); break;
-        case 17: R172_GDN_LANES( 8, true);  break;
-        case 32: R172_GDN_LANES(16, false); break;
-        case 33: R172_GDN_LANES(16, true);  break;
-        default: GGML_ABORT("fatal error");
+template <int STEPS, int COLS>
+static void gdn_prompt_launch(const gdn_prompt_args & a, const int n_seq, const bool fast_exp, cudaStream_t stream) {
+    const dim3 grid(a.h, n_seq, COLS / (GDN_PROMPT_THREADS / GDN_PROMPT_LANES));
+    const dim3 block(WARP_SIZE, GDN_PROMPT_THREADS / WARP_SIZE);
+    if (fast_exp) {
+        gdn_prompt_kernel<STEPS, COLS, true><<<grid, block, 0, stream>>>(a);
+    } else {
+        gdn_prompt_kernel<STEPS, COLS, false><<<grid, block, 0, stream>>>(a);
     }
-#undef R172_GDN_LANES
     CUDA_CHECK(cudaGetLastError());
 }
 
-// GGML_CUDA_GDN_VERIFY=1 (diagnostic, graphs not captured): the K22 kernel also runs into a scratch buffer before
+// GGML_CUDA_GDN_PROMPT=0: the kernel with a wave per column for prompts too
+static bool gdn_prompt_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_GDN_PROMPT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// GGML_CUDA_GDN_VERIFY=1 (diagnostic, graphs not captured): the prompt kernel also runs into a scratch buffer before
 // the old kernel and both outputs are compared bit for bit
-static __global__ void gdn_verify_cmp(const float * a, const float * b, int64_t n, unsigned int * bad) {
+static bool gdn_prompt_verify() {
+    static const bool on = getenv("GGML_CUDA_GDN_VERIFY") != nullptr;
+    return on;
+}
+
+static bool gdn_prompt_supported(const ggml_tensor * gdn, int device) {
+    return gdn_prompt_enabled() && gdn->src[3]->ne[0] == 1 && ggml_get_op_params_i32(gdn, 0) == 0 && gdn->src[6] == nullptr &&
+           gdn->src[2]->ne[0] == 128 && gdn->src[2]->ne[2] >= 2 && WARP_SIZE == 32 && ggml_cuda_info().devices[device].warp_size == WARP_SIZE;
+}
+
+// the promise of ggml_gated_delta_net_set_steps that gdn_prompt_kernel<3, 64> makes use of
+static bool gdn_prompt_three(const ggml_tensor * gdn) {
+    return ggml_get_op_params_i32(gdn, 3) == 3 && ggml_get_op_params_i32(gdn, 4) == 64 && gdn->src[2]->ne[2] % 3 == 0;
+}
+
+bool ggml_cuda_gdn_leaves_zeros(const ggml_tensor * gdn, int device) {
+    return gdn_prompt_supported(gdn, device) && gdn_prompt_three(gdn) && !gdn_prompt_verify();
+}
+
+// row: values per update; only the first `cols` of 128 columns of the last of `steps` updates count
+static __global__ void gdn_verify_cmp(const float * a, const float * b, int64_t n, unsigned int * bad, int64_t row, int steps, int cols) {
     unsigned int c = 0;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        c += __float_as_uint(a[i]) != __float_as_uint(b[i]);
+        c += i % 128 < cols && i / row % steps == steps - 1 && __float_as_uint(a[i]) != __float_as_uint(b[i]);
     }
     if (c != 0) {
         atomicAdd(bad, c);
@@ -1076,35 +1080,42 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
     ctx.gdn_state_out  = nullptr;
     GGML_ASSERT(rep.state_out == nullptr || !keep_intermediates);
 
-    // R172 K22: the prefill kernel with L lanes per column (see gated_delta_net_lanes_cuda)
-    const int lanes = ggml_cuda_gdn_lanes();
-    if (lanes != 0 && !kda && !keep_intermediates && rep.n_rep == nullptr && S_v == 128 && n_tokens >= 2 &&
-            ggml_cuda_info().devices[ctx.device].warp_size == 32) {
+    if (gdn_prompt_supported(dst, ctx.device)) {
         const bool    fast_exp = ggml_env_i64("GGML_GDN_FAST_EXP", 0, 0, 1) == 1;
         const int64_t n_attn   = S_v * H * n_tokens * n_seqs;
         const int64_t n_state  = S_v * S_v * H * n_seqs;
         float *       state_d  = rep.state_out != nullptr ? rep.state_out : dst_d + n_attn;
-        static const bool verify = getenv("GGML_CUDA_GDN_VERIFY") != nullptr;
+        const bool    verify   = gdn_prompt_verify();
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (verify) {
             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
         }
+        const bool    three    = gdn_prompt_three(dst);
+        const int     steps    = three ? 3 : 1;
+        const int     cols     = three ? 64 : 128;
+        const auto launch = [&](float * attn, float * state) {
+            const gdn_prompt_args a = { q_d, k_d, v_d, g_d, b_d, s_d, attn, state, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                init_fastdiv_values(neqk1), init_fastdiv_values(rq3), (int) H, (int) (n_tokens / steps), scale };
+            if (three) {
+                gdn_prompt_launch<3, 64>(a, (int) n_seqs, fast_exp, stream);
+            } else {
+                gdn_prompt_launch<1, 128>(a, (int) n_seqs, fast_exp, stream);
+            }
+        };
         if (!verify || capture != cudaStreamCaptureStatusNone) {
-            launch_gated_delta_net_lanes(lanes, fast_exp, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-                H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, stream);
+            launch(dst_d, state_d);
             return;
         }
-        // verify: K22 into scratch first (the old kernel may write the state over its source), then the old kernel
+        // verify: the prompt kernel into scratch first (the old kernel may write the state over its source), then the old kernel
         ggml_cuda_pool_alloc<float> scratch(ctx.pool(), n_attn + n_state);
-        launch_gated_delta_net_lanes(lanes, fast_exp, q_d, k_d, v_d, g_d, b_d, s_d, scratch.ptr, scratch.ptr + n_attn,
-            H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, stream);
+        launch(scratch.ptr, scratch.ptr + n_attn);
         launch_gated_delta_net<false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
             S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
             sb1, sb2, sb3, neqk1, rq3, scale, rep, stream);
         ggml_cuda_pool_alloc<unsigned int> bad(ctx.pool(), 2);
         CUDA_CHECK(cudaMemsetAsync(bad.ptr, 0, 2 * sizeof(unsigned int), stream));
-        gdn_verify_cmp<<<256, 256, 0, stream>>>(dst_d, scratch.ptr, n_attn, bad.ptr);
-        gdn_verify_cmp<<<256, 256, 0, stream>>>(state_d, scratch.ptr + n_attn, n_state, bad.ptr + 1);
+        gdn_verify_cmp<<<256, 256, 0, stream>>>(dst_d, scratch.ptr, n_attn, bad.ptr, S_v * H, steps, cols);
+        gdn_verify_cmp<<<256, 256, 0, stream>>>(state_d, scratch.ptr + n_attn, n_state, bad.ptr + 1, n_state, 1, S_v);
         unsigned int h_bad[2];
         CUDA_CHECK(cudaMemcpyAsync(h_bad, bad.ptr, sizeof(h_bad), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1113,8 +1124,8 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
         calls++;
         total += h_bad[0] + h_bad[1];
         if (h_bad[0] + h_bad[1] != 0 || calls % 64 == 1) {
-            GGML_LOG_INFO("R172 K22 verify: lanes=%d n_tokens=%lld attn_bad=%u state_bad=%u (calls=%d, bad total=%llu)\n",
-                          lanes, (long long) n_tokens, h_bad[0], h_bad[1], calls, total);
+            GGML_LOG_INFO("R245 verify: steps=%d n_updates=%lld attn_bad=%u state_bad=%u (calls=%d, bad total=%llu)\n",
+                          steps, (long long) n_tokens, h_bad[0], h_bad[1], calls, total);
         }
         return;
     }

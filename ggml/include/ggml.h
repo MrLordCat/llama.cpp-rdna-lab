@@ -2561,6 +2561,11 @@ extern "C" {
             struct ggml_tensor  * state,
             bool                  keep_intermediates);
 
+    // R245: a promise about the inputs of a net with several updates per token, so that a backend may leave out what is known:
+    // of every n_steps updates only the first one has a gate other than 0 and only the last one a q other than 0 and an output that is read;
+    // from column n_cols on v and the state are 0, and nobody reads the output
+    GGML_API void ggml_gated_delta_net_set_steps(struct ggml_tensor * gdn, int n_steps, int n_cols);
+
     // D148 (upstream #31669): gated delta net with an optional replay of pending tokens.
     // replay (set all of pend_k, pend_v, pend_gb and n_rep, or none): first runs the pending tokens of the
     // previous ubatch, so that a rollback only drops pending tokens instead of restoring a snapshot

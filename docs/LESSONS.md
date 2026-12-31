@@ -189,6 +189,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - **A kernel that copies over PCIe needs few workgroups.** 512 of them took the wave slots of the card and only waited in them; 8 fill the link as well, and the graph beside it runs on (R240, R244).
 - To keep a scratch tensor alive, name the last node of its in-place chain as an unread source, not the first: a second reader of the first one stops the chain, and the memory doubles. Such a source also stops every fusion that counts
   readers. Speed alone did not show that, a comparison of the bits did (R244).
+- **No branch around a load in a kernel's loop.** Where the paths meet, the compiler waits for all loads, also for those it has just sent. Clamp the index and load the last item once more: a fifth less time (R245).
+- **Loads that are sent ahead need a barrier behind them** (`asm volatile("" ::: "memory")`). Without it the compiler moved them up, a third set of inputs was alive, and 256 registers overflowed: 9.4 instead of 7.4 ms. Look at `.vgpr_count` and
+  `.vgpr_spill_count` of `-S` after every change of a kernel; that needs no run (R245).
+- Count the blocks of a launch against the 64 compute units: 48 blocks of 256 threads leave a quarter of the card idle, 192 of 64 do not (R245).
 - **Do not use `hipStreamQuery` to send launches off.** The worker thread of HIP then waits for the end of all work before it encodes the next: 0.15-0.25 ms of idle card. Record an event
   instead (R200). The source of the runtime (ROCm/rocm-systems, `projects/clr/rocclr/device/pal`) explains such things faster than tests.
 - **`hipStreamQuery` does not tell when work has ended either.** It said "not ready" in 81 of 82 cases where everything was done. Launch the mark kernel of R200 behind the work and read its word (`ggml_backend_cuda_idle`, R228).

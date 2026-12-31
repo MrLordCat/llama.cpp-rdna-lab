@@ -61,6 +61,7 @@ struct ggml_cuda_gdp_prompt_args {
     int   rows = 0, r = 0, n_tok = 0;
     int   ncols = 0;  // d, as above
     float eps = 0.0f, scale = 1.0f;
+    bool  zeros = true;  // R245: false: the zeros of q and u are not written, their reader leaves them out
 };
 void ggml_cuda_gdp_prompt(const ggml_cuda_gdp_prompt_args & a, ggml_cuda_gdp_part part, cudaStream_t stream);
 // one_block: dst may lie on the inputs of another token; for up to that many tokens

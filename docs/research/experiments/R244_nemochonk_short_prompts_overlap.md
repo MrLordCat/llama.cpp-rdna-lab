@@ -73,6 +73,6 @@ No KLD: the bits are the same. Agent sessions were not run, the NemoChonk number
 
 ## Next
 
-1. The delta net computes what is known to be zero or is thrown away (R243, section 6): 5 to 11% at most on two cards, about half of that looks possible to me, not measured. Same bits.
+1. Done in [R245](R245_delta_net_prompt_kernel.md): the delta net without its zeros, 3.5 to 6% on two cards, 1 to 2% on one.
 2. The card is the limit of short prompts now. Its kernels for them are the 8-bit ones of R195, because CPU and card have to give the same bits; the f16 kernel of R241 is faster but rounds differently.
 3. Last: the search for the error of the early transfer (R242, section 6), 15 to 20 minutes of runs.

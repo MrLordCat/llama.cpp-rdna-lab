@@ -119,8 +119,14 @@ static __global__ void __launch_bounds__(GDP_PROMPT_WARPS * WARP_SIZE, 1) gdp_pr
         if constexpr (part == GGML_CUDA_GDP_U) {
             float * out = a.out + (t * a.rows + row) * d + lane;
 #pragma unroll
-            for (int p = 0; p < d / WARP_SIZE; ++p) {
-                out[p * WARP_SIZE] = p < P ? y[p] : 0.0f;
+            for (int p = 0; p < P; ++p) {
+                out[p * WARP_SIZE] = y[p];
+            }
+            if (a.zeros) {
+#pragma unroll
+                for (int p = P; p < d / WARP_SIZE; ++p) {
+                    out[p * WARP_SIZE] = 0.0f;
+                }
             }
         } else {
             // gdp_rms_scale: the sums of the warps of a block, added by its lanes 0 to 3
@@ -138,7 +144,7 @@ static __global__ void __launch_bounds__(GDP_PROMPT_WARPS * WARP_SIZE, 1) gdp_pr
                 if constexpr (part == GGML_CUDA_GDP_K) {
                     a.out[(t * a.rows + row) * d + p * WARP_SIZE + lane] = z;
                 } else {
-                    for (int u = 0; u < a.r; ++u) {
+                    for (int u = a.zeros ? 0 : a.r - 1; u < a.r; ++u) {
                         a.out[((t * a.r + u) * a.rows + row) * d + p * WARP_SIZE + lane] = u == a.r - 1 ? z : 0.0f;
                     }
                 }

@@ -1406,6 +1406,8 @@ and the stamps; Vulkan with its perf logger:
 | FlashAttention | | | -22 ms |
 | total | | | 2252 against 2067 ms |
 
+(Replaced by the kernel of [R245](R245_delta_net_prompt_kernel.md) on 2026-12-31, `GGML_CUDA_GDN_LANES` is gone.)
+
 **K22: the GDN prefill kernel.** `gated_delta_net_cuda` gives every state column its own wave, so 32 heads x 128
 columns make 4096 waves. That is about twice what the two SIMDs per CU hold at once, so the sequential
 1024-token loop ran in two rounds. Vulkan's shader uses 8 lanes per column.
