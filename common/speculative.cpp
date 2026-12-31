@@ -1593,7 +1593,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             std::vector<llama_pos> first_added_pos(n_seq, -1);
             int32_t device_first_row = -1;
 
-            for (int k = 0; k < n_tokens; ++k) {
+            // R247: a draft context smaller than the one of the target (R207) takes the end of a long batch: one of nemochonk on one card
+            // (32768 tokens) is as long as the whole draft context. An eighth stays free for the answer. Not less than that: with half of
+            // the cells 67% of the drafts were accepted instead of 73%
+            const int32_t n_rows_dft = (int32_t) (llama_n_ctx_seq(ctx_dft) - llama_n_ctx_seq(ctx_dft)/8);
+            const int32_t k_first    = !chain_heads && n_seq == 1 && llama_n_ctx_seq(ctx_dft) < llama_n_ctx_seq(ctx_tgt) ?
+                    std::max(0, n_tokens - n_rows_dft) : 0;
+
+            for (int k = k_first; k < n_tokens; ++k) {
                 GGML_ASSERT(batch_in.n_seq_id[k] == 1);
                 const llama_seq_id seq_id = batch_in.seq_id[k][0];
                 if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {

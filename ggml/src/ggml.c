@@ -3463,6 +3463,12 @@ struct ggml_tensor * ggml_mul_mat_id(
     return result;
 }
 
+void ggml_mul_mat_id_set_part(struct ggml_tensor * mm, int n_batch, bool more) {
+    GGML_ASSERT(mm->op == GGML_OP_MUL_MAT_ID && n_batch >= mm->ne[2]);
+    ggml_set_op_params_i32(mm, 2, n_batch);
+    ggml_set_op_params_i32(mm, 3, more ? 1 : 0);
+}
+
 // ggml_out_prod
 
 static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {

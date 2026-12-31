@@ -889,14 +889,15 @@ static bool ggml_cuda_moe_prompt_enabled() {
 // that. So batches above 8192 tokens get what the kernels need. 0 = t is no such tensor. A node that is computed
 // on its own after all would write past the end: ggml_cuda_mul_mat_id refuses it.
 static size_t ggml_cuda_moe_hidden_size(int device, const ggml_tensor * t) {
-    if (t->ne[2] <= 8192 || t->ne[3] != 1 || t->type != GGML_TYPE_F32 || !ggml_cuda_moe_prompt_enabled()) {
+    if (t->ne[2] <= 32 || t->ne[3] != 1 || t->type != GGML_TYPE_F32 || !ggml_cuda_moe_prompt_enabled()) {
         return 0;
     }
     const ggml_tensor * up = t;
     for (int k = 0; k < 5 && up != nullptr && (up->op == GGML_OP_SCALE || up->op == GGML_OP_UNARY || up->op == GGML_OP_SQR); k++) {
         up = up->src[0];
     }
-    if (up == nullptr || up->op != GGML_OP_MUL_MAT_ID || up->src[0]->type != GGML_TYPE_MXFP4 || up->src[0]->ne[1] <= up->src[0]->ne[0] ||
+    // R247: or a part of such a batch
+    if (up == nullptr || up->op != GGML_OP_MUL_MAT_ID || std::max<int64_t>(t->ne[2], ggml_get_op_params_i32(up, 2)) <= 8192 || up->src[0]->type != GGML_TYPE_MXFP4 || up->src[0]->ne[1] <= up->src[0]->ne[0] ||
             !ggml_are_same_shape(t, up) || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) {
         return 0;
     }

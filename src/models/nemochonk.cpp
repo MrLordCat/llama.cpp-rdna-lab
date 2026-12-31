@@ -14,6 +14,7 @@
 #include "llama-memory-recurrent.h"
 #include "llama-tp.h"
 
+#include <numeric>
 #include <algorithm>
 
 // updates of the delta net per token
@@ -252,6 +253,97 @@ static bool nemochonk_streams_early_prompt(int64_t n_tokens) {
     return on && n_tokens > 32;
 }
 
+// R247: with the experts in RAM or in the file all of them cross the link once per batch, 1.7 GB a layer, and that is the limit of one card.
+// So where batches may be above 16384 tokens, one goes through each layer in parts of about 8192: the experts of all parts first, one after
+// another from the same copy, then the rest of the layer part by part. A part needs the scratch of 8192 tokens, only the residual is as long
+// as the batch. LLAMA_PROMPT_PART=N: parts of N tokens for every batch above that, 0: no parts
+int64_t llama_nemochonk_part_tokens(uint32_t n_ubatch) {
+    static const int64_t set = [] {
+        const char * value = getenv("LLAMA_PROMPT_PART");
+        return value == nullptr || value[0] == '\0' ? (int64_t) -1 : (int64_t) atoll(value);
+    }();
+    return set >= 0 ? set : n_ubatch > 16384 ? 8192 : 0;
+}
+
+// the matrices of the experts serve more than one part (experts: the result of build_moe_ffn)
+static void nemochonk_set_part(ggml_tensor * experts, int64_t n_batch, bool more) {
+    ggml_tensor * mul = experts;
+    while (mul != nullptr && (mul->op == GGML_OP_ADD || mul->op == GGML_OP_VIEW)) {
+        mul = mul->src[0];
+    }
+    GGML_ASSERT(mul != nullptr && mul->op == GGML_OP_MUL && mul->src[0]->op == GGML_OP_MUL_MAT_ID);
+    ggml_tensor * down = mul->src[0];
+    ggml_tensor * up   = down->src[1];
+    while (up->op != GGML_OP_MUL_MAT_ID) {
+        up = up->src[0];
+        GGML_ASSERT(up != nullptr);
+    }
+    ggml_mul_mat_id_set_part(up,   (int) n_batch, more);
+    ggml_mul_mat_id_set_part(down, (int) n_batch, more);
+}
+
+// the output rows of each part, counted from its first token
+class llama_model_nemochonk::graph::llm_graph_input_part_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_part_rows(const std::vector<part> & parts, uint32_t n_outputs, const llama_ubatch & ubatch) : n_tokens(ubatch.n_tokens), n_outputs(n_outputs) {
+        for (const auto & p : parts) {
+            first.push_back(p.t0);
+        }
+        first.push_back(n_tokens);
+        count = counts(ubatch, n_outputs);
+        ids.resize(parts.size());
+    }
+    virtual ~llm_graph_input_part_rows() = default;
+
+    std::vector<int64_t> counts(const llama_ubatch & ubatch, uint32_t n_out) const {
+        const size_t n = first.size() - 1;
+        std::vector<int64_t> res(n, 0);
+        int64_t sum = 0;
+        for (size_t ip = 0; ip < n && ubatch.output != nullptr; ++ip) {
+            for (int64_t i = first[ip]; i < first[ip + 1]; ++i) {
+                res[ip] += ubatch.output[i] != 0;
+            }
+            sum += res[ip];
+        }
+        if (sum != (int64_t) n_out) {  // a reserve, or all rows
+            int64_t rest = n_out;
+            for (size_t ip = n; ip-- > 0;) {
+                res[ip] = std::min(rest, first[ip + 1] - first[ip]);
+                rest   -= res[ip];
+            }
+        }
+        return res;
+    }
+
+    void set_input(const llama_ubatch * ubatch) override {
+        for (size_t ip = 0; ip < ids.size(); ++ip) {
+            if (ids[ip] == nullptr || count[ip] == 0) {
+                continue;
+            }
+            GGML_ASSERT(ggml_backend_buffer_is_host(ids[ip]->buffer));
+            int32_t * data = (int32_t *) ids[ip]->data;
+            const bool all = count[ip] == first[ip + 1] - first[ip];
+            int64_t n = 0;
+            for (int64_t i = first[ip]; i < first[ip + 1]; ++i) {
+                if (all || ubatch->output[i]) {
+                    data[n++] = (int32_t) (i - first[ip]);
+                }
+            }
+            GGML_ASSERT(n == count[ip]);
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.ubatch.n_tokens == n_tokens && params.n_outputs == n_outputs && counts(params.ubatch, n_outputs) == count;
+    }
+
+    const uint32_t             n_tokens;
+    const uint32_t             n_outputs;
+    std::vector<int64_t>       first;  // token of each part, and the end
+    std::vector<int64_t>       count;
+    std::vector<ggml_tensor *> ids;    // I32 [count]
+};
+
 llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
@@ -269,32 +361,78 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
 
     auto * inp = build_inp_mem_hybrid();
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
-
-    // the residual: [n_stream, n_embd*n_tokens], every stream starts as the embedding
-    ggml_tensor * streams = ggml_repeat_4d(ctx0,
-            ggml_reshape_2d(ctx0, inpL, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
-    cb(streams, "hc_init", -1);
-
-    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        ggml_tensor * sum = build_lora_mm(weights, streams);
-        sum = ggml_reshape_2d(ctx0, sum, n_embd, streams->ne[1]/n_embd);
-        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
-    };
-    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update, ggml_tensor * mixed) {
-        ggml_tensor * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
-        ggml_tensor * u = ggml_reshape_2d(ctx0, update,  1, streams->ne[1]);
-        streams = ggml_add(ctx0, mixed ? mixed : build_lora_mm(mix, streams), build_lora_mm(w, u));
-    };
     // R189: a small batch mixes the streams for the next write as soon as they are written, before the block between the two
     // writes. A backend can then do write, mix and read in one step. R246: a prompt too
     const bool streams_prompt = nemochonk_streams_early_prompt(n_tokens);
     const bool mix_early      = n_tokens <= 32 || streams_prompt;
-    auto mix_now = [&](ggml_tensor * mix) -> ggml_tensor * {
+
+    // R247: a slice of attention and a tile of the matrix kernels (1024 tokens) do not cross the border of two parts. A rest is computed by
+    // other kernels, so this way the parts give the bits of the whole batch. The last part takes the rest along: a part of a few tokens
+    // would be built like a decode batch. No part is longer than the ones of a full batch, which the buffers are reserved for
+    std::vector<int64_t> part_len = { n_tokens };
+    {
+        const int64_t len   = llama_nemochonk_part_tokens(cparams.n_ubatch);
+        const int64_t chunk = llama_dsa_chunk_tokens(cparams.n_ctx_seq);
+        const bool    rs_ok = !cparams.rs_replay || (nemochonk_gdp_apart(len, 1) && cparams.n_rs_seq < 1024);
+        if (len > 0 && n_tokens > len && chunk > 0 && len >= 2*chunk && streams_prompt && ubatch.n_seqs == 1 && rs_ok && cparams.flash_attn && cparams.causal_attn) {
+            const int64_t unit  = std::lcm(chunk, (int64_t) 1024);
+            const int64_t units = n_tokens/unit;
+            const int64_t n     = std::min((n_tokens + len - 1)/len, units);
+            if (n > 1) {
+                part_len.clear();
+                for (int64_t ip = 0; ip < n; ++ip) {
+                    part_len.push_back((units/n + (ip < units % n ? 1 : 0))*unit);
+                }
+                part_len.back() += n_tokens % unit;
+            }
+        }
+    }
+    for (int64_t t0 = 0; const int64_t nt : part_len) {
+        part p;
+        p.t0 = t0;
+        p.nt = nt;
+        parts.push_back(p);
+        t0 += nt;
+    }
+    const bool divided = parts.size() > 1;
+
+    // the output rows: of the batch, or of each part
+    ggml_tensor * inp_out_ids = divided && !nextn_all_rows ? nullptr : build_inp_out_ids();
+    if (!inp_out_ids && divided) {
+        auto rows = std::make_unique<llm_graph_input_part_rows>(parts, n_outputs, ubatch);
+        for (size_t ip = 0; ip < parts.size(); ++ip) {
+            if (rows->count[ip] > 0 || ip + 1 == parts.size()) {
+                rows->ids[ip] = parts[ip].out_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, rows->count[ip]);
+                ggml_set_input(rows->ids[ip]);
+            }
+        }
+        res->add_input(std::move(rows));
+    }
+
+    // the residual: [n_stream, n_embd*nt], every stream starts as the embedding
+    for (auto & p : parts) {
+        ggml_tensor * e = divided ? ggml_view_2d(ctx0, inpL, n_embd, p.nt, inpL->nb[1], p.t0*inpL->nb[1]) : inpL;
+        p.streams = ggml_repeat_4d(ctx0,
+                ggml_reshape_2d(ctx0, e, 1, n_embd*p.nt), n_stream, n_embd*p.nt, 1, 1);
+        cb(p.streams, "hc_init", -1);
+    }
+
+    auto read = [&](const part & p, ggml_tensor * weights, ggml_tensor * norm, int il) {
+        ggml_tensor * sum = build_lora_mm(weights, p.streams);
+        sum = ggml_reshape_2d(ctx0, sum, n_embd, p.streams->ne[1]/n_embd);
+        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
+    };
+    auto write = [&](part & p, ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+        ggml_tensor * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
+        ggml_tensor * u = ggml_reshape_2d(ctx0, update,  1, p.streams->ne[1]);
+        p.streams = ggml_add(ctx0, p.mixed ? p.mixed : build_lora_mm(mix, p.streams), build_lora_mm(w, u));
+        p.update  = update;
+    };
+    auto mix_now = [&](const part & p, ggml_tensor * mix) -> ggml_tensor * {
         if (!mix_early) {
             return nullptr;
         }
-        ggml_tensor * mixed = build_lora_mm(mix, streams);
+        ggml_tensor * mixed = build_lora_mm(mix, p.streams);
         ggml_build_forward_expand(gf, mixed);
         return mixed;
     };
@@ -302,11 +440,10 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     // R242: in a prompt the input x of the next block names the last update and the streams, which it was made of, as sources it does not
     // read. So their memory is not given to x or to the mixed streams, and a backend can do write, mix, read and norm in one step. Not
     // across devices: a source on the other one would be copied
-    ggml_tensor * update = nullptr;
-    const auto hold = [&](ggml_tensor * x, int il_from, int il_to) {
-        if (n_tokens > 32 && update != nullptr && x->op == GGML_OP_MUL && (il_from == il_to || model.dev_layer(il_from) == model.dev_layer(il_to))) {
-            x->src[2] = update;
-            x->src[3] = streams;
+    const auto hold = [&](const part & p, ggml_tensor * x, int il_from, int il_to) {
+        if (n_tokens > 32 && p.update != nullptr && x->op == GGML_OP_MUL && (il_from == il_to || model.dev_layer(il_from) == model.dev_layer(il_to))) {
+            x->src[2] = p.update;
+            x->src[3] = p.streams;
         }
     };
 
@@ -314,79 +451,104 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
 
     for (int il = 0; il < n_main; ++il) {
         const auto & l = model.layers[il];
-        const bool per_output = il == n_main - 1 && inp_out_ids && !nextn_all_rows;
+        const bool per_output = il == n_main - 1 && (divided || inp_out_ids) && !nextn_all_rows;
 
-        ggml_tensor * mixed = per_output ? nullptr : mix_now(l.hc_attn_mix);
+        for (auto & p : parts) {
+            p.mixed = per_output ? nullptr : mix_now(p, l.hc_attn_mix);
 
-        ggml_tensor * cur = read(l.hc_attn_read, l.attn_norm, il);
-        cb(cur, "attn_norm", il);
-        hold(cur, il - 1, il);
+            p.cur = read(p, l.hc_attn_read, l.attn_norm, il);
+            cb(p.cur, "attn_norm", il);
+            hold(p, p.cur, il - 1, il);
 
-        // the routed experts read the residual from before the mixer
-        ggml_tensor * routed = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+            // the routed experts read the residual from before the mixer
+            p.routed = l.hc_moe_read ? read(p, l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
 
-        ggml_build_forward_expand(gf, cur);
-        if (routed && streams_prompt) {
-            hold(routed, il - 1, il);
-            ggml_build_forward_expand(gf, routed);
-        }
-        update = nullptr;
+            ggml_build_forward_expand(gf, p.cur);
+            if (p.routed && streams_prompt) {
+                hold(p, p.routed, il - 1, il);
+                ggml_build_forward_expand(gf, p.routed);
+            }
+            p.update = nullptr;
 
-        ggml_tensor * experts = nullptr;
-        if (routed && !per_output && (experts_early || streams_prompt || nemochonk_experts_early_prompt(model, n_tokens, il))) {
-            experts = build_experts(routed, il);
-        }
-
-        if (hparams.is_recr(il)) {
-            cur = build_gdp(inp->get_recr(), cur, il);
-        } else {
-            cur = build_mqa(inp, cur, il);
-        }
-        cb(cur, "attn_out", il);
-
-        if (per_output) {
-            // everything below is per token
-            cur     = ggml_get_rows(ctx0, cur, inp_out_ids);
-            streams = ggml_reshape_2d(ctx0, streams, n_stream*n_embd, n_tokens);
-            streams = ggml_get_rows(ctx0, streams, inp_out_ids);
-            streams = ggml_reshape_2d(ctx0, streams, n_stream, n_embd*streams->ne[1]);
-            if (routed) {
-                routed = ggml_get_rows(ctx0, routed, inp_out_ids);
+            p.experts = nullptr;
+            if (p.routed && !per_output && (experts_early || streams_prompt || nemochonk_experts_early_prompt(model, n_tokens, il))) {
+                p.experts = build_experts(p.routed, il);
+                if (divided && loras->empty()) {  // an adapter puts matrices of its own between them: then every part copies the experts
+                    nemochonk_set_part(p.experts, n_tokens, &p != &parts.back());
+                }
             }
         }
 
-        write(l.hc_attn_mix, l.hc_attn_write, cur, mixed);
-        update = cur;
-
-        if (l.ffn_norm) {
-            mixed = mix_now(l.hc_ffn_mix);
-            cur   = read(l.hc_ffn_read, l.ffn_norm, il);
-            cb(cur, "ffn_norm", il);
-            hold(cur, il, il);
-            update = nullptr;
-            if (mix_early) {
-                ggml_build_forward_expand(gf, cur);
-            }
-
-            if (routed) {
-                cur = build_moe(cur, experts ? experts : build_experts(routed, il), il);
+        for (size_t ip = 0; ip < parts.size(); ++ip) {
+            part & p = parts[ip];
+            ggml_tensor * cur = p.cur;
+            if (hparams.is_recr(il)) {
+                cur = build_gdp(inp->get_recr(), cur, il, ip);
             } else {
-                cur = build_ffn(cur,
-                        l.ffn_up,   nullptr, nullptr,
-                        nullptr,    nullptr, nullptr,
-                        l.ffn_down, nullptr, nullptr,
-                        nullptr,
-                        LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
+                cur = build_mqa(inp, cur, il, ip);
             }
-            cb(cur, "ffn_out", il);
+            cb(cur, "attn_out", il);
 
-            write(l.hc_ffn_mix, l.hc_ffn_write, cur, mixed);
-            update = cur;
+            if (per_output) {
+                ggml_tensor * ids = divided ? p.out_ids : inp_out_ids;
+                if (ids == nullptr) {
+                    continue;  // only its states and cells are needed
+                }
+                // everything below is per token
+                cur       = ggml_get_rows(ctx0, cur, ids);
+                p.streams = ggml_reshape_2d(ctx0, p.streams, n_stream*n_embd, p.nt);
+                p.streams = ggml_get_rows(ctx0, p.streams, ids);
+                p.streams = ggml_reshape_2d(ctx0, p.streams, n_stream, n_embd*p.streams->ne[1]);
+                if (p.routed) {
+                    p.routed = ggml_get_rows(ctx0, p.routed, ids);
+                }
+            }
+
+            write(p, l.hc_attn_mix, l.hc_attn_write, cur);
+
+            if (l.ffn_norm) {
+                p.mixed = mix_now(p, l.hc_ffn_mix);
+                cur     = read(p, l.hc_ffn_read, l.ffn_norm, il);
+                cb(cur, "ffn_norm", il);
+                hold(p, cur, il, il);
+                p.update = nullptr;
+                if (mix_early) {
+                    ggml_build_forward_expand(gf, cur);
+                }
+
+                if (p.routed) {
+                    cur = build_moe(cur, p.experts ? p.experts : build_experts(p.routed, il), il);
+                } else {
+                    cur = build_ffn(cur,
+                            l.ffn_up,   nullptr, nullptr,
+                            nullptr,    nullptr, nullptr,
+                            l.ffn_down, nullptr, nullptr,
+                            nullptr,
+                            LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
+                }
+                cb(cur, "ffn_out", il);
+
+                write(p, l.hc_ffn_mix, l.hc_ffn_write, cur);
+            }
+            cb(p.streams, "l_out", il);
+            if (divided) {
+                // this part up to its last block, then the next one. The write goes with the reads of the next layer, unless that is on
+                // the other device
+                const bool border = il + 1 < n_main && model.dev_layer(il) != model.dev_layer(il + 1);
+                ggml_build_forward_expand(gf, border ? p.streams : p.update);
+            }
         }
-        cb(streams, "l_out", il);
     }
 
-    ggml_tensor * cur = read(model.hc_head_read, model.output_norm, -1);
+    // R247: one batch again, of the output rows or of all
+    ggml_tensor * cur = nullptr;
+    for (auto & p : parts) {
+        if (divided && !nextn_all_rows && p.out_ids == nullptr) {
+            continue;
+        }
+        ggml_tensor * x = read(p, model.hc_head_read, model.output_norm, -1);
+        cur = cur ? ggml_concat(ctx0, cur, x, 1) : x;
+    }
     if (cparams.embeddings_nextn) {
         cb(cur, "h_nextn", -1);
         res->t_h_nextn = cur;
@@ -562,16 +724,48 @@ int64_t llama_dsa_chunk_tokens(uint32_t n_ctx_seq) {
     if (env != nullptr && env[0] != '\0') {
         return chunk;
     }
-    const int64_t fit = (int64_t) 1024*98304/std::max<int64_t>(1, n_ctx_seq)/128*128;
+    int64_t fit = (int64_t) 1024*98304/std::max<int64_t>(1, n_ctx_seq)/128*128;
+    if (fit == 896 || fit == 640) {
+        fit -= 128;  // R247: whole slices and tiles of 1024 tokens meet every 1024 or 3072 tokens then, not every 7168 or 5120
+    }
     return std::min(chunk, std::max<int64_t>(128, fit));
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
-    const auto & l = model.layers[il];
+// the cells of a part of the batch. Views of the host input, one per part for all layers: each one is a copy per device
+ggml_tensor * llama_model_nemochonk::graph::part_k_idxs(llm_graph_input_attn_kv * inp, size_t ip) {
+    ggml_tensor * all = inp->get_k_idxs();
+    if (parts.size() < 2) {
+        return all;
+    }
+    part & p = parts[ip];
+    if (p.k_idxs == nullptr) {
+        GGML_ASSERT(all->ne[0] == n_tokens);
+        p.k_idxs = ggml_view_1d(ctx0, all, p.nt, p.t0*ggml_element_size(all));
+    }
+    return p.k_idxs;
+}
 
-    const dsa_prep p = build_dsa_prep(inp, x, il);
+ggml_tensor * llama_model_nemochonk::graph::part_v_idxs(llm_graph_input_attn_kv * inp, size_t ip) {
+    ggml_tensor * all = inp->get_v_idxs();
+    if (parts.size() < 2) {
+        return all;
+    }
+    part & p = parts[ip];
+    if (p.v_idxs == nullptr) {
+        GGML_ASSERT(all->ne[0] == n_tokens && "the parts of a prompt need flash attention");
+        p.v_idxs = ggml_view_1d(ctx0, all, p.nt, p.t0*ggml_element_size(all));
+    }
+    return p.v_idxs;
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, size_t ip) {
+    const auto & l = model.layers[il];
+    const int64_t n_tokens = x->ne[1];  // of the part
+
+    const dsa_prep p = build_dsa_prep(inp, x, il, false, ip);
     const int64_t chunk = llama_dsa_chunk_tokens(cparams.n_ctx_seq);
     const bool chunked  = p.q && chunk > 0 && n_tokens > chunk && p.keys->ne[3] == 1;
+    GGML_ASSERT(chunked || parts.size() < 2);
     ggml_tensor * mask  = p.q && !chunked ? build_dsa_sel(p, p.q, p.weights, p.mask, il) : nullptr;
 
     ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
@@ -583,7 +777,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 
     const float kq_scale = 1.0f/sqrtf(float(n_embd_head_k));
     if (chunked) {
-        return build_lora_mm(l.wo, build_mqa_chunked(inp->get_attn(), p, q, k, v, kq_scale, chunk, il));
+        return build_lora_mm(l.wo, build_mqa_chunked(inp->get_attn(), p, q, k, v, kq_scale, chunk, il, ip));
     }
     return build_attn(inp->get_attn(), l.wo, nullptr, nullptr,
             q, k, v, nullptr, nullptr, nullptr, kq_scale, il, mask);
@@ -593,7 +787,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 // buffer holds the scores and the mask of one slice (n_kv x chunk) instead of the ubatch. Expanded slice by slice,
 // so that the allocator reuses the memory of the previous one.
 ggml_tensor * llama_model_nemochonk::graph::build_mqa_chunked(llm_graph_input_attn_kv * inp, const dsa_prep & p,
-        ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, float kq_scale, int64_t chunk, int il) {
+        ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, float kq_scale, int64_t chunk, int il, size_t ip) {
+    const int64_t n_tokens = q_cur->ne[2];  // of the part
+    const int64_t first    = parts.size() < 2 ? 0 : parts[ip].t0;
     if (inp->self_k_rot) {
         q_cur = nemochonk_rotate(ctx0, q_cur, inp->self_k_rot);
         k_cur = nemochonk_rotate(ctx0, k_cur, inp->self_k_rot);
@@ -605,8 +801,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa_chunked(llm_graph_input_at
     ggml_build_forward_expand(gf, q_cur);
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
-    ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
-    ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
+    ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, k_cur, part_k_idxs(inp, ip), il));
+    ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, v_cur, part_v_idxs(inp, ip), il));
 
     ggml_tensor * k = inp->mctx->get_k(ctx0, il);
     ggml_tensor * v = inp->mctx->get_v(ctx0, il);
@@ -621,11 +817,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa_chunked(llm_graph_input_at
     ggml_tensor * out = nullptr;
     for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
         const int64_t nt = std::min<int64_t>(chunk, n_tokens - t0);
-        const size_t  is = t0/chunk;
+        const size_t  is = (first + t0)/chunk;
         if (!range && mask_slices.size() <= is) {
-            mask_slices.push_back(ggml_view_2d(ctx0, p.mask, p.mask->ne[0], nt, p.mask->nb[1], t0*p.mask->nb[1]));
+            mask_slices.push_back(ggml_view_2d(ctx0, p.mask, p.mask->ne[0], nt, p.mask->nb[1], (first + t0)*p.mask->nb[1]));
         }
-        ggml_tensor * m     = range ? ggml_view_2d(ctx0, range, 2, nt, range->nb[1], t0*range->nb[1]) : mask_slices[is];
+        ggml_tensor * m     = range ? ggml_view_2d(ctx0, range, 2, nt, range->nb[1], (first + t0)*range->nb[1]) : mask_slices[is];
         ggml_tensor * q_idx = ggml_view_3d(ctx0, p.q, p.q->ne[0], p.q->ne[1], nt, p.q->nb[1], p.q->nb[2], t0*p.q->nb[2]);
         ggml_tensor * w     = ggml_view_2d(ctx0, p.weights, p.weights->ne[0], nt, p.weights->nb[1], t0*p.weights->nb[1]);
         ggml_tensor * sel   = build_dsa_sel(p, q_idx, w, m, il);
@@ -693,8 +889,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_inp_dsa_range(const llama_kv_c
 
 // stores the indexer keys of the ubatch and computes its queries and head weights
 llama_model_nemochonk::graph::dsa_prep llama_model_nemochonk::graph::build_dsa_prep(
-        llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only) {
+        llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only, size_t ip) {
     const auto & l = model.layers[il];
+    const int64_t n_tokens = x->ne[1];  // of the part
 
     // nemochonk always runs on llama_memory_hybrid_idx, so this downcast is total
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
@@ -707,7 +904,7 @@ llama_model_nemochonk::graph::dsa_prep llama_model_nemochonk::graph::build_dsa_p
     ggml_tensor * k = build_lora_mm(l.indexer_attn_k, x);
     k = build_norm(k, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
     k = ggml_reshape_3d(ctx0, k, dim, 1, n_tokens);
-    ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, inp_attn->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, part_k_idxs(inp_attn, ip), il));
 
     if (store_only || cache->get_n_kv() <= hparams.indexer_top_k) {
         return {};
@@ -812,7 +1009,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
 
 // gated delta product: every token decays the state once, applies r delta-net updates and reads after the
 // last one. Mapped onto the delta-net op as r steps per token, with the values padded from 64 to 128 rows.
-ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il) {
+// R247: a part behind the first one starts from the states that the part before it has just stored in the cell of the batch
+ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il, size_t ip) {
     const auto & l = model.layers[il];
     const auto * mctx_cur = inp->mctx;
 
@@ -820,16 +1018,20 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t d = hparams.ssm_d_state;
     const int64_t v = hparams.ssm_d_inner/h;
     const int64_t r = hparams.ssm_householder_count;
-    const int64_t t = ubatch.n_seq_tokens;
+    const int64_t n_tokens = x->ne[1];  // of the part
     const int64_t s = ubatch.n_seqs;
+    const int64_t t = n_tokens/s;
 
     const int64_t n_ch   = h*(d + r*(d + v));
     const int64_t n_hist = hparams.ssm_d_conv - 1;
 
-    GGML_ASSERT(s != 0 && ubatch.equal_seqs() && t*s == n_tokens);
+    GGML_ASSERT(s != 0 && ubatch.equal_seqs() && t*s == n_tokens && (parts.size() < 2 || s == 1));
     GGML_ASSERT(n_hist*n_ch == (int64_t) hparams.n_embd_r());
 
     const auto kv_head = mctx_cur->get_head();
+    const auto states  = [&](ggml_tensor * all, int64_t size) {
+        return ip == 0 ? build_rs(inp, all, size, s) : ggml_view_2d(ctx0, all, size, s, all->nb[1], kv_head*all->nb[1]);
+    };
 
     // R189: in a small batch the matmuls that feed the small operations run first, so that these operations are neighbours and a
     // backend can merge them. Prompts keep the order that needs less memory.
@@ -865,13 +1067,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         // the kept columns, [n_hist, n_ch]. With a replay the rows of the cache are columns, and the pending ones lie behind the window
         ggml_tensor * win = nullptr;
         if (cparams.rs_replay) {
-            ggml_tensor * rows = build_rs(inp, conv_all, conv_all->ne[0], s);
+            ggml_tensor * rows = states(conv_all, conv_all->ne[0]);
             win = ggml_view_2d(ctx0, rows, n_ch, conv_all->ne[0]/n_ch, n_ch*esz, 0);
-            win = inp->rep_active ? ggml_get_rows(ctx0, win, inp->rep_cols_r) : ggml_view_2d(ctx0, win, n_ch, n_hist, n_ch*esz, 0);
+            win = inp->rep_active && ip == 0 ? ggml_get_rows(ctx0, win, inp->rep_cols_r) : ggml_view_2d(ctx0, win, n_ch, n_hist, n_ch*esz, 0);
             win = ggml_cont(ctx0, ggml_transpose(ctx0, win));
             ggml_build_forward_expand(gf, win);
         } else {
-            win = ggml_reshape_2d(ctx0, build_rs(inp, conv_all, hparams.n_embd_r(), s), n_hist, n_ch);
+            win = ggml_reshape_2d(ctx0, states(conv_all, hparams.n_embd_r()), n_hist, n_ch);
         }
         int64_t c0 = 0;
         const auto conv = [&](ggml_tensor * m, int64_t width) {
@@ -914,7 +1116,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         // the kept pending columns of the last ubatch lie behind the committed window
         conv_in = build_conv_state_replay_at(inp, conv_all, qkv, n_hist, n_ch, /*row_offset =*/ 0, inp->rep_cols_r, il);
     } else {
-        ggml_tensor * hist = build_rs(inp, conv_all, hparams.n_embd_r(), s);
+        ggml_tensor * hist = states(conv_all, hparams.n_embd_r());
         hist = ggml_reshape_3d(ctx0, hist, n_hist, n_ch, s);
         conv_in = ggml_concat(ctx0, hist, ggml_transpose(ctx0, qkv), 0);
         cb(conv_in, "conv_input", il);
@@ -957,7 +1159,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     }
 
     ggml_tensor * state_all = mctx_cur->get_s_l(il);
-    ggml_tensor * state     = build_rs(inp, state_all, hparams.n_embd_s(), s);
+    ggml_tensor * state     = states(state_all, hparams.n_embd_s());
     state = ggml_reshape_4d(ctx0, state, d, d, h, s);
 
     q    = ggml_reshape_4d(ctx0, q,    d, h, t*r, s);
@@ -967,10 +1169,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     beta = ggml_reshape_4d(ctx0, beta, 1, h, t*r, s);
 
     ggml_tensor * out = nullptr;
-    if (cparams.rs_replay) {
+    if (cparams.rs_replay && ip == 0) {
         out = build_gdn_replay(inp, state_all, q, k, u, g, beta, state, il);
     } else {
-        auto res_gdn = build_delta_net(q, k, u, g, beta, state, il);
+        // R247: nothing is pending behind the first part, so the others need no replay
+        auto res_gdn = cparams.rs_replay ? build_delta_net_fused(q, k, u, g, beta, state, il) : build_delta_net(q, k, u, g, beta, state, il);
 
         out                     = res_gdn.first;
         ggml_tensor * new_state = res_gdn.second;

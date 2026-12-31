@@ -1440,6 +1440,10 @@ extern "C" {
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
 
+    // R247: the node computes a part of a batch of n_batch tokens. more: a later node reads the same matrices for the next part, so a
+    // backend that has copied them should keep the copy. Without effect on the result
+    GGML_API void ggml_mul_mat_id_set_part(struct ggml_tensor * mm, int n_batch, bool more);
+
     // A: m columns, n rows,
     // B: p columns, n rows,
     // result is m columns, p rows

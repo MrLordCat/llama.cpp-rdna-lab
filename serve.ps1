@@ -383,6 +383,9 @@ if ($Model -eq 'nemochonk') {
     $ts = if ($solo) { @(1) } elseif ($Mtp) { $p.mtpTs } else { $p.ts }
     # R241: the experts cross the link once per batch, so 16384 tokens read 8-58% faster than 8192. The buffers of such a prompt take 4.2 GiB
     $batch = 16384; $ubatch = 16384
+    # R247: one card has all experts outside VRAM, and 32768 tokens go through each layer in parts behind one copy of them: +10-26%. Two cards
+    # gain nothing, they overlap two batches
+    if ($solo) { $batch = 32768; $ubatch = 32768 }
     $arena = @()
     $draftK = if ($env:LLAMA_MTP_CTX -eq '0') { $ctxK } else { [math]::Min($ctxK, 32) }
     foreach ($i in 0..($n - 1)) {
@@ -392,8 +395,8 @@ if ($Model -eq 'nemochonk') {
         $room = [math]::Min(15380, $g.total - 700) - $(if ($g.others -ge 64) { [int](1.25 * $g.others) } else { 0 })
         if ($solo) {
             $held = $p.soloFix + ($p.perK[0] + $p.perK[1]) * $ctxK
-            # 150: what the graphs of drafts of other lengths add during a session
-            if ($Mtp) { $held += $p.mtpFix[1] + ($p.mtpPerK[0] + $p.mtpPerK[1]) * $draftK + 150 }
+            # 150: what the graphs of drafts of other lengths add during a session; 192: R247, the hidden states of 16384 more tokens
+            if ($Mtp) { $held += $p.mtpFix[1] + ($p.mtpPerK[0] + $p.mtpPerK[1]) * $draftK + 150 + 192 }
         } else {
             $held = $p.fix[$i] + $p.perK[$i] * $ctxK
             if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $draftK }
@@ -417,7 +420,8 @@ if ($Model -eq 'nemochonk') {
     $env_.LLAMA_VK_EXPERTS_HOST = "blk[.]($(if ($solo) { $p.soloRam } else { $p.ram }))[.]ffn_(up|down)_exps"
     $env_.LLAMA_VK_EXPERTS_DISK = "blk[.]($(if ($solo) { $p.soloDisk } else { $p.disk })$(if ($Mtp) { "|$($p.mtpDisk)" }))[.]ffn_(up|down)_exps"
     $env_.GGML_CUDA_EXPERT_ARENA = $arena -join ','
-    $env_.GGML_CUDA_EXPERT_PREFETCH_DEPTH = '3'   # R240: 2 reads long prompts 3% slower, 4 takes cached experts from the answer
+    # R240: 2 reads long prompts 3% slower, 4 takes cached experts from the answer
+    if ($null -eq $env:GGML_CUDA_EXPERT_PREFETCH_DEPTH) { $env_.GGML_CUDA_EXPERT_PREFETCH_DEPTH = '3' }
     # R246: one card as well sends the disk layers through the small ring (+2-3%): the link is its limit since the kernels are faster
     if ($solo -and $null -eq $env:GGML_CUDA_DISK_RING) { $env_.GGML_CUDA_DISK_RING = '4' }
     $tier = if ($solo) { 'experts: 0 layers in VRAM, 17 in RAM, 11 on disk' } else { 'experts: 5 layers in VRAM, 9 in RAM, 14 on disk' }

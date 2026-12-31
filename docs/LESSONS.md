@@ -194,6 +194,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
   `.vgpr_spill_count` of `-S` after every change of a kernel; that needs no run (R245).
 - **A source that only keeps memory is no reader.** A merge that counts the uses of a tensor has to leave such sources out, or it stores a result for nobody: 576 MiB per layer for four notes, and only a trace of the bytes showed it (R246).
 - **A setting measured under one limit is out of date when the limit moves.** The ring was 3% slower on one card while the kernels were the limit, and is 2-3% faster now that the link is (R240, R246). Before faster kernels, look whether the card waits.
+- **Work that is divided leaves a rest, and the rest is a case of its own.** Batches cut into parts of 8192 were right at every tested length, but one of 18,433 tokens would have left a part of one token and stopped the server. Give the rest
+  to the last part, and check the division for every length on paper (a loop of a few lines); a review found this, not the runs (R247).
+- **Look into the log whether a setting arrived.** `serve.ps1` sets some variables itself and won over the one of the test: a check of the ring with two slots ran with three and passed (R247).
+- **Faster reading can cost writing.** The draft context of MTP got the last 16K tokens of a prompt instead of 30K, the drafts accepted fell from 73% to 67%, and only answers of 400 tokens showed it, not of 100 (R247).
 - Count the blocks of a launch against the 64 compute units: 48 blocks of 256 threads leave a quarter of the card idle, 192 of 64 do not (R245).
 - **Do not use `hipStreamQuery` to send launches off.** The worker thread of HIP then waits for the end of all work before it encodes the next: 0.15-0.25 ms of idle card. Record an event
   instead (R200). The source of the runtime (ROCm/rocm-systems, `projects/clr/rocclr/device/pal`) explains such things faster than tests.

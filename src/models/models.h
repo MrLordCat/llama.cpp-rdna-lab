@@ -1823,6 +1823,8 @@ int64_t llama_qsa_chunk_tokens();
 
 // the same for the indexer attention of NemoChonk; without LLAMA_QSA_CHUNK the slice shrinks as the context grows
 int64_t llama_dsa_chunk_tokens(uint32_t n_ctx_seq);
+// R247: tokens of a part of a prompt batch of nemochonk, 0 = batches of such a context are not divided
+int64_t llama_nemochonk_part_tokens(uint32_t n_ubatch);
 
 struct llama_model_nemochonk : public llama_model_base {
     llama_model_nemochonk(const struct llama_model_params & params) : llama_model_base(params) {}
@@ -1832,7 +1834,23 @@ struct llama_model_nemochonk : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
     private:
-        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        // R247: consecutive tokens of the batch on their way through the layers. One part: the whole batch
+        struct part {
+            int64_t       t0      = 0;        // its first token
+            int64_t       nt      = 0;
+            ggml_tensor * streams = nullptr;  // the residual: [n_stream, n_embd*nt]
+            ggml_tensor * mixed   = nullptr;  // the streams, mixed for the next write
+            ggml_tensor * update  = nullptr;  // what was written last
+            ggml_tensor * cur     = nullptr;
+            ggml_tensor * routed  = nullptr;  // input of the experts
+            ggml_tensor * experts = nullptr;
+            ggml_tensor * out_ids = nullptr;  // rows of the part that are outputs
+            ggml_tensor * k_idxs  = nullptr;  // views of the inputs, shared by the layers
+            ggml_tensor * v_idxs  = nullptr;
+        };
+        std::vector<part> parts;
+        class llm_graph_input_part_rows;
+        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, size_t ip = 0);
         // the indexer inputs of a layer; q == nullptr: the cache is not larger than the budget, dense mask
         struct dsa_prep {
             ggml_tensor * q       = nullptr;  // [dim, heads, n_tps, n_strm]
@@ -1841,20 +1859,22 @@ struct llama_model_nemochonk : public llama_model_base {
             ggml_tensor * mask    = nullptr;  // [n_kv, n_tps, 1, n_strm], or I32 [2, n_tokens]: a run of cells per token
             ggml_tensor * keep    = nullptr;  // [n_kv] zeros, with an I32 mask
         };
-        dsa_prep      build_dsa_prep(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only = false);
+        dsa_prep      build_dsa_prep(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only = false, size_t ip = 0);
+        ggml_tensor * part_k_idxs(llm_graph_input_attn_kv * inp, size_t ip);
+        ggml_tensor * part_v_idxs(llm_graph_input_attn_kv * inp, size_t ip);
         void          build_mqa_kv_store(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         void          build_mtp();  // R184: LLM_GRAPH_TYPE_DECODER_MTP
         ggml_tensor * build_dsa_sel(const dsa_prep & p, ggml_tensor * q, ggml_tensor * weights, ggml_tensor * mask, int il);
         ggml_tensor * build_inp_dsa_range(const llama_kv_cache_context * mctx_attn);
         ggml_tensor * build_mqa_chunked(llm_graph_input_attn_kv * inp, const dsa_prep & p,
-                ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, float kq_scale, int64_t chunk, int il);
+                ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, float kq_scale, int64_t chunk, int il, size_t ip);
 
         // views of the host mask, one per slice and shared by the layers: each view is one copy per device
         std::vector<ggml_tensor *> mask_slices;
         ggml_tensor * dsa_range = nullptr;  // one input for all layers
         ggml_tensor * build_experts(ggml_tensor * routed, int il);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * experts, int il);
-        ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il, size_t ip = 0);
 
         const llama_model & model;
     };

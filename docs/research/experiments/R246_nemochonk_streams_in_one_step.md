@@ -79,7 +79,7 @@ No KLD: the bits are the same. Agent sessions were not run, the NemoChonk number
 
 ## Next
 
-1. **A batch in parts, for one card.** 32768 tokens go through each layer in four parts of 8192, so the experts cross the link once for all of them. The kernels of 16384 tokens take about 3.2 s, so up to about 5000 t/s instead of 3793 (calculated, not measured).
+1. **A batch in parts, for one card.** Done in [R247](R247_nemochonk_batch_in_parts.md): 4702 t/s behind 50K tokens. The plan was: 32768 tokens go through each layer in four parts of 8192, so the experts cross the link once for all of them. The kernels of 16384 tokens take about 3.2 s, so up to about 5000 t/s instead of 3793 (calculated, not measured).
    - Order in a layer: streams, router and experts of every part, then the slots of the ring are free, then mixer and shared expert of every part.
    - Memory: the streams of all parts (1.1 GiB) and the working set of 8192 tokens, about 3 GiB instead of 4.4 (estimated).
    - Needed: `nemochonk.cpp` builds mixers for a part (state and convolution of the next part from the cell just written, indices of the cache as a view), the ring keeps a slot for all nodes that read the same tensor, and a part below 8192 tokens has to take the way of a full batch.

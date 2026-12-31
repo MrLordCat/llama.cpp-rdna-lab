@@ -4829,6 +4829,7 @@ struct ggml_cuda_host_stage {
     bool                       active = false;
     struct ggml_cuda_expert_prefetch * pf = nullptr;  // R173: the copy lives in this prefetch ring slot
     int                        pf_slot   = -1;
+    bool                       pf_keep   = false;     // R247: a later node of the graph reads the same slot
     cudaStream_t               pf_stream = nullptr;
     struct ggml_cuda_kv_prefetch * kvpf  = nullptr;   // R173: K and V are in the KV prefetch stage
 };
@@ -4943,7 +4944,7 @@ static int64_t ggml_cuda_host_stage_tokens(const ggml_tensor * node) {
     switch (node->op) {
         case GGML_OP_FLASH_ATTN_EXT: return node->src[0]->ne[1] * node->src[0]->ne[3];   // query rows
         case GGML_OP_MUL_MAT:        return node->src[1]->ne[1] * node->src[1]->ne[2] * node->src[1]->ne[3];
-        case GGML_OP_MUL_MAT_ID:     return node->src[1]->ne[2];                         // tokens
+        case GGML_OP_MUL_MAT_ID:     return std::max<int64_t>(node->src[1]->ne[2], ggml_get_op_params_i32(node, 2));  // tokens, R247: of the whole batch
         default:                     return 0;
     }
 }
@@ -5901,7 +5902,7 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
     if (prompt) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
-        if (ggml_cuda_lmoe_prompt_mode() == 0 || cap != cudaStreamCaptureStatusNone || !ggml_cuda_expert_select_batch(ctx.device, n_tok)) {
+        if (ggml_cuda_lmoe_prompt_mode() == 0 || cap != cudaStreamCaptureStatusNone || !ggml_cuda_expert_select_batch(ctx.device, ggml_cuda_host_stage_tokens(up))) {
             return 0;
         }
         // copies ahead of the graph: the ubatch before has already sent the experts of this layer
@@ -6272,7 +6273,11 @@ struct ggml_cuda_expert_prefetch {
     int          pending_slot[GGML_CUDA_EXPERT_PREFETCH_MAX] = {};
     bool         pending_sel[GGML_CUDA_EXPERT_PREFETCH_MAX]  = {};  // R179: only the experts of the layer's selection
     int          n_pending = 0;
-    int          n_held    = 0;  // R196: slots of nodes that are staged and not launched yet
+    int          n_held    = 0;  // R196: slots of nodes that are staged and not launched yet, and the ones below
+    // R247: slots that later nodes of the graph read again (ggml_mul_mat_id_set_part)
+    const void * kept_key[GGML_CUDA_EXPERT_PREFETCH_MAX]  = {};
+    int          kept_slot[GGML_CUDA_EXPERT_PREFETCH_MAX] = {};
+    int          n_kept    = 0;
     int          next_slot = 0;  // round robin: a slot comes back after the N-1 copies that follow it
 };
 
@@ -6345,6 +6350,7 @@ static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cud
         return true;
     }
     bytes = std::max(bytes, pf.size);
+    GGML_ASSERT(pf.n_kept == 0);
     // grow: nothing may still use the old slots
     CUDA_CHECK(cudaStreamSynchronize(pf.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
@@ -6397,9 +6403,14 @@ static bool ggml_cuda_prefetch_prepare(ggml_backend_cuda_context & ctx, ggml_cud
 }
 
 static int ggml_cuda_prefetch_take_slot(ggml_cuda_expert_prefetch & pf) {
-    const int s = pf.next_slot;
-    pf.next_slot = (s + 1) % pf.n_slots;
-    return s;
+    for (int k = 0; k < pf.n_slots; k++) {
+        const int s = pf.next_slot;
+        pf.next_slot = (s + 1) % pf.n_slots;
+        if (std::find(pf.kept_slot, pf.kept_slot + pf.n_kept, s) == pf.kept_slot + pf.n_kept) {
+            return s;
+        }
+    }
+    GGML_ABORT("ggml_cuda: all %d slots of the expert ring are kept for the next part of the batch", pf.n_slots);
 }
 
 static void ggml_cuda_prefetch_disk_streams(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf) {
@@ -6903,6 +6914,11 @@ static void ggml_cuda_prefetch_graph_begin(ggml_backend_cuda_context & ctx, cons
     ggml_cuda_expert_resident[ctx.device].cgraph   = nullptr;
     ggml_cuda_expert_select_count(ctx.device);
     const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
+    for (; pf.n_kept > 0; pf.n_kept--, pf.n_held--) {  // a graph that was not run to its end
+        const int s = pf.kept_slot[pf.n_kept - 1];
+        CUDA_CHECK(cudaEventRecord(pf.freed[s], ctx.stream()));
+        pf.freed_rec[s] = true;
+    }
     int first = -1;
     for (int j = 0; !captured && first < 0 && j < cgraph->n_nodes; j++) {
         if (ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
@@ -6943,6 +6959,9 @@ static void ggml_cuda_prefetch_graph_begin(ggml_backend_cuda_context & ctx, cons
             continue;
         }
         const ggml_tensor * nx = cgraph->nodes[j]->src[0];
+        if (ggml_get_op_params_i32(cgraph->nodes[j], 2) > 0 && std::find(pf.pending_key, pf.pending_key + pf.n_pending, nx->data) != pf.pending_key + pf.n_pending) {
+            continue;  // R247: the next part
+        }
         if (ggml_nbytes(nx) + ggml_cuda_host_stage_row_pad(nx) > pf.size) {
             break;
         }
@@ -7266,7 +7285,7 @@ static int ggml_cuda_lmoe_prompt_graph(ggml_backend_cuda_context & ctx, const gg
         const bool    few   = n->src[2]->ne[0] * n_tok <= GGML_LMOE_MAX_IN;
         if (n->src[0]->type != GGML_TYPE_MXFP4 || (few && (n_tok < GGML_CUDA_LMOE_PROMPT_MIN || ggml_cuda_expert_arenas[ctx.device].decode)) ||
                 ggml_cuda_lmoe_prompt_mode() == 0 ||
-                !ggml_cuda_expert_select_batch(ctx.device, n->src[2]->ne[1])) {
+                !ggml_cuda_expert_select_batch(ctx.device, ggml_cuda_host_stage_tokens(n))) {
             return 2;
         }
         kind = 1;
@@ -7509,14 +7528,38 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
         ggml_cuda_prefetch_end_decode(ctx);
     }
     const int64_t n_tok = ggml_cuda_host_stage_tokens(node);
-    if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0), n_tok)) {
+    size_t bytes = ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0);
+    if (ggml_get_op_params_i32(node, 3) != 0 && pf.n_kept == 0) {
+        // R247: the ring cannot grow while a slot is kept, so for the other matrix of these experts as well
+        for (int j = i + 1; j < std::min(cgraph->n_nodes, i + 32); j++) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] == node->src[2]) {
+                bytes = std::max(bytes, ggml_nbytes(n->src[0]) + ggml_cuda_host_stage_row_pad(n->src[0]));
+            }
+        }
+    }
+    if (!ggml_cuda_prefetch_prepare(ctx, pf, bytes, n_tok)) {
         return false;
     }
     // R179: a batch that may select its experts copies nothing ahead of the routing, so only the tensors of this layer
     const bool    short_batch = ggml_cuda_expert_select_waits(ctx.device, n_tok);
-    const ggml_cuda_expert_selection * sel = short_batch ? ggml_cuda_expert_select(ctx, cgraph, i, node) : ggml_cuda_expert_resident_get(ctx, cgraph, src0);
+    // R247: the parts of a batch read the same slot one after another. It stays theirs until the last one has run
+    const bool more  = ggml_get_op_params_i32(node, 3) != 0;
+    const int  kept  = (int) (std::find(pf.kept_key, pf.kept_key + pf.n_kept, src0->data) - pf.kept_key);
+    const bool again = kept < pf.n_kept;
+    GGML_ASSERT(!(more || again) || !short_batch);
+    const ggml_cuda_expert_selection * sel = again ? nullptr : short_batch ? ggml_cuda_expert_select(ctx, cgraph, i, node) : ggml_cuda_expert_resident_get(ctx, cgraph, src0);
     int s;
-    if (pf.n_pending > 0 && pf.pending_key[0] == src0->data && (sel != nullptr || !pf.pending_sel[0])) {
+    if (again) {
+        s = pf.kept_slot[kept];
+        if (!more) {
+            pf.n_kept--;
+            for (int k = kept; k < pf.n_kept; k++) {
+                pf.kept_key[k]  = pf.kept_key[k + 1];
+                pf.kept_slot[k] = pf.kept_slot[k + 1];
+            }
+        }
+    } else if (pf.n_pending > 0 && pf.pending_key[0] == src0->data && (sel != nullptr || !pf.pending_sel[0])) {
         s = pf.pending_slot[0];
         if (!pf.pending_sel[0]) {
             sel = nullptr;  // the ubatch before has already sent the whole tensor
@@ -7539,8 +7582,18 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     if (sel != nullptr && !short_batch && sel->max_slot >= S) {
         ggml_cuda_expert_resident_lost(ctx, pf, src0, s, *sel, S);
     }
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[s], 0));
-    if (sel != nullptr) {
+    if (!again) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), pf.ready[s], 0));
+        pf.n_held++;
+        if (more) {
+            GGML_ASSERT(pf.n_kept < GGML_CUDA_EXPERT_PREFETCH_MAX);
+            pf.kept_key[pf.n_kept]    = src0->data;
+            pf.kept_slot[pf.n_kept++] = s;
+        }
+    }
+    if (again) {
+        // as the first part left it
+    } else if (sel != nullptr) {
         ggml_cuda_expert_ring_from_cache_kernel<<<dim3((unsigned) src0->ne[2], 16), 256, 0, ctx.stream()>>>(
             sel->dev + 2 * src0->ne[2], c ? c->w : nullptr, pf.slot[s], src0->nb[2], c ? c->stride : 0,
             GGML_PAD(ggml_cuda_host_stage_row_pad(src0), 16), S);
@@ -7555,12 +7608,17 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     int ahead = 0;
     // an uneven ubatch is the tail of its prompt: decode follows, which would wait for copies it has no use for
     const int n_scan = !short_batch && n_tok >= ggml_cuda_prefetch_wrap_tokens() && n_tok % 256 == 0 ? cgraph->n_nodes + i : cgraph->n_nodes;
-    for (int jj = i + 1; jj < n_scan && ahead < pf.n_slots - 1 - pf.n_held; jj++) {
+    for (int jj = i + 1; jj < n_scan && ahead < pf.n_slots - pf.n_held; jj++) {
         const int j = jj % cgraph->n_nodes;
         if (!ggml_cuda_prefetch_candidate(cgraph->nodes[j], min_tokens)) {
             continue;
         }
         const ggml_tensor * nx = cgraph->nodes[j]->src[0];
+        // R247: the next parts find it in the slot
+        if (ggml_get_op_params_i32(cgraph->nodes[j], 2) > 0 && (nx->data == src0->data || std::find(pf.kept_key, pf.kept_key + pf.n_kept, nx->data) != pf.kept_key + pf.n_kept ||
+                std::find(pf.pending_key, pf.pending_key + ahead, nx->data) != pf.pending_key + ahead)) {
+            continue;
+        }
         if (short_batch) {
             if (cgraph->nodes[j]->src[2] != node->src[2]) {
                 break;
@@ -7580,7 +7638,7 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
                 break;
             }
             const int t = ggml_cuda_prefetch_take_slot(pf);
-            GGML_ASSERT(t != s);
+            GGML_ASSERT(t != s && std::find(pf.kept_slot, pf.kept_slot + pf.n_kept, t) == pf.kept_slot + pf.n_kept);
             // the caches of the next graph's first layers have changed by then
             const ggml_cuda_expert_selection * nx_sel = short_batch ? sel : jj < cgraph->n_nodes ? ggml_cuda_expert_resident_get(ctx, cgraph, nx) : nullptr;
             ggml_cuda_prefetch_enqueue(ctx, pf, nx, t, nx_sel);
@@ -7600,9 +7658,11 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     st.active       = true;
     st.pf           = &pf;
     st.pf_slot      = s;
+    st.pf_keep      = more;
     st.pf_stream    = ctx.stream();
-    pf.n_held++;
-    ggml_cuda_host_stage_warm(ctx, node, st);
+    if (!more) {
+        ggml_cuda_host_stage_warm(ctx, node, st);  // R247: with the experts of the last part
+    }
     return true;
 }
 
@@ -8111,9 +8171,11 @@ static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
     }
     if (st.pf != nullptr) {
         // the slot may be refilled once the node (and the warm-up reading it) has run
-        CUDA_CHECK(cudaEventRecord(st.pf->freed[st.pf_slot], st.pf_stream));
-        st.pf->freed_rec[st.pf_slot] = true;
-        st.pf->n_held--;
+        if (!st.pf_keep) {
+            CUDA_CHECK(cudaEventRecord(st.pf->freed[st.pf_slot], st.pf_stream));
+            st.pf->freed_rec[st.pf_slot] = true;
+            st.pf->n_held--;
+        }
         st.pf = nullptr;
     }
     if (st.kvpf != nullptr) {

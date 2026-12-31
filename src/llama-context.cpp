@@ -4410,6 +4410,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         if (chunk > 0) {
             res += 24u*(uint32_t) (n_tokens/chunk + 1)*n_attn;
         }
+        if (const int64_t part = llama_nemochonk_part_tokens(cparams.n_ubatch)) {
+            res += 8u*model.n_tensors()*(uint32_t) (n_tokens/part);  // R247: the other nodes once per part
+        }
     }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
