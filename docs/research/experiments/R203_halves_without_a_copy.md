@@ -6,7 +6,7 @@
 | --- | --- |
 | State | done, on by default |
 | Best result | Qwen4 Q4 at 475K writes **134.7** t/s instead of 122.6 (+10%): the halves fit there now |
-| Open | the early transfer of experts for NemoChonk (section 5): 9-14% on long prompts, but an old error next to it is not explained |
+| Open | the early transfer of experts for NemoChonk (section 5): 9-14% on long prompts, but an old error next to it is not explained. Settled in [R248](R248_nemochonk_early_transfer.md), on by default since |
 | Quality | the same texts and drafts, character by character |
 | VRAM | 408 MiB free on the second card with NemoChonk, 497 with Qwen3.8 and MTP, 260 with Qwen4 Q4 |
 | **Bugs fixed** | two of [R195](R195_nemochonk_short_prompts.md) and [R177](R177_nemochonk_rocm.md) in NemoChonk: the first short prompt after a start was read with 288 wrong bytes, and a cached expert could get 4 KiB of foreign numbers |

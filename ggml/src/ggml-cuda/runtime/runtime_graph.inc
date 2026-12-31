@@ -6531,7 +6531,7 @@ static bool ggml_cuda_expert_select_batch(int device, int64_t n_tok) {
 
 // R196: and it waits for its routing
 static bool ggml_cuda_expert_select_waits(int device, int64_t n_tok) {
-    // a device that computes experts on the CPU has no such plan (ggml_cuda_prefetch_graph_begin), so waiting stays right there
+    // next to experts computed on the CPU only full batches have such a plan (ggml_cuda_prefetch_graph_begin), so waiting stays right for the others
     return ggml_cuda_expert_select_batch(device, n_tok) &&
            (ggml_cuda_lmoe_used(device) || n_tok < std::max(ggml_cuda_prefetch_wrap_tokens(), ggml_cuda_expert_select_stat[device].wide));
 }
@@ -6935,9 +6935,9 @@ static void ggml_cuda_prefetch_graph_begin(ggml_backend_cuda_context & ctx, cons
         }
         pf.n_pending = 0;
     }
-    // not next to experts computed on the CPU: before R203 8 of about 280 long prompts of NemoChonk had other logprobs with it, since then
-    // none of 249, but the reason is not known (R242). GGML_CUDA_EXPERT_PREFETCH_EARLY=1: on there as well
-    static const bool early = getenv("GGML_CUDA_EXPERT_PREFETCH_EARLY") != nullptr && atoi(getenv("GGML_CUDA_EXPERT_PREFETCH_EARLY")) != 0;
+    // R248: next to experts computed on the CPU as well. It was off there since R196, where 8 of about 280 long prompts had other logprobs:
+    // most likely the RAM of the board of that day, the same code does not show it on the next one. GGML_CUDA_EXPERT_PREFETCH_EARLY=0: off there
+    static const bool early = getenv("GGML_CUDA_EXPERT_PREFETCH_EARLY") == nullptr || atoi(getenv("GGML_CUDA_EXPERT_PREFETCH_EARLY")) != 0;
     if (first < 0 || !ggml_cuda_expert_prefetch_enabled() || (ggml_cuda_lmoe_used(ctx.device) && !early)) {
         return;
     }

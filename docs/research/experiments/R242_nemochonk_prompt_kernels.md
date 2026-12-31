@@ -7,7 +7,7 @@
 | State | done, on by default |
 | Best result | behind 55K tokens two cards read **4425 t/s instead of 3883** (with MTP **4433 instead of 3922**), behind 94K **4758 instead of 4226**. One card reads 30K tokens at **3356 instead of 2930** and 54K at **2977 instead of 2475** |
 | Also | the bits of an answer no longer depend on what the caches held when the prompt came. The early transfer of experts stays off, `GGML_CUDA_EXPERT_PREFETCH_EARLY=1` turns it on |
-| Open question | what caused the 8 wrong prompts of 280 before R203. Nothing since then shows it |
+| Open question | none. The 8 wrong prompts of 280 before R203 came most likely from the RAM of the old board, and the early transfer is on since [R248](R248_nemochonk_early_transfer.md) |
 | Next step | "Next", item 1 |
 
 Harness: `build_logs/r239-nemo-ideas/` (git-ignored): `nodecost.py`, `order.py` (a traced prompt batch by node), `lp.py`, `lpdiff.py` (probabilities behind texts, bit by bit), `small.ps1`, `volume.ps1`, `hashdiff.py` (two `GGML_CUDA_NODE_HASH` logs).

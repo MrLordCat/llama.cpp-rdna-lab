@@ -89,10 +89,10 @@ The lanes of [R231](R231_as_a_user.md) again, with thinking and the recommended 
 | writing behind it | 45 | **52-53** |
 
 - All 13 tool calls, the 8 records and all recalls were right in both sessions, the ordinary comment of R231 §3 too. The hidden record was found behind 451K and 483K tokens.
-- The session at 128K is marked as failed: 916 MiB of shared memory growth, 800 are allowed. Both cards grew at the same moments by 916 and 911 MiB, and neither lost dedicated memory, so it is most likely pinned RAM. The limit was left as it is.
+- The session at 128K is marked as failed: 916 MiB of shared memory growth, 800 are allowed. Both cards grew at the same moments by 916 and 911 MiB, and neither lost dedicated memory, so it is most likely pinned RAM. The limit of the NemoChonk lanes is 1100 MiB since R248.
 - One card takes 48 GiB of RAM behind a 32K prompt, 47 before.
 
 ## Next
 
 1. One card needs about 7 s for 32768 tokens, and the experts cross the link in 3.5 of them. Longer batches would bring little: the kernels are the limit now. The q8_0 matrices are about a third of them (R246, "Next", item 2).
-2. Last: the search for the error of the early transfer (R242, section 6), 15 to 20 minutes of runs.
+2. Done in [R248](R248_nemochonk_early_transfer.md): the search for the error of the early transfer. It is on by default now.

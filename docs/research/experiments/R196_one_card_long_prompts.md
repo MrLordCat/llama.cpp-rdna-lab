@@ -9,7 +9,7 @@
 | L3 | Q4 on one card **5095 / 80** t/s instead of 3672 / 78, on two cards **6981 / 99** instead of 5524 / 100 |
 | Quality | closer to the f32 reference than before: KLD 0.0144 instead of 0.0212 |
 | Price | one more ring slot (136 MiB for Q4) taken from the cached experts while a long prompt is read |
-| Not used | NemoChonk keeps the old way of streaming experts, see 6 |
+| Not used | NemoChonk keeps the old way of streaming experts, see 6. It has the new one since [R248](R248_nemochonk_early_transfer.md) |
 
 Harness: `build_logs/r196-one-card/` (git-ignored): `moe_test`, `hc_test`, `dense_test` (kernels against f64 on the CPU, and their time), `layer.py` and `graphs.py`
 (traces by node), `kldf.ps1`; the sweep of R194 with a stress mode.

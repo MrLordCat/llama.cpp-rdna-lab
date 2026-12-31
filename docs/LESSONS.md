@@ -37,8 +37,10 @@ Add an entry only if it is final and would be hit again. A result of one study b
   loading; "wrong bit" in a server log names what was repaired. A damaged page of a GGUF in the
   file cache once failed the gate on both backends. Before blaming code for one different golden or logprob:
   `python -I build_logs/nemochonk/cachecheck.py <gguf>` (cached against unbuffered SHA-256),
-  `uv run --no-project --with numpy python -I build_logs/nemochonk/ramcopy.py 480 8`, then repeat the gate once. The final
-  proof (the same tests with slower RAM) is open.
+  `uv run --no-project --with numpy python -I build_logs/nemochonk/ramcopy.py 480 8`, then repeat the gate once. With
+  other RAM settings the odd prompts are gone: the code and the settings that gave 8 of 280 on the old board gave 0 of 114 at 3000 MT/s (R248).
+- **An odd result belongs to the hardware of its day.** The 8 odd prompts kept a feature off for five days, and the board had been changed one day after them. Look first at what else was different then: the board, the RAM, other models in the same hour.
+- **Drafts change what an answer says about its prompt.** Tokens from an accepted draft carry no probabilities, and other groups of tokens round differently. To compare how a prompt was read, ask for one token (R248).
 - **Crashes** come at the start or exit of a GPU server, not under load: WHEA 18 (CPU) and `dxgmms2.sys`. Read the System log
   before blaming code, prefer one server with many requests over many restarts, and ask before repeating a test that rebooted
   the machine.

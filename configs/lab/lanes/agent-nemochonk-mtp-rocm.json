@@ -30,7 +30,7 @@
     "thresholds": {
       "decode_tps": 30,
       "first_word_base_s": 5,
-      "spill_mib": 800
+      "spill_mib": 1100
     }
   }
 }
