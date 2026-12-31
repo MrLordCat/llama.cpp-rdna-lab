@@ -861,7 +861,8 @@ void ggml_lmoe_prompt_prep(const ggml_lmoe_call & c, ggml_lmoe_block * x, ggml_l
 
 void ggml_lmoe_prompt_copy(const ggml_lmoe_group & g, const char * up, const char * down, size_t stride, char * to_up, char * to_down,
         size_t stride_up, size_t stride_down, hipStream_t stream) {
-    ggml_lmoe_prompt_copy_kernel<<<dim3(64, 2 * g.n), 256, 0, stream>>>(g, up, down, stride, to_up, to_down, stride_up, stride_down);
+    // R244: 8 blocks fill the link. 64 for each tensor took every wave slot of the card and only waited in them (as in R240)
+    ggml_lmoe_prompt_copy_kernel<<<dim3((8 + 2 * g.n - 1) / (2 * g.n), 2 * g.n), 256, 0, stream>>>(g, up, down, stride, to_up, to_down, stride_up, stride_down);
     LMOE_CHECK(hipGetLastError());
 }
 

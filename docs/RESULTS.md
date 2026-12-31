@@ -88,7 +88,7 @@ These are settings of the bench, not [what the authors recommend](#one-card-475k
   Qwen4 Q4 with MTP wrote 126-136 in earlier runs; how many drafts are accepted (150 of 270 this time) depends on the text. NemoChonk wrote 56 before
   [R189](research/experiments/R189_nemochonk_small_ops.md) and 60 (64 with MTP) before [R195](research/experiments/R195_nemochonk_short_prompts.md).
 - **Short prompts of NemoChonk are read 2-4x faster** since R195, here with MTP at 128K: 120 tokens in 0.39 s (1.09 before), 500 in 0.62 (2.49),
-  1000 in 0.88 (2.95), 4000 in 2.32 (4.31).
+  1000 in 0.88 (2.95), 4000 in 2.32 (4.31). Since [R244](research/experiments/R244_nemochonk_short_prompts_overlap.md) another 7-23% faster on one card (4000 tokens at 2398 t/s instead of 1956) and 8-15% on two (2854 instead of 2595).
 - **An x4 slot costs plans with experts in RAM a lot.** On the board before one card had one: Qwen4 Q4 read and wrote 3762 / 65 there and Q6 2239 / 48 (2026-12-26), 5309 / 92 and 4351 / 64 in the x8 slot.
   Vulkan: 1667 / 52 and 1155 / 40 against 2582 / 71 and 1980 / 61.
 - **Qwen3.8 with MTP on one ROCm card does not fit with its KV in VRAM.** At 48K of context the 8K prompt was read at 115 t/s. At 32K it was fine (1159 / 54), but

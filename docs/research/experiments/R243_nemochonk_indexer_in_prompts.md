@@ -84,7 +84,7 @@ How much the delta net can give at most: with the kernel left out (the text is w
 
 ## Next
 
-1. The router in front of the mixer for prompts of up to 8192 tokens, so that the CPU starts on the missing experts earlier.
+1. Done in [R244](R244_nemochonk_short_prompts_overlap.md): the router in front of the mixer for prompts of up to 8192 tokens, 7 to 23% on one card and 8 to 15% on two.
 2. The delta net computes what is known to be zero or is thrown away: half of the columns of u, two thirds of the queries, two of three outputs. Its limit is in section 6, about half of that looks possible to me, not measured. Same bits.
 3. A rest of 2,000 tokens behind full batches still costs one card more than its share.
 4. Last: the search for the error of the early transfer (R242, section 6), 15 to 20 minutes of runs.

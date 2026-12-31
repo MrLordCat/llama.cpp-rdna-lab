@@ -184,6 +184,11 @@ Add an entry only if it is final and would be hit again. A result of one study b
   the engine, plain loads did (R224).
 - The HIP header sends `__shfl_xor_sync` through the LDS hardware. `permlane16` / `permlanex16` do the same in the ALU, bit for bit (R199).
 - With one workgroup only, a register array with a computed index is slow: it goes through memory (R199).
+- **Work that shall run next to another queue has to be submitted.** HIP keeps launches back until something sends them. The attention of a layer stood unsent until the sum behind it, and nothing overlapped although every stream was right.
+  `ggml_cuda_submit` every few nodes (R244).
+- **A kernel that copies over PCIe needs few workgroups.** 512 of them took the wave slots of the card and only waited in them; 8 fill the link as well, and the graph beside it runs on (R240, R244).
+- To keep a scratch tensor alive, name the last node of its in-place chain as an unread source, not the first: a second reader of the first one stops the chain, and the memory doubles. Such a source also stops every fusion that counts
+  readers. Speed alone did not show that, a comparison of the bits did (R244).
 - **Do not use `hipStreamQuery` to send launches off.** The worker thread of HIP then waits for the end of all work before it encodes the next: 0.15-0.25 ms of idle card. Record an event
   instead (R200). The source of the runtime (ROCm/rocm-systems, `projects/clr/rocclr/device/pal`) explains such things faster than tests.
 - **`hipStreamQuery` does not tell when work has ended either.** It said "not ready" in 81 of 82 cases where everything was done. Launch the mark kernel of R200 behind the work and read its word (`ggml_backend_cuda_idle`, R228).

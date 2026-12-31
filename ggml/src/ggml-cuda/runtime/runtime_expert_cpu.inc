@@ -54,6 +54,7 @@ struct ggml_cuda_lmoe {  // of a backend context
     ggml_lmoe_call    sum;
     bool              sum_cached = false;
     int               sum_at     = -1;     // -1: none
+    bool              sum_prompt = false;  // R244: it is the one of prompt->open
 };
 
 static int ggml_cuda_expert_cpu_env(const char * name, int def) {
@@ -719,11 +720,23 @@ static ggml_cuda_lmoe * ggml_cuda_lmoe_get(ggml_backend_cuda_context & ctx) {
     return ctx.lmoe;
 }
 
+static void ggml_cuda_lmoe_prompt_go(ggml_cuda_lmoe & f, bool finish);  // R244, runtime_expert_prompt.inc
+
 // R240: the open sum of ctx, if node i or one before it reads it
 static void ggml_cuda_lmoe_sum(ggml_backend_cuda_context & ctx, int i) {
     ggml_cuda_lmoe * f = ctx.lmoe;
-    if (f != nullptr && f->sum_at >= 0 && i >= f->sum_at) {
-        f->sum_at = -1;
+    if (f == nullptr || f->sum_at < 0) {
+        return;
+    }
+    const bool now    = i >= f->sum_at;
+    const bool prompt = f->sum_prompt;
+    if (now) {
+        f->sum_at     = -1;
+        f->sum_prompt = false;
+    }
+    if (prompt) {
+        ggml_cuda_lmoe_prompt_go(*f, now);
+    } else if (now) {
         ggml_lmoe_launch_sum(f->s, f->sum_cached, f->sum, ctx.stream());
     }
 }

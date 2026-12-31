@@ -5865,10 +5865,38 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         ops[k] = n[k]->op;
     }
     const int out_idx = i + count - 1;
-    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &out_idx, 1)) {
+    ggml_tensor * out = cgraph->nodes[out_idx];
+    // the first node that reads the sum, out_idx = it is not to be launched later than here
+    const auto reader = [&] {
+        for (int j = out_idx + 1; j < cgraph->n_nodes && ggml_cuda_node_hash_prefix() == nullptr; j++) {
+            for (const ggml_tensor * s : cgraph->nodes[j]->src) {
+                if (s != nullptr && (s == out || s->view_src == out)) {
+                    return j;
+                }
+            }
+        }
+        return out_idx;
+    };
+    // R244: experts in front of the mixer of a prompt: the model names their scratch, the activations (in the place of the output of up)
+    // and the weighted output of down, as sources of the norm behind the sum, which does not read them. So both stay until the sum is launched
+    ggml_tensor * act = n[5];
+    int sum_at = -1;
+    if (prompt) {
+        const int r = reader();
+        for (int j = r; r > out_idx && j < std::min(cgraph->n_nodes, r + 4) && sum_at < 0; j++) {
+            const ggml_tensor * m = cgraph->nodes[j];
+            if (m->op == GGML_OP_MUL && m->src[2] == act && m->src[3] == mul) {
+                sum_at = r;
+            }
+        }
+        if (sum_at >= 0 && (ggml_node_get_use_count(cgraph, i + 5) != 2 || ggml_node_get_use_count(cgraph, i + 7) != n_used + 1)) {
+            return 0;  // somebody else reads them
+        }
+    }
+    const int outputs[3] = { out_idx, i + 5, i + 7 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, outputs, sum_at >= 0 ? 3 : 1)) {
         return 0;
     }
-    ggml_tensor * out = cgraph->nodes[out_idx];
 
     ggml_lmoe_call c;
     c.x          = (const char *) x->data;
@@ -5968,18 +5996,21 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         lw.job         = (uint64_t) (uintptr_t) lead->lmoe_job.get();
     }
     if (prompt) {
-        // the output of up, which nobody reads, is the scratch; the one of down holds the results until they are summed
+        // the output of up, which nobody reads, is the scratch; the one of down holds the results until they are summed (R244: those
+        // that are kept)
+        const ggml_tensor * hid = sum_at >= 0 ? act : up;
+        const ggml_tensor * res = sum_at >= 0 ? mul : down;
         const auto apart = [](const ggml_tensor * a, const ggml_tensor * b) {
             return (const char *) a->data + ggml_nbytes(a) <= (const char *) b->data || (const char *) b->data + ggml_nbytes(b) <= (const char *) a->data;
         };
         const ggml_cuda_expert_arena & arena = ggml_cuda_expert_arenas[ctx.device];
         const int hole0 = lead->arena != nullptr ? std::min(arena.hole0, lw.slots) : 0;
         const int hole1 = lead->arena != nullptr ? std::min(arena.hole1, lw.slots) : 0;
-        if (!in_vram(up) || !in_vram(down) || !ggml_is_contiguous(up) || !ggml_is_contiguous(down) || !apart(up, down) || !apart(down, out)) {
+        if (!in_vram(hid) || !in_vram(res) || !ggml_is_contiguous(hid) || !ggml_is_contiguous(res) || !apart(hid, res) || !apart(res, out)) {
             return 0;
         }
-        ggml_cuda_lmoe_prompt_run(ctx, lw, c, *lead->lmoe_job, hole0, hole1, (ggml_lmoe_block *) up->data, (float *) down->data);
-        ggml_cuda_fusion_trace("LATENT_MOE_PROMPT");
+        ggml_cuda_lmoe_prompt_run(ctx, lw, c, lead->lmoe_job, hole0, hole1, (ggml_lmoe_block *) hid->data, (float *) res->data, sum_at);
+        ggml_cuda_fusion_trace(sum_at >= 0 ? "LATENT_MOE_PROMPT_EARLY" : "LATENT_MOE_PROMPT");
         return count - 1;
     }
     if (!ggml_lmoe_call_ok(lw, c)) {
@@ -5991,14 +6022,7 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         t0 = ggml_cuda_expert_cache_stats_begin(ctx);
     }
     // R240: the sum waits for the CPU, so it is launched right before the first node that reads it (ggml_cuda_lmoe_sum)
-    int sum_at = out_idx;
-    for (int j = out_idx + 1; j < cgraph->n_nodes && sum_at == out_idx && ggml_cuda_node_hash_prefix() == nullptr; j++) {
-        for (const ggml_tensor * s : cgraph->nodes[j]->src) {
-            if (s != nullptr && (s == out || s->view_src == out)) {
-                sum_at = j;
-            }
-        }
-    }
+    sum_at = reader();
     ggml_cuda_lmoe_sum(ctx, INT_MAX);
     ggml_cuda_lmoe * f = ggml_cuda_lmoe_get(ctx);
     ggml_lmoe_launch(f->s, lw, c, ctx.stream());
@@ -6878,6 +6902,9 @@ static void ggml_cuda_expert_arena_sync(ggml_backend_cuda_context & ctx) {
     }
     if (rows == a.active && h0 == a.hole0 && h1 == a.hole1) {
         return;
+    }
+    if (ctx.lmoe != nullptr && ctx.lmoe->sum_prompt) {
+        ggml_cuda_lmoe_sum(ctx, INT_MAX);  // R244: experts may be on their way into these rows
     }
     if (!a.classes.empty()) {
         ggml_cuda_expert_pool_resize(ctx, a, rows);
@@ -8038,6 +8065,7 @@ static bool ggml_cuda_lmoe_prompt_whole(ggml_backend_cuda_context & ctx, const g
     const cudaStream_t card = ctx.stream();
     const int n_exp = (int) up->src[0]->ne[2];
     const int n_in  = c.n_used * c.n_tok;
+    GGML_ASSERT(!p.open);
     CUDA_CHECK(cudaStreamSynchronize(card));  // the lists of the layer before
     p.reserve(c.n_tok, n_in, n_exp, P::SMALL);
     int32_t * const ids   = (int32_t *) (p.x8 + (size_t) c.n_tok * GGML_LMOE_NG_IN);

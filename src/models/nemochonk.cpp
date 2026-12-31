@@ -204,6 +204,33 @@ static bool nemochonk_experts_early(int64_t n_tokens) {
     return on && n_tokens <= 32;
 }
 
+// R244: the same for a prompt batch that waits for its routing (below 8192 tokens): the missing experts are on their way while the card
+// computes the mixer. A longer batch sends all experts ahead anyway, and a layer with all of its experts in VRAM has nothing to wait for.
+// LLAMA_EXPERTS_EARLY_PROMPT=0: behind it
+static bool nemochonk_experts_early_prompt(const llama_model & model, int64_t n_tokens, int il) {
+    static const bool on = [] {
+        const char * value = getenv("LLAMA_EXPERTS_EARLY_PROMPT");
+        return value == nullptr || value[0] == '\0' || atoi(value) != 0;
+    }();
+    const ggml_tensor * up = model.layers[il].ffn_up_exps;
+    return on && n_tokens > 32 && n_tokens < 8192 && il < (int) (model.hparams.n_layer - model.hparams.nextn_predict_layers) && up != nullptr &&
+           up->buffer != nullptr && ggml_backend_buffer_get_type(up->buffer) != ggml_backend_dev_buffer_type(model.dev_layer(il));
+}
+
+// The norm behind the experts names their activations and their weighted outputs as sources it does not read: a backend that launches the
+// sum of the experts right before its reader needs this memory until then. Not the output of up: the activations take its place
+static void nemochonk_keep_experts(ggml_tensor * norm, ggml_tensor * experts) {
+    ggml_tensor * mul = experts;
+    while (mul != nullptr && (mul->op == GGML_OP_ADD || mul->op == GGML_OP_VIEW)) {
+        mul = mul->src[0];
+    }
+    if (norm->op != GGML_OP_MUL || mul == nullptr || mul->op != GGML_OP_MUL || mul->src[0]->op != GGML_OP_MUL_MAT_ID) {
+        return;
+    }
+    norm->src[2] = mul->src[0]->src[1];
+    norm->src[3] = mul;
+}
+
 // R242: a prompt convolves q, k and v of linear attention one after the other instead of joined: three joins less, a smaller buffer,
 // and a backend can do each of them in one step from the matmul to the input of the delta net. Same bits. LLAMA_GDP_APART=0: joined
 static bool nemochonk_gdp_apart(int64_t n_tokens, int64_t n_seqs) {
@@ -290,7 +317,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         ggml_build_forward_expand(gf, cur);
 
         ggml_tensor * experts = nullptr;
-        if (routed && experts_early && !per_output) {
+        if (routed && !per_output && (experts_early || nemochonk_experts_early_prompt(model, n_tokens, il))) {
             experts = build_experts(routed, il);
         }
 
@@ -749,6 +776,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     const auto & l = model.layers[il];
 
     ggml_tensor * latent = build_norm(experts, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    if (experts->ne[1] == n_tokens && nemochonk_experts_early_prompt(model, n_tokens, il)) {
+        nemochonk_keep_experts(latent, experts);
+    }
     latent = build_lora_mm(l.ffn_latent_up, latent);
     cb(latent, "ffn_moe_latent_up", il);
 
