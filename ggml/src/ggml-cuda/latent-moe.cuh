@@ -57,7 +57,11 @@ struct ggml_lmoe_call {
 
 bool ggml_lmoe_call_ok(const ggml_lmoe_weights & w, const ggml_lmoe_call & c);
 
+// begin, up and down. They keep what the sum needs in s, so the sum may come any number of launches later (R240)
 void ggml_lmoe_launch(const ggml_lmoe_scratch & s, const ggml_lmoe_weights & w, const ggml_lmoe_call & c, hipStream_t stream);
+
+// cached: the experts live in a cache, the CPU may have computed some of them. Before the next ggml_lmoe_launch on s
+void ggml_lmoe_launch_sum(const ggml_lmoe_scratch & s, bool cached, const ggml_lmoe_call & c, hipStream_t stream);
 
 // R195: a prompt, see runtime_expert_prompt.inc. Up to GGML_LMOE_TILE tokens of one expert; pair = token * n_used + rank
 constexpr int GGML_LMOE_TILE = 8;

@@ -84,14 +84,15 @@ $presets = @{
             hf = 'hf download unsloth/Muse-Glimmer-1.5-30B-GGUF --include "*UD-Q6_K_XL*" --local-dir models/Muse-Glimmer-1.5-30B/UD-Q6_K_XL' }
     # R177: a measured layout, not a search. fix: MiB per card besides the arena and the context (weights, recurrent
     # state, decode buffers, what the runtime holds), perK: MiB per 1K of context (f8 KV, indexer keys, decode buffer)
-    nemochonk = @{ name = 'NemoChonk-Nano-95B-A7B UD-Q4_K_XL'; moe = $true; ts = @(17, 24)
+    # R240: 19 layers on the first card, both cards have an x8 slot now
+    nemochonk = @{ name = 'NemoChonk-Nano-95B-A7B UD-Q4_K_XL'; moe = $true; ts = @(19, 22)
             ram = '17|18|19|20|22|23|24|25|27'; disk = '7|8|9|10|12|13|14|15|28|29|30|32|33|34'
-            fix = @(6968, 6735); perK = @(2.11, 3.37); halfOut = 408   # R202: half of the output matrix
+            fix = @(7136, 6567); perK = @(2.79, 2.69); halfOut = 408   # R202: half of the output matrix
             # R210: one card. All experts outside VRAM, 17 layers in RAM (27 GiB) and 11 in the file cache
             soloRam = '3|4|5|7|8|9|10|12|13|14|15|17|18|19|20|22|23'; soloDisk = '24|25|27|28|29|30|32|33|34|36|37'; soloFix = 5000
             # R184: -Mtp. The MTP block is layer 40, its experts stay in its own file (the head of the model card). mtpPerK: of the draft
             # context, which holds 32K tokens at most since R210
-            mtpTs = @(17, 25); mtpDisk = '40'; mtpFix = @(0, 165); mtpPerK = @(0.9, 3.8)
+            mtpTs = @(19, 23); mtpDisk = '40'; mtpFix = @(0, 165); mtpPerK = @(0.9, 3.8)
             head = 'models/NemoChonk-Nano-95B-A7B/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf'
             hfHead = 'hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "mtp-*Q8_0.gguf" --local-dir models/NemoChonk-Nano-95B-A7B'
             file = 'models/NemoChonk-Nano-95B-A7B/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf'
@@ -415,7 +416,7 @@ if ($Model -eq 'nemochonk') {
     $env_.LLAMA_VK_EXPERTS_HOST = "blk[.]($(if ($solo) { $p.soloRam } else { $p.ram }))[.]ffn_(up|down)_exps"
     $env_.LLAMA_VK_EXPERTS_DISK = "blk[.]($(if ($solo) { $p.soloDisk } else { $p.disk })$(if ($Mtp) { "|$($p.mtpDisk)" }))[.]ffn_(up|down)_exps"
     $env_.GGML_CUDA_EXPERT_ARENA = $arena -join ','
-    $env_.GGML_CUDA_EXPERT_PREFETCH_DEPTH = '2'
+    $env_.GGML_CUDA_EXPERT_PREFETCH_DEPTH = '3'   # R240: 2 reads long prompts 3% slower, 4 takes cached experts from the answer
     $tier = if ($solo) { 'experts: 0 layers in VRAM, 17 in RAM, 11 on disk' } else { 'experts: 5 layers in VRAM, 9 in RAM, 14 on disk' }
     $notes += 'the first prompt after a start reads the disk layers from the drive (~20 s once); later ones find them in the file cache'
 } elseif ($p.moe) {

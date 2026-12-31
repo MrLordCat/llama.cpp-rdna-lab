@@ -5,6 +5,7 @@
 #include "runtime/runtime_weights_check.inc"
 #include "runtime/runtime_compute.inc"
 #include "runtime/runtime_expert_feed.inc"
+#include "runtime/runtime_disk_ring.inc"
 #include "runtime/runtime_expert_cpu.inc"
 #include "runtime/runtime_expert_prompt.inc"
 #include "runtime/runtime_kv_groups.inc"

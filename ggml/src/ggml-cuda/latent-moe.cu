@@ -843,8 +843,11 @@ void ggml_lmoe_launch(const ggml_lmoe_scratch & s, const ggml_lmoe_weights & w, 
     ggml_lmoe_down_kernel<<<dim3(GGML_LMOE_N_IN / (LMOE_DOWN_WARPS * LMOE_DOWN_ROWS), n_in), dim3(32, LMOE_DOWN_WARPS), 0, stream>>>(
             w.down, w.stride_down, s.loc, s.h, s.out);
     LMOE_CHECK(hipGetLastError());
+}
+
+void ggml_lmoe_launch_sum(const ggml_lmoe_scratch & s, bool cached, const ggml_lmoe_call & c, hipStream_t stream) {
     ggml_lmoe_sum_kernel<<<dim3(GGML_LMOE_N_IN / 256, c.n_tok), 256, 0, stream>>>(
-            s.loc, s.w, s.out, s.seq, box, s.timeout, c.dst, c.dst_stride, c.n_used);
+            s.loc, s.w, s.out, s.seq, cached ? s.box : nullptr, s.timeout, c.dst, c.dst_stride, c.n_used);
     LMOE_CHECK(hipGetLastError());
 }
 

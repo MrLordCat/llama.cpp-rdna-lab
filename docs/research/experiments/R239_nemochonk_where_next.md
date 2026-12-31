@@ -4,11 +4,11 @@
 
 | | |
 | --- | --- |
-| State | open: a study without the cards (traces, code, CPU tests, simulation). Nothing in the engine changed, no gain below is measured |
+| State | open: a study without the cards (traces, code, CPU tests, simulation). Steps 1 to 3 were built and measured on 2026-12-31 ([R240](R240_nemochonk_early_experts_and_ring.md)); no other gain below is measured |
 | Best result | two causes found. Prompts: the RAM is the limit, because experts from the file cache pass it three times. Writing: the experts of a layer do not need its attention, but wait for it |
 | Expected | prompts 2300 -> about 2600 t/s by settings, 3000-3500 with the staging buffer inside L3, 4000-5000 with kernels behind that. Writing +7% (one card +21%) by another order of the graph, +25-40% with the experts on the other card |
-| Open question | does a card read freshly written staging memory out of the L3 of the CPU, or out of the RAM |
-| Next step | "Next", item 1: two settings, no code |
+| Open question | what step 5 of section 3 (cached experts out of the transfer) really saves |
+| Next step | "Next" of R240 |
 
 Harness (git-ignored): `build_logs/r239-nemo-ideas/`: `budget.py` (kernels of a full batch by group), `promptsim.py`, `check_model.py`, `roadmap.py`, `groups.py` (prompts), `stage.cpp` (copies on the CPU), `split_misses.py`, `decodesim.py` (writing),
 `bytes.py` (weights per token). Input: the node trace of [R237](R237_nemochonk_far_into_the_context.md) and the routing of [R210](R210_one_card_475k.md). Related: [R177](R177_nemochonk_rocm.md), [R185](R185_experts_on_the_cpu.md), [R195](R195_nemochonk_short_prompts.md),
@@ -117,6 +117,8 @@ Up to 8192 new tokens a layer waits for its routing before the missing experts s
 ## Next
 
 Cheapest first. Each GPU step ends with the texts of NemoChonk compared, since the gate does not hold this model.
+
+**Steps 1 to 3 are done, see [R240](R240_nemochonk_early_experts_and_ring.md)**: +11% as expected; +5% on two cards and +11% on one instead of +21%; 3030 t/s at 55K instead of the 3150 to 3500 of section 3.
 
 1. **Settings.** `GGML_CUDA_EXPERT_PREFETCH_DEPTH=3` and `-ts 19,22` (about 240 MiB move between the arenas) on prompts of 30K and 103K. Expected +7 to +11%. Closes with two adjacent runs each.
 2. **"Early" for writing.** Order of the graph for up to 32 tokens, and `ggml_lmoe_launch` in two parts. Expected +5-7%, one card +21%. Same texts required.

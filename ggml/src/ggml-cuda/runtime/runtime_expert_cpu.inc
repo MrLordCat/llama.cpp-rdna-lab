@@ -50,6 +50,10 @@ struct ggml_cuda_lmoe {  // of a backend context
     uint32_t          served = 0;      // poller
     bool              busy   = false;  // a graph may be in flight (owner of the context)
     std::shared_ptr<struct ggml_cuda_lmoe_prompt> prompt;  // R195, runtime_expert_prompt.inc
+    // R240: the sum that is not launched yet: the experts of the layer are, and the node sum_at is the first to read it
+    ggml_lmoe_call    sum;
+    bool              sum_cached = false;
+    int               sum_at     = -1;     // -1: none
 };
 
 static int ggml_cuda_expert_cpu_env(const char * name, int def) {
@@ -710,6 +714,19 @@ static ggml_cuda_lmoe * ggml_cuda_lmoe_get(ggml_backend_cuda_context & ctx) {
     return ctx.lmoe;
 }
 
+// R240: the open sum of ctx, if node i or one before it reads it
+static void ggml_cuda_lmoe_sum(ggml_backend_cuda_context & ctx, int i) {
+    ggml_cuda_lmoe * f = ctx.lmoe;
+    if (f != nullptr && f->sum_at >= 0 && i >= f->sum_at) {
+        f->sum_at = -1;
+        ggml_lmoe_launch_sum(f->s, f->sum_cached, f->sum, ctx.stream());
+    }
+}
+
+static bool ggml_cuda_lmoe_sum_open(const ggml_backend_cuda_context & ctx, int i) {
+    return ctx.lmoe != nullptr && ctx.lmoe->sum_at >= 0 && i >= ctx.lmoe->sum_at;
+}
+
 static void ggml_cuda_lmoe_crew_stop();  // R195
 
 // before the context goes; its stream is idle
@@ -798,6 +815,8 @@ static void ggml_cuda_lmoe_legacy_step(ggml_backend_cuda_context & ctx, const gg
 
 static void ggml_cuda_lmoe_busy(ggml_backend_cuda_context *, bool) {}
 static void ggml_cuda_lmoe_free(ggml_backend_cuda_context *) {}
+static void ggml_cuda_lmoe_sum(ggml_backend_cuda_context &, int) {}
+static bool ggml_cuda_lmoe_sum_open(const ggml_backend_cuda_context &, int) { return false; }
 static void ggml_cuda_lmoe_settle(ggml_backend_cuda_context &, bool) {}
 static void ggml_cuda_lmoe_quiet(int) {}
 static bool ggml_cuda_lmoe_used(int) { return false; }

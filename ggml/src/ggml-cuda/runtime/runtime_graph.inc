@@ -4650,29 +4650,7 @@ static bool ggml_cuda_node_reads_disk(const ggml_tensor * node) {
     return false;
 }
 
-// the file-cache copy inside ReadFile may use non-temporal stores; drain them before the device reads the staging
-// (GGML_CUDA_DISK_FENCE=0 skips it, diagnostics only)
-static void ggml_cuda_disk_fence() {
-    static const bool on = [] {
-        const char * v = getenv("GGML_CUDA_DISK_FENCE");
-        return v == nullptr || atoi(v) != 0;
-    }();
-    if (on) {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-    }
-}
-
 // host function: the whole tensor from its file into the device's disk staging buffer
-// GGML_CUDA_DISK_THREADS (default 4): threads per whole-tensor read. A read served by the OS file cache is a memcpy
-// in the calling thread (~7 GB/s), so one thread is slower than the PCIe copy that follows it.
-static int ggml_cuda_disk_threads() {
-    static const int n = [] {
-        const char * v = getenv("GGML_CUDA_DISK_THREADS");
-        return std::max(1, std::min(16, v ? atoi(v) : 4));
-    }();
-    return n;
-}
-
 static void ggml_cuda_disk_read_span(const ggml_cuda_disk_source * s, size_t off, size_t size, char * dst) {
     const int nt = ggml_cuda_disk_threads();
     if (nt > 1 && size >= ((size_t) 8 << 20)) {
@@ -5695,6 +5673,7 @@ static bool ggml_cuda_expert_group_step(ggml_backend_cuda_context & ctx, const g
 
 static bool ggml_cuda_expert_select_batch(int device, int64_t n_tok);
 static bool ggml_cuda_prefetch_pending(int device);
+static const char * ggml_cuda_node_hash_prefix();
 
 #if defined(GGML_USE_HIP)
 // R185: MUL_MAT_ID(up) -> SCALE -> TANH -> SCALE -> RELU -> SQR -> MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs ->
@@ -5886,7 +5865,22 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         ggml_cuda_expert_trace(ctx, up->src[0], ids);
         t0 = ggml_cuda_expert_cache_stats_begin(ctx);
     }
-    ggml_lmoe_launch(ggml_cuda_lmoe_get(ctx)->s, lw, c, ctx.stream());
+    // R240: the sum waits for the CPU, so it is launched right before the first node that reads it (ggml_cuda_lmoe_sum)
+    int sum_at = out_idx;
+    for (int j = out_idx + 1; j < cgraph->n_nodes && sum_at == out_idx && ggml_cuda_node_hash_prefix() == nullptr; j++) {
+        for (const ggml_tensor * s : cgraph->nodes[j]->src) {
+            if (s != nullptr && (s == out || s->view_src == out)) {
+                sum_at = j;
+            }
+        }
+    }
+    ggml_cuda_lmoe_sum(ctx, INT_MAX);
+    ggml_cuda_lmoe * f = ggml_cuda_lmoe_get(ctx);
+    ggml_lmoe_launch(f->s, lw, c, ctx.stream());
+    f->sum        = c;
+    f->sum_cached = lw.meta != nullptr;
+    f->sum_at     = sum_at;
+    ggml_cuda_lmoe_sum(ctx, out_idx);
     if (lead != nullptr) {
         ggml_cuda_expert_cache_stats(ctx, lead, n_used * n_tok, 2 * GGML_LMOE_EXPERT, t0);
     }
@@ -6177,6 +6171,14 @@ static void ggml_cuda_prefetch_disk_streams(ggml_backend_cuda_context & ctx, ggm
 // the tensor from its file through the staging buffer to dst, read and copy overlapping
 static void ggml_cuda_prefetch_disk_pipeline(ggml_backend_cuda_context & ctx, ggml_cuda_expert_prefetch & pf, ggml_cuda_disk_source * ds, char * stage, char * dst) {
     ggml_cuda_prefetch_disk_streams(ctx, pf);
+#if defined(GGML_USE_HIP)
+    // R240
+    const char * view = ggml_cuda_disk_view(ds->file);
+    if (ggml_cuda_ring * ring = view != nullptr && ds->size % 16 == 0 ? ggml_cuda_ring_get(ctx.device) : nullptr) {
+        ggml_cuda_ring_copy(*ring, pf.rstream, pf.stream, view + ds->off, ds->size, dst);
+        return;
+    }
+#endif
     if (ds->pieces.empty()) {
         // twice as many pieces as slots; a piece fits its slot because the staging holds the largest disk tensor
         const size_t slot = (ggml_cuda_disk_stages[ds->device].size / GGML_CUDA_DISK_PIPE_SLOTS) & ~(size_t) 4095;
@@ -7162,7 +7164,7 @@ static void ggml_cuda_prefetch_check_cb(void * p) {
             bad.push_back(b);
         }
     }
-    if (++n_checked % 1000 == 0) {
+    if (++n_checked % 200 == 0) {
         GGML_LOG_INFO("prefetch check: %lld tensors, %lld bad\n", (long long) n_checked.load(), (long long) n_bad.load());
     }
     if (bad.empty()) {
@@ -8698,6 +8700,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     CUDA_CHECK(cudaEventRecord(trace_ev_start, cuda_ctx->stream()));
                 }
 
+                ggml_cuda_lmoe_sum(*cuda_ctx, i);  // R240
+
                 // R173 P6: cached host experts of a decode-sized batch, one step per layer; the nodes then run as on VRAM
                 int latent_moe = 0;  // R185
                 if (node->op == GGML_OP_MUL_MAT_ID && stream_ctx.concurrent_events.empty()) {
@@ -8733,6 +8737,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         GGML_ABORT("ggml_cuda: fusion at %s swallowed the indexer %s that reads its keys by index",
                                    node->name, cgraph->nodes[i + k]->name);
                     }
+                }
+                if (latent_moe == 0 && ggml_cuda_lmoe_sum_open(*cuda_ctx, i + nodes_to_skip)) {
+                    GGML_ABORT("ggml_cuda: fusion at %s reads the sum of the experts before it is launched", node->name);
                 }
                 // R172 K21: -1 = the fusion launched node i alone (nothing after it to skip)
                 const bool fused_self = nodes_to_skip < 0;
@@ -8929,6 +8936,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(node);
                }
             }
+
+            ggml_cuda_lmoe_sum(*cuda_ctx, INT_MAX);
 
             if (ggml_cuda_rows_verify() > 0 && !use_cuda_graph && cgraph->n_nodes > 1000) {
                 ggml_cuda_rows_flush(cuda_ctx, cgraph->n_nodes, true);

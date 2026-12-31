@@ -1852,7 +1852,8 @@ struct llama_model_nemochonk : public llama_model_base {
         // views of the host mask, one per slice and shared by the layers: each view is one copy per device
         std::vector<ggml_tensor *> mask_slices;
         ggml_tensor * dsa_range = nullptr;  // one input for all layers
-        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
+        ggml_tensor * build_experts(ggml_tensor * routed, int il);
+        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * experts, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
 
         const llama_model & model;

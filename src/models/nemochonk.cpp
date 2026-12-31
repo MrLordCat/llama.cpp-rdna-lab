@@ -194,6 +194,16 @@ std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const
     return std::make_unique<graph>(*this, params);
 }
 
+// R240: the routed experts read the residual from before the mixer of their layer, so a small batch starts them before it.
+// Experts that are not in VRAM are then computed on the CPU while the card is busy with the mixer. LLAMA_EXPERTS_EARLY=0: behind it
+static bool nemochonk_experts_early(int64_t n_tokens) {
+    static const bool on = [] {
+        const char * value = getenv("LLAMA_EXPERTS_EARLY");
+        return value == nullptr || value[0] == '\0' || atoi(value) != 0;
+    }();
+    return on && n_tokens <= 32;
+}
+
 llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
@@ -240,6 +250,8 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         return mixed;
     };
 
+    const bool experts_early = nemochonk_experts_early(n_tokens);
+
     for (int il = 0; il < n_main; ++il) {
         const auto & l = model.layers[il];
         const bool per_output = il == n_main - 1 && inp_out_ids && !nextn_all_rows;
@@ -253,6 +265,11 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * routed = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
 
         ggml_build_forward_expand(gf, cur);
+
+        ggml_tensor * experts = nullptr;
+        if (routed && experts_early && !per_output) {
+            experts = build_experts(routed, il);
+        }
 
         if (hparams.is_recr(il)) {
             cur = build_gdp(inp->get_recr(), cur, il);
@@ -283,7 +300,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             }
 
             if (routed) {
-                cur = build_moe(cur, routed, il);
+                cur = build_moe(cur, experts ? experts : build_experts(routed, il), il);
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr, nullptr,
@@ -385,19 +402,31 @@ void llama_model_nemochonk::graph::build_mtp() {
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const bool only_outputs = cparams.embeddings_nextn_masked && inp_out_ids;
+    if (only_outputs) {
+        x = ggml_get_rows(ctx0, x, inp_out_ids);
+    }
+    ggml_tensor * routed  = build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * experts = nullptr;
+    if (nemochonk_experts_early(n_tokens)) {
+        ggml_build_forward_expand(gf, cur);
+        experts = build_experts(routed, il);
+    }
+
     cur = build_mqa(inp, cur, il);
     cb(cur, "attn_out", il);
 
-    if (cparams.embeddings_nextn_masked && inp_out_ids) {
+    if (only_outputs) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-        x   = ggml_get_rows(ctx0, x,   inp_out_ids);
     }
 
     ggml_tensor * residual = ggml_add(ctx0, x, cur);
-    ggml_tensor * routed   = build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il);
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "ffn_norm", il);
-    cur = ggml_add(ctx0, residual, build_moe(cur, routed, il));
+    if (!experts) {
+        experts = build_experts(routed, il);
+    }
+    cur = ggml_add(ctx0, residual, build_moe(cur, experts, il));
     cb(cur, "ffn_out", il);
 
     cur = build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
@@ -657,7 +686,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_dsa_sel(
     return sel;
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+// the weighted sum of the routed experts, in the latent width. In the graph when this returns
+ggml_tensor * llama_model_nemochonk::graph::build_experts(ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
 
     // the router reads the full width, the experts the latent projection
@@ -665,7 +695,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     cb(logits, "ffn_moe_logits", il);
 
     ggml_tensor * latent = build_lora_mm(l.ffn_latent_down, routed);
-    latent = build_moe_ffn(latent,
+    return build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
             nullptr,
@@ -676,7 +706,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il, logits);
-    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * experts, int il) {
+    const auto & l = model.layers[il];
+
+    ggml_tensor * latent = build_norm(experts, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
     latent = build_lora_mm(l.ffn_latent_up, latent);
     cb(latent, "ffn_moe_latent_up", il);
 

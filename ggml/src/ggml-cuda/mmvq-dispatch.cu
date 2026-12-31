@@ -228,10 +228,11 @@ ggml_cuda_q8_out ggml_cuda_q8_produce(ggml_backend_cuda_context & ctx, const ggm
             !ggml_cuda_q8_eligible(ctx, out)) {
         return r;
     }
-    // the first quantized matmul within the next nodes that reads all of out as its src1
+    // the first quantized matmul within the next nodes that reads all of out as its src1. R240: the experts of NemoChonk, about
+    // 60 nodes, stand between the norm of a mixer and its matmuls
     const ggml_cgraph * cg = ctx.q8_cgraph;
     const ggml_tensor * s1 = nullptr;
-    for (int k = ctx.q8_node + 1; k < cg->n_nodes && k <= ctx.q8_node + 48 && s1 == nullptr; k++) {
+    for (int k = ctx.q8_node + 1; k < cg->n_nodes && k <= ctx.q8_node + 96 && s1 == nullptr; k++) {
         const ggml_tensor * n = cg->nodes[k];
         if ((n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) || n->src[0] == nullptr || n->src[1] == nullptr) {
             continue;
