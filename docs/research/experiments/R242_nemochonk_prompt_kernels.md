@@ -101,7 +101,7 @@ The KLD, the repeats of Qwen4 and the gate ran on the build before the last one,
 
 ## Next
 
-1. **The indexer** (search in long contexts) is the largest single part now: calculated +6 to 10% from 50K tokens on, more behind 100K.
+1. Done in [R243](R243_nemochonk_indexer_in_prompts.md): **the indexer** (search in long contexts), +10% behind 55K tokens and +14% behind 94K.
 2. The router in front of the mixer for prompts of up to 8192 tokens, so that the CPU starts on the missing experts earlier.
 3. The delta net reads its padded inputs, two thirds of q and half of u are zeros.
 4. A rest of 2,000 tokens behind full batches still costs one card more than its share.

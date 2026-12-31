@@ -571,6 +571,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa_chunked(llm_graph_input_at
     // input of the scheduler split per slice, and those are limited
     ggml_tensor * range = p.mask->type == GGML_TYPE_I32 ? ggml_cont(ctx0, p.mask) : nullptr;
 
+    // R243: a slice has read its queries, so its output takes their place. Joining the slices one by one copied all of them before
+    // each time, 19 ms per layer at 16384 tokens. A chain: each slice reads the result of the last one, so the memory is freed in time
+    const bool over_q = n_embd_head_v == n_embd_head_k && q_cur->type == GGML_TYPE_F32 && ggml_is_contiguous(q_cur);
     ggml_tensor * out = nullptr;
     for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
         const int64_t nt = std::min<int64_t>(chunk, n_tokens - t0);
@@ -585,8 +588,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa_chunked(llm_graph_input_at
 
         ggml_tensor * q = ggml_view_3d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], nt, q_cur->nb[1], q_cur->nb[2], t0*q_cur->nb[2]);
         ggml_tensor * o = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, kq_scale, il);
+        if (over_q) {
+            q_cur = ggml_set_2d_inplace(ctx0, q_cur, o, q_cur->nb[2], t0*q_cur->nb[2]);
+            ggml_build_forward_expand(gf, q_cur);
+            continue;
+        }
         out = out ? ggml_concat(ctx0, out, o, 1) : o;
         ggml_build_forward_expand(gf, out);
+    }
+    if (over_q) {
+        out = ggml_reshape_2d(ctx0, q_cur, q_cur->ne[0]*q_cur->ne[1], n_tokens);
     }
     cb(out, "kqv_out", il);
 

@@ -314,6 +314,10 @@ These notes replace the missing D147-D149 reports.
 
 ## Quality checks
 
+- **Equal digits from a change that must change them mean that it did not run.** The first KLD of a new kernel matched the old one to the last digit: `llama-perplexity` had an f16 cache, the server f8, and the kernel takes only the keys of
+  the latter. Give a quality run the cache type and the batch sizes of the server (R243).
+- **Tensors that are written in place need a chain in the graph.** Outputs copied into views of a tensor do not tell the allocator when that tensor is done: 1 GiB more of compute buffer and prompts slower by a third. `ggml_set_*_inplace`, each step on
+  the result of the last, does (R243).
 - Qwen4 is chaotic (top-k of the indexer and of the router): upstream against itself at another ubatch gives KLD 0.016. Judge
   a change against that floor, not against zero. Qwen3.8's floor is 0.0012 (D163, D171).
 - Two correct attention kernels differ in the last digits, and the fp8 softmax makes more of it. Judge them by their distance to upstream and by

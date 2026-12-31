@@ -79,6 +79,7 @@ These are settings of the bench, not [what the authors recommend](#one-card-475k
 - **And another quarter since [R241](research/experiments/R241_nemochonk_expert_kernel_and_16k_batches.md)**, with a kernel for its experts and batches of 16384 tokens: 3641 / 73 in the lane of this table, with MTP 3688 / 86.
   One card reads 30K tokens at 2930 t/s instead of 1971.
 - **13-16% more since [R242](research/experiments/R242_nemochonk_prompt_kernels.md)**, with one step each for the inputs of linear attention and for the residual streams: 4217 / 76 in the lane of this table, with MTP 4183 / 81. One card reads 30K tokens at 3356 t/s.
+- **8-9% more since [R243](research/experiments/R243_nemochonk_indexer_in_prompts.md)**, with a kernel for the search in long contexts: 4594 / 75 in the lane of this table, with MTP 4514 / 90. The gain grows with the length: 14% behind 94K tokens (5475 t/s). One card reads 55K tokens at 3409 t/s instead of 2959.
 - **Qwen4 Q4 at 475K writes 10% faster since [R203](research/experiments/R203_halves_without_a_copy.md)**: 135 t/s instead of 123 after short prompts. No card holds a part of the output matrix twice any more, so the halves fit
   there too. The other rows of the table keep their speed.
 - **Q6 on two cards only just fits.** Other programs may hold up to 127 MiB on the first card; with more the plan put two expert layers in RAM, and it read about 3870 and wrote 86

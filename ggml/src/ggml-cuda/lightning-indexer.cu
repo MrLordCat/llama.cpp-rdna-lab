@@ -3,6 +3,7 @@
 #include "fattn-common.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include "prompt-mma.cuh"
 
 // Ported from upstream ggml-cuda/lightning-indexer.cu (3b5321936 and later: 1b43d3116 tile kernel,
 // 15e50990b MFMA, 5d7d4aec1 bank conflicts). The fork compiles this for HIP only; upstream's MUSA
@@ -559,6 +560,121 @@ static int li_tile_tokens() {
         );                                                                                  \
     } else
 
+#if defined(GGML_USE_HIP)
+// R243: the scores of a prompt slice of NemoChonk with the f16 matrix units. A tile is 16 keys x 16 queries, 4 heads of 4 tokens: a lane
+// gets the four products of two tokens with its key, so a score needs no other lane. The keys are those of the tile kernel (q8_0 rounded
+// to f16), the queries are rounded to f16 as well, the sums are f32. Every score is the same for any slice of the prompt.
+#ifndef LI_PROMPT_SHAPE
+#define LI_PROMPT_SHAPE 4, 4, 2, 4  // tiles of keys and of queries per warp, warps across the keys and across the queries
+#endif
+
+template <int NR_, int NT_, int WK_, int WT_> struct li_prompt_shape {
+    static constexpr int NR = NR_, NT = NT_, WK = WK_, WT = WT_;
+    static constexpr int threads = WK * WT * 32, keys = WK * NR * 16, tokens = WT * NT * 4;
+};
+
+// out[tile of 16 queries][16 columns][lane]: what a lane of the kernel below reads
+static __global__ void li_prompt_queries_kernel(const char * __restrict__ Q, const size_t nbq1, const size_t nbq2, pm_h8 * __restrict__ out, const int n_batch) {
+    const int lane = threadIdx.x % 32, k = threadIdx.x / 32;
+    const int iq   = blockIdx.x * 16 + lane % 16;
+    pm_h8 v = {};
+    if (iq / 4 < n_batch) {
+        v = pm_half8(pm_load<pm_f8>(Q + (iq / 4) * nbq2 + (iq % 4) * nbq1 + pm_col<16>(k, lane / 16) * sizeof(float)));
+    }
+    out[((size_t) blockIdx.x * 8 + k) * 32 + lane] = v;
+}
+
+template <typename S>
+static __global__ void __launch_bounds__(S::threads) li_prompt_kernel(const pm_h8 * __restrict__ q16, const char * __restrict__ K, const size_t nbk2,
+        const char * __restrict__ W, const size_t nbw1, const char * __restrict__ M, const size_t nbm1, char * __restrict__ dst, const size_t nb1,
+        const int n_batch, const int n_kv) {
+    constexpr int NR = S::NR, NT = S::NT;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, row = lane % 16, side = lane / 16;
+    const int kv0  = blockIdx.x * S::keys + warp % S::WK * (NR * 16) + row;
+    const int qt0  = blockIdx.y * (S::WT * NT) + warp / S::WK * NT;
+    const int n_qt = (n_batch + 3) / 4;
+    if (qt0 >= n_qt || kv0 - row >= n_kv) {
+        return;
+    }
+
+    const char * key[NR];
+#pragma unroll
+    for (int r = 0; r < NR; r++) {
+        key[r] = K + (int64_t) min(kv0 + r * 16, n_kv - 1) * nbk2;
+    }
+    const pm_h8 * qa[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        qa[t] = q16 + (size_t) min(qt0 + t, n_qt - 1) * (8 * 32) + lane;
+    }
+
+    pm_f8 acc[NR][NT] = {};
+#pragma unroll 1
+    for (int g = 0; g < 4; g++) {  // a block of 32 columns
+        uint4 bits[NR];
+        float d[NR];
+        pm_h8 a[2][NT];
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const char * b = key[r] + g * sizeof(block_q8_0);
+            bits[r] = pm_load<uint4>(b + 2 + side * 16);
+            d[r]    = (float) pm_load<_Float16>(b) * PM_W;
+        }
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                a[j][t] = qa[t][(g * 2 + j) * 32];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+#pragma unroll
+            for (int r = 0; r < NR; r++) {
+                const uint2 q = pm_part(bits[r], j);
+                const pm_h8 b = pm_bytes(q.x ^ 0x80808080u, q.y ^ 0x80808080u, -128.0f, d[r], 0.0f);
+#pragma unroll
+                for (int t = 0; t < NT; t++) {
+                    pm_mma(acc[r][t], a[j][t], b);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const int tok = (qt0 + t) * 4 + side * 2 + j;
+            if (tok >= n_batch) {
+                continue;
+            }
+            const float4 w = pm_load<float4>(W + tok * nbw1);
+            const int2   v = pm_load<int2>(M + tok * nbm1);  // the visible keys: first, count
+            float * out = (float *) (dst + tok * nb1);
+#pragma unroll
+            for (int r = 0; r < NR; r++) {
+                const int kv = kv0 + r * 16;
+                const pm_f8 & x = acc[r][t];
+                const float s = (fmaxf(x[j * 4 + 0], 0.0f) * w.x + fmaxf(x[j * 4 + 1], 0.0f) * w.y + fmaxf(x[j * 4 + 2], 0.0f) * w.z + fmaxf(x[j * 4 + 3], 0.0f) * w.w) * (1.0f / PM_W);
+                if (kv < n_kv) {
+                    out[kv] = kv >= v.x && kv < v.x + v.y ? s : -INFINITY;
+                }
+            }
+        }
+    }
+}
+
+// GGML_CUDA_LI_PROMPT=0: the tile kernel
+static bool li_prompt_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CUDA_LI_PROMPT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return v;
+}
+#endif
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_lightning_indexer_gather(ctx, dst, nullptr, nullptr);
 }
@@ -621,6 +737,20 @@ void ggml_cuda_lightning_indexer_gather(ggml_backend_cuda_context & ctx, ggml_te
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+#if defined(GGML_USE_HIP)
+    if (n_embd == 128 && n_head == 4 && kidx_d == nullptr && kt->type == GGML_TYPE_Q8_0 && m_range && n_stream == 1 &&
+            GGML_CUDA_CC_IS_RDNA4(cc) && li_prompt_enabled()) {
+        using S = li_prompt_shape<LI_PROMPT_SHAPE>;
+        const int n_qt = (n_batch + 3) / 4;
+        ggml_cuda_pool_alloc<pm_h8> q16(ctx.pool(), (size_t) n_qt * 8 * 32);
+        li_prompt_queries_kernel<<<n_qt, 8 * 32, 0, ctx.stream()>>>((const char *) q_d, nbq1, nbq2, q16.get(), n_batch);
+        li_prompt_kernel<S><<<dim3((n_kv + S::keys - 1) / S::keys, (n_batch + S::tokens - 1) / S::tokens), S::threads, 0, ctx.stream()>>>(
+                q16.get(), k_d, nbk2, (const char *) w_d, nbw1, m_d, nbm1, (char *) dst_d, nb1, n_batch, n_kv);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
