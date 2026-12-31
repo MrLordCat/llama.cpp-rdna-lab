@@ -6,8 +6,8 @@
 | --- | --- |
 | State | steps 1 to 3 of [R239](R239_nemochonk_where_next.md) are done and on by default |
 | Best result | two cards with MTP behind 55K tokens: reads **3001 t/s instead of 2378**, writes **82 instead of 77**. One card writes **60 instead of 55** and reads as before |
-| Open question | what the kernels of the experts and of the indexer bring now that the RAM is out of the way |
-| Next step | "Next", item 1 |
+| Open question | none here |
+| Next step | [R241](R241_nemochonk_expert_kernel_and_16k_batches.md): the kernel of the experts and batches of 16384 tokens, 3883 t/s behind 55K |
 
 Harness: `build_logs/r239-nemo-ideas/` (git-ignored): `run.ps1` with `depth.py` (reads N tokens, writes behind them), `pieces.py`, `link.py` and `perlayer.py` (what the traces say), `ceil.py`, `ceil2.py` (temporary switches of section 4).
 Fixed texts: `build_logs/r234-linear-attention-set/nemo.py`. Related: [R185](R185_experts_on_the_cpu.md), [R191](R191_two_cards_one_layer.md), [R195](R195_nemochonk_short_prompts.md).
@@ -104,7 +104,7 @@ Not run: agent sessions. The tables of the README hold the sessions of 2026-12-3
 
 1. **Cached experts out of the transfer.** For most streamed layers the link is now the longest part (130 ms, the kernels 105). R239 assumed that 25 to 30% of what it carries is in the cache already. The way exists ([R196](R196_one_card_long_prompts.md)) and is off next to experts on the CPU,
    because 8 of 280 long prompts gave other probabilities. First the run that shows the error; it takes more than 10 minutes.
-2. The f16 kernel for the experts, then the indexer (R239, step 4). They count more once the link carries less. KLD against upstream.
+2. The f16 kernel for the experts: done, [R241](R241_nemochonk_expert_kernel_and_16k_batches.md). The indexer is worth 1 to 2% below 100K tokens.
 3. The router in front of the mixer for prompts of up to 8192 tokens, too.
 4. The experts of a layer on the other card (R239 "apart"). Section 3 has shown that the order is right.
 5. The staging buffers of two cards hold 1.6 GiB of pinned RAM and are used by short prompts only. With a ring there as well they could go.

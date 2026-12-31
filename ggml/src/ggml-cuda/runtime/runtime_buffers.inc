@@ -873,12 +873,61 @@ static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
+#if defined(GGML_USE_HIP)
+// GGML_CUDA_MOE_PROMPT=0: off (ggml_cuda_try_moe_prompt)
+static bool ggml_cuda_moe_prompt_enabled() {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_MOE_PROMPT");
+        const char * d = getenv("GGML_CUDA_DISABLE_FUSION");  // not called from ggml_cuda_try_fuse
+        return (v == nullptr || atoi(v) != 0) && (d == nullptr || atoi(d) == 0);
+    }();
+    return enabled;
+}
+
+// R241: the output of the up projection of the experts of NemoChonk, and of the activations behind it that are computed in place. In
+// f32 it is 1.3 GB per 8192 tokens, half of a compute buffer, and only the kernels of moe-prompt.cu touch it, which need half of
+// that. So batches above 8192 tokens get what the kernels need. 0 = t is no such tensor. A node that is computed
+// on its own after all would write past the end: ggml_cuda_mul_mat_id refuses it.
+static size_t ggml_cuda_moe_hidden_size(int device, const ggml_tensor * t) {
+    if (t->ne[2] <= 8192 || t->ne[3] != 1 || t->type != GGML_TYPE_F32 || !ggml_cuda_moe_prompt_enabled()) {
+        return 0;
+    }
+    const ggml_tensor * up = t;
+    for (int k = 0; k < 5 && up != nullptr && (up->op == GGML_OP_SCALE || up->op == GGML_OP_UNARY || up->op == GGML_OP_SQR); k++) {
+        up = up->src[0];
+    }
+    if (up == nullptr || up->op != GGML_OP_MUL_MAT_ID || up->src[0]->type != GGML_TYPE_MXFP4 || up->src[0]->ne[1] <= up->src[0]->ne[0] ||
+            !ggml_are_same_shape(t, up) || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) {
+        return 0;
+    }
+    ggml_moe_prompt_call c;
+    c.relu_limit = 1.0f;
+    c.type_ffn   = c.type_down = GGML_TYPE_MXFP4;
+    c.n_embd     = (int) up->src[0]->ne[0];
+    c.n_ff       = (int) up->src[0]->ne[1];
+    c.n_exp      = (int) up->src[0]->ne[2];
+    c.n_used     = (int) t->ne[1];
+    c.n_tok      = (int) t->ne[2];
+    if (!ggml_moe_prompt_ok(c)) {
+        return 0;
+    }
+    const ggml_moe_prompt_sizes need = ggml_moe_prompt_scratch(c);
+    const size_t size = GGML_PAD(need.h, 256) + GGML_PAD(need.x, 256) + 512;
+    return size < ggml_nbytes(t) ? size : 0;
+}
+#endif
+
 static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     if (ggml_cuda_q3k_padded_storage_tensor(tensor)) {
         return ggml_cuda_q3k_padded_storage_alloc_size(tensor);
     }
 
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+#if defined(GGML_USE_HIP)
+    if (const size_t hidden = ggml_cuda_moe_hidden_size(buft_ctx->device, tensor)) {
+        return hidden;
+    }
+#endif
 
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
         ? ggml_cuda_flash_attn_ext_get_alloc_size(buft_ctx->device, tensor)

@@ -7886,67 +7886,88 @@ static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
 // scratch. Experts outside VRAM come through the prefetch ring as for single nodes: gate and up wait for each other, so the
 // ring keeps one copy less in flight for that moment. Other bits than the single nodes (f16 activations instead of 8 bits).
 // GGML_CUDA_MOE_PROMPT=0 turns it off. Returns the number of nodes behind i that are done, 0 = not such a layer.
+// R241: the same for the experts of NemoChonk, which have a squared ReLU behind limit*tanh(x/limit) and no gate.
 #if defined(GGML_USE_HIP)
 static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph * cg, int i) {
-    static const bool enabled = [] {
-        const char * v = getenv("GGML_CUDA_MOE_PROMPT");
-        const char * d = getenv("GGML_CUDA_DISABLE_FUSION");  // not called from ggml_cuda_try_fuse
-        return (v == nullptr || atoi(v) != 0) && (d == nullptr || atoi(d) == 0);
-    }();
-    if (!enabled || i + 5 >= cg->n_nodes || cg->nodes[i + 1]->op != GGML_OP_MUL_MAT_ID || cg->nodes[i + 2]->op != GGML_OP_GLU ||
-            cg->nodes[i + 3]->op != GGML_OP_MUL_MAT_ID || cg->nodes[i + 4]->op != GGML_OP_MUL || ggml_cuda_fusion_skipped("MOE_PROMPT") ||
+    // R241: NemoChonk has no gate: MUL_MAT_ID(up) -> SCALE -> TANH -> SCALE -> RELU -> SQR -> MUL_MAT_ID(down) -> ...
+    const bool relu   = i + 8 < cg->n_nodes && cg->nodes[i + 1]->op == GGML_OP_SCALE;
+    const int  n_act  = relu ? 5 : 1;
+    const int  i_down = i + (relu ? 6 : 3);
+    if (!ggml_cuda_moe_prompt_enabled() || i_down + 2 >= cg->n_nodes || (!relu && (cg->nodes[i + 1]->op != GGML_OP_MUL_MAT_ID || cg->nodes[i + 2]->op != GGML_OP_GLU)) ||
+            cg->nodes[i_down]->op != GGML_OP_MUL_MAT_ID || cg->nodes[i_down + 1]->op != GGML_OP_MUL || ggml_cuda_fusion_skipped("MOE_PROMPT") ||
             !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
         return 0;
     }
-    ggml_tensor * glu  = cg->nodes[i + 2];
-    ggml_tensor * down = cg->nodes[i + 3];
-    ggml_tensor * mul  = cg->nodes[i + 4];
-    ggml_tensor * gate = glu->src[0];
-    ggml_tensor * up   = glu->src[1];
-    if (!((gate == cg->nodes[i] && up == cg->nodes[i + 1]) || (gate == cg->nodes[i + 1] && up == cg->nodes[i])) ||
-            ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || down->src[1] != glu) {
+    ggml_tensor * act  = cg->nodes[i_down - 1];  // the activations that down reads
+    ggml_tensor * down = cg->nodes[i_down];
+    ggml_tensor * mul  = cg->nodes[i_down + 1];
+    ggml_tensor * gate = relu ? nullptr : act->src[0];
+    ggml_tensor * up   = relu ? cg->nodes[i] : act->src[1];
+    ggml_moe_prompt_call c;
+    if (down->src[1] != act) {
         return 0;
     }
-    const ggml_tensor * x   = gate->src[1];
-    const ggml_tensor * ids = gate->src[2];
+    if (relu) {
+        static const ggml_op chain[5] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+        for (int k = 0; k < n_act; k++) {
+            const ggml_tensor * n = cg->nodes[i + 1 + k];
+            if (n->op != chain[k] || n->src[0] != cg->nodes[i + k] || n->type != GGML_TYPE_F32 || !ggml_are_same_shape(n, up)) {
+                return 0;
+            }
+        }
+        const float down_by = ggml_get_op_params_f32(cg->nodes[i + 1], 0), limit = ggml_get_op_params_f32(cg->nodes[i + 3], 0);
+        if (ggml_get_unary_op(cg->nodes[i + 2]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(cg->nodes[i + 4]) != GGML_UNARY_OP_RELU || !(limit > 0.0f) ||
+                down_by != 1.0f / limit || ggml_get_op_params_f32(cg->nodes[i + 1], 1) != 0.0f || ggml_get_op_params_f32(cg->nodes[i + 3], 1) != 0.0f) {
+            return 0;
+        }
+        c.relu_limit = limit;
+    } else if (!((gate == cg->nodes[i] && up == cg->nodes[i + 1]) || (gate == cg->nodes[i + 1] && up == cg->nodes[i])) ||
+            ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(act, 1) != 0) {
+        return 0;
+    }
+    const ggml_tensor * x   = up->src[1];
+    const ggml_tensor * ids = up->src[2];
     const ggml_tensor * w   = mul->src[1];
-    ggml_moe_prompt_call c;
-    c.n_embd = (int) gate->src[0]->ne[0];
-    c.n_ff   = (int) gate->src[0]->ne[1];
-    c.n_exp  = (int) gate->src[0]->ne[2];
+    c.n_embd = (int) up->src[0]->ne[0];
+    c.n_ff   = (int) up->src[0]->ne[1];
+    c.n_exp  = (int) up->src[0]->ne[2];
     c.n_used = (int) ids->ne[0];
     c.n_tok  = (int) ids->ne[1];
-    c.type_ffn  = gate->src[0]->type;
+    c.type_ffn  = up->src[0]->type;
     c.type_down = down->src[0]->type;
     const auto exps = [](const ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t ne2) {
         return t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1 && ggml_is_contiguous(t);
     };
     const int S = c.n_used;
-    if (c.n_tok <= 32 || c.n_tok > 65535 || S < 1 || S > 16 || c.n_embd % 512 != 0 || c.n_ff % 256 != 0 || c.n_exp > 1024 || !ggml_moe_prompt_types_ok(c.type_ffn, c.type_down) ||
-            up->src[0]->type != c.type_ffn || !exps(up->src[0], c.n_embd, c.n_ff, c.n_exp) || !exps(down->src[0], c.n_ff, c.n_embd, c.n_exp) || !exps(gate->src[0], c.n_embd, c.n_ff, c.n_exp) ||
-            up->src[1] != x || up->src[2] != ids || down->src[2] != ids || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) ||
+    if (!ggml_moe_prompt_ok(c) || !exps(up->src[0], c.n_embd, c.n_ff, c.n_exp) || !exps(down->src[0], c.n_ff, c.n_embd, c.n_exp) ||
+            (gate != nullptr && (gate->src[0]->type != c.type_ffn || !exps(gate->src[0], c.n_embd, c.n_ff, c.n_exp) || gate->src[1] != x || gate->src[2] != ids)) ||
+            down->src[2] != ids || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) ||
             x->type != GGML_TYPE_F32 || x->ne[0] != c.n_embd || x->ne[1] != 1 || x->ne[2] != c.n_tok || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
             mul->src[0] != down || w->type != GGML_TYPE_F32 || w->ne[0] != 1 || w->ne[1] != S || w->ne[2] != c.n_tok || w->ne[3] != 1) {
         return 0;
     }
-    const int count = 5 + S + (S - 1);
+    const int i_view = i_down + 2;
+    const int count  = i_view - i + S + (S - 1);
     if (i + count > cg->n_nodes) {
         return 0;
     }
     const auto row_shape = [&](const ggml_tensor * t) {
         return t->type == GGML_TYPE_F32 && t->ne[0] == c.n_embd && t->ne[1] == c.n_tok && ggml_nelements(t) == (int64_t) c.n_embd * c.n_tok;
     };
-    std::vector<ggml_op> ops = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID, GGML_OP_MUL };
+    std::vector<ggml_op> ops;
+    for (int k = i; k < i_view; k++) {
+        ops.push_back(cg->nodes[k]->op);
+    }
     for (int s = 0; s < S; s++) {
-        const ggml_tensor * v = cg->nodes[i + 5 + s];
+        const ggml_tensor * v = cg->nodes[i_view + s];
         if (v->op != GGML_OP_VIEW || v->src[0] != mul || !row_shape(v) || v->nb[1] != mul->nb[2] || v->view_offs != s * mul->nb[1]) {
             return 0;
         }
         ops.push_back(GGML_OP_VIEW);
     }
     for (int k = 0; k < S - 1; k++) {
-        const ggml_tensor * a = cg->nodes[i + 5 + S + k];
-        if (a->op != GGML_OP_ADD || !row_shape(a) || a->src[0] != cg->nodes[k == 0 ? i + 5 : i + 4 + S + k] || a->src[1] != cg->nodes[i + 6 + k]) {
+        const ggml_tensor * a = cg->nodes[i_view + S + k];
+        if (a->op != GGML_OP_ADD || !row_shape(a) || a->src[0] != cg->nodes[k == 0 ? i_view : i_view - 1 + S + k] || a->src[1] != cg->nodes[i_view + 1 + k]) {
             return 0;
         }
         ops.push_back(GGML_OP_ADD);
@@ -7957,6 +7978,9 @@ static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
     for (ggml_tensor * n : { gate, up, down }) {
+        if (n == nullptr) {
+            continue;
+        }
         // R233: with only the gate experts in RAM as plain CPU tensors the output of the SWIGLU, where h goes, lay on their copy
         if (ggml_cuda_in_compute_buffer(n->src[0])) {
             ggml_cuda_fusion_trace("MOE_PROMPT refused (a copy of the weights)");
@@ -7971,25 +7995,26 @@ static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph
         return 0;
     }
 
-    // x: the end of the first node's output, which x cannot share. h: the start of the SWIGLU's, which lives until down has
+    // x: the end of the first node's output, which x cannot share. h: the start of the activations, which live until down has
     // run. o: the end of down's output that the result does not touch
     const ggml_moe_prompt_sizes need = ggml_moe_prompt_scratch(c);
     const auto   part  = [](const ggml_tensor * t, bool end, size_t n) {
-        const uintptr_t lo = GGML_PAD((uintptr_t) t->data, 256), hi = ((uintptr_t) t->data + ggml_nbytes(t)) & ~(uintptr_t) 255;
+        const size_t    size = ggml_backend_buft_get_alloc_size(t->buffer->buft, t);  // less than the f32 values: ggml_cuda_moe_hidden_size
+        const uintptr_t lo = GGML_PAD((uintptr_t) t->data, 256), hi = ((uintptr_t) t->data + size) & ~(uintptr_t) 255;
         return hi < lo + n ? (char *) nullptr : (char *) (end ? hi - n : lo);
     };
     const auto   apart = [](const void * a, size_t na, const void * b, size_t nb) {
         return (const char *) a + na <= (const char *) b || (const char *) b + nb <= (const char *) a;
     };
     c.sx = part(cg->nodes[i], true, need.x);
-    c.sh = part(glu, false, need.h);
+    c.sh = part(act, false, need.h);
     c.so = part(down, false, need.o);
     if (c.so != nullptr && !apart(c.so, need.o, out->data, ggml_nbytes(out))) {
         c.so = part(down, true, need.o);
     }
     if (c.sx == nullptr || c.sh == nullptr || c.so == nullptr || !apart(c.sx, need.x, c.sh, need.h) || !apart(c.sx, need.x, x->data, ggml_nbytes(x)) ||
             !apart(c.so, need.o, c.sh, need.h) || !apart(c.so, need.o, out->data, ggml_nbytes(out))) {
-        return ggml_cuda_moe_tail_trace("MOE_PROMPT refused (scratch)", gate);
+        return ggml_cuda_moe_tail_trace("MOE_PROMPT refused (scratch)", up);
     }
 
     c.x = (const char *) x->data;
@@ -8001,7 +8026,14 @@ static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph
     c.w_nb1 = w->nb[2];
     c.out        = (char *) out->data;
     c.out_stride = (size_t) c.n_embd * sizeof(float);
-    {
+    if (relu) {
+        ggml_cuda_host_stage st;
+        ggml_cuda_host_stage_begin(ctx, up, st, cg, i);
+        c.up        = (const char *) up->src[0]->data;
+        c.stride_up = up->src[0]->nb[2];
+        ggml_moe_prompt_ffn(c, ctx.stream());
+        ggml_cuda_host_stage_end(st);
+    } else {
         ggml_cuda_host_stage st[2];
         ggml_cuda_host_stage_begin(ctx, cg->nodes[i],     st[0], cg, i);
         ggml_cuda_host_stage_begin(ctx, cg->nodes[i + 1], st[1], cg, i + 1);
@@ -8015,7 +8047,7 @@ static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph
     }
     {
         ggml_cuda_host_stage st;
-        ggml_cuda_host_stage_begin(ctx, down, st, cg, i + 3);
+        ggml_cuda_host_stage_begin(ctx, down, st, cg, i_down);
         c.down        = (const char *) down->src[0]->data;
         c.stride_down = down->src[0]->nb[2];
         ggml_moe_prompt_down(c, ctx.stream());

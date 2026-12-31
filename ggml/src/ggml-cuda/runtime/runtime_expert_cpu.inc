@@ -200,7 +200,12 @@ struct ggml_cuda_lmoe_loader {
     }
 
     void finish(cudaStream_t main) {
-        mains.erase(std::remove(mains.begin(), mains.end(), main), mains.end());
+        // R241: one entry only. The contexts of a model and of its MTP block share a stream; with both gone at the first call the second
+        // joined a thread that had ended, and the server died on its way out
+        const auto it = std::find(mains.begin(), mains.end(), main);
+        if (it != mains.end()) {
+            mains.erase(it);
+        }
         if (!mains.empty()) {
             return;
         }

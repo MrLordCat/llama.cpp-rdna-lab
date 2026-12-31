@@ -297,6 +297,41 @@ template <> struct pm_q<GGML_TYPE_IQ3_XXS> {
     }
 };
 
+// R241: a block of 32 values 0, 0.5, 1, 1.5, 2, 3, 4, 6 times a power of two. All of them fit f16 without rounding, so the power is
+// added to the exponents of a table of the upper bytes, and a weight is one byte out of that table with its sign.
+template <> struct pm_q<GGML_TYPE_MXFP4> {
+    static constexpr int size = 8 * sizeof(block_mxfp4);
+    static constexpr int n_g  = 4;
+    static constexpr int run  = 32;
+    struct head {
+        __device__ __forceinline__ void load(const char *, int) {}
+    };
+    struct group { uint32_t lo, hi; uint4 q; };
+
+    PM_FORCE group bits(const char * b, int g, int side) {
+        const char * p = b + (g * 2 + side) * sizeof(block_mxfp4);
+        const int    e = 4 * ((int) pm_load<uint8_t>(p) - 127 + 12);  // 2^12: pm_w
+        const bool   z = e < -52;                                     // below the normal numbers of f16: weights under 1e-7
+        return { z ? 0u : 0x3E3C3800u + (uint32_t) e * 0x01010100u, z ? 0u : 0x46444240u + (uint32_t) e * 0x01010101u, pm_load<uint4>(p + 1) };
+    }
+    PM_FORCE void four(const group & b, uint32_t n, uint32_t & v0, uint32_t & v1) {
+        const uint32_t h = __builtin_amdgcn_perm(b.hi, b.lo, n & 0x07070707u) | ((n & 0x08080808u) << 4);
+        v0 = __builtin_amdgcn_perm(0u, h, 0x010C000Cu);
+        v1 = __builtin_amdgcn_perm(0u, h, 0x030C020Cu);
+    }
+    PM_FORCE pm_h8 decode(const head &, const group & b, int k, int, const pm_h2 *) {
+        const uint2 q = pm_part(b.q, k % 2);
+        const int   s = k / 2 % 2 * 4;
+        uint4 v;
+        four(b, q.x >> s, v.x, v.y);
+        four(b, q.y >> s, v.z, v.w);
+        return __builtin_bit_cast(pm_h8, v);
+    }
+};
+
+// the constant in the decoded weights of a type
+template <ggml_type type> constexpr float pm_w = type == GGML_TYPE_MXFP4 ? 4096.0f : PM_W;
+
 template <ggml_type type> constexpr int pm_lut_words = type == GGML_TYPE_IQ3_S ? 512 : type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_XXS ? 256 : 0;
 
 // by 256 threads

@@ -75,7 +75,9 @@ These are settings of the bench, not [what the authors recommend](#one-card-475k
 - **Qwen3.8 with MTP and NemoChonk write 6-12% faster since [R202](research/experiments/R202_halves_and_three_bugs.md)**, which does the same for them. After short prompts Qwen3.8 with MTP writes 108 t/s instead
   of 96, NemoChonk 75 instead of 71, with MTP 88 instead of 81. After the 64K prompt NemoChonk went from 63 to 68 and with MTP from 64 to 71 on the board before, together with R199 and R200. Muse gains 1% in writing.
 - **NemoChonk on two cards reads long prompts about a quarter faster since [R240](research/experiments/R240_nemochonk_early_experts_and_ring.md)**: 3001 t/s instead of 2378 behind 55K tokens with MTP. It writes 4-7% faster there and 10-11% faster on one card. The lane of this table
-  gives 2911 / 74 now, with MTP 2939 / 84. The tables and the agent sessions are older than that.
+  gives 2911 / 74 then, with MTP 2939 / 84. The tables and the agent sessions are older than that.
+- **And another quarter since [R241](research/experiments/R241_nemochonk_expert_kernel_and_16k_batches.md)**, with a kernel for its experts and batches of 16384 tokens: 3641 / 73 in the lane of this table, with MTP 3688 / 86.
+  One card reads 30K tokens at 2930 t/s instead of 1971.
 - **Qwen4 Q4 at 475K writes 10% faster since [R203](research/experiments/R203_halves_without_a_copy.md)**: 135 t/s instead of 123 after short prompts. No card holds a part of the output matrix twice any more, so the halves fit
   there too. The other rows of the table keep their speed.
 - **Q6 on two cards only just fits.** Other programs may hold up to 127 MiB on the first card; with more the plan put two expert layers in RAM, and it read about 3870 and wrote 86

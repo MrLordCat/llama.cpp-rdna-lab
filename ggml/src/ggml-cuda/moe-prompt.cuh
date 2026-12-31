@@ -10,6 +10,8 @@
 
 constexpr int GGML_MOE_PROMPT_TILE = 64;  // tokens of one expert that share the decoded weights
 
+// R241: the experts of NemoChonk have no gate: up, limit*tanh(x/limit), ReLU, square, down. gate = nullptr and relu_limit > 0
+
 struct ggml_moe_prompt_call {
     // expert 0 of the slices and the bytes between two experts
     const char * gate = nullptr;
@@ -20,6 +22,7 @@ struct ggml_moe_prompt_call {
     size_t       stride_down = 0;
     ggml_type    type_ffn  = GGML_TYPE_COUNT;  // of gate and up
     ggml_type    type_down = GGML_TYPE_COUNT;
+    float        relu_limit = 0.0f;
     int          n_embd = 0;
     int          n_ff   = 0;
     int          n_exp  = 0;
@@ -40,7 +43,8 @@ struct ggml_moe_prompt_call {
     char *       so = nullptr;
 };
 
-bool ggml_moe_prompt_types_ok(ggml_type type_ffn, ggml_type type_down);
+// types and sizes that the kernels can do
+bool ggml_moe_prompt_ok(const ggml_moe_prompt_call & c);
 
 struct ggml_moe_prompt_sizes {
     size_t x, h, o;

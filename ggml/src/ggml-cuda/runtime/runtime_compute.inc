@@ -1849,6 +1849,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 }
 
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_moe_hidden_size(ctx.device, dst) != 0) {  // R241
+        GGML_ABORT("ggml_cuda: %s: experts of %lld tokens need the kernels of moe-prompt.cu, their buffer is too small for single nodes; use -ub 8192",
+                dst->name, (long long) dst->ne[2]);
+    }
+#endif
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];

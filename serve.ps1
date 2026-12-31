@@ -381,7 +381,8 @@ if ($Model -eq 'nemochonk') {
     $ctxK = $Ctx / 1024.0
     if (-not $Devices) { $gpus = @($gpus | Sort-Object dev) }   # the RAM layers belong on the card with the wider link
     $ts = if ($solo) { @(1) } elseif ($Mtp) { $p.mtpTs } else { $p.ts }
-    $batch = 8192; $ubatch = 8192
+    # R241: the experts cross the link once per batch, so 16384 tokens read 8-58% faster than 8192. The buffers of such a prompt take 4.2 GiB
+    $batch = 16384; $ubatch = 16384
     $arena = @()
     $draftK = if ($env:LLAMA_MTP_CTX -eq '0') { $ctxK } else { [math]::Min($ctxK, 32) }
     foreach ($i in 0..($n - 1)) {
@@ -400,7 +401,7 @@ if ($Model -eq 'nemochonk') {
         if ($i -eq 1 -and $halves) { $held -= $p.halfOut }   # R203: the first card holds that half
         if ($hipSmall) { $held -= 140 }                      # R207
         $a = [int][math]::Floor(($room - $held) / 50) * 50
-        # below that the prompt buffers (2.9 GiB and headroom), the ring (1.6) and a useful cache do not fit
+        # below that the prompt buffers (4.2 GiB) and a ring of two slots (1.6) do not fit
         if ($a -lt 6000) { throw "$($g.dev): $a MiB left for the expert arena, the plan needs 6000; lower -Ctx or close programs that use this card" }
         if ($i -eq 0) {
             # R202, R203: each card holds half of the output matrix and computes its half of the logits, with MTP 81 -> 88 t/s.
