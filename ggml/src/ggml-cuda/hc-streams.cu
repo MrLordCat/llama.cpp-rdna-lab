@@ -24,20 +24,23 @@ static __device__ __forceinline__ float hc_streams_dot(const float * w, const fl
 }
 
 // A block takes NT tokens. Every thread reads its columns of all of them before the first barrier and writes after it, so an output
-// may lie on an input of the tokens of the same block.
-template <int NT>
+// may lie on an input of the tokens of the same block. NR: inputs read from the streams (R246: 2, for the mixer and for the experts).
+template <int NT, int NR>
 static __global__ void __launch_bounds__(HC_STREAMS_BLOCK, 1) hc_streams_kernel(const ggml_cuda_hc_streams_args a, const int n_tok) {
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int tok  = blockIdx.x * NT;
 
-    __shared__ float s_sum[NT][HC_STREAMS_BLOCK / WARP_SIZE];
+    __shared__ float s_sum[NR][NT][HC_STREAMS_BLOCK / WARP_SIZE];
 
-    float r[3];
+    float r[NR][3];
     float m[9];
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
-        r[k] = a.r[k];
+        r[0][k] = a.r[k];
+        if constexpr (NR == 2) {
+            r[1][k] = a.r2[k];
+        }
     }
 #pragma unroll
     for (int k = 0; k < 9; ++k) {
@@ -45,14 +48,20 @@ static __global__ void __launch_bounds__(HC_STREAMS_BLOCK, 1) hc_streams_kernel(
     }
 
     float s[NT][HC_STREAMS_NC][3];
-    float y[NT][HC_STREAMS_NC];
-    float scale[NT];
+    float y[NR][NT][HC_STREAMS_NC];
+    float scale[NR][NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        float tmp = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NR; ++i) {
+            scale[i][t] = 0.0f;
+        }
 #pragma unroll
         for (int c = 0; c < HC_STREAMS_NC; ++c) {
-            y[t][c] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NR; ++i) {
+                y[i][t][c] = 0.0f;
+            }
             if (tok + t >= n_tok) {
                 continue;
             }
@@ -71,17 +80,22 @@ static __global__ void __launch_bounds__(HC_STREAMS_BLOCK, 1) hc_streams_kernel(
                     hc_streams_opaque(s[t][c][k]);
                 }
             }
-            y[t][c] = hc_streams_dot(r, s[t][c]);
-            tmp += y[t][c] * y[t][c];
+#pragma unroll
+            for (int i = 0; i < NR; ++i) {
+                y[i][t][c] = hc_streams_dot(r[i], s[t][c]);
+                scale[i][t] += y[i][t][c] * y[i][t][c];
+            }
         }
-        scale[t] = tmp;
     }
 
 #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        const float tmp  = block_reduce<block_reduce_method::SUM, HC_STREAMS_BLOCK>(scale[t], s_sum[t]);
-        const float mean = tmp / a.n_embd;
-        scale[t] = rsqrtf(mean + a.eps);
+    for (int i = 0; i < NR; ++i) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float tmp  = block_reduce<block_reduce_method::SUM, HC_STREAMS_BLOCK>(scale[i][t], s_sum[i][t]);
+            const float mean = tmp / a.n_embd;
+            scale[i][t] = rsqrtf(mean + a.eps);
+        }
     }
 
 #pragma unroll
@@ -93,10 +107,17 @@ static __global__ void __launch_bounds__(HC_STREAMS_BLOCK, 1) hc_streams_kernel(
         for (int c = 0; c < HC_STREAMS_NC; ++c) {
             const int     col = tid + c*HC_STREAMS_BLOCK;
             const int64_t f   = (int64_t) (tok + t)*a.n_embd + col;
-            const float   v   = scale[t] * y[t][c] * a.norm[col];
+            const float   v   = scale[0][t] * y[0][t][c] * a.norm[col];
             a.x_out[f] = v;
             if (a.q8 != nullptr) {
                 ggml_cuda_q8_1_store_warp(v, ggml_cuda_q8_1_block(a.q8, f, a.q8_ne10, a.q8_ne10_padded), lane);
+            }
+            if constexpr (NR == 2) {
+                const float v2 = scale[1][t] * y[1][t][c] * a.norm2[col];
+                a.x2_out[f] = v2;
+                if (a.q8_2 != nullptr) {
+                    ggml_cuda_q8_1_store_warp(v2, ggml_cuda_q8_1_block(a.q8_2, f, a.q8_2_ne10, a.q8_2_ne10_padded), lane);
+                }
             }
             if (a.s_out != nullptr) {
 #pragma unroll
@@ -114,17 +135,26 @@ static __global__ void __launch_bounds__(HC_STREAMS_BLOCK, 1) hc_streams_kernel(
     }
 }
 
-void ggml_cuda_hc_streams(const ggml_cuda_hc_streams_args & a, int n_tok, bool one_block, cudaStream_t stream) {
-    GGML_ASSERT(a.n_embd == GGML_CUDA_HC_STREAMS_N_EMBD);
+template <int NR>
+static void hc_streams_launch(const ggml_cuda_hc_streams_args & a, int n_tok, bool one_block, cudaStream_t stream) {
     if (n_tok == 1 || !one_block) {
-        hc_streams_kernel<1><<<n_tok, HC_STREAMS_BLOCK, 0, stream>>>(a, n_tok);
+        hc_streams_kernel<1, NR><<<n_tok, HC_STREAMS_BLOCK, 0, stream>>>(a, n_tok);
     } else if (n_tok == 2) {
-        hc_streams_kernel<2><<<1, HC_STREAMS_BLOCK, 0, stream>>>(a, n_tok);
+        hc_streams_kernel<2, NR><<<1, HC_STREAMS_BLOCK, 0, stream>>>(a, n_tok);
     } else if (n_tok <= 4) {
-        hc_streams_kernel<4><<<1, HC_STREAMS_BLOCK, 0, stream>>>(a, n_tok);
+        hc_streams_kernel<4, NR><<<1, HC_STREAMS_BLOCK, 0, stream>>>(a, n_tok);
     } else {
         GGML_ASSERT(n_tok <= GGML_CUDA_HC_STREAMS_ONE_BLOCK);
-        hc_streams_kernel<GGML_CUDA_HC_STREAMS_ONE_BLOCK><<<1, HC_STREAMS_BLOCK, 0, stream>>>(a, n_tok);
+        hc_streams_kernel<GGML_CUDA_HC_STREAMS_ONE_BLOCK, NR><<<1, HC_STREAMS_BLOCK, 0, stream>>>(a, n_tok);
+    }
+}
+
+void ggml_cuda_hc_streams(const ggml_cuda_hc_streams_args & a, int n_tok, bool one_block, cudaStream_t stream) {
+    GGML_ASSERT(a.n_embd == GGML_CUDA_HC_STREAMS_N_EMBD);
+    if (a.x2_out != nullptr) {
+        hc_streams_launch<2>(a, n_tok, one_block, stream);
+    } else {
+        hc_streams_launch<1>(a, n_tok, one_block, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }

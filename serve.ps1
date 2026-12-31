@@ -418,6 +418,8 @@ if ($Model -eq 'nemochonk') {
     $env_.LLAMA_VK_EXPERTS_DISK = "blk[.]($(if ($solo) { $p.soloDisk } else { $p.disk })$(if ($Mtp) { "|$($p.mtpDisk)" }))[.]ffn_(up|down)_exps"
     $env_.GGML_CUDA_EXPERT_ARENA = $arena -join ','
     $env_.GGML_CUDA_EXPERT_PREFETCH_DEPTH = '3'   # R240: 2 reads long prompts 3% slower, 4 takes cached experts from the answer
+    # R246: one card as well sends the disk layers through the small ring (+2-3%): the link is its limit since the kernels are faster
+    if ($solo -and $null -eq $env:GGML_CUDA_DISK_RING) { $env_.GGML_CUDA_DISK_RING = '4' }
     $tier = if ($solo) { 'experts: 0 layers in VRAM, 17 in RAM, 11 on disk' } else { 'experts: 5 layers in VRAM, 9 in RAM, 14 on disk' }
     $notes += 'the first prompt after a start reads the disk layers from the drive (~20 s once); later ones find them in the file cache'
 } elseif ($p.moe) {

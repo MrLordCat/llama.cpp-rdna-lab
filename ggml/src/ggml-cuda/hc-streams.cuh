@@ -19,6 +19,13 @@ struct ggml_cuda_hc_streams_args {
     block_q8_1 *  q8           = nullptr;  // its q8_1 copy (q8-reuse.cuh)
     int64_t       q8_ne10        = 0;
     int64_t       q8_ne10_padded = 0;
+    // R246: a second input read from the same streams, nullptr: none
+    const float * r2     = nullptr;
+    const float * norm2  = nullptr;
+    float *       x2_out = nullptr;
+    block_q8_1 *  q8_2           = nullptr;
+    int64_t       q8_2_ne10        = 0;
+    int64_t       q8_2_ne10_padded = 0;
     int           n_embd = 0;
     float         eps    = 0.0f;
 };

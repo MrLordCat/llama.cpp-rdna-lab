@@ -241,6 +241,17 @@ static bool nemochonk_gdp_apart(int64_t n_tokens, int64_t n_seqs) {
     return on && n_tokens > 32 && n_seqs == 1;
 }
 
+// R246: a prompt mixes the streams as soon as they are written, as small batches do (R189), and reads the input of the experts there
+// too: write, mix and both reads are one step of a backend, which has no need to store the streams in between. The experts then come
+// before the mixer in every batch, and the output of the delta net is not in memory next to them. LLAMA_STREAMS_EARLY_PROMPT=0: as before
+static bool nemochonk_streams_early_prompt(int64_t n_tokens) {
+    static const bool on = [] {
+        const char * value = getenv("LLAMA_STREAMS_EARLY_PROMPT");
+        return value == nullptr || value[0] == '\0' || atoi(value) != 0;
+    }();
+    return on && n_tokens > 32;
+}
+
 llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
@@ -276,8 +287,9 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         streams = ggml_add(ctx0, mixed ? mixed : build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
     // R189: a small batch mixes the streams for the next write as soon as they are written, before the block between the two
-    // writes. A backend can then do write, mix and read in one step. Prompts keep the order that needs less memory.
-    const bool mix_early = n_tokens <= 32;
+    // writes. A backend can then do write, mix and read in one step. R246: a prompt too
+    const bool streams_prompt = nemochonk_streams_early_prompt(n_tokens);
+    const bool mix_early      = n_tokens <= 32 || streams_prompt;
     auto mix_now = [&](ggml_tensor * mix) -> ggml_tensor * {
         if (!mix_early) {
             return nullptr;
@@ -292,11 +304,10 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     // across devices: a source on the other one would be copied
     ggml_tensor * update = nullptr;
     const auto hold = [&](ggml_tensor * x, int il_from, int il_to) {
-        if (!mix_early && update != nullptr && x->op == GGML_OP_MUL && (il_from == il_to || model.dev_layer(il_from) == model.dev_layer(il_to))) {
+        if (n_tokens > 32 && update != nullptr && x->op == GGML_OP_MUL && (il_from == il_to || model.dev_layer(il_from) == model.dev_layer(il_to))) {
             x->src[2] = update;
             x->src[3] = streams;
         }
-        update = nullptr;
     };
 
     const bool experts_early = nemochonk_experts_early(n_tokens);
@@ -315,9 +326,14 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * routed = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
 
         ggml_build_forward_expand(gf, cur);
+        if (routed && streams_prompt) {
+            hold(routed, il - 1, il);
+            ggml_build_forward_expand(gf, routed);
+        }
+        update = nullptr;
 
         ggml_tensor * experts = nullptr;
-        if (routed && !per_output && (experts_early || nemochonk_experts_early_prompt(model, n_tokens, il))) {
+        if (routed && !per_output && (experts_early || streams_prompt || nemochonk_experts_early_prompt(model, n_tokens, il))) {
             experts = build_experts(routed, il);
         }
 
@@ -347,6 +363,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             cur   = read(l.hc_ffn_read, l.ffn_norm, il);
             cb(cur, "ffn_norm", il);
             hold(cur, il, il);
+            update = nullptr;
             if (mix_early) {
                 ggml_build_forward_expand(gf, cur);
             }
@@ -968,6 +985,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     // R245: q and g are padded to r updates, u to d columns, and the view below reads neither the other updates nor the other columns
     if (out->view_src != nullptr && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
         ggml_gated_delta_net_set_steps(out->view_src, r, v);
+    }
+    if (nemochonk_streams_early_prompt(n_tokens)) {
+        // R246: the gate behind the delta net and in front of the small operations, which are neighbours then (R189)
+        ggml_build_forward_expand(gf, out);
+        ggml_build_forward_expand(gf, gate);
     }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);

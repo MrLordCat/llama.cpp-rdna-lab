@@ -358,6 +358,8 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 //   RELU_SQR               ggml_cuda_can_fuse / try_fuse: UNARY(RELU) -> SQR (ggml_cuda_op_relu_sqr)
 //   HC_POST_GATE           ggml_cuda_can_fuse / try_fuse: SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST
 //   SCALE_TANH_SCALE       ggml_cuda_can_fuse / try_fuse: SCALE -> TANH -> SCALE softcap (ggml_cuda_op_softcap)
+//   SOFTCAP_RELU_SQR       try_fuse (R246): the same with RELU -> SQR behind it (ggml_cuda_op_softcap_relu_sqr)
+//   HC_STREAMS_TWO         ggml_cuda_try_hc_streams_fuse (R246): the second read of the streams in the same launch
 //   SCALE_SILU             ggml_cuda_can_fuse / try_fuse: SCALE -> SILU (ggml_cuda_op_unary_scaled)
 //   SCALE_SIGMOID          ggml_cuda_can_fuse / try_fuse: SCALE -> SIGMOID (ggml_cuda_op_unary_scaled)
 //   ROPE_VIEW_SET_ROWS     ggml_cuda_should_fuse_rope_set_rows / try_fuse: ROPE(NORMAL/NEOX) -> VIEW -> SET_ROWS
@@ -3150,8 +3152,11 @@ static int ggml_cuda_try_norm_gate_fuse(ggml_backend_cuda_context * ctx, ggml_cg
 
 // R189: the residual streams of NemoChonk between two blocks (hc-streams.cuh) in one launch instead of up to five:
 //   MUL_MAT(w [1,3], update) -> ADD(mixed, .) -> [MUL_MAT(mix [3,3], .)] -> MUL_MAT(read [3], .) -> RMS_NORM -> MUL
-// or only the last three. The written streams go to memory only if something else reads them. Decode-sized batches.
+// or only the last three, or the last four. The written streams go to memory only if something else reads them.
+// R246: a second MUL_MAT(read) -> RMS_NORM -> MUL of the same streams right behind it (the input of the experts) comes along.
 // GGML_CUDA_HC_STREAMS_FUSE=0 turns it off. Returns the number of nodes after i that are done too.
+static const char * ggml_cuda_node_hash_prefix();
+
 static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
     static const bool enabled = [] {
         const char * v = getenv("GGML_CUDA_HC_STREAMS_FUSE");
@@ -3196,6 +3201,10 @@ static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_c
         }
     } else {
         streams = first->src[1];
+        if (matmul(first, 3, 3, streams)) {
+            mix = first;
+            j = next(j);
+        }
     }
     const ggml_tensor * s = u ? streams->src[0] : streams;
     const int64_t n     = streams->ne[1];
@@ -3204,22 +3213,46 @@ static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_c
             !ggml_cuda_gdn_f32_vec(s, 3*n) || (u && !ggml_cuda_gdn_f32_vec(u, n)) || (mix && !ggml_cuda_gdn_f32_vec(mix, 3*n))) {
         return 0;
     }
-    const ggml_tensor * rd = cg->nodes[j];
-    const int jn = next(j);
-    const int jm = jn < cg->n_nodes ? next(jn) : cg->n_nodes;
-    if (jm >= cg->n_nodes) {
+    // MUL_MAT(read) at node k -> RMS_NORM -> MUL(norm)
+    struct read_nodes {
+        const ggml_tensor * rd   = nullptr;
+        const ggml_tensor * rn   = nullptr;
+        const ggml_tensor * norm = nullptr;
+        ggml_tensor *       ml   = nullptr;
+        int                 last = 0;
+    };
+    const auto read_at = [&](int k, read_nodes & q) {
+        if (k >= cg->n_nodes || !matmul(cg->nodes[k], 3, 1, streams)) {
+            return false;
+        }
+        const int jn = next(k);
+        q.last = jn < cg->n_nodes ? next(jn) : cg->n_nodes;
+        if (q.last >= cg->n_nodes) {
+            return false;
+        }
+        q.rd = cg->nodes[k];
+        q.rn = cg->nodes[jn];
+        q.ml = cg->nodes[q.last];
+        if (q.rn->op != GGML_OP_RMS_NORM || q.rn->ne[0] != n_embd || !ggml_cuda_hc_seg_reads(q.rn->src[0], q.rd, n) || q.ml->op != GGML_OP_MUL ||
+                (q.ml->src[0] != q.rn && q.ml->src[1] != q.rn) || !ggml_cuda_gdn_f32_vec(q.ml, n) || !ggml_cuda_gdn_single_use(cg, q.rd) ||
+                !ggml_cuda_gdn_single_use(cg, q.rn->src[0]) || !ggml_cuda_gdn_single_use(cg, q.rn)) {
+            return false;
+        }
+        q.norm = q.ml->src[0] == q.rn ? q.ml->src[1] : q.ml->src[0];
+        return weight(q.norm, n_embd, 1);
+    };
+    read_nodes one, two;
+    if (!read_at(j, one)) {
         return 0;
     }
-    const ggml_tensor * rn = cg->nodes[jn];
-    ggml_tensor *       ml = cg->nodes[jm];
-    if (rn->op != GGML_OP_RMS_NORM || rn->ne[0] != n_embd || !ggml_cuda_hc_seg_reads(rn->src[0], rd, n) || ml->op != GGML_OP_MUL ||
-            (ml->src[0] != rn && ml->src[1] != rn) || !ggml_cuda_gdn_f32_vec(ml, n) || !ggml_cuda_gdn_single_use(cg, rd) ||
-            !ggml_cuda_gdn_single_use(cg, rn->src[0]) || !ggml_cuda_gdn_single_use(cg, rn)) {
-        return 0;
-    }
-    const ggml_tensor * norm = ml->src[0] == rn ? ml->src[1] : ml->src[0];
-    if (!weight(norm, n_embd, 1)) {
-        return 0;
+    const ggml_tensor * rd = one.rd;
+    const ggml_tensor * rn = one.rn;
+    const ggml_tensor * norm = one.norm;
+    ggml_tensor *       ml = one.ml;
+    int                 jm = one.last;
+    const bool second = !ggml_cuda_fusion_skipped("HC_STREAMS_TWO") && read_at(next(jm), two) && memcmp(two.rn->op_params, rn->op_params, sizeof(float)) == 0;
+    if (second) {
+        jm = two.last;
     }
     a.s     = (const float *) s->data;
     a.r     = (const float *) rd->src[0]->data;
@@ -3228,7 +3261,14 @@ static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_c
     if (u) {
         a.u = (const float *) u->data;
         a.w = (const float *) first->src[0]->data;
-        if ((streams->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_gdn_use_count(cg, streams) != (mix ? 2 : 1)) {
+        // the readers in this launch. R246: and a MUL that names the streams only to keep their memory (R242)
+        int readers = (mix ? 1 : 0) + (second ? 2 : 1);
+        for (const ggml_tensor * t : { ml, second ? two.ml : nullptr }) {
+            for (int k = 2; t != nullptr && k < GGML_MAX_SRC; k++) {
+                readers += t->src[k] == streams;
+            }
+        }
+        if ((streams->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_gdn_use_count(cg, streams) != readers || ggml_cuda_node_hash_prefix() != nullptr) {
             a.s_out = (float *) streams->data;
         }
     }
@@ -3236,8 +3276,14 @@ static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_c
         a.mix   = (const float *) mix->src[0]->data;
         a.m_out = (float *) mix->data;
     }
+    if (second) {
+        a.r2     = (const float *) two.rd->src[0]->data;
+        a.norm2  = (const float *) two.norm->data;
+        a.x2_out = (float *) two.ml->data;
+    }
     // a block reads its tokens whole before it writes; with one block per token an output may lie on an input only row by row
-    const struct { const float * p; int64_t w; } in[2] = { { a.s, 3 }, { a.u, 1 } }, out[3] = { { a.s_out, 3 }, { a.m_out, 3 }, { a.x_out, 1 } };
+    const struct { const float * p; int64_t w; } in[2] = { { a.s, 3 }, { a.u, 1 } },
+                                                 out[4] = { { a.s_out, 3 }, { a.m_out, 3 }, { a.x_out, 1 }, { a.x2_out, 1 } };
     bool one_block = false;
     for (const auto & o : out) {
         for (const auto & q : in) {
@@ -3255,16 +3301,22 @@ static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_c
     a.q8             = q8.y;
     a.q8_ne10        = q8.ne10;
     a.q8_ne10_padded = q8.ne10_padded;
+    if (second) {
+        const ggml_cuda_q8_out q8_2 = ggml_cuda_q8_produce(*ctx, two.ml);
+        a.q8_2             = q8_2.y;
+        a.q8_2_ne10        = q8_2.ne10;
+        a.q8_2_ne10_padded = q8_2.ne10_padded;
+    }
     ggml_cuda_hc_streams(a, n_tok, one_block, ctx->stream());
     ggml_cuda_moe_tail_trace(one_block ? "HC_STREAMS fused (one block)" : u ? "HC_STREAMS fused (write)" : "HC_STREAMS fused (read)", ml);
-    ggml_cuda_fusion_trace("HC_STREAMS");
+    ggml_cuda_fusion_trace(second ? (a.s_out ? "HC_STREAMS_TWO (streams written)" : "HC_STREAMS_TWO") : a.s_out ? "HC_STREAMS (streams written)" : "HC_STREAMS");
     return jm - i;
 }
 
 // R189: the small operations around the delta net of NemoChonk (build_gdp, gdp.cuh). Decode-sized batches.
 //   GDP_INPUTS  RMS_NORM, SCALE, PAD (q), RMS_NORM, SCALE (k), PAD (u)
 //   GDP_GATES   [ADD,] UNARY(SOFTPLUS), MUL, PAD (g), UNARY(SIGMOID) (beta)
-//   GDP_OUTPUT  CONT, UNARY(SILU), MUL, RMS_NORM, MUL, and the q8_1 copy for the next matmul
+//   GDP_OUTPUT  CONT, UNARY(SILU), MUL, RMS_NORM, MUL, and the q8_1 copy for the next matmul. R246: in prompts too
 // GGML_CUDA_GDP_FUSE=0 turns them off. Returns the number of nodes after i that are done too.
 static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
     static const bool enabled = [] {
@@ -3417,7 +3469,7 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
     const ggml_tensor * gate = n[1]->src[0];
     const ggml_tensor * norm = n[4]->src[1];
     const ggml_tensor * dst  = n[4];
-    if (T > max_tok || !unary(n[1], GGML_UNARY_OP_SILU) || !whole(gate, V*H*T) || n[2]->op != GGML_OP_MUL ||
+    if (!unary(n[1], GGML_UNARY_OP_SILU) || !whole(gate, V*H*T) || n[2]->op != GGML_OP_MUL ||
             !((n[2]->src[0] == n[0] && n[2]->src[1] == n[1]) || (n[2]->src[0] == n[1] && n[2]->src[1] == n[0])) || !once(n[0]) || !once(n[1]) ||
             !ggml_are_same_shape(n[0], n[1]) || n[3]->op != GGML_OP_RMS_NORM || n[3]->ne[0] != V || !reads(n[3]->src[0], n[2]) || !once(n[2]) ||
             n[4]->op != GGML_OP_MUL || !reads(n[4]->src[0], n[3]) || !once(n[3]) || norm->op != GGML_OP_NONE || !whole(norm, V*H) ||
@@ -3451,8 +3503,6 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
     ggml_cuda_fusion_trace("GDP_OUTPUT");
     return idx[4] - i;
 }
-
-static const char * ggml_cuda_node_hash_prefix();
 
 // R245: the only reader of node j is a delta net that leaves out the zeros of its q and u
 static bool ggml_cuda_gdp_zeros_unread(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cg, int j) {
@@ -4726,6 +4776,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
+        // R246: and the squared relu of the capped value, if nobody else reads it
+        if (!ggml_cuda_fusion_skipped("SOFTCAP_RELU_SQR") && ggml_cuda_can_fuse(cgraph, i + 3, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
+            const ggml_tensor * cap = cgraph->nodes[i + 2];
+            const ggml_tensor * in  = node->src[0];
+            ggml_tensor *       sqr = cgraph->nodes[i + 4];
+            const int64_t       k   = ggml_nelements(in);
+            const float *       s   = (const float *) in->data;
+            const float *       d   = (const float *) sqr->data;
+            if (cgraph->nodes[i + 3]->src[0] == cap && ggml_cuda_gdn_single_use(cgraph, cap) && ggml_cuda_gdn_f32_vec(in, k) &&
+                    ggml_cuda_gdn_f32_vec(sqr, k) && (d == s || d + k <= s || s + k <= d)) {
+                ggml_cuda_fusion_trace("SOFTCAP_RELU_SQR");
+                ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, sqr, cap, node);
+                return 4;
+            }
+        }
         ggml_cuda_fusion_trace("SCALE_TANH_SCALE");
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
