@@ -50,6 +50,19 @@ struct ggml_cuda_gdp_output_args {
     float eps   = 0.0f;
 };
 static constexpr int GGML_CUDA_GDP_V = 64;
+
+// R242: the same inputs of a prompt, from the matmul on: SILU(SSM_CONV(win and m)) and what follows it, for one of q, k and u
+enum ggml_cuda_gdp_part { GGML_CUDA_GDP_Q, GGML_CUDA_GDP_K, GGML_CUDA_GDP_U };
+struct ggml_cuda_gdp_prompt_args {
+    const float * m   = nullptr;  // [c, n_tok], c = n*rows; n is d for q and k, v for u
+    const float * win = nullptr;  // [3, c] the columns in front of m
+    const float * w   = nullptr;  // [4, c]
+    float *       out = nullptr;  // q: [d, rows, r, n_tok], zero but for the last update; k: [d, rows, n_tok]; u: the same, zero from v on
+    int   rows = 0, r = 0, n_tok = 0;
+    int   ncols = 0;  // d, as above
+    float eps = 0.0f, scale = 1.0f;
+};
+void ggml_cuda_gdp_prompt(const ggml_cuda_gdp_prompt_args & a, ggml_cuda_gdp_part part, cudaStream_t stream);
 // one_block: dst may lie on the inputs of another token; for up to that many tokens
 static constexpr int GGML_CUDA_GDP_ONE_BLOCK = 8;
 void ggml_cuda_gdp_output(const ggml_cuda_gdp_output_args & a, int n_tok, bool one_block, cudaStream_t stream);

@@ -61,6 +61,103 @@ void ggml_cuda_gdp_inputs(const ggml_cuda_gdp_inputs_args & a, int n_tok, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
+// R242: a warp computes one row of d values, GDP_PROMPT_TOK tokens one after the other, a lane 4 values of it (2 of u)
+static constexpr int GDP_PROMPT_TOK   = 32;
+static constexpr int GDP_PROMPT_WARPS = 8;
+
+template <ggml_cuda_gdp_part part>
+static __global__ void __launch_bounds__(GDP_PROMPT_WARPS * WARP_SIZE, 1) gdp_prompt_kernel(const ggml_cuda_gdp_prompt_args a) {
+    constexpr int d = GGML_CUDA_GDP_D;
+    constexpr int n = part == GGML_CUDA_GDP_U ? GGML_CUDA_GDP_V : d;
+    constexpr int P = n / WARP_SIZE;
+    static_assert(d / WARP_SIZE == 4, "the sum of a row");
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int row  = blockIdx.x * GDP_PROMPT_WARPS + threadIdx.x / WARP_SIZE;
+    if (row >= a.rows) {
+        return;
+    }
+    const int     t0  = blockIdx.y * GDP_PROMPT_TOK;
+    const int     n_t = min(GDP_PROMPT_TOK, a.n_tok - t0);
+    const int64_t c   = (int64_t) a.rows * n;
+
+    float w[P][4];
+    float x[P][4];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int64_t col = (int64_t) row * n + p * WARP_SIZE + lane;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            w[p][j] = a.w[col * 4 + j];
+        }
+        x[p][0] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int s = t0 + j;  // column of the window
+            x[p][j + 1] = s < 3 ? a.win[col * 3 + s] : a.m[(s - 3) * c + col];
+        }
+    }
+    for (int i = 0; i < n_t; ++i) {
+        const int64_t t = t0 + i;
+        float y[P];
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            x[p][0] = x[p][1];
+            x[p][1] = x[p][2];
+            x[p][2] = x[p][3];
+            x[p][3] = a.m[t * c + (int64_t) row * n + p * WARP_SIZE + lane];
+            float sumf;
+            {
+                // as ssm_conv_prompt_f32
+#pragma clang fp reassociate(off)
+                sumf = x[p][0] * w[p][0];
+                sumf = fmaf(x[p][1], w[p][1], sumf);
+                sumf = fmaf(x[p][2], w[p][2], sumf);
+                sumf = fmaf(x[p][3], w[p][3], sumf);
+            }
+            y[p] = gdp_opaque(ggml_cuda_op_silu_single(gdp_opaque(sumf)));
+        }
+        if constexpr (part == GGML_CUDA_GDP_U) {
+            float * out = a.out + (t * a.rows + row) * d + lane;
+#pragma unroll
+            for (int p = 0; p < d / WARP_SIZE; ++p) {
+                out[p * WARP_SIZE] = p < P ? y[p] : 0.0f;
+            }
+        } else {
+            // gdp_rms_scale: the sums of the warps of a block, added by its lanes 0 to 3
+            float s[P];
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                s[p] = gdp_opaque(warp_reduce_sum(gdp_opaque(y[p] * y[p])));
+            }
+            const float sum  = gdp_opaque(gdp_opaque(s[0] + s[2]) + gdp_opaque(s[1] + s[3]));
+            const float mean = sum / a.ncols;
+            const float f    = rsqrtf(mean + a.eps);
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                const float z = a.scale * gdp_opaque(f * y[p]);
+                if constexpr (part == GGML_CUDA_GDP_K) {
+                    a.out[(t * a.rows + row) * d + p * WARP_SIZE + lane] = z;
+                } else {
+                    for (int u = 0; u < a.r; ++u) {
+                        a.out[((t * a.r + u) * a.rows + row) * d + p * WARP_SIZE + lane] = u == a.r - 1 ? z : 0.0f;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_gdp_prompt(const ggml_cuda_gdp_prompt_args & a, ggml_cuda_gdp_part part, cudaStream_t stream) {
+    const dim3 grid((a.rows + GDP_PROMPT_WARPS - 1) / GDP_PROMPT_WARPS, (a.n_tok + GDP_PROMPT_TOK - 1) / GDP_PROMPT_TOK);
+    constexpr int block = GDP_PROMPT_WARPS * WARP_SIZE;
+    switch (part) {
+        case GGML_CUDA_GDP_Q: gdp_prompt_kernel<GGML_CUDA_GDP_Q><<<grid, block, 0, stream>>>(a); break;
+        case GGML_CUDA_GDP_K: gdp_prompt_kernel<GGML_CUDA_GDP_K><<<grid, block, 0, stream>>>(a); break;
+        case GGML_CUDA_GDP_U: gdp_prompt_kernel<GGML_CUDA_GDP_U><<<grid, block, 0, stream>>>(a); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // one block, which reads everything before it writes: the outputs may lie anywhere on the inputs
 static __global__ void gdp_gates_kernel(const ggml_cuda_gdp_gates_args a, const int n) {
     constexpr int loops = GGML_CUDA_GDP_GATES_MAX / 256;

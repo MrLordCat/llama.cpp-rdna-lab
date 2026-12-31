@@ -204,6 +204,16 @@ static bool nemochonk_experts_early(int64_t n_tokens) {
     return on && n_tokens <= 32;
 }
 
+// R242: a prompt convolves q, k and v of linear attention one after the other instead of joined: three joins less, a smaller buffer,
+// and a backend can do each of them in one step from the matmul to the input of the delta net. Same bits. LLAMA_GDP_APART=0: joined
+static bool nemochonk_gdp_apart(int64_t n_tokens, int64_t n_seqs) {
+    static const bool on = [] {
+        const char * value = getenv("LLAMA_GDP_APART");
+        return value == nullptr || value[0] == '\0' || atoi(value) != 0;
+    }();
+    return on && n_tokens > 32 && n_seqs == 1;
+}
+
 llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
@@ -250,6 +260,18 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         return mixed;
     };
 
+    // R242: in a prompt the input x of the next block names the last update and the streams, which it was made of, as sources it does not
+    // read. So their memory is not given to x or to the mixed streams, and a backend can do write, mix, read and norm in one step. Not
+    // across devices: a source on the other one would be copied
+    ggml_tensor * update = nullptr;
+    const auto hold = [&](ggml_tensor * x, int il_from, int il_to) {
+        if (!mix_early && update != nullptr && x->op == GGML_OP_MUL && (il_from == il_to || model.dev_layer(il_from) == model.dev_layer(il_to))) {
+            x->src[2] = update;
+            x->src[3] = streams;
+        }
+        update = nullptr;
+    };
+
     const bool experts_early = nemochonk_experts_early(n_tokens);
 
     for (int il = 0; il < n_main; ++il) {
@@ -260,6 +282,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
 
         ggml_tensor * cur = read(l.hc_attn_read, l.attn_norm, il);
         cb(cur, "attn_norm", il);
+        hold(cur, il - 1, il);
 
         // the routed experts read the residual from before the mixer
         ggml_tensor * routed = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
@@ -290,11 +313,13 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         }
 
         write(l.hc_attn_mix, l.hc_attn_write, cur, mixed);
+        update = cur;
 
         if (l.ffn_norm) {
             mixed = mix_now(l.hc_ffn_mix);
             cur   = read(l.hc_ffn_read, l.ffn_norm, il);
             cb(cur, "ffn_norm", il);
+            hold(cur, il, il);
             if (mix_early) {
                 ggml_build_forward_expand(gf, cur);
             }
@@ -312,6 +337,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             cb(cur, "ffn_out", il);
 
             write(l.hc_ffn_mix, l.hc_ffn_write, cur, mixed);
+            update = cur;
         }
         cb(streams, "l_out", il);
     }
@@ -763,6 +789,59 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     }
     alpha = ggml_add(ctx0, alpha, l.ssm_dt_b);
 
+    // x * rsqrt(sum(x*x) + eps), as in qwen4exp
+    auto l2_norm = [&](ggml_tensor * a) {
+        const float n = (float) a->ne[0];
+        return ggml_scale(ctx0, ggml_rms_norm(ctx0, a, 1e-6f/n), 1.0f/sqrtf(n));
+    };
+
+    ggml_tensor * conv_all = mctx_cur->get_r_l(il);
+
+    ggml_tensor * q = nullptr;
+    ggml_tensor * k = nullptr;
+    ggml_tensor * u = nullptr;
+
+    const bool apart = nemochonk_gdp_apart(t, s) && !(cparams.rs_replay && llama_rs_replay_keep(cparams.n_rs_seq, t, s, n_outputs));
+    if (apart) {
+        const size_t esz = ggml_element_size(conv_all);
+        // the kept columns, [n_hist, n_ch]. With a replay the rows of the cache are columns, and the pending ones lie behind the window
+        ggml_tensor * win = nullptr;
+        if (cparams.rs_replay) {
+            ggml_tensor * rows = build_rs(inp, conv_all, conv_all->ne[0], s);
+            win = ggml_view_2d(ctx0, rows, n_ch, conv_all->ne[0]/n_ch, n_ch*esz, 0);
+            win = inp->rep_active ? ggml_get_rows(ctx0, win, inp->rep_cols_r) : ggml_view_2d(ctx0, win, n_ch, n_hist, n_ch*esz, 0);
+            win = ggml_cont(ctx0, ggml_transpose(ctx0, win));
+            ggml_build_forward_expand(gf, win);
+        } else {
+            win = ggml_reshape_2d(ctx0, build_rs(inp, conv_all, hparams.n_embd_r(), s), n_hist, n_ch);
+        }
+        int64_t c0 = 0;
+        const auto conv = [&](ggml_tensor * m, int64_t width) {
+            const int64_t c = m->ne[0];
+            ggml_tensor * in = ggml_concat(ctx0, ggml_view_2d(ctx0, win, n_hist, c, win->nb[1], c0*win->nb[1]), ggml_transpose(ctx0, m), 0);
+            cb(in, "conv_input", il);
+            ggml_tensor * w = ggml_view_2d(ctx0, l.ssm_conv1d, l.ssm_conv1d->ne[0], c, l.ssm_conv1d->nb[1], c0*l.ssm_conv1d->nb[1]);
+            ggml_tensor * y = ggml_silu(ctx0, ggml_ssm_conv(ctx0, in, w));
+            cb(y, "conv_output_silu", il);
+            return ggml_reshape_4d(ctx0, y, width, h, c/(width*h), n_tokens);
+        };
+        // y in front of the new kept columns: they replace the ones it reads, and m, which y must not be written over, lives until then
+        const auto keep = [&](ggml_tensor * m, ggml_tensor * y) {
+            const int64_t c = m->ne[0];
+            ggml_build_forward_expand(gf, y);
+            ggml_tensor * tail = ggml_view_2d(ctx0, m, c, n_hist, m->nb[1], (t - n_hist)*m->nb[1]);
+            const size_t  at   = kv_head*conv_all->nb[1];
+            ggml_build_forward_expand(gf, cparams.rs_replay ?
+                    ggml_cpy(ctx0, tail, ggml_view_2d(ctx0, conv_all, c, n_hist, n_ch*esz, at + c0*esz)) :
+                    ggml_cpy(ctx0, ggml_transpose(ctx0, tail), ggml_view_2d(ctx0, conv_all, n_hist, c, n_hist*esz, at + c0*n_hist*esz)));
+            c0 += c;
+            return y;
+        };
+        q = keep(mm_q, ggml_pad_ext(ctx0, l2_norm(conv(mm_q, d)), 0, 0, 0, 0, r - 1, 0, 0, 0));
+        k = keep(mm_k, l2_norm(conv(mm_k, d)));
+        u = keep(mm_v, ggml_pad(ctx0, conv(mm_v, v), d - v, 0, 0, 0));
+        GGML_ASSERT(c0 == n_ch);
+    } else {
     ggml_tensor * qkv = ggml_concat(ctx0, mm_q, mm_k, 0);
     qkv = ggml_concat(ctx0, qkv, mm_v, 0);
     if (n_tokens <= 32) {
@@ -772,8 +851,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     cb(qkv, "qkv_mixed", il);
 
     // causal convolution over the kept columns and the new ones
-    ggml_tensor * conv_all = mctx_cur->get_r_l(il);
-    ggml_tensor * conv_in  = nullptr;
+    ggml_tensor * conv_in = nullptr;
     if (cparams.rs_replay) {
         // the kept pending columns of the last ubatch lie behind the committed window
         conv_in = build_conv_state_replay_at(inp, conv_all, qkv, n_hist, n_ch, /*row_offset =*/ 0, inp->rep_cols_r, il);
@@ -796,15 +874,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
                 width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
     };
-    // x * rsqrt(sum(x*x) + eps), as in qwen4exp
-    auto l2_norm = [&](ggml_tensor * a) {
-        const float n = (float) a->ne[0];
-        return ggml_scale(ctx0, ggml_rms_norm(ctx0, a, 1e-6f/n), 1.0f/sqrtf(n));
-    };
-
-    ggml_tensor * q = l2_norm(part(0,   d, 1));
-    ggml_tensor * k = l2_norm(part(h*d, d, r));
-    ggml_tensor * u = part(h*d*(1 + r), v, r);
+    q = l2_norm(part(0,   d, 1));
+    k = l2_norm(part(h*d, d, r));
+    u = part(h*d*(1 + r), v, r);
+    }
 
     beta = ggml_sigmoid(ctx0, beta);
     ggml_tensor * g = ggml_softplus(ctx0, alpha);
@@ -816,10 +889,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     cb(g, "gate", il);
 
     // decay on the first update, read on the last one
-    q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
+    if (!apart) {
+        q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
+    }
     g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
     // the delta-net op expects a square state
-    u = ggml_pad(ctx0, u, d - v, 0, 0, 0);
+    if (!apart) {
+        u = ggml_pad(ctx0, u, d - v, 0, 0, 0);
+    }
 
     ggml_tensor * state_all = mctx_cur->get_s_l(il);
     ggml_tensor * state     = build_rs(inp, state_all, hparams.n_embd_s(), s);

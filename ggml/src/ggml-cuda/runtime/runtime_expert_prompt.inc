@@ -196,6 +196,7 @@ struct ggml_cuda_lmoe_prompt {
     static_assert((FLY + 1) * STAGE <= ggml_cuda_lmoe_loader::RING && (FLY + 1) < RING && GGML_LMOE_GROUP <= REUSE);
 
     int               n_tok = 0, n_in = 0, n_exp = 0;  // capacity
+    size_t            n_state = 0;
     char *            vram  = nullptr;
     char *            host  = nullptr;
     float *           rows  = nullptr;  // pinned
@@ -223,13 +224,14 @@ struct ggml_cuda_lmoe_prompt {
             }
             CUDA_CHECK(cudaEventCreateWithFlags(&cached, cudaEventDisableTiming));
         }
-        if (tok <= n_tok && in <= n_in && exp <= n_exp) {
+        if (tok <= n_tok && in <= n_in && exp <= n_exp && state_bytes <= n_state) {
             return;
         }
         release_buffers();  // the stream is idle
         n_tok = std::max(n_tok, GGML_PAD(tok, 512));
         n_in  = std::max(n_in, in / tok * n_tok);
         n_exp = std::max(n_exp, exp);
+        n_state = state_bytes = std::max(n_state, state_bytes);
         const size_t b_x  = pad(sizeof(ggml_lmoe_block) * n_tok * GGML_LMOE_NB_IN);
         const size_t b_x8 = pad(sizeof(ggml_lmoe_x8) * n_tok * GGML_LMOE_NG_IN + sizeof(int32_t) * n_in);
         const size_t b_in = pad(sizeof(int32_t) * n_in);

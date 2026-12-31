@@ -8,7 +8,7 @@
 | Best result | behind 55K tokens two cards read **3883 t/s instead of 3038** (with MTP **3922 instead of 3286**), behind 97K **4226 instead of 3062**. One card reads 30K tokens at **2930 instead of 1971** |
 | Price | 200 tokens of answer behind such a prompt come 1 to 6% slower on two cards: the prompt takes more of the expert cache |
 | Open question | how much of the calculated gain of the other prompt kernels is real |
-| Next step | "Next", item 1 |
+| Next step | [R242](R242_nemochonk_prompt_kernels.md): the other kernels of a prompt, 4425 t/s behind 55K |
 
 Harness: `build_logs/r239-nemo-ideas/` (git-ignored): `relu_test.ps1` with `relu_test.cpp` (the kernels against f64 on both cards), `mxexp.py`, `ceil3.py`, `place.py`, `next.py` (the model of R239 with the numbers of today), `allocpeak.py`,
 `lp.py` (probabilities behind long prompts), `joindbg.py`. KLD: `build_logs/nemochonk/kld.py`. Related: [R240](R240_nemochonk_early_experts_and_ring.md), [R196](R196_one_card_long_prompts.md), [R177](R177_nemochonk_rocm.md).

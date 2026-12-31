@@ -386,6 +386,7 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 //                          GGML_CUDA_HC_STREAMS_FUSE
 //   GDP_INPUTS, GDP_GATES, GDP_OUTPUT  ggml_cuda_try_gdp_fuse (R189): the small operations around the delta net of
 //                          NemoChonk, GGML_CUDA_GDP_FUSE
+//   GDP_PROMPT             ggml_cuda_try_gdp_prompt_fuse (R242): q, k or u of a prompt from the matmul on, GGML_CUDA_GDP_PROMPT
 //   MULTI_CPY              ggml_cuda_try_multi_cpy_fuse (R189): neighbouring small copies, GGML_CUDA_MULTI_CPY_FUSE
 //   ROUTER_GATE            ggml_cuda_try_router_gate_fuse (R172 K21): router and shared-expert gate matvecs in
 //                          one launch, GGML_CUDA_ROUTER_GATE_FUSE
@@ -3199,7 +3200,7 @@ static int ggml_cuda_try_hc_streams_fuse(ggml_backend_cuda_context * ctx, ggml_c
     const ggml_tensor * s = u ? streams->src[0] : streams;
     const int64_t n     = streams->ne[1];
     const int     n_tok = (int) (n / n_embd);
-    if (j >= cg->n_nodes || !matmul(cg->nodes[j], 3, 1, streams) || n_tok < 1 || n_tok > 32 || n % n_embd != 0 ||
+    if (j >= cg->n_nodes || !matmul(cg->nodes[j], 3, 1, streams) || n_tok < 1 || n % n_embd != 0 ||
             !ggml_cuda_gdn_f32_vec(s, 3*n) || (u && !ggml_cuda_gdn_f32_vec(u, n)) || (mix && !ggml_cuda_gdn_f32_vec(mix, 3*n))) {
         return 0;
     }
@@ -3449,6 +3450,113 @@ static int ggml_cuda_try_gdp_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph *
     ggml_cuda_moe_tail_trace("GDP_OUTPUT fused", dst);
     ggml_cuda_fusion_trace("GDP_OUTPUT");
     return idx[4] - i;
+}
+
+// R242: q, k or u of the delta net of NemoChonk in a prompt, from the matmul m to the input of the delta net, in one launch:
+//   CONCAT(win, TRANSPOSE(m)) -> SSM_CONV -> UNARY(SILU) -> RMS_NORM -> SCALE [-> PAD]  (k, q)  or  -> PAD  (u)
+// The graph (LLAMA_GDP_APART) keeps m until the chain is over, so the output does not lie on it. Same bits.
+// GGML_CUDA_GDP_PROMPT=0 turns it off. Returns the number of nodes after i that are done too.
+static int ggml_cuda_try_gdp_prompt_fuse(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_GDP_PROMPT");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    constexpr int64_t D = GGML_CUDA_GDP_D;
+    constexpr int64_t V = GGML_CUDA_GDP_V;
+    const ggml_tensor * in = cg->nodes[i];
+    if (!enabled || in->op != GGML_OP_CONCAT || in->type != GGML_TYPE_F32 || ggml_get_op_params_i32(in, 0) != 0 || in->src[1]->op != GGML_OP_TRANSPOSE ||
+            ggml_cuda_fusion_skipped("GDP_PROMPT")) {
+        return 0;
+    }
+    const ggml_tensor * win = in->src[0];
+    const ggml_tensor * m   = in->src[1]->src[0];
+    const int64_t C = m->ne[0], T = m->ne[1];
+    if (T <= 32 || !ggml_cuda_gdn_f32_vec(m, C*T) || !ggml_cuda_gdn_f32_vec(win, 3*C) || win->ne[0] != 3 || !ggml_cuda_gdn_single_use(cg, in)) {
+        return 0;
+    }
+    const auto next  = [&](int j) { return ggml_cuda_hc_seg_next(cg, j + 1); };
+    const auto once  = [&](const ggml_tensor * t) { return ggml_cuda_gdn_single_use(cg, t); };
+    const auto reads = [&](const ggml_tensor * t, const ggml_tensor * p) {
+        while (t != p && t != nullptr && t->op == GGML_OP_RESHAPE && ggml_cuda_gdn_use_count(cg, t) == 1) {
+            t = t->src[0];
+        }
+        return t == p;
+    };
+    const auto pads = [&](const ggml_tensor * t, int k, int64_t p) {  // zeros only, p of them at op param k
+        if (t->op != GGML_OP_PAD) {
+            return false;
+        }
+        for (int q = 0; q < 9; q++) {
+            if (ggml_get_op_params_i32(t, q) != (q == k ? (int32_t) p : 0)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const int j_conv = next(i);
+    const int j_silu = j_conv < cg->n_nodes ? next(j_conv) : cg->n_nodes;
+    const int j_a    = j_silu < cg->n_nodes ? next(j_silu) : cg->n_nodes;
+    if (j_a >= cg->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * conv = cg->nodes[j_conv];
+    const ggml_tensor * silu = cg->nodes[j_silu];
+    const ggml_tensor * a    = cg->nodes[j_a];
+    const ggml_tensor * w    = conv->src[1];
+    if (conv->op != GGML_OP_SSM_CONV || conv->src[0] != in || conv->ne[0] != C || conv->ne[1] != T || w->ne[0] != 4 || !ggml_cuda_gdn_f32_vec(w, 4*C) || !once(conv) ||
+            silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv || !once(silu)) {
+        return 0;
+    }
+    ggml_cuda_gdp_prompt_args p;
+    ggml_cuda_gdp_part part;
+    int j_out = j_a;
+    if (a->op == GGML_OP_RMS_NORM && a->ne[0] == D && C % D == 0) {
+        const int j_scale = next(j_a);
+        if (j_scale >= cg->n_nodes) {
+            return 0;
+        }
+        const ggml_tensor * scale = cg->nodes[j_scale];
+        if (!reads(a->src[0], silu) || !once(a) || scale->op != GGML_OP_SCALE || scale->src[0] != a || ggml_get_op_params_f32(scale, 1) != 0.0f) {
+            return 0;
+        }
+        p.eps   = ggml_get_op_params_f32(a, 0);
+        p.scale = ggml_get_op_params_f32(scale, 0);
+        p.rows  = (int) (C / D);
+        part    = GGML_CUDA_GDP_K;
+        j_out   = j_scale;
+        const int j_pad = next(j_scale);
+        if (j_pad < cg->n_nodes && cg->nodes[j_pad]->op == GGML_OP_PAD && cg->nodes[j_pad]->src[0] == scale && once(scale)) {
+            const ggml_tensor * pad = cg->nodes[j_pad];
+            p.r = (int) pad->ne[2];
+            if (scale->ne[1] != p.rows || scale->ne[2] != 1 || scale->ne[3] != T || p.r < 2 || !pads(pad, 4, p.r - 1)) {
+                return 0;
+            }
+            part  = GGML_CUDA_GDP_Q;
+            j_out = j_pad;
+        }
+    } else if (a->op == GGML_OP_PAD && a->ne[0] == D && C % V == 0 && a->src[0]->ne[0] == V && reads(a->src[0], silu) && pads(a, 1, D - V)) {
+        p.rows = (int) (C / V);
+        part   = GGML_CUDA_GDP_U;
+    } else {
+        return 0;
+    }
+    const ggml_tensor * out = cg->nodes[j_out];
+    const int64_t n_out = D*p.rows*T*(part == GGML_CUDA_GDP_Q ? p.r : 1);
+    p.m     = (const float *) m->data;
+    p.win   = (const float *) win->data;
+    p.w     = (const float *) w->data;
+    p.out   = (float *) out->data;
+    p.n_tok = (int) T;
+    p.ncols = (int) D;
+    const auto apart = [&](const float * q, int64_t n) { return p.out + n_out <= q || q + n <= p.out; };
+    if (!ggml_cuda_gdn_f32_vec(out, n_out) || !apart(p.m, C*T) || !apart(p.win, 3*C)) {
+        ggml_cuda_moe_tail_trace("GDP_PROMPT refused (aliasing)", out);
+        return 0;
+    }
+    ggml_cuda_gdp_prompt(p, part, ctx->stream());
+    ggml_cuda_moe_tail_trace("GDP_PROMPT fused", out);
+    ggml_cuda_fusion_trace("GDP_PROMPT");
+    return j_out - i;
 }
 
 // R189: neighbouring copies of small contiguous f32 blocks (the pending rows of a state replay, build_gdn_replay) in one launch; each
@@ -4109,6 +4217,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return n;
     }
     if (const int n = ggml_cuda_try_gdp_fuse(cuda_ctx, cgraph, i); n > 0) {
+        return n;
+    }
+    if (const int n = ggml_cuda_try_gdp_prompt_fuse(cuda_ctx, cgraph, i); n > 0) {
         return n;
     }
     if (const int n = ggml_cuda_try_multi_cpy_fuse(cuda_ctx, cgraph, i); n > 0) {
@@ -5676,6 +5787,8 @@ static bool ggml_cuda_prefetch_pending(int device);
 static const char * ggml_cuda_node_hash_prefix();
 
 #if defined(GGML_USE_HIP)
+static bool ggml_cuda_lmoe_prompt_whole(ggml_backend_cuda_context & ctx, const ggml_lmoe_call & c, ggml_cgraph * cgraph, int i, int i_down);
+
 // R185: MUL_MAT_ID(up) -> SCALE -> TANH -> SCALE -> RELU -> SQR -> MUL_MAT_ID(down) -> MUL(router weights) -> n VIEWs ->
 // n-1 ADDs (NemoChonk, build_moe_ffn) in the four launches of latent-moe.cu. Experts behind a cache: the ones it does not hold are
 // computed on the CPU (runtime_expert_cpu.inc). R195: the same for a short prompt batch (runtime_expert_prompt.inc). Returns the number of nodes after i it computed too, 0 = none, not even i.
@@ -5692,14 +5805,15 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
     const int64_t n_used = ids->ne[0];
     const int64_t n_tok  = ids->ne[1];
     const bool prompt = n_used * n_tok > GGML_LMOE_MAX_IN || ggml_cuda_expert_arenas[ctx.device].shorts;
+    bool       whole  = false;  // R242: not from the caches
     if (prompt) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
-        // copies ahead of the graph: the ubatch before has already sent the experts of this layer
-        if (ggml_cuda_lmoe_prompt_mode() == 0 || cap != cudaStreamCaptureStatusNone || !ggml_cuda_expert_select_batch(ctx.device, n_tok) ||
-                ggml_cuda_prefetch_pending(ctx.device)) {
+        if (ggml_cuda_lmoe_prompt_mode() == 0 || cap != cudaStreamCaptureStatusNone || !ggml_cuda_expert_select_batch(ctx.device, n_tok)) {
             return 0;
         }
+        // copies ahead of the graph: the ubatch before has already sent the experts of this layer
+        whole = ggml_cuda_prefetch_pending(ctx.device);
     }
     if (n_used < 2 || n_used > 32 || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
             x->type != GGML_TYPE_F32 || x->ne[0] != GGML_LMOE_N_IN || x->ne[1] != 1 || x->ne[2] != n_tok || x->ne[3] != 1 ||
@@ -5797,7 +5911,18 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         std::vector<ggml_cuda_expert_cache *> caches;
         lead = ggml_cuda_expert_group_get(ctx, cgraph, i, nodes, caches);
         if (lead == nullptr || caches.size() != 2 || nodes[0] != up || nodes[1] != down || caches[0] != lead) {
-            return 0;
+            if (!prompt) {
+                return 0;
+            }
+            whole = true;
+        }
+        if (prompt && !whole) {
+            const ggml_cuda_expert_arena & arena = ggml_cuda_expert_arenas[ctx.device];
+            const int n = lead->in_use();
+            whole = n - (lead->arena != nullptr ? std::min(arena.hole1, n) - std::min(arena.hole0, n) : 0) < 16;
+        }
+        if (whole) {
+            return ggml_cuda_lmoe_prompt_whole(ctx, c, cgraph, i, i + 6) ? count - 1 : 0;
         }
         if (!lead->lmoe_job) {
             if (lead->slots > ggml_cuda_lmoe_job::FILLED) {
@@ -5850,7 +5975,7 @@ static int ggml_cuda_try_latent_moe(ggml_backend_cuda_context & ctx, ggml_cgraph
         const ggml_cuda_expert_arena & arena = ggml_cuda_expert_arenas[ctx.device];
         const int hole0 = lead->arena != nullptr ? std::min(arena.hole0, lw.slots) : 0;
         const int hole1 = lead->arena != nullptr ? std::min(arena.hole1, lw.slots) : 0;
-        if (lw.slots - (hole1 - hole0) < 16 || !in_vram(up) || !in_vram(down) || !ggml_is_contiguous(up) || !ggml_is_contiguous(down) || !apart(up, down) || !apart(down, out)) {
+        if (!in_vram(up) || !in_vram(down) || !ggml_is_contiguous(up) || !ggml_is_contiguous(down) || !apart(up, down) || !apart(down, out)) {
             return 0;
         }
         ggml_cuda_lmoe_prompt_run(ctx, lw, c, *lead->lmoe_job, hole0, hole1, (ggml_lmoe_block *) up->data, (float *) down->data);
@@ -5964,6 +6089,9 @@ static void ggml_cuda_host_stage_warm(ggml_backend_cuda_context & ctx, ggml_tens
     }();
     ggml_tensor * src0 = st.orig[0];
     ggml_tensor * ids  = node->src[2];
+    if (ggml_cuda_expert_arenas[ctx.device].shorts) {
+        return;  // R242: the refill does not know the rows the caches may not use
+    }
     if (warm && node->op == GGML_OP_MUL_MAT_ID && src0 != nullptr && ids != nullptr && ids->type == GGML_TYPE_I32 &&
             ids->ne[2] == 1 && src0->view_src == nullptr && ggml_is_contiguous(src0) && src0->ne[3] == 1 &&
             src0->ne[2] <= 1024 && src0->nb[2] % 16 == 0 && ((uintptr_t) src0->data) % 16 == 0 &&
@@ -6268,7 +6396,9 @@ static bool ggml_cuda_expert_select_batch(int device, int64_t n_tok) {
     static int64_t largest[GGML_CUDA_MAX_DEVICES] = {};
     largest[device] = std::max(largest[device], n_tok);
     const bool cpu  = ggml_cuda_lmoe_used(device);
-    const bool full = n_tok >= (cpu ? 8192 : ggml_cuda_prefetch_wrap_tokens()) && (n_tok & (n_tok - 1)) == 0 && n_tok == largest[device];
+    // R242: next to the CPU 8192 tokens always count as a full one: the two ways round differently, and a prompt gave other bits
+    // behind another prompt
+    const bool full = cpu ? n_tok >= 8192 : n_tok >= ggml_cuda_prefetch_wrap_tokens() && (n_tok & (n_tok - 1)) == 0 && n_tok == largest[device];
     return n_tok <= ggml_cuda_expert_select_tokens(cpu) && !full;
 }
 
@@ -6673,9 +6803,10 @@ static void ggml_cuda_prefetch_graph_begin(ggml_backend_cuda_context & ctx, cons
         }
         pf.n_pending = 0;
     }
-    // not next to experts computed on the CPU: one answer in about 60 of NemoChonk on two cards had other logprobs with it, none
-    // in 90 without it, and the reason is not known
-    if (first < 0 || !ggml_cuda_expert_prefetch_enabled() || ggml_cuda_lmoe_used(ctx.device)) {
+    // not next to experts computed on the CPU: before R203 8 of about 280 long prompts of NemoChonk had other logprobs with it, since then
+    // none of 249, but the reason is not known (R242). GGML_CUDA_EXPERT_PREFETCH_EARLY=1: on there as well
+    static const bool early = getenv("GGML_CUDA_EXPERT_PREFETCH_EARLY") != nullptr && atoi(getenv("GGML_CUDA_EXPERT_PREFETCH_EARLY")) != 0;
+    if (first < 0 || !ggml_cuda_expert_prefetch_enabled() || (ggml_cuda_lmoe_used(ctx.device) && !early)) {
         return;
     }
     const int64_t n_tok = ggml_cuda_host_stage_tokens(cgraph->nodes[first]);
@@ -7016,7 +7147,7 @@ static int ggml_cuda_lmoe_prompt_graph(ggml_backend_cuda_context & ctx, const gg
         const bool    few   = n->src[2]->ne[0] * n_tok <= GGML_LMOE_MAX_IN;
         if (n->src[0]->type != GGML_TYPE_MXFP4 || (few && (n_tok < GGML_CUDA_LMOE_PROMPT_MIN || ggml_cuda_expert_arenas[ctx.device].decode)) ||
                 ggml_cuda_lmoe_prompt_mode() == 0 ||
-                !ggml_cuda_expert_select_batch(ctx.device, n->src[2]->ne[1]) || ggml_cuda_prefetch_pending(ctx.device)) {
+                !ggml_cuda_expert_select_batch(ctx.device, n->src[2]->ne[1])) {
             return 2;
         }
         kind = 1;
@@ -7255,7 +7386,9 @@ static bool ggml_cuda_host_stage_prefetched(ggml_backend_cuda_context & ctx, con
     }
     ggml_tensor * src0 = node->src[0];
     ggml_cuda_expert_prefetch & pf = ggml_cuda_expert_prefetches[ctx.device];
-    ggml_cuda_prefetch_end_decode(ctx);
+    if (!ggml_cuda_expert_arenas[ctx.device].shorts) {  // R242: there the caches do without the rows of the ring
+        ggml_cuda_prefetch_end_decode(ctx);
+    }
     const int64_t n_tok = ggml_cuda_host_stage_tokens(node);
     if (!ggml_cuda_prefetch_prepare(ctx, pf, ggml_nbytes(src0) + ggml_cuda_host_stage_row_pad(src0), n_tok)) {
         return false;
@@ -7880,6 +8013,80 @@ static void ggml_cuda_host_stage_end(ggml_cuda_host_stage & st) {
     }
     st.active = false;
 }
+
+// R242: a short prompt batch of NemoChonk whose experts the caches cannot serve: the first layers behind a full batch, whose experts are on
+// their way through the ring already, and layers with fewer than 16 slots. The tensors come through the ring, with the arithmetic of
+// ggml_cuda_lmoe_prompt_run on all experts: only the time of a layer depends on the state of the caches, not its bits
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_lmoe_prompt_whole(ggml_backend_cuda_context & ctx, const ggml_lmoe_call & c, ggml_cgraph * cgraph, int i, int i_down) {
+    using P = ggml_cuda_lmoe_prompt;
+    ggml_tensor * up   = cgraph->nodes[i];
+    ggml_tensor * down = cgraph->nodes[i_down];
+    // the outputs of up and down are the scratch, as there
+    const char * h0 = (const char *) up->data, * o0 = (const char *) down->data, * d0 = c.dst;
+    const size_t n_h = ggml_nbytes(up), n_o = ggml_nbytes(down), n_d = c.dst_stride * c.n_tok;
+    const int64_t min_tokens = ggml_cuda_host_stage_min_tokens();
+    if (!ggml_cuda_host_stage_whole(up, min_tokens) || !ggml_cuda_host_stage_whole(down, min_tokens) || !ggml_is_contiguous(up) || !ggml_is_contiguous(down) ||
+            (h0 < o0 + n_o && o0 < h0 + n_h) || (o0 < d0 + n_d && d0 < o0 + n_o)) {
+        return false;
+    }
+    ggml_cuda_lmoe * f = ggml_cuda_lmoe_get(ctx);
+    if (!f->prompt) {
+        f->prompt = std::make_shared<P>();
+    }
+    P & p = *f->prompt;
+    const cudaStream_t card = ctx.stream();
+    const int n_exp = (int) up->src[0]->ne[2];
+    const int n_in  = c.n_used * c.n_tok;
+    CUDA_CHECK(cudaStreamSynchronize(card));  // the lists of the layer before
+    p.reserve(c.n_tok, n_in, n_exp, P::SMALL);
+    int32_t * const ids   = (int32_t *) (p.x8 + (size_t) c.n_tok * GGML_LMOE_NG_IN);
+    int32_t * const h_ids = (int32_t *) (p.h_x8 + (size_t) c.n_tok * GGML_LMOE_NG_IN);
+    ggml_lmoe_prompt_prep(c, p.x, p.x8, ids, p.w, card);
+    CUDA_CHECK(cudaMemcpyAsync(h_ids, ids, sizeof(int32_t) * n_in, cudaMemcpyDeviceToHost, card));
+    CUDA_CHECK(cudaStreamSynchronize(card));
+
+    std::vector<int32_t> first(n_exp + 1, 0), pairs(n_in);
+    for (int k = 0; k < n_in; k++) {
+        GGML_ASSERT(h_ids[k] >= 0 && h_ids[k] < n_exp);
+        first[h_ids[k] + 1]++;
+        p.h_loc[k] = -1;
+    }
+    for (int e = 0; e < n_exp; e++) {
+        first[e + 1] += first[e];
+    }
+    std::vector<int32_t> at(first.begin(), first.end() - 1);
+    for (int k = 0; k < n_in; k++) {
+        pairs[at[h_ids[k]]++] = k;
+    }
+    int n_tiles = 0;
+    for (int e = 0; e < n_exp; e++) {
+        for (int b = first[e]; b < first[e + 1]; b += GGML_LMOE_TILE) {
+            ggml_lmoe_tile & t = p.h_tiles[n_tiles++];
+            t.slot = e;
+            t.n    = std::min(GGML_LMOE_TILE, first[e + 1] - b);
+            memcpy(t.pair, pairs.data() + b, t.n * sizeof(int32_t));
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(p.tiles, p.h_tiles, std::max(n_tiles * sizeof(ggml_lmoe_tile), P::SMALL), cudaMemcpyHostToDevice, card));
+
+    ggml_cuda_host_stage st[2];
+    ggml_cuda_host_stage_begin(ctx, up,   st[0], cgraph, i);
+    ggml_cuda_host_stage_begin(ctx, down, st[1], cgraph, i_down);
+    GGML_ASSERT(st[0].active && st[1].active);
+    ggml_lmoe_weights w;
+    w.up          = (const char *) up->src[0]->data;
+    w.down        = (const char *) down->src[0]->data;
+    w.stride_up   = up->src[0]->nb[2];
+    w.stride_down = down->src[0]->nb[2];
+    ggml_lmoe_prompt_tiles(w, c, p.tiles, 0, n_tiles, {}, p.x, (ggml_lmoe_block *) up->data, (float *) down->data, card);
+    ggml_lmoe_prompt_sum(c, p.h_loc, p.w, (const float *) down->data, p.rows, card);
+    ggml_cuda_host_stage_end(st[0]);
+    ggml_cuda_host_stage_end(st[1]);
+    ggml_cuda_fusion_trace("LATENT_MOE_WHOLE");
+    return true;
+}
+#endif
 
 // R196: MUL_MAT_ID(gate), MUL_MAT_ID(up) -> SWIGLU -> MUL_MAT_ID(down) -> MUL(router weights) -> S VIEWs -> S-1 ADDs of a
 // prompt batch with the kernels of moe-prompt.cu. The outputs of the nodes in between, which nobody reads, are their
