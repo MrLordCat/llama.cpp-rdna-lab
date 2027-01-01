@@ -6,7 +6,7 @@
 | --- | --- |
 | State | done, on by default |
 | Best result | one card reads **5456 t/s instead of 4998** behind 30K tokens and 5216 instead of 4898 behind 65K. Two cards gain 2-3% (6411 instead of 6250 behind 81K): they wait for the experts. Same bits |
-| Open question | batches of 32768 tokens on two cards (section 5): faster for some lengths, a decision of the user |
+| Open question | none. Batches of 32768 tokens on two cards are on since 2027-01-01 (section 5): 8-17% faster behind most lengths above 60K and at 20-27K, 1-4% slower at 31-47K |
 | Next step | "Next", item 1 |
 
 Harness: `build_logs/r249-q8/` (git-ignored): `q8.ps1` and `q8bench.cpp` (the kernel alone on both cards against the committed one, with a comparison of the bits), `mats.py` (a traced batch by matrix, with TFLOPS), `waits.py` (the expert step by layer), `tl.py` (when each card runs). Speed: `build_logs/r248-early/speed.py`. The build before this note: `build_logs/r249-q8/bin-r248`.
@@ -70,25 +70,29 @@ New tokens per second, the better of two readings, R248 and R249 one after the o
 - **Loading the next activations ahead of the barrier:** no difference with f16.
 - **Other sizes of the piece in the L2 cache**, 2.6 to 6.6 MiB: no difference with f16, but for the widest matrix.
 
-## 5. Batches of 32768 tokens on two cards, not turned on
+## 5. Batches of 32768 tokens on two cards, on since 2027-01-01
 
-With batches in parts (R247) the experts cross the link half as often, and then the kernels are the limit again. In R247 this was a draw on two cards: 6034 against 6066 t/s behind 82K tokens. With the kernels of this note (`-Extra '-b','32768','-ub','32768'`), one run each, 400 tokens written behind each prompt:
+With batches in parts (R247) the experts cross the link half as often, and then the kernels are the limit again. In R247 this was a draw on two cards: 6034 against 6066 t/s behind 82K tokens. With the kernels of this note it is not. The user decided to turn it on; `serve.ps1 nemochonk` sets `-b 32768 -ub 32768` for one card and for two. Back: `-Extra '-b','16384','-ub','16384'`.
 
-| | 8.5K | 19.5K | 31K | 70K |
-| --- | ---: | ---: | ---: | ---: |
-| 16384, reading | 1990 | 3833 | 5124 | 6002 |
-| 32768, reading | 1914 | **4508** | 4988 | 6266 |
-| 16384, writing | 76.2 | 83.6 | 79.1 | 78.3 |
-| 32768, writing | 75.9 | 81.2 | 78.3 | 78.3 |
-| MTP, 16384, reading | 1829 | 3788 | 4974 | 5934 |
-| MTP, 32768, reading | 1600 | **4334** | 4840 | 6225 |
-| MTP, 16384, writing | 88.4 | 101.1 | 92.9 | 92.8 |
-| MTP, 32768, writing | 88.1 | 100.5 | 93.0 | 89.4 |
+New tokens per second, 256K of context, the two sizes one after the other:
 
-In another pair of runs, with 100 tokens written: 5979 against 6697 t/s behind 83K and 6080 against **7142** behind 156K.
+| tokens | 19.5K | 27K | 31K | 38K | 47K | 50K | 61K | 76K | 83K | 90K | 116K | 156K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16384 | 4124 | 3940 | 5166 | 5098 | 5685 | 5674 | 5766 | 5958 | 6211 | 6133 | 6414 | 6080 |
+| **32768** | 4668 | 4324 | 5128 | 4885 | 5511 | 5832 | 6277 | 6085 | 6750 | 6608 | 7066 | 7142 |
+| gain | +13% | +10% | -1% | -4% | -3% | +3% | +9% | +2% | +9% | +8% | +10% | +17% |
 
-- For: prompts between 16K and 25K tokens, which otherwise end in a small second batch, and very long ones.
-- Against: 3% slower around 31K, writing up to 4% slower (the small last batch had filled the expert caches), and a chat changed in the middle is read again from up to 32K tokens before the change instead of 16K.
+19.5K, 31K, 50K, 83K and 116K are the better of two readings (`speed.py`), 27K, 38K, 47K, 61K, 76K and 90K one reading each of other texts (`spread.py`), 156K one reading of the day before. Up to 16K tokens nothing changes, such a prompt is one batch either way. With MTP at 128K: 4560 behind 19.5K and 6707 behind 83K; at 475K 4255 and 6410.
+
+- **Writing** is 1-5% slower behind such a prompt: 77.8 against 81.6 t/s behind 18.4K tokens and 79.0 against 79.6 behind 31K (300 tokens, one run). The small last batch had filled the expert caches.
+- **A chat changed in the middle** is read again from up to 32K tokens before the change instead of 16K.
+- **Memory.** With MTP the hidden states of 16384 more tokens lie on the card of the MTP block. It peaked at 15617 MiB, above the 15421 the driver gives, so the plan takes 192 MiB off its expert arena, as it does with one card: 15417 MiB. Without MTP 15268 (15274 before). The tightest plan, 475K with MTP, fits as well (15399 MiB); the ring of its first card has two slots, three are wanted.
+- **The numbers.** Two cards give the same bits as one card with this size (19.5K to 83K tokens, the first token). Against 16384 the batches end elsewhere and the rest at the end of the prompt is another one, so the bits differ. How much that is, behind 6 texts of 27K to 90K tokens, 8 tokens each, 40 candidates:
+
+| | mean KLD | worst | first choice |
+| --- | ---: | ---: | ---: |
+| 16384 against 32768 | 0.000004 | 0.000123 | 48 of 48 |
+| 16384 against 12288, both without parts | 0.000216 | 0.002487 | 48 of 48 |
 
 ## 6. Checks
 
@@ -98,11 +102,12 @@ In another pair of runs, with 100 tokens written: 5979 against 6697 t/s behind 8
 | Probabilities behind 7 texts of 300 to 50,000 tokens, 6 tokens each, 40 candidates, R248 against R249: two cards, two cards with MTP, one card | bitwise equal; on two cards and on one with `GGML_ALLOC_BY_SIZE=2` for R249 |
 | `lab ext repeat readme-nemochonk-mtp` | 0 of 72 differ |
 | `lab gate rocm` (Qwen3.8 and Qwen4) | 12 of 12, golden hashes unchanged |
+| Batches of 32768 on two cards: `lab ext repeat readme-nemochonk-mtp` and `readme-nemochonk` | 0 of 73 differ in each |
 
-No KLD: the bits are the same. Agent sessions were not run, the README numbers are older.
+No KLD for the kernels: the bits are the same. Agent sessions were not run, the README numbers are older.
 
 ## Next
 
-1. **Two cards wait for the experts.** Section 5 is the only way found that sends fewer of them. The user decides about it.
+1. Done: two cards wait for the experts, and batches of 32768 tokens (section 5) send fewer of them.
 2. The copy of the residual streams from the first card to the second (576 MiB) seems to take the 90 ms before every batch of the second card. If it ran while that card still computes the batch before, two cards could gain up to 4% (calculated, not tried).
 3. The matrices run at 112-118 TFLOPS of about 130 that this kernel can reach. The attention layers (8 of 40) still read f32, because their indexer reads the same tensor: at most 0.5%.

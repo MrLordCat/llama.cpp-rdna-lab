@@ -381,11 +381,9 @@ if ($Model -eq 'nemochonk') {
     $ctxK = $Ctx / 1024.0
     if (-not $Devices) { $gpus = @($gpus | Sort-Object dev) }   # the RAM layers belong on the card with the wider link
     $ts = if ($solo) { @(1) } elseif ($Mtp) { $p.mtpTs } else { $p.ts }
-    # R241: the experts cross the link once per batch, so 16384 tokens read 8-58% faster than 8192. The buffers of such a prompt take 4.2 GiB
-    $batch = 16384; $ubatch = 16384
-    # R247: one card has all experts outside VRAM, and 32768 tokens go through each layer in parts behind one copy of them: +10-26%. Two cards
-    # gain nothing, they overlap two batches
-    if ($solo) { $batch = 32768; $ubatch = 32768 }
+    # R241, R247: the experts cross the link once per batch, and 32768 tokens go through each layer in parts behind one copy of them. Against
+    # 16384 one card reads 10-26% faster; two cards 10-13% at 20K to 27K tokens, 8-17% behind most lengths above 60K, 1-4% slower at 31K to 47K (R249)
+    $batch = 32768; $ubatch = 32768
     $arena = @()
     $draftK = if ($env:LLAMA_MTP_CTX -eq '0') { $ctxK } else { [math]::Min($ctxK, 32) }
     foreach ($i in 0..($n - 1)) {
@@ -399,7 +397,8 @@ if ($Model -eq 'nemochonk') {
             if ($Mtp) { $held += $p.mtpFix[1] + ($p.mtpPerK[0] + $p.mtpPerK[1]) * $draftK + 150 + 192 }
         } else {
             $held = $p.fix[$i] + $p.perK[$i] * $ctxK
-            if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $draftK }
+            # 192 as with one card, on the card that holds the MTP block: without them it peaked at 15617 MiB
+            if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $draftK + $(if ($i -eq 1) { 192 } else { 0 }) }
         }
         if ($i -eq 1 -and $halves) { $held -= $p.halfOut }   # R203: the first card holds that half
         if ($hipSmall) { $held -= 140 }                      # R207

@@ -25,7 +25,7 @@ A batch of 32768 tokens now goes through each layer in four parts of about 8192.
 - **Borders.** A part begins at a multiple of the attention slice and of 1024 tokens, the tile of the matrix kernels. With other borders the kernels for rests ran in the middle of the batch, and the probabilities differed (KLD 0.001). The last part takes the rest of the batch along.
 - For that the attention slice skips 640 and 896 tokens (contexts between 96K and 110K and between 128K and 154K; 128K itself keeps its 768).
 - `serve.ps1 nemochonk -Cards 1` sets `-b 32768 -ub 32768`. `LLAMA_PROMPT_PART=N` sets the length of a part, 0 turns parts off.
-- **Two cards keep 16384.** They read 4201 / 5456 / 6034 t/s with 32768 against 4159 / 5352 / 6066 with 16384: the cards already overlap two batches.
+- **Two cards keep 16384.** They read 4201 / 5456 / 6034 t/s with 32768 against 4159 / 5352 / 6066 with 16384: the cards already overlap two batches. Changed on 2027-01-01: with the kernels of [R249](R249_nemochonk_matrices_read_f16.md) (section 5) two cards gain as well and take 32768.
 - **MTP.** The draft context holds 32768 tokens, and a whole batch did not fit. It takes the last 28672 now. With 16384 the drafts accepted fell from 73% to 67% (400 tokens behind each of three prompts), and writing behind 30K tokens from 56.7 to 52.3 t/s; with 28672 it is 74% and 59.7 t/s.
 
 ## 3. Speed
