@@ -55,6 +55,7 @@ Add an entry only if it is final and would be hit again. A result of one study b
 
 - Do not poll `\GPU Engine(*)` counters during a run: decode halves. `\GPU Adapter Memory` and `\GPU Process Memory` are safe.
 - `serve.ps1 -Json`, `-DryRun` and `lab ... --dry-run` list the devices, which is GPU discovery: only while no server runs.
+- A lane with one card is repeated with the card in `plan.gpus` of its `lane.json`, not with the `-dev` of its arguments: `HIP_VISIBLE_DEVICES` hides the other card, and `ROCm1` is called `ROCm0` there. The card of the desktop can get another plan: Qwen3.8 at 128K wrote 18 instead of 45 t/s on it (2027-01-01).
 - Remove `AMD_LOG_LEVEL` and other `AMD_`/`HIP_`/`GGML_`/`LLAMA_` variables from the shell first. A left-over log level cost
   11-18% of prompt speed. `serve.ps1` left its own there until 2026-12-29: Qwen4 started after Qwen3.8 in the same window wrote 92 instead of 109 t/s.
 - The lanes start with `--no-warmup` and a long prompt, a person starts with a warm-up and "hello". On one card at 475K that alone took 959 MiB more VRAM

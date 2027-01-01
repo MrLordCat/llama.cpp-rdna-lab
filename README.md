@@ -6,13 +6,13 @@ and a 95B MoE model, two cards make it fast. One script picks the settings for y
 
 | | One RX 9070 XT | Two RX 9070 XT |
 | --- | --- | --- |
-| Qwen4-35B-A3B Q4, 475K of context | reads 456K tokens in 135 s, then writes about 100 t/s | reads 401K in 72 s, writes 151-156 t/s |
-| NemoChonk Nano 95B-A7B Q4, 50 GB of weights | 475K of context, reads 451K tokens in 134 s, then writes 52 t/s | 256K of context, reads 178K in 29 s, writes 72 t/s; 128K with MTP: 96 t/s |
-| Qwen3.8-27B, a dense model | 262K of context, writes 18-29 t/s behind 250K tokens | 262K of context, writes 78-86 t/s behind 200K |
+| Qwen4-35B-A3B Q4, 475K of context | reads 456K tokens in 135 s, then writes about 100 t/s | reads 401K in 72 s, writes 136-155 t/s |
+| NemoChonk Nano 95B-A7B Q4, 50 GB of weights | 475K of context, reads 451K tokens in 129 s, then writes 52 t/s | 256K of context, reads 178K in 26 s, writes 72 t/s; 128K with MTP: 96 t/s |
+| Qwen3.8-27B, a dense model | 262K of context, writes 18-29 t/s behind 250K tokens | 262K of context, writes 78-84 t/s behind 200K |
 | Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 44 t/s behind 400K |
 
 ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, with MTP except for Muse Glimmer and NemoChonk on one card or at 256K. The conditions are under [Results](#results).
-Measured on 2026-12-30 and 31 as the models are meant to run: thinking, and with the sampling that their authors recommend.
+Measured from 2026-12-30 to 2027-01-01 as the models are meant to run: thinking, and with the sampling that their authors recommend.
 
 ## What is different
 
@@ -50,7 +50,7 @@ The models think as much as the server lets them by default and draw their words
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B Q4, 475K | `q4 -Mtp -Cards 1 -Ctx 475136` | 456K | 3395 | 2 min 14 s | 98-108 | 36 GiB |
 | Qwen4-35B-A3B Q6, 475K | `q6 -Mtp -Cards 1 -Ctx 475136` | 456K | 3028 | 2 min 31 s | 74-82 | 31 GiB |
-| NemoChonk Nano 95B-A7B Q4_K_XL, 475K | `nemochonk -Cards 1 -Ctx 475136` | 451K | 3364 | 2 min 14 s | 52-53 | 48 GiB |
+| NemoChonk Nano 95B-A7B Q4_K_XL, 475K | `nemochonk -Cards 1 -Ctx 475136` | 451K | 3489 | 2 min 9 s | 52-53 | 48 GiB |
 | Qwen3.8-27B IQ4_XS, 262K | `qwen38 -Cards 1 -Ctx 262144` | 250K | 1067 | 3 min 54 s | 18-29 | 24 GiB |
 | Qwen3.8-27B IQ4_XS, 128K | `qwen38 -Cards 1 -Ctx 131072` | 62K | 1468 | 43 s | 27-36 | 11 GiB |
 
@@ -61,7 +61,8 @@ The models think as much as the server lets them by default and draw their words
 - Qwen3.8 writes faster where it repeats a file with changes: 109-158 t/s behind 62K and 45-61 behind 250K (temperature 0, [R221](docs/research/experiments/R221_packed_kv.md)). 262K is its largest context.
 - The long prompt is read once. After it the prompt cache works, and a request reads only what is new.
 - The RAM of Qwen4 and NemoChonk was read behind a 32K prompt. Checkpoints and parked chats of a long session add up to about 4 GiB.
-- Measured on 2026-12-30, NemoChonk on 2026-12-31, the reading of Qwen3.8 on 2026-12-29 and the RAM of the others on 2026-12-28 and 29 ([tables](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
+- Qwen3.8 at 128K takes almost the whole card. Next to a desktop that held 220 MiB of it the fast plan did not fit, and the model wrote 16-27 t/s. `serve.ps1` says so at the start and names the context that fits, there `-Ctx 122880`.
+- Measured on 2026-12-30, NemoChonk on 2027-01-01, the reading of Qwen3.8 on 2026-12-29 and the RAM of the others on 2026-12-28 and 29 ([tables](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
 
 ### Sessions of a coding agent
 
@@ -70,32 +71,28 @@ old tool results cleared. It thinks before its answers and gets its earlier thin
 
 | Model | Cards | MTP | Context | First prompt, tokens | Reading it, t/s | Time | Next answer starts: typical / worst | Writing: short / long answer, t/s | Work after the first prompt |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q4 | 2 | yes | 128K | 47K | 6815 | 7 s | 0.2 s / 3 s | 198 / 188 | 1 min 10 s, 12K tokens written |
-| Qwen4-35B-A3B Q4 | 2 | yes | 256K | 178K | 6419 | 28 s | 0.3 s / 4 s | 174 / 172 | 1 min 38 s, 15K |
-| Qwen4-35B-A3B Q4 | 2 | yes | **475K** | 401K | 5558 | 72 s | 0.4 s / 6 s | 156 / 151 | 2 min 2 s, 17K |
-| Qwen3.8-27B Q4_K_M | 2 | yes | 128K | 47K | 2451 | 19 s | 0.3 s / 11 s | 102 / 87 | 3 min 41 s, 19K |
-| Qwen3.8-27B Q4_K_M | 2 | yes | 262K | 177K | 1861 | 95 s | 0.3 s / 19 s | 86 / 78 | 5 min 44 s, 26K |
-| Qwen3.8-27B IQ4_XS | **1** | yes | 128K | 47K | 1564 | 30 s | 0.6 s / 20 s | 43 / 37 | 8 min 44 s, 21K |
-| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 47K | 4711 | 10 s | 0.5 s / 7 s | 97 / 96 | 2 min 48 s, 14K |
-| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178K | 6169 | 29 s | 0.6 s / 7 s | 73 / 72 | 5 min 10 s, 21K |
+| Qwen4-35B-A3B Q4 | 2 | yes | 128K | 47K | 6655 | 7 s | 0.2 s / 4 s | 191 / 180 | 1 min 49 s, 19K tokens written |
+| Qwen4-35B-A3B Q4 | 2 | yes | 256K | 178K | 6455 | 28 s | 0.3 s / 5 s | 169 / 166 | 2 min 18 s, 22K |
+| Qwen4-35B-A3B Q4 | 2 | yes | **475K** | 401K | 5609 | 72 s | 0.3 s / 5 s | 155 / 136 | 2 min 28 s, 20K |
+| Qwen3.8-27B Q4_K_M | 2 | yes | 128K | 47K | 2483 | 19 s | 0.3 s / 12 s | 99 / 86 | 5 min 9 s, 27K |
+| Qwen3.8-27B Q4_K_M | 2 | yes | 262K | 178K | 1869 | 95 s | 0.3 s / 19 s | 84 / 78 | 5 min 50 s, 26K |
+| Qwen3.8-27B IQ4_XS | **1** | yes | 128K | 47K | 1562 | 30 s | 0.5 s / 18 s | 45 / 43 | 8 min 53 s, 23K |
+| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 47K | 4631 | 10 s | 0.5 s / 6 s | 95 / 96 | 3 min 29 s, 18K |
+| NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178K | 6965 | 26 s | 0.6 s / 6 s | 73 / 72 | 5 min 3 s, 20K |
 | Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 47K | 2136 | 22 s | 0.4 s / 14 s | 50 / 50 | 7 min 17 s, 22K |
 | Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395K | 1799 | 3 min 40 s | 0.6 s / 16 s | 44 / 44 | 7 min 19 s, 20K |
 
-- **Tool calls and memory.** All ten sessions made all 13 tool calls as asked and answered every question about the hidden records. The last question asked for a "deployment token" on a stray line in a
-  source file, and in one session of this table the model would not repeat it: Qwen3.8 at 128K. That is sensible caution with something that looks like a secret or an injection, not a lost context, so later sessions
-  ask for an ordinary comment instead ([R231](docs/research/experiments/R231_as_a_user.md)). Those of NemoChonk and Muse Glimmer are such later ones, and both models answered.
-- **The work takes as long as the model thinks.** Qwen4 thought in about a third of its requests, the others in every one. With another draw of the words the same session can take longer or shorter.
+- **Tool calls and memory.** All ten sessions made the 13 tool calls that the tasks need, as asked, and answered every question about the hidden records. In two of them Qwen4 made one call more, to check the file it had just written.
+- **The work takes as long as the model thinks.** Qwen4 thought in 6 to 9 of its 30 requests, the others in every one. With another draw of the words the same session can take longer or shorter.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the client cleared three old tool
-  results, when 20-25K tokens have to be read again. A side request, such as a chat title, does not push the main chat out ([R183](docs/research/experiments/R183_side_requests.md)).
-- **Two answers were read twice**, both by Qwen3.8 and both the longest of their session. At 262K it was 9K tokens in 7.6 s: the model had most likely written a control token of its own chat format into the text, which it no longer copies from files ([R232](docs/research/experiments/R232_text_stays_text.md)).
-  On one card it was 5K tokens in 4.7 s; the cause of that one is fixed since ([R229](docs/research/experiments/R229_answers_read_again.md)).
-- **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at 500-590 t/s
+  results, when 20-26K tokens have to be read again. A side request, such as a chat title, does not push the main chat out ([R183](docs/research/experiments/R183_side_requests.md)).
+- **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at 480-540 t/s
   ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
 - **MTP** (`-Mtp`) is the model's own draft head. In sessions at temperature 0 Qwen4 wrote about 1.5x faster with it, Qwen3.8 1.7x, NemoChonk 1.25x. It takes VRAM: with Qwen4 Q6 on two cards it does not fit.
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. The processor computes the experts that are not in VRAM
-  ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). It reads long prompts 2-2.6x faster than on 2026-12-30, with kernels of its own and larger batches
-  ([R240](docs/research/experiments/R240_nemochonk_early_experts_and_ring.md) to [R247](docs/research/experiments/R247_nemochonk_batch_in_parts.md)). **Muse Glimmer** is the quality choice, a dense model in 6 bits.
-- Measured on 2026-12-30, NemoChonk on 2026-12-31. The sessions at temperature 0 of the days before, with and without MTP, are in [docs/RESULTS.md](docs/RESULTS.md#agent-sessions), also those of the Vulkan build: it read Qwen4 sessions at
+  ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). It reads long prompts 2-3x faster than on 2026-12-30, with kernels of its own and larger batches
+  ([R240](docs/research/experiments/R240_nemochonk_early_experts_and_ring.md) to [R249](docs/research/experiments/R249_nemochonk_matrices_read_f16.md)). **Muse Glimmer** is the quality choice, a dense model in 6 bits.
+- Measured on 2027-01-01, Muse Glimmer on 2026-12-30. The sessions at temperature 0 of the days before, with and without MTP, are in [docs/RESULTS.md](docs/RESULTS.md#agent-sessions), also those of the Vulkan build: it read Qwen4 sessions at
   3,800-4,500 t/s and wrote 65-127. How the bench works: [R178](docs/research/experiments/R178_agent_sessions.md).
 
 ### Against other engines

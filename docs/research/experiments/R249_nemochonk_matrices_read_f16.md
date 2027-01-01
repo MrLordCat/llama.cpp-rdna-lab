@@ -7,7 +7,7 @@
 | State | done, on by default |
 | Best result | one card reads **5456 t/s instead of 4998** behind 30K tokens and 5216 instead of 4898 behind 65K. Two cards gain 2-3% (6411 instead of 6250 behind 81K): they wait for the experts. Same bits |
 | Open question | none. Batches of 32768 tokens on two cards are on since 2027-01-01 (section 5): 8-17% faster behind most lengths above 60K and at 20-27K, 1-4% slower at 31-47K |
-| Next step | "Next", item 1 |
+| Next step | "Next", item 2 |
 
 Harness: `build_logs/r249-q8/` (git-ignored): `q8.ps1` and `q8bench.cpp` (the kernel alone on both cards against the committed one, with a comparison of the bits), `mats.py` (a traced batch by matrix, with TFLOPS), `waits.py` (the expert step by layer), `tl.py` (when each card runs). Speed: `build_logs/r248-early/speed.py`. The build before this note: `build_logs/r249-q8/bin-r248`.
 Related: [R196](R196_one_card_long_prompts.md) and [R197](R197_dense_prompt_kernels.md) (the kernel), [R246](R246_nemochonk_streams_in_one_step.md) ("Next" 2), [R247](R247_nemochonk_batch_in_parts.md) (batches in parts).
@@ -104,7 +104,24 @@ New tokens per second, 256K of context, the two sizes one after the other:
 | `lab gate rocm` (Qwen3.8 and Qwen4) | 12 of 12, golden hashes unchanged |
 | Batches of 32768 on two cards: `lab ext repeat readme-nemochonk-mtp` and `readme-nemochonk` | 0 of 73 differ in each |
 
-No KLD for the kernels: the bits are the same. Agent sessions were not run, the README numbers are older.
+No KLD for the kernels: the bits are the same.
+
+## 7. Agent sessions and the README (2027-01-01)
+
+With thinking and the recommended sampling, one run each. The day before is R247, so this is R248, the kernels of this note and the batches of section 5 together:
+
+| | 2026-12-31 | now |
+| --- | ---: | ---: |
+| two cards, MTP, 128K: first prompt of 47K tokens | 4711 t/s, 10.2 s | 4631 t/s, 10.4 s |
+| worst start of an answer (20K new tokens) | 7.0 s | **5.7 s** |
+| two cards, 256K: first prompt of 178K tokens | 6169 t/s, 29.2 s | **6965 t/s, 25.9 s** |
+| worst start of an answer (21K new tokens) | 6.7 s | 6.2 s |
+| one card, 475K: a prompt of 451K tokens | 3364 t/s, 134 s | 3489 t/s, 129 s |
+| writing, short / long answer: 128K, 256K, one card | 97 / 96, 73 / 72, 52-53 | 95 / 96, 73 / 72, 52-53 |
+
+- The prompt of 47K tokens is in the range where the larger batches lose 3%, and that takes what the kernels gain.
+- One card gains 4% behind 451K tokens, less than the 6-9% behind 30K to 65K.
+- All 13 tool calls, the 8 records and all recalls were right in both sessions, and the hidden record behind 451K tokens was found. Both sessions passed every limit of the bench.
 
 ## Next
 
