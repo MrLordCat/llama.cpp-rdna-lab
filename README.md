@@ -7,11 +7,12 @@ and a 95B MoE model, two cards make it fast. One script picks the settings for y
 | | One RX 9070 XT | Two RX 9070 XT |
 | --- | --- | --- |
 | Qwen4-35B-A3B Q4, 475K of context | reads 456K tokens in 135 s, then writes about 100 t/s | reads 401K in 72 s, writes 136-155 t/s |
+| Qwen4-35B-A3B Q6 | 475K of context, reads 456K tokens in 151 s, then writes 74-82 t/s | 128K of context, reads 47K in 8 s, writes 106-109 t/s |
 | NemoChonk Nano 95B-A7B Q4, 50 GB of weights | 475K of context, reads 451K tokens in 129 s, then writes 52 t/s | 256K of context, reads 178K in 26 s, writes 72 t/s; 128K with MTP: 96 t/s |
 | Qwen3.8-27B, a dense model | 262K of context, writes 18-29 t/s behind 250K tokens | 262K of context, writes 78-84 t/s behind 200K |
 | Muse Glimmer 1.5 30B Q6 | does not fit | 475K of context, writes 44 t/s behind 400K |
 
-ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, with MTP except for Muse Glimmer and NemoChonk on one card or at 256K. The conditions are under [Results](#results).
+ROCm, 8-bit KV cache, 64 GB of RAM, stock cards, with MTP except for Muse Glimmer, Qwen4 Q6 on two cards and NemoChonk on one card or at 256K. The conditions are under [Results](#results).
 Measured from 2026-12-30 to 2027-01-01 as the models are meant to run: thinking, and with the sampling that their authors recommend.
 
 ## What is different
@@ -60,7 +61,8 @@ The models think as much as the server lets them by default and draw their words
 - Behind short prompts Qwen4 writes 131 t/s (Q4) and 90 (Q6), NemoChonk 55 (temperature 0).
 - Qwen3.8 writes faster where it repeats a file with changes: 109-158 t/s behind 62K and 45-61 behind 250K (temperature 0, [R221](docs/research/experiments/R221_packed_kv.md)). 262K is its largest context.
 - The long prompt is read once. After it the prompt cache works, and a request reads only what is new.
-- The RAM of Qwen4 and NemoChonk was read behind a 32K prompt. Checkpoints and parked chats of a long session add up to about 4 GiB.
+- The RAM of Qwen4 and NemoChonk was read behind a 32K prompt. Checkpoints and parked chats of a long session come on top: in the sessions below the free RAM fell by 36 GiB with Qwen4 Q4, 38 with Q6
+  and 49 with NemoChonk. NemoChonk left 2.8 of the 64 GiB free, so close other large programs before it.
 - Qwen3.8 at 128K takes almost the whole card. Next to a desktop that held 220 MiB of it the fast plan did not fit, and the model wrote 16-27 t/s. `serve.ps1` says so at the start and names the context that fits, there `-Ctx 122880`.
 - Measured on 2026-12-30, NemoChonk on 2027-01-01, the reading of Qwen3.8 on 2026-12-29 and the RAM of the others on 2026-12-28 and 29 ([tables](docs/RESULTS.md#one-card-475k-of-context-rocm-2026-12-28)).
 
@@ -74,20 +76,24 @@ old tool results cleared. It thinks before its answers and gets its earlier thin
 | Qwen4-35B-A3B Q4 | 2 | yes | 128K | 47K | 6655 | 7 s | 0.2 s / 4 s | 191 / 180 | 1 min 49 s, 19K tokens written |
 | Qwen4-35B-A3B Q4 | 2 | yes | 256K | 178K | 6455 | 28 s | 0.3 s / 5 s | 169 / 166 | 2 min 18 s, 22K |
 | Qwen4-35B-A3B Q4 | 2 | yes | **475K** | 401K | 5609 | 72 s | 0.3 s / 5 s | 155 / 136 | 2 min 28 s, 20K |
+| Qwen4-35B-A3B Q4 | **1** | yes | **475K** | 390K | 3407 | 1 min 55 s | 1.0 s / 9 s | 107 / 104 | 3 min 20 s, 17K |
+| Qwen4-35B-A3B Q6 | 2 | - | 128K | 47K | 5694 | 8 s | 0.3 s / 4 s | 109 / 106 | 2 min 38 s, 16K |
+| Qwen4-35B-A3B Q6 | **1** | yes | **475K** | 390K | 3088 | 2 min 7 s | 1.3 s / 10 s | 74 / 75 | 4 min 29 s, 16K |
 | Qwen3.8-27B Q4_K_M | 2 | yes | 128K | 47K | 2483 | 19 s | 0.3 s / 12 s | 99 / 86 | 5 min 9 s, 27K |
 | Qwen3.8-27B Q4_K_M | 2 | yes | 262K | 178K | 1869 | 95 s | 0.3 s / 19 s | 84 / 78 | 5 min 50 s, 26K |
 | Qwen3.8-27B IQ4_XS | **1** | yes | 128K | 47K | 1562 | 30 s | 0.5 s / 18 s | 45 / 43 | 8 min 53 s, 23K |
 | NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 47K | 4631 | 10 s | 0.5 s / 6 s | 95 / 96 | 3 min 29 s, 18K |
 | NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178K | 6965 | 26 s | 0.6 s / 6 s | 73 / 72 | 5 min 3 s, 20K |
+| NemoChonk Nano 95B-A7B Q4_K_XL | **1** | - | **475K** | 391K | 3774 | 1 min 44 s | 1.2 s / 11 s | 51 / 52 | 9 min 30 s, 27K |
 | Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 47K | 2136 | 22 s | 0.4 s / 14 s | 50 / 50 | 7 min 17 s, 22K |
 | Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395K | 1799 | 3 min 40 s | 0.6 s / 16 s | 44 / 44 | 7 min 19 s, 20K |
 
-- **Tool calls and memory.** All ten sessions made the 13 tool calls that the tasks need, as asked, and answered every question about the hidden records. In two of them Qwen4 made one call more, to check the file it had just written.
-- **The work takes as long as the model thinks.** Qwen4 thought in 6 to 9 of its 30 requests, the others in every one. With another draw of the words the same session can take longer or shorter.
+- **Tool calls and memory.** All fourteen sessions made the 13 tool calls that the tasks need, as asked, and answered every question about the hidden records. In two of them Qwen4 made one call more, to check the file it had just written.
+- **The work takes as long as the model thinks.** Qwen4 thought in 6 to 11 of its 29 or 30 requests, the others in every one. With another draw of the words the same session can take longer or shorter.
 - **Next answer starts** is the wait from sending a request to the first word. The worst case is the request after the client cleared three old tool
   results, when 20-26K tokens have to be read again. A side request, such as a chat title, does not push the main chat out ([R183](docs/research/experiments/R183_side_requests.md)).
-- **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 rewrote a file at 480-540 t/s
-  ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)).
+- **Writing** is for new text. Text that the conversation already holds is copied much faster: Qwen4 Q4 rewrote a file at 480-540 t/s on two cards
+  ([ngram drafts](docs/RESULTS.md#with-and-without-ngram-drafts)). On one card these drafts are short and with Q6 on two cards they are off, so there a copy is no faster than new text.
 - **MTP** (`-Mtp`) is the model's own draft head. In sessions at temperature 0 Qwen4 wrote about 1.5x faster with it, Qwen3.8 1.7x, NemoChonk 1.25x. It takes VRAM: with Qwen4 Q6 on two cards it does not fit.
 - **NemoChonk** is 50 GB of weights on 32 GB of VRAM. The processor computes the experts that are not in VRAM
   ([R185](docs/research/experiments/R185_experts_on_the_cpu.md)). It reads long prompts 2-3x faster than on 2026-12-30, with kernels of its own and larger batches
@@ -208,7 +214,7 @@ port 8080, `serve.ps1` takes the next free one and says so. Ctrl+C stops the ser
 | `-Cards 1`, `-Devices Vulkan1` | one card, or cards by name. The name also selects the build |
 | `-NoNgram` | no drafts from text that the conversation already holds. They are on by default, except where experts lie in RAM and MTP is off |
 | `-DryRun` | only print the plan and the command |
-| `-Loop 3` | [Looped-Qwen4](https://github.com/internet-projects/looped-qwen4) by Jason Titus, ported by Theo59er: Qwen4 runs its middle layers three times. For planning and bug fixing, at 63% of the writing speed ([R217](docs/research/experiments/R217_looped_qwen4.md)) |
+| `-Loop 3` | [Looped-Qwen4](https://github.com/internet-projects/looped-qwen4) by Jason Titus, ported by Theo59er: Qwen4 runs its middle layers three times. Meant for planning and bug fixing, at 62% of the writing speed. In two agent sessions it saved no tokens, and the work took twice as long ([R217](docs/research/experiments/R217_looped_qwen4.md)) |
 
 ### Tips
 

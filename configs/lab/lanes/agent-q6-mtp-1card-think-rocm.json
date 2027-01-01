@@ -1,0 +1,35 @@
+{
+  "lane": "agent-q6-mtp-1card-think-rocm",
+  "description": "Agent session (lab agent) as a user gets it: Qwen4-35B-A3B Q6 with MTP on one card, its experts in RAM (pass --devices ROCm1, --size max --ctx 475136). Thinks before every answer, recommended sampling, its reasoning is sent back. ROCm build-rocm102, serve plan q6 -Mtp.",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "q6",
+      "mtp": true,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "requires": ["devices"],
+  "env": {
+    "LLAMA_ARG_THREADS": "8"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "thinking": true,
+    "keep_reasoning": true,
+    "reasoning_tokens": 2048,
+    "reasoning_limit": 8192,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0
+    }
+  }
+}

@@ -6,8 +6,8 @@
 | --- | --- |
 | State | adopted, **off by default** (user, 2026-12-29). `.\serve.ps1 q4 -Mtp -Loop 3` or `--loop-file FILE --loop 3` turns it on |
 | Best result | 3 passes write 143 t/s on two cards with MTP (plain: 227), 70 on one card (plain: 112). As exact as the plain model against a CPU reference |
-| Open question | whether it saves enough thinking tokens in agent work to pay for its speed. Nine short tasks: 6% fewer tokens, 54% more time |
-| Next step | an agent session with and without it, only on command |
+| Open question | none for agent work: in two sessions (2027-01-01) it saved no tokens and took twice as long. Harder planning and bug tasks, where the authors see the gain, were not tried |
+| Next step | none, it stays off |
 
 The first pull request from outside: [PR #3](https://github.com/MrLordCat/llama.cpp-rdna-lab/pull/3) by Theo59er. It ports the llama.cpp patch of [internet-projects/looped-qwen4](https://github.com/internet-projects/looped-qwen4) (MIT). The method and the weights are by Jason Titus (MIT).
 
@@ -77,9 +77,20 @@ The loop is no further from its reference than the plain model from its own. Per
 
 Two of the three bugs took 22-26% fewer tokens, the third 9% more. These tasks are too easy and too few to show the halving that the authors report. To pay at 143 against 227 t/s the loop has to save more than 37% of the tokens.
 
+**Agent sessions, 2027-01-01.** `lab agent agent-q4-mtp-think-rocm --size medium` (128K, two cards, MTP, thinking, recommended sampling), two seeds, with and without the loop:
+
+| | Reading 47K tokens | Writing: short / long answer | Tokens written | of them without the long answer | Requests with thinking | Work |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| plain, seed 42 | 6655 t/s | 191 / 180 t/s | 18,903 | 12,095 | 9 of 29 | 109 s |
+| plain, seed 43 | 6764 t/s | 191 / 183 t/s | 15,814 | 10,226 | 8 of 29 | 90 s |
+| 3 passes, seed 42 | 2791 t/s | 116 / 113 t/s | 26,032 | 16,816 | 14 of 29 | 243 s |
+| 3 passes, seed 43 | 2835 t/s | 118 / 112 t/s | 16,592 | 10,910 | 10 of 29 | 160 s |
+
+Together the loop wrote 23% more tokens, not 37% fewer, and worked twice as long. It writes at 62% of the speed and reads at 42%. All four sessions made the 13 tool calls as asked and answered every recall, so the plain model left nothing to improve here. Two draws are few: between the seeds the loop differs by 57%, the plain model by 20%. But no session with the loop came near the 11,000 tokens that would pay for its speed. The session with seed 42 ran twice and wrote the same 26,032 tokens.
+
 ## 5. Next
 
-- An agent session (`agent-q4-mtp`) with and without `-Loop 3`: turns, failed tool calls, tokens, time. Only on command.
+- Done on 2027-01-01: agent sessions with and without `-Loop 3` (section 4).
 - Vulkan was built, not run with a loop.
 
 ## 6. Checks
@@ -95,4 +106,4 @@ Two of the three bugs took 22-26% fewer tokens, the third 9% more. These tasks a
 
 Loop file: `hf download netprojects/Looped-Qwen4 Qwen4-35B-A3B/looped-qwen4-loop.gguf`, put as `models/Qwen4-35B-A3B/loop/looped-qwen4-loop.gguf`.
 
-Harness (git-ignored): `build_logs/r217-loop/` (`loopq.py` the tasks, `kld.py` the KLD, `think.py` the table of section 4).
+Harness (git-ignored): `build_logs/r217-loop/` (`loopq.py` the tasks, `kld.py` the KLD, `think.py` the first table of "What it gives"). The sessions: `serve.ps1 q4 -Mtp -Loop 3 -Ctx 131072 -Json` into a file, then `lab agent agent-q4-mtp-think-rocm --size medium --plan-file FILE --config seed=43`.

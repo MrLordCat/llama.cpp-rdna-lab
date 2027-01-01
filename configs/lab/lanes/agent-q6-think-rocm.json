@@ -1,0 +1,34 @@
+{
+  "lane": "agent-q6-think-rocm",
+  "description": "Agent session (lab agent) as a user gets it, at 128K: Qwen4-35B-A3B Q6 on two cards without MTP, which does not fit next to it. Thinks before every answer, recommended sampling, its reasoning is sent back. ROCm build-rocm102, serve plan q6.",
+  "binary": "build-rocm102/bin/llama-server.exe",
+  "plan": {
+    "serve": {
+      "preset": "q6",
+      "mtp": false,
+      "no_ngram": false,
+      "ctx": null,
+      "devices": null
+    }
+  },
+  "env": {
+    "LLAMA_ARG_THREADS": "8"
+  },
+  "answers": false,
+  "expect": {
+    "devices_from_plan": true,
+    "n_ctx_from_plan": true
+  },
+  "agent": {
+    "thinking": true,
+    "keep_reasoning": true,
+    "reasoning_tokens": 2048,
+    "reasoning_limit": 8192,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0
+    }
+  }
+}

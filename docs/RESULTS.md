@@ -376,16 +376,20 @@ Muse Glimmer xhigh), [the recommended sampling](#one-card-475k-of-context-rocm-2
 | Qwen4-35B-A3B Q4 | 2 | yes | 128K | 46,552 in 7.1 s | 6655 t/s | 0.24 / 3.52 s | 0.81 s | 191 / 180 t/s | 523 t/s | 137 | 109 s, 18,903 |
 | Qwen4-35B-A3B Q4 | 2 | yes | 256K | 177,607 in 27.8 s | 6455 t/s | 0.26 / 4.71 s | 0.97 s | 169 / 166 t/s | 541 t/s | 1,479 | 138 s, 21,656 |
 | Qwen4-35B-A3B Q4 | 2 | yes | **475K** | 401,352 in 72.1 s | 5609 t/s | 0.34 / 5.43 s | 1.23 s | 155 / 136 t/s | 482 t/s | 1,469 | 148 s, 19,731 |
+| Qwen4-35B-A3B Q4, experts in RAM | 1 | yes | **475K** | 389,878 in 115.1 s | 3407 t/s | 0.99 / 8.60 s | 3.32 s | 107 / 104 t/s | 103 t/s | 225 | 200 s, 16,743 |
+| Qwen4-35B-A3B Q6 | 2 | - | 128K | 46,552 in 8.3 s | 5694 t/s | 0.28 / 4.46 s | 1.21 s | 109 / 106 t/s | 106 t/s | 86 | 158 s, 15,771 |
+| Qwen4-35B-A3B Q6, experts in RAM | 1 | yes | **475K** | 389,878 in 126.9 s | 3088 t/s | 1.30 / 9.86 s | 4.31 s | 74 / 75 t/s | 64 t/s | 221 | 269 s, 16,219 |
 | Qwen3.8-27B Q4_K_M | 2 | yes | 128K | 46,619 in 18.9 s | 2483 t/s | 0.28 / 11.94 s | 2.19 s | 99 / 86 t/s | 239 t/s | 26 | 309 s, 27,296 |
 | Qwen3.8-27B Q4_K_M | 2 | yes | 262K | 177,561 in 95.3 s | 1869 t/s | 0.32 / 19.35 s | 2.77 s | 84 / 78 t/s | 212 t/s | 26 | 350 s, 26,375 |
 | Qwen3.8-27B IQ4_XS, KV in RAM | 1 | yes | 128K | 46,619 in 29.9 s | 1562 t/s | 0.45 / 18.45 s | 3.31 s | 45 / 43 t/s | 96 t/s | 174 | 533 s, 22,755 |
 | NemoChonk Nano 95B-A7B Q4_K_XL | 2 | yes | 128K | 46,798 in 10.4 s | 4631 t/s | 0.46 / 5.66 s | 2.00 s | 95 / 96 t/s | 123 t/s | 26 | 209 s, 17,933 |
 | NemoChonk Nano 95B-A7B Q4_K_XL | 2 | - | 256K | 178,161 in 25.9 s | 6965 t/s | 0.55 / 6.22 s | 2.54 s | 73 / 72 t/s | 73 t/s | 26 | 303 s, 19,929 |
+| NemoChonk Nano 95B-A7B Q4_K_XL, experts in RAM and on the drive | 1 | - | **475K** | 390,896 in 104.3 s | 3774 t/s | 1.19 / 11.22 s | 4.72 s | 51 / 52 t/s | 52 t/s | 26 | 570 s, 26,926 |
 | Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | 128K | 46,862 in 22.1 s | 2136 t/s | 0.36 / 13.61 s | 2.83 s | 50 / 50 t/s | 146 t/s | 24 | 437 s, 21,883 |
 | Muse Glimmer 1.5 30B Q6_K_XL | 2 | - | **475K** | 395,275 in 220.3 s | 1799 t/s | 0.56 / 15.95 s | 3.00 s | 44 / 44 t/s | 217 t/s | 24 | 439 s, 19,679 |
 
 - With thinking the first prompt is shorter, because the bench keeps room for the thinking, and an answer may take 8,192 tokens more (Qwen4 at 128K: 2,048). The work times of the two tables do not compare, and shorter prompts are read faster.
-- The 13 tool calls that the tasks need were right in every row, and so were the 8 records and all recalls. Qwen4 made one call more at 256K and at 475K: behind the file it had written it read or searched it again, to check. The bench marks these two
+- The 13 tool calls that the tasks need were right in every row, and so were the 8 records and all recalls. Qwen4 Q4 on two cards made one call more at 256K and at 475K: behind the file it had written it read or searched it again, to check. The bench marks these two
   sessions as failed for a call that nobody asked for. All others passed.
 - The last recall asks for two facts, one of them an ordinary comment in the code. Until 2026-12-30 it was a "deployment token", and Qwen3.8 refused to repeat it at 128K, because it looked like a secret or an injection ([R231](research/experiments/R231_as_a_user.md) §3).
 - **No long answer is read again any more.** On 2026-12-30 Qwen3.8 read 5,386 tokens again on one card and 9,289 at 262K, each time most of its longest answer. Since [R229](research/experiments/R229_answers_read_again.md) §4 and [R232](research/experiments/R232_text_stays_text.md) it is 174 and 26.
@@ -399,6 +403,10 @@ Muse Glimmer xhigh), [the recommended sampling](#one-card-475k-of-context-rocm-2
 - **Qwen3.8 on one card** ran with drafts of up to 32 tokens, on 2026-12-30 with 48, because other programs held 79 MiB of that card instead of 34. On the card of the desktop, with 220 MiB held, the fast plan of [R216](research/experiments/R216_drafts_by_groups_in_the_server.md) does not fit at 128K:
   a session there wrote long answers at 16-27 t/s and did not finish. `serve.ps1` says so at the start and names the context that fits, there 122880.
 - Qwen4 at 475K fills both cards: 15,508 and 15,247 MiB at the peak, and shared memory grew by 469 MiB, inside the limit of the bench.
+- **Sessions on one card at 475K** ran for the first time with thinking on 2027-01-01. Peaks of the card: Qwen4 Q4 15,196 MiB, Q6 15,211, NemoChonk 15,172, nothing spilled. The free RAM fell by 37,278, 38,907 and 50,652 MiB. With NemoChonk 2,857 MiB of it were left at the lowest point.
+- **Qwen4 Q6 on two cards** had no agent session before. At 128K it runs without MTP and without ngram drafts, which do not fit, and with the KV of the first card in RAM. The plans for 256K and 475K move more to RAM and were not run as sessions.
+- **NemoChonk on one card waits 0.67 s of its median 1.19 s outside the timings of the server**, Qwen4 0.14 s behind the same length. It grows with the chat: 0.1 s behind 60K tokens, 0.2 behind 200K, 0.7 behind 410K ([DEFERRED](../DEFERRED.md)).
+- **`-Loop 3`** (Qwen4 Q4, two cards, 128K, two seeds) saved no tokens: 42,624 written against 34,717 of the plain model, in 403 s of work against 199 ([R217](research/experiments/R217_looped_qwen4.md) §4).
 - "Tool call, tool, first word" is the time from a question to the first word of the answer when one tool call lies between.
 - "Read again" counts the tokens the prompt cache should have kept, over the whole session.
 - MTP rows: the `-Mtp` plans, ngram-v2 and MTP together. Where MTP does not fit, the bench runs

@@ -86,6 +86,8 @@ EXPECTED_LANES = {
     "agent-q4-mtp-vulkan",
     "agent-qwen38-mtp-rocm",
     "agent-q4-mtp-think-rocm",
+    "agent-q6-think-rocm",
+    "agent-q6-mtp-1card-think-rocm",
     "agent-qwen38-mtp-1card-think-rocm",
     "agent-qwen38-mtp-think-rocm",
     "agent-nemochonk-mtp-think-rocm",

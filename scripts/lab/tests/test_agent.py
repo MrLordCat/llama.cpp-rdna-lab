@@ -507,6 +507,8 @@ class AgentLaneTest(unittest.TestCase):
                                  ("agent-q4-mtp-rocm", "build-rocm"), ("agent-q4-mtp-vulkan", "build-vulkan"),
                                  ("agent-qwen38-mtp-rocm", "build-rocm"),
                                  ("agent-q4-mtp-think-rocm", "build-rocm"),
+                                 ("agent-q6-think-rocm", "build-rocm"),
+                                 ("agent-q6-mtp-1card-think-rocm", "build-rocm"),
                                  ("agent-qwen38-mtp-1card-think-rocm", "build-rocm"),
                                  ("agent-qwen38-mtp-think-rocm", "build-rocm"),
                                  ("agent-nemochonk-mtp-think-rocm", "build-rocm"),
