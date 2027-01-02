@@ -2019,10 +2019,8 @@ static size_t ggml_backend_cuda_host_direct_get_alignment(ggml_backend_buffer_ty
 }
 
 static size_t ggml_backend_cuda_host_direct_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    if (ggml_cuda_q3k_padded_storage_tensor(tensor)) {
-        return ggml_cuda_q3k_padded_storage_alloc_size(tensor);
-    }
-
+    // R253: q3_K keeps the blocks of the file here, the CPU functions write them. The size says so to the kernels: with that of the
+    // padded blocks (ggml_cuda_q3k_padded_storage_tensor_physical) they read experts in RAM, and their copies in VRAM, as NaN
     size_t size = ggml_nbytes(tensor);
 
     // the same trailing row padding the device buffer type gives, so a quantized tensor can be read

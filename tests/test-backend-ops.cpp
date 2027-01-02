@@ -7027,6 +7027,61 @@ struct test_mul_mat_vec_fusion : public test_case {
     }
 };
 
+// R253: the experts of a layer as build_moe_ffn makes them: gate, up -> SWIGLU -> down -> weights of the router -> sum. ROCm computes
+// prompt batches of more than 32 tokens in one go (moe-prompt.cu, with decoders of its own for every weight type)
+struct test_moe_ffn : public test_case {
+    const ggml_type type_ffn;  // of gate and up
+    const ggml_type type_down;
+    const int64_t n_embd;
+    const int64_t n_ff;
+    const int n_exp;
+    const int n_used;
+    const int64_t n_tok;
+
+    test_moe_ffn(ggml_type type_ffn, ggml_type type_down, int64_t n_embd, int64_t n_ff, int n_exp, int n_used, int64_t n_tok)
+        : type_ffn(type_ffn), type_down(type_down), n_embd(n_embd), n_ff(n_ff), n_exp(n_exp), n_used(n_used), n_tok(n_tok) {}
+
+    std::string vars() override { return VARS_TO_STR7(type_ffn, type_down, n_embd, n_ff, n_exp, n_used, n_tok); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_FFN";
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type_ffn, n_embd, n_ff, n_exp);
+        ggml_tensor * up   = ggml_new_tensor_3d(ctx, type_ffn, n_embd, n_ff, n_exp);
+        ggml_tensor * down = ggml_new_tensor_3d(ctx, type_down, n_ff, n_embd, n_exp);
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tok);
+        ggml_tensor * w    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tok);
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_exp, n_tok);
+        ids = ggml_view_2d(ctx, ids, n_used, n_tok, ids->nb[1], 0);
+
+        ggml_tensor * cur = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, gate, x, ids), ggml_mul_mat_id(ctx, up, x, ids));
+        cur = ggml_mul(ctx, ggml_mul_mat_id(ctx, down, cur, ids), w);
+
+        std::vector<ggml_tensor *> parts;
+        for (int i = 0; i < n_used; i++) {
+            parts.push_back(ggml_view_2d(ctx, cur, n_embd, n_tok, cur->nb[2], i * cur->nb[1]));
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, parts.back());  // the views before the sums, as in the model
+            }
+        }
+        ggml_tensor * out = parts[0];
+        for (int i = 1; i < n_used; i++) {
+            out = ggml_add(ctx, out, parts[i]);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override { init_mul_mat_id_tensors(ctx, n_exp); }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
@@ -10524,6 +10579,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t n_tok : {40, 300}) {  // less and more than a tile of 64 tokens per expert
+            test_cases.emplace_back(new test_moe_ffn(type, type, 1024, 512, 8, 4, n_tok));
+        }
+    }
+    test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, 1024, 512, 8, 4, 300));
+    test_cases.emplace_back(new test_moe_ffn(GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K, 1024, 512, 8, 4, 300));
 
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT}) {
         for (bool with_norm : {false, true}) {

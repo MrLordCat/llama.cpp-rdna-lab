@@ -61,7 +61,8 @@ static __global__ void moe_prompt_sort_kernel(const char * __restrict__ ids, con
 // blockIdx.x: 256 features, blockIdx.y: tile. A warp has 32 features of gate and of up
 template <ggml_type type>
 static __global__ void __launch_bounds__(256) moe_prompt_ffn_kernel(const char * __restrict__ gate, const char * __restrict__ up, const size_t stride_gate, const size_t stride_up,
-        const pm_h8 * __restrict__ x16, const int32_t * __restrict__ pairs, const ggml_moe_prompt_tile * __restrict__ tiles, pm_h8 * __restrict__ h16, const int n_embd, const int n_ff, const int n_used) {
+        const pm_h8 * __restrict__ x16, const int32_t * __restrict__ pairs, const ggml_moe_prompt_tile * __restrict__ tiles, pm_h8 * __restrict__ h16, const int n_embd, const int n_ff, const int n_used,
+        const int block_gate, const int block_up) {
     using Q = pm_q<type>;
     const ggml_moe_prompt_tile t = tiles[blockIdx.y];
     if (t.n == 0) {
@@ -75,9 +76,10 @@ static __global__ void __launch_bounds__(256) moe_prompt_ffn_kernel(const char *
     const int lane = threadIdx.x % 32, row = lane % 16, side = lane / 16;
     const int r0   = blockIdx.x * 256 + (threadIdx.x / 32) * 32;
     const int n_group = (t.n + 15) / 16;
-    const size_t nb_row = (size_t) (n_embd / PM_K) * Q::size;
-    const char * wg = gate + t.e * stride_gate + (r0 + row) * nb_row;
-    const char * wu = up   + t.e * stride_up   + (r0 + row) * nb_row;
+    const int    bg = pm_step<type>(block_gate), bu = pm_step<type>(block_up);
+    const size_t rg = (size_t) (n_embd / PM_K) * bg, ru = (size_t) (n_embd / PM_K) * bu;
+    const char * wg = gate + t.e * stride_gate + (r0 + row) * rg;
+    const char * wu = up   + t.e * stride_up   + (r0 + row) * ru;
 
     // the token and the columns that a lane brings to the shared memory
     const int xt = threadIdx.x / 64, xc = (threadIdx.x / 32) % 2 * 8;
@@ -92,8 +94,8 @@ static __global__ void __launch_bounds__(256) moe_prompt_ffn_kernel(const char *
         }
         pm_sync_shared();
         const char * const w[2][2] = {
-            { wg + kb * Q::size, wg + 16 * nb_row + kb * Q::size },
-            { wu + kb * Q::size, wu + 16 * nb_row + kb * Q::size },
+            { wg + kb * bg, wg + 16 * rg + kb * bg },
+            { wu + kb * bu, wu + 16 * ru + kb * bu },
         };
         pm_round<type>(acc, w, sx, lut, n_group);
     }
@@ -120,7 +122,7 @@ static __global__ void __launch_bounds__(256) moe_prompt_ffn_kernel(const char *
 // blockIdx.x: 512 rows of the output, blockIdx.y: tile. A warp has 64 rows
 template <ggml_type type>
 static __global__ void __launch_bounds__(256) moe_prompt_down_kernel(const char * __restrict__ down, const size_t stride, const pm_h8 * __restrict__ h16, const int32_t * __restrict__ pairs,
-        const ggml_moe_prompt_tile * __restrict__ tiles, pm_h8 * __restrict__ out, const int n_embd, const int n_ff) {
+        const ggml_moe_prompt_tile * __restrict__ tiles, pm_h8 * __restrict__ out, const int n_embd, const int n_ff, const int block) {
     using Q = pm_q<type>;
     const ggml_moe_prompt_tile t = tiles[blockIdx.y];
     if (t.n == 0) {
@@ -134,7 +136,8 @@ static __global__ void __launch_bounds__(256) moe_prompt_down_kernel(const char 
     const int lane = threadIdx.x % 32, row = lane % 16, side = lane / 16;
     const int r0   = blockIdx.x * 512 + (threadIdx.x / 32) * 64;
     const int n_group = (t.n + 15) / 16;
-    const size_t nb_row = (size_t) (n_ff / PM_K) * Q::size;
+    const int    bd = pm_step<type>(block);
+    const size_t nb_row = (size_t) (n_ff / PM_K) * bd;
     const char * wd = down + t.e * stride + (r0 + row) * nb_row;
 
     const int xt = threadIdx.x / 64, xc = (threadIdx.x / 32) % 2 * 8;
@@ -148,7 +151,7 @@ static __global__ void __launch_bounds__(256) moe_prompt_down_kernel(const char 
             sx[((xc + i) * (PM_T / 16) + xt) * 32 + lane] = xr[kb * (PM_K / 8) + pm_col<Q::run>(i, side) / 8];
         }
         pm_sync_shared();
-        const char * w0 = wd + kb * Q::size;
+        const char * w0 = wd + kb * bd;
         const char * const w[1][4] = { { w0, w0 + 16 * nb_row, w0 + 32 * nb_row, w0 + 48 * nb_row } };
         pm_round<type>(acc, w, sx, lut, n_group);
     }
@@ -359,7 +362,14 @@ ggml_moe_prompt_sizes ggml_moe_prompt_scratch(const ggml_moe_prompt_call & c) {
     return moe_prompt_scratch(c).size;
 }
 
-#define MOE_TYPES(X) X(GGML_TYPE_Q4_K) X(GGML_TYPE_Q5_K) X(GGML_TYPE_Q6_K) X(GGML_TYPE_IQ4_XS)
+#define MOE_TYPES(X) X(GGML_TYPE_Q2_K) X(GGML_TYPE_Q3_K) X(GGML_TYPE_Q4_K) X(GGML_TYPE_Q5_K) X(GGML_TYPE_Q6_K) X(GGML_TYPE_IQ4_XS)
+
+// bytes of a superblock, from those of an expert
+static int moe_prompt_block(size_t stride, int n_col, int n_row) {
+    const size_t n = (size_t) (n_col / PM_K) * n_row;
+    GGML_ASSERT(stride % n == 0);
+    return (int) (stride / n);
+}
 
 bool ggml_moe_prompt_ok(const ggml_moe_prompt_call & c) {
     if (c.n_tok <= 32 || c.n_tok > 65535 || c.n_used < 1 || c.n_used > 16 || c.n_exp > 1024) {
@@ -402,8 +412,9 @@ void ggml_moe_prompt_ffn(const ggml_moe_prompt_call & c, cudaStream_t stream) {
         return;
     }
     const dim3 grid(c.n_ff / 256, s.n_max);
+    const int  block_gate = moe_prompt_block(c.stride_gate, c.n_embd, c.n_ff), block_up = moe_prompt_block(c.stride_up, c.n_embd, c.n_ff);
     switch (c.type_ffn) {
-#define X(T) case T: moe_prompt_ffn_kernel<T><<<grid, 256, MOE_SMEM, stream>>>(c.gate, c.up, c.stride_gate, c.stride_up, s.x16, s.pairs, s.tiles, s.h16, c.n_embd, c.n_ff, c.n_used); break;
+#define X(T) case T: moe_prompt_ffn_kernel<T><<<grid, 256, MOE_SMEM, stream>>>(c.gate, c.up, c.stride_gate, c.stride_up, s.x16, s.pairs, s.tiles, s.h16, c.n_embd, c.n_ff, c.n_used, block_gate, block_up); break;
         MOE_TYPES(X)
 #undef X
         default: GGML_ABORT("moe prompt: type");
@@ -417,7 +428,7 @@ void ggml_moe_prompt_down(const ggml_moe_prompt_call & c, cudaStream_t stream) {
     if (c.relu_limit > 0.0f) {
         moe_prompt_relu_down_kernel<GGML_TYPE_MXFP4, MOE_RELU_DOWN><<<grid, moe_relu_down::threads, moe_relu_down::smem, stream>>>(c.down, c.stride_down, s.h16, s.pairs, s.tiles, s.o16, c.n_embd, c.n_ff);
     } else switch (c.type_down) {
-#define X(T) case T: moe_prompt_down_kernel<T><<<grid, 256, MOE_SMEM, stream>>>(c.down, c.stride_down, s.h16, s.pairs, s.tiles, s.o16, c.n_embd, c.n_ff); break;
+#define X(T) case T: moe_prompt_down_kernel<T><<<grid, 256, MOE_SMEM, stream>>>(c.down, c.stride_down, s.h16, s.pairs, s.tiles, s.o16, c.n_embd, c.n_ff, moe_prompt_block(c.stride_down, c.n_ff, c.n_embd)); break;
         MOE_TYPES(X)
 #undef X
         default: GGML_ABORT("moe prompt: type");

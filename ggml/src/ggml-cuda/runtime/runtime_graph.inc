@@ -8597,6 +8597,10 @@ static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph
     c.w_nb1 = w->nb[2];
     c.out        = (char *) out->data;
     c.out_stride = (size_t) c.n_embd * sizeof(float);
+    // R253: nb[2] knows nothing of the padded blocks that q3_K has in VRAM; a copy from RAM or the drive has the blocks of the file
+    const auto expert_stride = [](const ggml_tensor * t) {
+        return ggml_cuda_q3k_padded_storage_tensor_physical(t) ? ggml_cuda_q3k_padded_storage_offset_from_raw(t->nb[2]) : t->nb[2];
+    };
     if (relu) {
         ggml_cuda_host_stage st;
         ggml_cuda_host_stage_begin(ctx, up, st, cg, i);
@@ -8610,8 +8614,8 @@ static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph
         ggml_cuda_host_stage_begin(ctx, cg->nodes[i + 1], st[1], cg, i + 1);
         c.gate        = (const char *) gate->src[0]->data;
         c.up          = (const char *) up->src[0]->data;
-        c.stride_gate = gate->src[0]->nb[2];
-        c.stride_up   = up->src[0]->nb[2];
+        c.stride_gate = expert_stride(gate->src[0]);
+        c.stride_up   = expert_stride(up->src[0]);
         ggml_moe_prompt_ffn(c, ctx.stream());
         ggml_cuda_host_stage_end(st[0]);
         ggml_cuda_host_stage_end(st[1]);
@@ -8620,7 +8624,7 @@ static int ggml_cuda_try_moe_prompt(ggml_backend_cuda_context & ctx, ggml_cgraph
         ggml_cuda_host_stage st;
         ggml_cuda_host_stage_begin(ctx, down, st, cg, i_down);
         c.down        = (const char *) down->src[0]->data;
-        c.stride_down = down->src[0]->nb[2];
+        c.stride_down = expert_stride(down->src[0]);
         ggml_moe_prompt_down(c, ctx.stream());
         ggml_cuda_host_stage_end(st);
     }

@@ -6,7 +6,7 @@
 | --- | --- |
 | State | closed (2027-01-02): the kernel is fixed, gate 12/12, `MUL_MAT_ID` 786/786 on both cards |
 | Best result | `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` Q4_K_S now runs: PPL 7.082 against our 7.104, 3.1 GiB fewer expert weights, 2081 MiB less VRAM in the same plan, prompts 10% slower |
-| Open question | whether it is worth teaching `moe-prompt.cu` the `q3_K` and `q2_K` types: that is where the 10% of prompt speed went |
+| Open question | none: `moe-prompt.cu` reads `q3_K` and `q2_K` since [R253](R253_q3k_q2k_in_the_prompt_kernel.md), which brought the 10% of prompt speed back. R253 also fixed `q3_K` experts in RAM, still NaN after this note |
 | Next step | a decision on the lane: the file stays in `models/Qwen4-35B-A3B/GSQ-RCO-Q4_K_S/` |
 
 Commits: the one this note is part of (local, not pushed). Harness: `build_logs/hub-scan/` (git-ignored) and `build_logs/uncensored/try.py`.
@@ -105,7 +105,7 @@ readable on this machine, which is a prerequisite for any decision about adoptin
 
 ## Next
 
-- Decide whether `moe-prompt.cu` should learn `q3_K` (and `q2_K`): that is the 10% of prompt speed, and it also
-  decides whether the smaller builds (`Q3_K_XL` at 14.2 GiB of experts, 70 `q3_K` tensors) are worth measuring.
+- Done in [R253](R253_q3k_q2k_in_the_prompt_kernel.md): `moe-prompt.cu` reads `q3_K` and `q2_K`. The smaller builds (`Q3_K_XL`
+  and below) are not tried: the user does not go below Q4 (2027-01-02).
 - A proper `serve.ps1` preset would be needed before any lane number: the current one plans with our file's
   expert sizes.

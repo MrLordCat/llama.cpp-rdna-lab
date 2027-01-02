@@ -13,7 +13,7 @@ constexpr int GGML_MOE_PROMPT_TILE = 64;  // tokens of one expert that share the
 // R241: the experts of NemoChonk have no gate: up, limit*tanh(x/limit), ReLU, square, down. gate = nullptr and relu_limit > 0
 
 struct ggml_moe_prompt_call {
-    // expert 0 of the slices and the bytes between two experts
+    // expert 0 of the slices and the bytes between two experts as they lie in memory (q3_K: of padded blocks or not)
     const char * gate = nullptr;
     const char * up   = nullptr;
     const char * down = nullptr;

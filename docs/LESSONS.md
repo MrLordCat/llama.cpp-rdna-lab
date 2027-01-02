@@ -288,6 +288,9 @@ Add an entry only if it is final and would be hit again. A result of one study b
   the last answer. Warm-up at the tail of the queue saves 24% of the misses and is close to the best possible policy; LFU
   is worse, predicting layer l+1 from layer l finds under 1% (D159).
 - Experts read from disk come out of the file cache at 9-12 GB/s: RAM beyond the pinned limit for free.
+- The kernels know the padded blocks of q3_K (112 bytes instead of 110) by the allocation size that the buffer type reports. A buffer that the CPU
+  functions fill has to report the plain size. Try a file with a new weight type in all three places, VRAM, RAM (`LLAMA_EXPERTS_HOST`) and drive
+  (`LLAMA_EXPERTS_DISK`): the results have to be equal to the last digit, and in RAM they were NaN (R253).
 - With KV in RAM measure at 2-4K tokens too. Short contexts take other attention kernels, and a lane at 8K or 64K never sees
   them: Q6 on two cards wrote at 69 instead of 102 t/s there (R181).
 - The arena's log line "N next to a prompt" is the plan, not the state: pieces lent later may lie lower and leave a hole.

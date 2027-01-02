@@ -182,6 +182,71 @@ template <> struct pm_q<GGML_TYPE_Q6_K> {
     }
 };
 
+PM_FORCE uint32_t pm_word(const uint4 & v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
+
+// R253: q2_K and q3_K, 16 bytes hold two bits of 4 x 16 weights, and every 16 weights have a scale of their own
+template <> struct pm_q<GGML_TYPE_Q2_K> {
+    static constexpr int size = sizeof(block_q2_K);
+    static constexpr int n_g  = 2;
+    static constexpr int run  = 16;
+    struct head {
+        float d, dmin;
+        uint4 s;  // 16 x (a scale in the low four bits, a min in the high ones)
+        __device__ __forceinline__ void load(const char * b, int) {
+            s = pm_load<uint4>(b);
+            const pm_h2 dm = pm_load<pm_h2>(b + 80);
+            d    = (float) dm.x * PM_W;
+            dmin = (float) dm.y * -PM_W;
+        }
+        __device__ __forceinline__ uint32_t both(int j, int side) const { return pm_word(s, j / 2) >> (j % 2 * 16 + side * 8); }
+        __device__ __forceinline__ float scale(int j, int side) const { return d    * (float) (both(j, side) & 0x0f); }
+        __device__ __forceinline__ float min  (int j, int side) const { return dmin * (float) ((both(j, side) >> 4) & 0x0f); }
+    };
+    struct group { uint4 q; };  // 64 weights
+
+    PM_FORCE group bits(const char * b, int g, int side) { return { pm_load<uint4>(b + 16 + g * 32 + side * 16) }; }
+    PM_FORCE pm_h8 decode(const head & h, const group & b, int k, int side, const pm_h2 *) {
+        const int   j = k / 2, s = j % 4 * 2;
+        const uint2 q = pm_part(b.q, k % 2);
+        return pm_bytes((q.x >> s) & 0x03030303u, (q.y >> s) & 0x03030303u, 0.0f, h.scale(j, side), h.min(j, side));
+    }
+};
+
+template <> struct pm_q<GGML_TYPE_Q3_K> {
+    static constexpr int size = sizeof(block_q3_K);  // or sizeof(block_q3_K_padded), see pm_step
+    static constexpr int n_g  = 2;
+    static constexpr int run  = 16;
+    struct head {
+        float    d;
+        uint4    t;     // the third bits of the 128 weights of this side
+        uint32_t s[4];  // 16 scales of 6 bits, 32 too large
+        __device__ __forceinline__ void load(const char * b, int side) {
+            t = pm_load<uint4>(b + side * 16);
+            const uint2    lo = pm_load<uint2>(b + 96);
+            const uint32_t hi = pm_load<uint32_t>(b + 104);
+            d = (float) pm_load<_Float16>(b + 108) * PM_W;
+            s[0] = ( lo.x       & 0x0f0f0f0fu) | ((hi << 4) & 0x30303030u);
+            s[1] = ( lo.y       & 0x0f0f0f0fu) | ((hi << 2) & 0x30303030u);
+            s[2] = ((lo.x >> 4) & 0x0f0f0f0fu) | ( hi       & 0x30303030u);
+            s[3] = ((lo.y >> 4) & 0x0f0f0f0fu) | ((hi >> 2) & 0x30303030u);
+        }
+        __device__ __forceinline__ float scale(int j, int side) const { return d * (float) ((int) ((s[j / 2] >> (j % 2 * 16 + side * 8)) & 0xff) - 32); }
+    };
+    struct group { uint4 q; };  // the low two bits of 64 weights
+
+    PM_FORCE group bits(const char * b, int g, int side) { return { pm_load<uint4>(b + 32 + g * 32 + side * 16) }; }
+    PM_FORCE pm_h8 decode(const head & h, const group & b, int k, int side, const pm_h2 *) {
+        const int   j = k / 2, s = j % 4 * 2;
+        const uint2 q = pm_part(b.q, k % 2), t = pm_part(h.t, k % 2);
+        return pm_bytes(((q.x >> s) & 0x03030303u) | (((t.x >> j) & 0x01010101u) << 2), ((q.y >> s) & 0x03030303u) | (((t.y >> j) & 0x01010101u) << 2),
+                -4.0f, h.scale(j, side), 0.0f);
+    }
+};
+
+// Bytes from superblock to superblock. Only q3_K needs the value of the caller: 112 (block_q3_K_padded) in the tensors of this backend,
+// 110 in the copies of experts from RAM or a file
+template <ggml_type type> PM_FORCE int pm_step(int block) { return type == GGML_TYPE_Q3_K ? block : pm_q<type>::size; }
+
 template <> struct pm_q<GGML_TYPE_IQ4_XS> {
     static constexpr int size = sizeof(block_iq4_xs);
     static constexpr int n_g  = 2;
@@ -251,8 +316,6 @@ PM_FORCE uint32_t pm_signed4(uint32_t v, uint32_t s) {
     const uint32_t one = ((s & 0x0f) * 0x00204081u) & 0x01010101u;
     return (v ^ ((one << 8) - one)) + one;
 }
-
-PM_FORCE uint32_t pm_word(const uint4 & v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
 
 template <> struct pm_q<GGML_TYPE_IQ3_S> {
     static constexpr int size = sizeof(block_iq3_s);
