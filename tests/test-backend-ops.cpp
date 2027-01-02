@@ -4298,9 +4298,16 @@ struct test_lightning_indexer_gather : public test_case {
     const int64_t n_pool;
     const int64_t nh;
     const int64_t nb;
+    const int64_t chunk;  // R250: 0 or the tokens of a slice: a prompt batch with the visible keys as ranges, all slices read one gather
+
+    // the slices end in a CONCAT: -o LIGHTNING_INDEXER has to find them
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LIGHTNING_INDEXER";
+    }
 
     std::string vars() override {
-        return VARS_TO_STR5(type_K, n_cells, n_pool, nh, nb);
+        return VARS_TO_STR6(type_K, n_cells, n_pool, nh, nb, chunk);
     }
 
     double max_nmse_err() override {
@@ -4310,8 +4317,8 @@ struct test_lightning_indexer_gather : public test_case {
     bool run_whole_graph() override { return true; }
 
     test_lightning_indexer_gather(ggml_type type_K = GGML_TYPE_Q8_0, int64_t n_cells = 300, int64_t n_pool = 70,
-            int64_t nh = 4, int64_t nb = 1)
-        : type_K(type_K), n_cells(n_cells), n_pool(n_pool), nh(nh), nb(nb) {}
+            int64_t nh = 4, int64_t nb = 1, int64_t chunk = 0)
+        : type_K(type_K), n_cells(n_cells), n_pool(n_pool), nh(nh), nb(nb), chunk(chunk) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // a cache row is the per-token key, then the pooled key (as in llama-memory-hybrid-idx.cpp)
@@ -4328,6 +4335,20 @@ struct test_lightning_indexer_gather : public test_case {
         ggml_set_name(q, "q");
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, 1);
         ggml_set_name(w, "w");
+        if (chunk > 0) {
+            ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, nb);
+            ggml_set_name(m, "range");
+            ggml_tensor * out = nullptr;
+            for (int64_t t = 0; t < nb; t += chunk) {
+                const int64_t n = std::min(chunk, nb - t);
+                ggml_tensor * o = ggml_lightning_indexer(ctx, ggml_view_3d(ctx, q, 128, nh, n, q->nb[1], q->nb[2], t*q->nb[2]), k,
+                        ggml_view_2d(ctx, w, nh, n, w->nb[1], t*w->nb[1]), ggml_view_2d(ctx, m, 2, n, m->nb[1], t*m->nb[1]));
+                o   = ggml_scale(ctx, o, 1.0f);
+                out = out ? ggml_concat(ctx, out, o, 1) : o;
+            }
+            ggml_set_name(out, "out");
+            return out;
+        }
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_pool, nb, 1, 1);
         ggml_set_name(m, "m");
 
@@ -4349,6 +4370,15 @@ struct test_lightning_indexer_gather : public test_case {
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "range") == 0) {
+                // all keys are visible: an infinite score has no place in an nmse. Hidden ones are in test_lightning_indexer
+                std::vector<int32_t> data(2*nb);
+                for (int64_t i = 0; i < nb; i++) {
+                    data[2*i + 1] = (int32_t) n_pool;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (ggml_is_view_op(t->op)) {
+                continue;
             } else {
                 init_tensor_uniform(t);
             }
@@ -10658,6 +10688,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (auto [n_cells, n_pool] : { std::pair{300, 70}, std::pair{4096, 1000}, std::pair{64, 64} }) {
             for (int nb : { 1, 3, 37 }) {
                 test_cases.emplace_back(new test_lightning_indexer_gather(type_K, n_cells, n_pool, 4, nb));
+            }
+            // R250: a prompt batch, whole and in slices
+            for (auto [nb, chunk] : { std::pair{33, 64}, std::pair{300, 512}, std::pair{300, 128}, std::pair{24, 16} }) {
+                test_cases.emplace_back(new test_lightning_indexer_gather(type_K, n_cells, n_pool, 4, nb, chunk));
             }
         }
     }

@@ -1613,6 +1613,9 @@ struct ggml_backend_cuda_context {
         int                 readers;
     };
     std::vector<half_rows_entry> half_rows;
+    // R250: results of a GET_ROWS that hold the q8_0 rows of indexer keys side by side instead of their f32 values, because all their
+    // readers take the prompt kernel of lightning-indexer.cu, and how many of these are still to come
+    std::vector<half_rows_entry> key_rows;
     // R172 K11: set by the graph loop for a GATED_DELTA_NET whose state CPY is fused: the kernel writes the
     // final state here (the CPY destination) instead of into its result; consumed (reset) by the op
     float * gdn_state_out = nullptr;

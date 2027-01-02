@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | audit done; item 1 is in, the others follow in the order of "Next" |
-| Best result | two findings with numbers: the pause of NemoChonk before every answer is gone: 0.92 -> 0.13 s behind 409K tokens, 19.6 -> 0.65 s in a chat with 1,000 tool calls, same text; the prompt search kernel of NemoChonk, 8 times as fast, is closed to Qwen4, where the search is 15-18% of a prompt of 390K tokens (calculated) |
+| State | audit done; items 1 and 2 are in, the others follow in the order of "Next" |
+| Best result | two findings with numbers: the pause of NemoChonk before every answer is gone: 0.92 -> 0.13 s behind 409K tokens, 19.6 -> 0.65 s in a chat with 1,000 tool calls, same text; Qwen4 Q4 reads 385K tokens at **6664 instead of 5824 t/s on two cards and 4117 instead of 3470 on one** with the search kernel of NemoChonk |
 | Open question | what larger batches and a second pipeline copy give Qwen4 Q4 on two cards: never measured |
-| Next step | "Next", item 2 |
+| Next step | "Next", item 3 |
 
 Harness: `build_logs/audit-0102/` (git-ignored): `pause2.cpp` (template, tokenizer and sampler without a GPU), `body.py`, `nemo-break.jinja`. Related: [R243](R243_nemochonk_indexer_in_prompts.md), [R247](R247_nemochonk_batch_in_parts.md), [R236](R236_muse_reads_less.md), [R222](R222_prompt_attention.md), [R249](R249_nemochonk_matrices_read_f16.md).
 
@@ -69,7 +69,30 @@ Qwen4 scores groups of 4 cells in 10 layers. 65,344 groups x 128 tokens take 902
 | Q4, one card, 475K | 390K | 18% | 19% |
 | Q6, one card, 475K | 390K | 16% | 17% |
 
-Calculated. On one card the link may take a part of it. The queries are rounded to f16, so the last digits change: a KLD and new golden hashes are needed.
+Calculated before it was built.
+
+**Done on 2027-01-02.** The keys did not fit the kernel: once per layer and batch `GET_ROWS` picks the keys of all groups and turns them into f32, 512 bytes each. When all its readers are indexers that the kernel can compute (`LI_KEYS`, `ggml_cuda_li_keys_gather`), it now copies the q8_0 rows as they are, 136 bytes each, into the same place. The kernel of R243 reads them unchanged, and no tensor lives longer or elsewhere. Batches of up to 32 tokens keep the kernels of writing. `GGML_CUDA_LI_PROMPT=0` turns it off.
+
+Q4 with MTP, 475K of context, one prompt of 385,071 tokens per arm, same build (`deep.py` in `build_logs/r250/`), new tokens per second:
+
+| Up to token | two cards, before | now | | one card, before | now | |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 57K | 7429 | 7504 | +1% | 5810 | 5945 | +2% |
+| 115K | 6792 | 7215 | +6% | 4367 | 4720 | +8% |
+| 172K | 6247 | 6991 | +12% | 3891 | 4417 | +14% |
+| 229K | 5761 | 6657 | +16% | 3443 | 4142 | +20% |
+| 287K | 5352 | 6429 | +20% | 3159 | 3895 | +23% |
+| 344K | 5039 | 6167 | +22% | 2917 | 3703 | +27% |
+| **whole prompt** | **5824** | **6664** | **+14%** | **3470** | **4117** | **+19%** |
+
+| Check | Result |
+| --- | --- |
+| 8 hidden records in each of the four prompts | 8 of 8 every time |
+| KLD against upstream, 16K x 2, f8 cache, batches of 256, 512, 768, 1024, 2048 | tile kernel 0.01946 on average (0.0192-0.0198), this one 0.01956 (0.0194-0.0197); upstream against itself with another batch 0.0162 |
+| `test-backend-ops -o LIGHTNING_INDEXER`, both cards | 420 of 420, 48 new cases with slices over one gather |
+| `lab gate rocm` | 12 of 12, golden hashes unchanged; zero-draft also with `GGML_ALLOC_BY_SIZE=2` |
+
+**The gate says nothing about the search.** Its KLD runs have 1024 tokens, and below 2048 every token is chosen anyway. The 16K runs above are the check for a change of the indexer.
 
 ## 5. Looked at, and right as it is
 
@@ -85,7 +108,7 @@ Calculated. On one card the link may take a part of it. The queries are rounded 
 ## Next
 
 1. Done: the template of NemoChonk (section 3).
-2. The search kernel for Qwen4: keys through an index. Closed with the kernel alone, a KLD and 390K on one and two cards.
+2. Done: the search kernel for Qwen4 (section 4).
 3. Qwen4 Q4 on two cards with `-ub 2048` and `4096`, then with two pipeline copies: switches only, a few minutes.
 4. `ngram-v2` with short limits for NemoChonk without MTP, and short drafts for Qwen4 Q6: switches only, edits and new text, Russian included.
 5. The rest of section 2 by gain.

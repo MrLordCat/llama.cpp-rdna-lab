@@ -403,6 +403,7 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 //                          GGML_CUDA_GDN_PROLOGUE
 //   GDN_STATE_CPY          ggml_cuda_gdn_state_cpy_build (R172 K11): GDN writes its final state into its CPY
 //                          destination, GGML_CUDA_GDN_STATE_FUSE
+//   LI_KEYS                ggml_cuda_li_keys_gather / _read (R250): in prompts GET_ROWS copies the q8_0 keys for the f16 indexer kernel
 //   LI_GATHER              ggml_cuda_li_gather_build (R172 G5): indexer reads key cache rows by index, GET_ROWS
 //                          skipped, GGML_CUDA_LI_GATHER_FUSE
 // GGML_CUDA_FUSION_TRACE=1 logs "GGML_CUDA_FUSION_TRACE: <NAME>" once per fusion name when first applied.
@@ -1462,6 +1463,90 @@ static void ggml_cuda_gdn_state_cpy_build(const ggml_cgraph * cg, ggml_cuda_gdn_
     }
 }
 
+static const char * ggml_cuda_node_hash_prefix();
+
+// R250: a prompt batch of qwen4exp gathers the pooled keys of a layer once (q8_0 rows to f32, 512 bytes per key) and scores them slice by
+// slice. When every reader of the GET_ROWS at node i is an indexer that the f16 kernel of R243 can compute, its result takes the q8_0 rows
+// as they are (136 bytes per key), and the readers find them in key_rows. Same place, same lifetime of every tensor. False: the GET_ROWS
+// runs as usual. GGML_CUDA_LI_PROMPT=0 or GGML_CUDA_FUSION_SKIP=LI_KEYS turns it off.
+static constexpr int64_t GGML_CUDA_LI_KEYS_MIN_TOKENS = 32;  // the batches up to here keep the kernels of decode
+static bool ggml_cuda_li_keys_gather(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg, int i) {
+    ggml_tensor * g = cg->nodes[i];
+    const ggml_tensor * rows = g->src[0], * idx = g->src[1];
+    static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+    if (g->op != GGML_OP_GET_ROWS || rows->type != GGML_TYPE_Q8_0 || rows->ne[0] != 128 || g->type != GGML_TYPE_F32 || !ggml_is_contiguous(g) ||
+            rows->ne[2] != 1 || rows->ne[3] != 1 || idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(idx) || ggml_nelements(idx) != idx->ne[0] ||
+            rows->nb[1] % 4 != 0 || (uintptr_t) rows->data % 4 != 0 || (g->flags & GGML_TENSOR_FLAG_OUTPUT) || disable_fusion || ctx.curr_stream_no != 0 ||
+            ggml_cuda_node_hash_prefix() != nullptr || ggml_cuda_fusion_skipped("LI_KEYS")) {
+        return false;
+    }
+    for (const ggml_tensor * t : { rows, idx }) {
+        const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+        if (base->buffer == nullptr || base->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device)) {
+            return false;
+        }
+    }
+    // the result and its whole-tensor views, each with the readers still to find: all of them have to be in this graph
+    struct alias { const ggml_tensor * t; int left; };
+    std::vector<alias> keys = { { g, ggml_cuda_gdn_use_count(cg, g) } };
+    int     left    = keys[0].left;
+    int     readers = 0;
+    int64_t tokens  = 0;
+    if (left < 1) {
+        return false;
+    }
+    for (int j = i + 1; j < cg->n_nodes && left > 0; j++) {
+        const ggml_tensor * n = cg->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            const auto it = n->src[s] == nullptr ? keys.end() : std::find_if(keys.begin(), keys.end(), [&](const alias & a) { return a.t == n->src[s]; });
+            if (it == keys.end()) {
+                continue;
+            }
+            it->left--;
+            left--;
+            if (n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW) {
+                const int uses = ggml_cuda_gdn_use_count(cg, n);
+                if (uses < 1 || n->data != g->data || !ggml_is_contiguous(n) || ggml_nelements(n) != ggml_nelements(g) || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    return false;
+                }
+                keys.push_back({ n, uses });
+                left += uses;
+                break;  // it is invalid now, and a view has one source
+            }
+            if (n->op != GGML_OP_LIGHTNING_INDEXER || s != 1 || n->src[1]->ne[0] != 128 || n->src[1]->ne[2] != idx->ne[0] || !ggml_cuda_li_prompt_ok(ctx.device, n)) {
+                return false;
+            }
+            readers++;
+            tokens += n->src[0]->ne[2];
+        }
+    }
+    if (left != 0 || readers == 0 || tokens <= GGML_CUDA_LI_KEYS_MIN_TOKENS) {
+        return false;
+    }
+    ggml_cuda_li_key_rows(ctx, g);
+    ctx.key_rows.push_back({ g, readers });
+    ggml_cuda_fusion_trace("LI_KEYS");
+    return true;
+}
+
+// the scores of an indexer whose keys ggml_cuda_li_keys_gather left as q8_0 rows
+static bool ggml_cuda_li_keys_read(ggml_backend_cuda_context & ctx, ggml_tensor * node) {
+    if (node->op != GGML_OP_LIGHTNING_INDEXER) {
+        return false;
+    }
+    const ggml_tensor * k = node->src[1]->view_src != nullptr ? node->src[1]->view_src : node->src[1];
+    for (size_t e = 0; e < ctx.key_rows.size(); e++) {
+        if (ctx.key_rows[e].t == k) {
+            ggml_cuda_li_prompt(ctx, node, (const char *) k->data, GGML_CUDA_LI_KEY_BYTES);
+            if (--ctx.key_rows[e].readers == 0) {
+                ctx.key_rows.erase(ctx.key_rows.begin() + e);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 // R172 G5 (the Vulkan D165 G5 port, ggml_vk_find_li_gather): every token the qwen4exp indexer gathers all pooled keys
 // of its cache (q8_0 rows to f32, ~4x the bytes) and reads them once. A LIGHTNING_INDEXER whose keys come (through
 // whole-tensor reshapes and views) from such a GET_ROWS reads the cache rows through the GET_ROWS indices instead
@@ -1470,7 +1555,7 @@ static void ggml_cuda_gdn_state_cpy_build(const ggml_cgraph * cg, ggml_cuda_gdn_
 // sources, a key row is 128 values of a type the indexer reads, and the indexer scores all tokens of its query (no
 // QSA prefill slice, D166). plan[i] = index of the GET_ROWS for such an indexer i, -2 for a skipped GET_ROWS, -1
 // otherwise (empty when there is none). GGML_CUDA_LI_GATHER_FUSE=0 turns it off.
-static void ggml_cuda_li_gather_build(const ggml_cgraph * cg, std::vector<int> & plan, bool concurrent) {
+static void ggml_cuda_li_gather_build(int device, const ggml_cgraph * cg, std::vector<int> & plan, bool concurrent) {
     plan.clear();
     static const bool on = [] {
         const char * v = getenv("GGML_CUDA_LI_GATHER_FUSE");
@@ -1530,6 +1615,10 @@ static void ggml_cuda_li_gather_build(const ggml_cgraph * cg, std::vector<int> &
                 rows->ne[0] != 128 || rows->ne[2] != 1 || rows->ne[3] != 1 ||
                 !ggml_cuda_lightning_indexer_gather_type_ok(rows->type) || rows->nb[0] != ggml_type_size(rows->type) ||
                 !device_buf(rows) || !device_buf(idx)) {
+            continue;
+        }
+        // R250: a prompt batch leaves the GET_ROWS to ggml_cuda_li_keys_gather
+        if (rows->type == GGML_TYPE_Q8_0 && q->ne[2] > GGML_CUDA_LI_KEYS_MIN_TOKENS && !ggml_cuda_fusion_skipped("LI_KEYS") && ggml_cuda_li_prompt_ok(device, li)) {
             continue;
         }
         // the vector loads of unquantized keys need 16-byte rows
@@ -8895,6 +8984,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     }
     cuda_ctx->q8_epoch++;  // R172 K8: q8_1 copies of src1 are reused only inside one evaluation
     GGML_ASSERT(cuda_ctx->half_rows.empty());  // R249: every reader of the last evaluation came
+    GGML_ASSERT(cuda_ctx->key_rows.empty());   // R250: here too
     struct q8_scope_t {
         ggml_backend_cuda_context * c;
         ~q8_scope_t() { c->q8_cgraph = nullptr; c->q8_node = -1; }
@@ -9031,7 +9121,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_gdn_prologue_build(cgraph, gdn_plan, gdn_verify && gdn_bad[cuda_ctx->device] != nullptr,
                                          gdn_bad[cuda_ctx->device]);
             ggml_cuda_gdn_state_cpy_build(cgraph, gdn_plan, cuda_ctx->device, stream_ctx.concurrent_events.size() > 0);
-            ggml_cuda_li_gather_build(cgraph, li_plan, stream_ctx.concurrent_events.size() > 0);
+            ggml_cuda_li_gather_build(cuda_ctx->device, cgraph, li_plan, stream_ctx.concurrent_events.size() > 0);
 
             // R173: before the handoff waits, so the first KV copy runs while this device waits for its input
             if (!use_cuda_graph && stream_ctx.concurrent_events.empty()) {
@@ -9374,6 +9464,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     } else {
                         ggml_cuda_lightning_indexer_gather(*cuda_ctx, node, g->src[0], g->src[1]);
                     }
+                } else if (ggml_cuda_li_keys_gather(*cuda_ctx, cgraph, i) || ggml_cuda_li_keys_read(*cuda_ctx, node)) {
+                    // R250: done
                 } else {
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 }
