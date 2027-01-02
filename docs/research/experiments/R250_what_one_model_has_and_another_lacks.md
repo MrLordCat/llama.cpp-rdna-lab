@@ -6,8 +6,8 @@
 | --- | --- |
 | State | audit done; items 1 to 4 are in, the small ones of section 2 are left |
 | Best result | two findings with numbers: the pause of NemoChonk before every answer is gone: 0.92 -> 0.13 s behind 409K tokens, 19.6 -> 0.65 s in a chat with 1,000 tool calls, same text; Qwen4 Q4 reads 385K tokens at **6664 instead of 5824 t/s on two cards and 4117 instead of 3470 on one** with the search kernel of NemoChonk; two cards overlap on a prompt: another **+16% at 119K tokens (7680 -> 8905) and +14% at 385K**, 4K tokens in 465 instead of 592 ms; NemoChonk without MTP returns files with changes at **116-130 instead of 90-93 t/s** |
-| Open question | 475K of context on two cards: since noon of 2027-01-02 Windows puts the KV of the second card into RAM, with every build (section 5) |
-| Next step | "Next", item 5 |
+| Open question | 475K of context on two cards: since noon of 2027-01-02 Windows puts the KV of the second card into RAM, with every build (section 5). Muse: f8 keys now, or a prompt kernel for f16 keys (section 7) |
+| Next step | section 7: the attention kernel for prompts with f16 keys |
 
 Harness: `build_logs/audit-0102/` (git-ignored): `pause2.cpp` (template, tokenizer and sampler without a GPU), `body.py`, `nemo-break.jinja`. Related: [R243](R243_nemochonk_indexer_in_prompts.md), [R247](R247_nemochonk_batch_in_parts.md), [R236](R236_muse_reads_less.md), [R222](R222_prompt_attention.md), [R249](R249_nemochonk_matrices_read_f16.md).
 
@@ -27,7 +27,7 @@ Every switch of `ENV_VARS.md` and every plan of `serve.ps1` was compared with th
 | 6 | Short drafts from the last one or two words (`--spec-ngram-v2-n-short`, R236) | Muse | Qwen4 Q6 on two cards, where MTP does not fit | only `muse` sets it | not known. Muse gained 8-15%; a further token costs Qwen4 a larger part of a pass |
 | 7 | Experts cross the link once for several parts of a batch (R247) | NemoChonk | Qwen4 on one card | built into the graph of NemoChonk | Q6 mostly: at 8192 tokens its experts need about 1.3 of 1.6 s. Behind 390K tokens at most 10%, the distance between Q6 and Q4 there |
 | 8 | Only the best logits are read from the card (`LLAMA_LOGITS_TOPK`) | Qwen4, Qwen3.8, Muse | NemoChonk | its sampling has no top-k, only min-p 0.005. The 64 best are enough if the last one is below the limit of min-p, else the full row is read | 0.3 ms of CPU (measured) and about 0.1 ms of transfer per token: 2-4% |
-| 9 | The attention kernel for prompts (R222) | Qwen3.8, NemoChonk | Muse up to 256K of context | it takes f8 keys, the plan keeps them in f16 there | up to 10% behind 100K (R222, with f8 keys) |
+| 9 | The attention kernel for prompts (R222) | Qwen3.8, NemoChonk | Muse up to 256K of context | it takes f8 keys, the plan keeps them in f16 there | measured, section 7: +25% over 110K tokens with f8 keys |
 | 10 | Kernels in front of q8_0 matrices write f16 (R249) | NemoChonk | Qwen4 | not in `hc-prompt.cu` | about 2%, its q8_0 matrices are small (calculated) |
 | 11 | An exchange between the cards with as many packets as a row needs (R205: 293 instead of 1024 for 2048 values) | nobody, found for Qwen4 and not built | Muse, Qwen3.8 | noted in R205, not tested | small, their rows are wider |
 
@@ -131,7 +131,7 @@ Qwen4 Q6 without MTP, 128K: 5238 -> 5625 t/s (+7%). Qwen3.8 without `LLAMA_TP`: 
 
 `lab gate rocm`: 12 of 12, golden hashes unchanged (again after section 6).
 
-**475K on two cards, open.** At 11:45 this plan ran at 7429 t/s. From 12:27 on it ran at 4400, also with the build of the morning: right after loading, the KV of the second card (2320 MiB) lies in shared memory. Plan, other programs on the card (384 MiB) and the budget Windows reports (15,450 MiB) are unchanged, and at 384K of context the same card holds more without trouble. Something in the placement by Windows; the server that fell at 12:15 may have left it behind. Look again after a restart of the PC.
+**475K on two cards, open.** At 11:45 this plan ran at 7429 t/s. From 12:27 on it ran at 4400, also with the build of the morning: right after loading, the KV of the second card (2320 MiB) lies in shared memory. Plan, other programs on the card (384 MiB) and the budget Windows reports (15,450 MiB) are unchanged, and at 384K of context the same card holds more without trouble. Something in the placement by Windows; the server that fell at 12:15 may have left it behind. Look again after a restart of the PC. Still so at 14:33: 12,709 MiB on the card and 2,433 in shared memory right after loading.
 
 ## 6. Drafts from the text without MTP
 
@@ -176,7 +176,23 @@ Qwen4 is that far from its own prompt path without any draft, and the places wit
 
 The first try with a limit above 15% drafted nothing at all: every class starts with a chance of 15% and learned only from guesses that were drafted. Now a guess that was too weak is compared with the next token as well. Muse, which uses the same code: 49.5 and 50.7 t/s over four tasks.
 
-## 7. Looked at, and right as it is
+## 7. Muse and the attention kernel for prompts
+
+Measured with one switch, `-ctk f8_e4m3`, 128K of context, 110,443 tokens, one run each:
+
+| Up to token | f16 keys (the plan) | f8 keys | |
+| ---: | ---: | ---: | ---: |
+| 24,576 | 2327 t/s | 2449 | +5% |
+| 49,152 | 1938 | 2250 | +16% |
+| 73,728 | 1708 | 2162 | +27% |
+| 98,304 | 1521 | 2094 | +38% |
+| whole | 1747 | **2181** | **+25%** |
+
+The cards hold 260 to 370 MiB less. Writing 53 and 54 t/s, 5 of 8 records in both answers.
+
+**Not switched on:** f8 keys cost quality. R190 measured a KLD against upstream of 0.0010 with f16 keys and 0.0020 with f8, the same best token in 99.01 and 98.56%. The plan for 475K has f8 keys anyway and this kernel with them. The way without a loss is a body of the kernel of R222 that takes f16 keys. How much of the gain is left then is not known: the matrix units do f16 products at a lower rate than f8.
+
+## 8. Looked at, and right as it is
 
 - **Experts before attention** (R240, R244): only NemoChonk. The experts of Qwen4 read what attention has just written (`qwen4exp.cpp`, `build_hc_combine`, then `build_hc_mix`).
 - **Half of every layer on each card** (R191, R192): Muse and Qwen3.8. Closed for Qwen4 by the user in R205: writing +20%, long prompts 20% slower, no room at 475K.
@@ -193,4 +209,5 @@ The first try with a limit above 15% drafted nothing at all: every class starts 
 2. Done: the search kernel for Qwen4 (section 4).
 3. Done: two cards at the same time (section 5).
 4. Done: drafts from the text without MTP (section 6).
-5. The rest of section 2 by gain.
+5. The attention kernel for prompts with f16 keys, for Muse up to 256K (section 7).
+6. Items 7 (Qwen4 Q6 on one card), 8 (NemoChonk, 2-4% in writing), 10 and 11 of section 2.
