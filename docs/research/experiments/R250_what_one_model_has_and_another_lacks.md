@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | audit done; items 1 to 3 are in, the others follow in the order of "Next" |
-| Best result | two findings with numbers: the pause of NemoChonk before every answer is gone: 0.92 -> 0.13 s behind 409K tokens, 19.6 -> 0.65 s in a chat with 1,000 tool calls, same text; Qwen4 Q4 reads 385K tokens at **6664 instead of 5824 t/s on two cards and 4117 instead of 3470 on one** with the search kernel of NemoChonk; two cards overlap on a prompt: another **+16% at 119K tokens (7680 -> 8905) and +14% at 385K**, 4K tokens in 465 instead of 592 ms |
+| State | audit done; items 1 to 4 are in, the small ones of section 2 are left |
+| Best result | two findings with numbers: the pause of NemoChonk before every answer is gone: 0.92 -> 0.13 s behind 409K tokens, 19.6 -> 0.65 s in a chat with 1,000 tool calls, same text; Qwen4 Q4 reads 385K tokens at **6664 instead of 5824 t/s on two cards and 4117 instead of 3470 on one** with the search kernel of NemoChonk; two cards overlap on a prompt: another **+16% at 119K tokens (7680 -> 8905) and +14% at 385K**, 4K tokens in 465 instead of 592 ms; NemoChonk without MTP returns files with changes at **116-130 instead of 90-93 t/s** |
 | Open question | 475K of context on two cards: since noon of 2027-01-02 Windows puts the KV of the second card into RAM, with every build (section 5) |
-| Next step | "Next", item 4 |
+| Next step | "Next", item 5 |
 
 Harness: `build_logs/audit-0102/` (git-ignored): `pause2.cpp` (template, tokenizer and sampler without a GPU), `body.py`, `nemo-break.jinja`. Related: [R243](R243_nemochonk_indexer_in_prompts.md), [R247](R247_nemochonk_batch_in_parts.md), [R236](R236_muse_reads_less.md), [R222](R222_prompt_attention.md), [R249](R249_nemochonk_matrices_read_f16.md).
 
@@ -129,11 +129,54 @@ Qwen4 Q6 without MTP, 128K: 5238 -> 5625 t/s (+7%). Qwen3.8 without `LLAMA_TP`: 
 
 **Batches stay at 1024.** 2048 reads 5-7% faster above 30K tokens and 6-11% slower between 4K and 12K, the size of a turn of an agent, and takes 130-170 MiB more per card at 475K.
 
-`lab gate rocm`: 12 of 12, golden hashes unchanged.
+`lab gate rocm`: 12 of 12, golden hashes unchanged (again after section 6).
 
 **475K on two cards, open.** At 11:45 this plan ran at 7429 t/s. From 12:27 on it ran at 4400, also with the build of the morning: right after loading, the KV of the second card (2320 MiB) lies in shared memory. Plan, other programs on the card (384 MiB) and the budget Windows reports (15,450 MiB) are unchanged, and at 384K of context the same card holds more without trouble. Something in the placement by Windows; the server that fell at 12:15 may have left it behind. Look again after a restart of the PC.
 
-## 6. Looked at, and right as it is
+## 6. Drafts from the text without MTP
+
+**NemoChonk.** `ngram-v2` was off where experts lie outside VRAM. Since R185 the CPU computes the missing ones, so a check of several tokens no longer streams them. 128K of context, the model's own sampling and thinking, drafts of up to 15 tokens on two cards and 9 on one:
+
+| t/s | two cards, without | with | one card, without | with |
+| --- | ---: | ---: | ---: | ---: |
+| a source file with a renamed parameter and new comments | 89.5 | **121.5** / 115.9 | 66.6 | **85.4** |
+| a Russian text with another word and typos corrected | 92.9 | **129.8** / 123.3 | 71.5 | **90.1** |
+| new code | 87.9 | 88.6 | | |
+| Russian answer | 91.7 | 90.9 | 67.5 | 66.2 |
+| new code behind 50K tokens of code | 83.2 | 84.3 | | |
+
+One card at 475K: the same two edits 63.0 -> 69.8 and 70.9 -> 78.7, four tasks of new text 64.6 -> 63.2 t/s.
+
+- **A limit had to be found.** Drafts of 31 tokens on two cards and of 15 on one were slower than none: 54 and 38 t/s, 32-48 ms per pass instead of 13-15. The cache of a layer has to hold the experts of every row, ten each (`n_in >= in_use()`), or the pass takes the path for prompts. 107 experts fit on one card at 128K, 82-87 at 475K, 190 or more on two. `serve.ps1` computes the longest draft from the arena: 15 on two cards, 9 on one, 7 on one at 475K.
+- **Same answers?** Greedy, five tasks: the texts part at near ties only (25.9 / 25.5%, 24.8 / 21.6%, 27.7 / 25.0%, 22.0 / 20.5%), the log-probabilities before differ by 0.002-0.009. The Russian answer, where nothing was drafted, is equal bit for bit. `lab ext repeat readme-nemochonk`: 0 of 73 differ.
+- 60-70 MiB per card, taken from the arena.
+
+**Qwen4 Q6 on two cards** gets the short drafts of Muse (R236), but one token instead of three: a second token costs 1.8-2.7 ms next to 8.4 for the first, with Muse 1 next to 22. Eight tasks of 760 tokens, two sets of seeds:
+
+| Short drafts | first seeds | other seeds |
+| --- | ---: | ---: |
+| none | 111.6 | 112.3 |
+| one token from a chance of 5% on | 118.7 | 114.8 |
+| one token, 15% | 112.7 | 116.3 |
+| **one token, 25%** | **115.8** | **117.6** |
+| two tokens, 5% | 112.9 | |
+| two tokens, 25% | 113.6 | |
+| three tokens, 5% | 109.2 | |
+
+25% it is: with 5% the Russian tasks and the story lose 1-4%, with 25% none does, arithmetic gains 10-17% and code 4-6%. The sums are safer than single rows, every run writes its own text.
+
+**Same answers?** The greedy texts of Q6 with and without drafts part at places that are not near ties (45 / 22% became 27 / 24%), unlike those of NemoChonk. So both were held against a clean state: every 4th place of four answers was read again as a fresh prompt (`truth.py`).
+
+| KL against a fresh prompt, Q6 | mean | largest |
+| --- | ---: | ---: |
+| writing without drafts, 396 places | 0.0196 | 1.19 |
+| writing with short drafts, 265 places | 0.0214 | 0.89 |
+
+Qwen4 is that far from its own prompt path without any draft, and the places within 8 tokens behind a draft are no worse than the rest. The rollback leaves nothing behind. A comparison of two greedy texts cannot tell this for Qwen4, the comparison with a fresh prompt can.
+
+The first try with a limit above 15% drafted nothing at all: every class starts with a chance of 15% and learned only from guesses that were drafted. Now a guess that was too weak is compared with the next token as well. Muse, which uses the same code: 49.5 and 50.7 t/s over four tasks.
+
+## 7. Looked at, and right as it is
 
 - **Experts before attention** (R240, R244): only NemoChonk. The experts of Qwen4 read what attention has just written (`qwen4exp.cpp`, `build_hc_combine`, then `build_hc_mix`).
 - **Half of every layer on each card** (R191, R192): Muse and Qwen3.8. Closed for Qwen4 by the user in R205: writing +20%, long prompts 20% slower, no room at 475K.
@@ -149,5 +192,5 @@ Qwen4 Q6 without MTP, 128K: 5238 -> 5625 t/s (+7%). Qwen3.8 without `LLAMA_TP`: 
 1. Done: the template of NemoChonk (section 3).
 2. Done: the search kernel for Qwen4 (section 4).
 3. Done: two cards at the same time (section 5).
-4. `ngram-v2` with short limits for NemoChonk without MTP, and short drafts for Qwen4 Q6: switches only, edits and new text, Russian included.
+4. Done: drafts from the text without MTP (section 6).
 5. The rest of section 2 by gain.

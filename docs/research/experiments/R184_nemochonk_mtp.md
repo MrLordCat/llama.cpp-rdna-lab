@@ -117,4 +117,4 @@ Two causes of slow drafts went as well:
    cache in the background. The simulation gives about 80 t/s without MTP and 100 with it. The CPU result has to equal the GPU's
    bit for bit, or the text depends on what the cache holds.
 2. Share one compute buffer between the graph slots: up to 0.6 GB for the expert cache with MTP.
-3. `ngram-v2` drafts without MTP on plans with experts outside VRAM, now that the feeder and the rollback exist.
+3. Done in [R250](R250_what_one_model_has_and_another_lacks.md) section 6: `ngram-v2` drafts without MTP on plans with experts outside VRAM.

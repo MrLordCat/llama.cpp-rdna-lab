@@ -2737,7 +2737,8 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
     // R236: short drafts (params.n_short). A dense model that waits for its weights checks a second token for 6% of a pass, so a guess pays from a
     // chance of about 5% on. The guess: what followed the last two tokens, or the last one, when they stood there before. A guess belongs to a
     // class: tokens of the context, how many of the places before that one agree with it, how many there are. How often a class is right is
-    // learned while writing, whatever the language or kind of text
+    // learned while writing, whatever the language or kind of text. R250: also from a guess that was too weak for a draft. Without that a limit
+    // above the chance every class starts with (15%) kept them all silent for good
     static constexpr int32_t SHORT_K    = 2;
     static constexpr int32_t SHORT_LOOK = 3;
     static constexpr float   SHORT_KEEP = 400.0f; // guesses a class remembers
@@ -2756,6 +2757,9 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
     struct seq_info {
         short_index low;
         std::vector<short_rate *> asked;             // the classes of the pending short draft, token by token
+        short_rate * watch     = nullptr;            // the class of a guess that was not drafted,
+        llama_token  watch_tok = LLAMA_TOKEN_NULL;   // the guess,
+        size_t       watch_at  = 0;                  // and the place in h it is for
         llama_tokens h;                              // committed tokens of the sequence
         std::unordered_map<uint64_t, uint32_t> head; // hash of an n_match-gram -> its latest end position (exclusive)
         std::vector<uint32_t> prev;                  // prev[e]: previous end position with the same hash, 0 = none
@@ -2958,6 +2962,16 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
         s.n_prompt = (int64_t) prompt.size();
         s.last_src = -1;
         s.ptr      = -1;
+        s.watch    = nullptr;
+    }
+
+    static void short_judge(short_rate & r, bool right) {
+        r.right += right;
+        r.asked += 1.0f;
+        if (r.asked > SHORT_KEEP) {
+            r.right *= 0.5f;
+            r.asked *= 0.5f;
+        }
     }
 
     void draft_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
@@ -2967,6 +2981,10 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
         sync(s, *dp.prompt, false);
         s.last_src = -1;
         s.asked.clear();
+        if (s.watch != nullptr && s.watch_at <= s.h.size()) {
+            short_judge(*s.watch, (s.watch_at < s.h.size() ? s.h[s.watch_at] : dp.id_last) == s.watch_tok);
+        }
+        s.watch = nullptr;
 
         if (params.n_max <= 0 || dp.id_last < 0 || dp.n_past >= copy_from) {
             return;
@@ -3043,6 +3061,11 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
             }
             chance *= rate->right/rate->asked;
             if (chance < short_min) {
+                if (result.empty()) {
+                    s.watch     = rate;
+                    s.watch_tok = best;
+                    s.watch_at  = (size_t) n + 1;
+                }
                 return;
             }
             result.push_back(best);
@@ -3250,13 +3273,7 @@ struct common_speculative_impl_ngram_v2 : public common_speculative_impl, public
         }
         auto & s = sinfos[seq_id];
         for (size_t i = 0; i < s.asked.size() && i <= n_accepted; ++i) { // what stands behind a wrong token was not judged
-            short_rate & r = *s.asked[i];
-            r.right += i < n_accepted;
-            r.asked += 1.0f;
-            if (r.asked > SHORT_KEEP) {
-                r.right *= 0.5f;
-                r.asked *= 0.5f;
-            }
+            short_judge(*s.asked[i], i < n_accepted);
         }
         s.asked.clear();
         if (s.last_src < 0) {

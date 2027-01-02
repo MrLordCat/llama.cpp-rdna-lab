@@ -278,6 +278,8 @@ Add an entry only if it is final and would be hit again. A result of one study b
 - An optimization that copies only what the first reader needs breaks without an error when a graph reads the same weights again. A model that runs its layers more than once is the test for that: KLD 0.123 instead of 0.023
   with 8 expert layers in RAM (R217).
 - Nothing that follows a clock may decide what a draft holds: length from measured times, sums in the order in which threads finish, lists filled by atomics. Each of them gave another text for the same request. Test it with the same question twice and another chat in between: that also shows state which the prompt cache does not bring back (R216).
+- The cache of a layer has to hold the experts of every row of a check (rows x 10 with NemoChonk), or the pass takes the path for prompts: 48 instead of 15 ms. A limit for drafts
+  follows from the arena, not from the model (R250).
 - A missing expert is not worth a cache slot by itself. Copy it only if it was used later than the expert it replaces: a third of the copies, the same hits. On one card the copies
   had taken the bandwidth of the RAM from the CPU threads, NemoChonk +20%; on two cards, with half the misses, it changes nothing (R210).
 - In a short prompt most experts serve a few tokens only. Sort the missing ones by tokens, let the link take the frequent and the CPU the rare ones, from both

@@ -385,6 +385,7 @@ if ($Model -eq 'nemochonk') {
     # 16384 one card reads 10-26% faster; two cards 10-13% at 20K to 27K tokens, 8-17% behind most lengths above 60K, 1-4% slower at 31K to 47K (R249)
     $batch = 32768; $ubatch = 32768
     $arena = @()
+    $ncDraft = 15
     $draftK = if ($env:LLAMA_MTP_CTX -eq '0') { $ctxK } else { [math]::Min($ctxK, 32) }
     foreach ($i in 0..($n - 1)) {
         $g = $gpus[$i]
@@ -400,6 +401,7 @@ if ($Model -eq 'nemochonk') {
             # 192 as with one card, on the card that holds the MTP block: without them it peaked at 15617 MiB
             if ($Mtp) { $held += $p.mtpFix[$i] + $p.mtpPerK[$i] * $draftK + $(if ($i -eq 1) { 192 } else { 0 }) }
         }
+        if (-not $Mtp -and -not $NoNgram) { $held += 70 }    # R250: the graphs of drafts from the text
         if ($i -eq 1 -and $halves) { $held -= $p.halfOut }   # R203: the first card holds that half
         if ($hipSmall) { $held -= 140 }                      # R207
         $a = [int][math]::Floor(($room - $held) / 50) * 50
@@ -413,6 +415,10 @@ if ($Model -eq 'nemochonk') {
             $env_.LLAMA_OUTPUT_HALVES = "$([int]$halves)"
             if ($halves) { $a = $less }
         }
+        # R250: the cache of a layer has to hold the experts of every row of a check, ten each. Else the pass streams whole layers: 48 instead of 15 ms.
+        # An expert takes 1.6 MiB in each of its two matrices: 107 fit on one card at 128K, 82 at 475K, 190 or more on two
+        $nTensors = $(if ($solo) { 56 } else { @(20, 26)[$i] }) + $(if ($Mtp -and $i -eq $n - 1) { 2 } else { 0 })
+        $ncDraft = [math]::Min($ncDraft, [int][math]::Floor(([math]::Floor($a / (1.6 * $nTensors)) - 1) / 10) - 1)
         $arena += "$($g.dev)=$a"
         $cardLines += "{0}: {1} layers, expert arena {2:N0} MiB" -f $g.dev, $(if ($solo) { 'all' } else { $ts[$i] }), $a
     }
@@ -835,7 +841,8 @@ if ($env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS
 $ngram = -not $NoNgram
 $ngramLabel = ''
 $expertsOut = $env_.Contains('LLAMA_VK_EXPERTS_HOST') -or $env_.Contains('LLAMA_VK_EXPERTS_DISK')
-if ($ngram -and $expertsOut -and -not $Mtp) {
+# R250: not so for NemoChonk, whose missing experts are computed on the CPU (R185): files that come back with changes 90 -> 116-130 t/s
+if ($ngram -and $expertsOut -and -not $Mtp -and $Model -ne 'nemochonk') {
     $ngram = $false
     $notes += 'ngram is off: with experts in RAM a rejected draft streams them over PCIe'
 }
@@ -846,12 +853,22 @@ if ($specTypes.Count -gt 0) { $args_ += @('--spec-type', ($specTypes -join ','))
 # R236: Muse has no MTP, and a pass over 2-4 tokens takes 1 ms per token more than one over a single token (22 ms): where no long match is
 # found, up to 3 tokens from what followed the last one or two tokens before. Six tasks 52.9 -> 57.3 t/s, none slower
 if ($ngram -and $Model -eq 'muse') { $args_ += @('--spec-ngram-v2-n-short', '3') }
+# R250: Qwen4 without MTP pays 1.8-2.7 ms for a second token next to 8.4 for the first, so one token, and only from a chance of 25% on.
+# Q6 on two cards, eight tasks: 112 -> 117 t/s, arithmetic +10%, code +5%, prose and Russian as before
+if ($ngram -and $p.moe -and -not $Mtp -and $Model -ne 'nemochonk') {
+    $args_ += @('--spec-ngram-v2-n-short', '1')
+    if ($null -eq $env:LLAMA_NGRAM_V2_SHORT_MIN) { $env_.LLAMA_NGRAM_V2_SHORT_MIN = '0.25' }
+}
+if ($ngram -and $Model -eq 'nemochonk' -and -not $Mtp) {
+    $args_ += @('--spec-ngram-v2-n-max', "$ncDraft")
+    $ngramLabel = ", ngram-v2 (drafts of up to $ncDraft tokens)"
+}
 if ($Mtp) {
     $draftN = 2; if (-not $p.moe) { $draftN = 3 }
     if ($Model -eq 'qwen38' -and $mtpRam) { $draftN = 8 }
     if ($Model -eq 'nemochonk') {
         # R184: the server ends a draft where the next token stops paying, so this is only the upper limit
-        $draftN = 6
+        $draftN = [math]::Min(6, $ncDraft)
         $args_ += @('--shard', $p.head)
     }
     $args_ += @('--spec-draft-n-max', "$draftN")
