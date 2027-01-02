@@ -1890,6 +1890,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ggml_backend_buft_is_cuda_split(src0->buffer->buft) && "mul_mat_id does not support split buffers");
 
+    // ggml_cuda_mul_mat falls back to the padded-aware dequant path when the MMQ support for the padded q3_K
+    // layout is switched off; mul_mat_id has no such fallback (its sorted-rows path reads raw blocks), so the
+    // diagnostic switch may not be used with experts that are stored padded
+    if (src0->type == GGML_TYPE_Q3_K && ggml_cuda_q3k_padded_storage_tensor_physical(src0) &&
+            !ggml_cuda_q3k_padded_storage_mmq_enabled()) {
+        GGML_ABORT("ggml_cuda: %s: GGML_CUDA_Q3K_PADDED_STORAGE_MMQ=0 needs GGML_CUDA_Q3K_PADDED_STORAGE=0 as well, "
+                "mul_mat_id cannot read padded q3_K experts without it", dst->name);
+    }
+
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
