@@ -1554,6 +1554,9 @@ struct ggml_backend_cuda_context {
     static constexpr size_t ASYNC_HOST_STAGE_SLOTS = 8;
     std::array<ggml_cuda_async_host_stage_slot, ASYNC_HOST_STAGE_SLOTS> async_host_stage_slots;
     size_t async_host_stage_cursor = 0;
+    // R250: a copy to or from the other card is in the queue of this context. The mark at the end of a queue does not wait for
+    // it: HIP orders commands only if they touch the same allocation
+    bool async_host_stage_open = false;
 
     // D149: GPU-side cross-device channels (see ggml_cuda_d149_spin_handoff), owned by the
     // destination context and keyed by the destination tensor address.

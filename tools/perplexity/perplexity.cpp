@@ -1817,16 +1817,6 @@ int main(int argc, char ** argv) {
         params.kv_unified = true;
     } else { // Perplexity & KL divergence
         params.n_parallel = std::max(1, params.n_batch / n_ctx);
-#ifdef GGML_USE_CUDA
-        // R219: a second copy of what the cards hand over, so that they compute at the same time; the default of ROCm is one
-#if defined(_WIN32)
-        if (std::getenv("GGML_SCHED_PIPELINE_COPIES") == nullptr) {
-            _putenv_s("GGML_SCHED_PIPELINE_COPIES", "2");
-        }
-#else
-        setenv("GGML_SCHED_PIPELINE_COPIES", "2", 0);
-#endif
-#endif
     }
     params.n_ctx = params.n_parallel * n_ctx;
     params.n_batch = std::min(params.n_batch, params.n_ctx);

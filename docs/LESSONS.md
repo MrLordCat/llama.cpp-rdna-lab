@@ -108,14 +108,16 @@ Add an entry only if it is final and would be hit again. A result of one study b
   the graph for milliseconds, and one new stream moves all later ones: the prompt lost 15% that way. A stream for background copies is made with
   `ggml_cuda_stream_apart`, which tests it (R185).
 - **A graph that is used again makes two cards work in turns.** `process_ubatch` waits for all devices before it writes the inputs of a reused graph; a
-  graph built anew (2 ms) does not wait. Qwen3.8 without `LLAMA_TP`: 1,840 -> 2,350 t/s with two scheduler copies (R219).
+  graph built anew (2 ms) does not wait. Qwen3.8 without `LLAMA_TP`: 1,840 -> 2,350 t/s with two scheduler copies (R219). Since R250 the copy
+  between the cards stands in their queues and one copy is enough; several are not safe without a wait before every new layout.
 - **One stream leaves 0.1 ms between two copies,** two streams that copy in turns close the gap. For pieces of 16 MiB that is the difference between a gain and a loss: 731 against
   663 ms for 8 GiB with work in between (R220, `streambench.hip`).
 - **"Shared GPU memory" holds pinned RAM as well as VRAM that was paged out.** On a card that is nearly full `scripts/lab` counts its growth as a spill, so code that pins RAM
   after the load has to say so (`pinned since the load`, R221). VRAM in use that goes down is the sure sign of paging.
 - **A mapped file is read at 3 GB/s,** one page fault per 4 KiB. `ReadFile` gives 10 per thread from the file cache (R219).
 - **Commands of a stream are ordered only if they touch the same allocation.** A copy into another buffer can overtake; wait for the
-  event of the first one. Copies below 4 KiB take 0.12 ms longer (R185).
+  event of the first one. Copies below 4 KiB take 0.12 ms longer (R185). That holds for the mark kernel of `synchronize` too: whoever puts
+  a copy to or from pinned memory into the queue of a context sets `async_host_stage_open`, or the host takes the card for idle too early (R250).
 - **A write from another context is not ordered with the graph that still reads the buffer.** The scheduler no longer waits before a
   new layout on ROCm (R177), so whatever writes straight into a compute buffer on the card must wait for the stream that uses it. The
   hidden rows for the MTP draft did not: texts changed from run to run (R188).

@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | audit done; items 1 and 2 are in, the others follow in the order of "Next" |
-| Best result | two findings with numbers: the pause of NemoChonk before every answer is gone: 0.92 -> 0.13 s behind 409K tokens, 19.6 -> 0.65 s in a chat with 1,000 tool calls, same text; Qwen4 Q4 reads 385K tokens at **6664 instead of 5824 t/s on two cards and 4117 instead of 3470 on one** with the search kernel of NemoChonk |
-| Open question | what larger batches and a second pipeline copy give Qwen4 Q4 on two cards: never measured |
-| Next step | "Next", item 3 |
+| State | audit done; items 1 to 3 are in, the others follow in the order of "Next" |
+| Best result | two findings with numbers: the pause of NemoChonk before every answer is gone: 0.92 -> 0.13 s behind 409K tokens, 19.6 -> 0.65 s in a chat with 1,000 tool calls, same text; Qwen4 Q4 reads 385K tokens at **6664 instead of 5824 t/s on two cards and 4117 instead of 3470 on one** with the search kernel of NemoChonk; two cards overlap on a prompt: another **+16% at 119K tokens (7680 -> 8905) and +14% at 385K**, 4K tokens in 465 instead of 592 ms |
+| Open question | 475K of context on two cards: since noon of 2027-01-02 Windows puts the KV of the second card into RAM, with every build (section 5) |
+| Next step | "Next", item 4 |
 
 Harness: `build_logs/audit-0102/` (git-ignored): `pause2.cpp` (template, tokenizer and sampler without a GPU), `body.py`, `nemo-break.jinja`. Related: [R243](R243_nemochonk_indexer_in_prompts.md), [R247](R247_nemochonk_batch_in_parts.md), [R236](R236_muse_reads_less.md), [R222](R222_prompt_attention.md), [R249](R249_nemochonk_matrices_read_f16.md).
 
@@ -94,7 +94,46 @@ Q4 with MTP, 475K of context, one prompt of 385,071 tokens per arm, same build (
 
 **The gate says nothing about the search.** Its KLD runs have 1024 tokens, and below 2048 every token is chosen anyway. The 16K runs above are the check for a change of the indexer.
 
-## 5. Looked at, and right as it is
+## 5. Two cards at the same time
+
+Tried with switches first, Qwen4 Q4 with MTP, 128K of context, one prompt of 118,877 tokens:
+
+| | `-ub 1024` | 2048 | 4096 |
+| --- | ---: | ---: | ---: |
+| as it was | 7680 t/s | 8020 | 8577 |
+| two copies of the split inputs | 8143 | 8794 | 9070 |
+| three copies | | 8848, **0 of 8 records, garbage** | |
+| **the copy between the cards in their queues** | **8927** | 9565 | 9585 |
+
+**Two copies are not safe.** Since R177 the scheduler does not wait before a new layout of the compute buffer. With several copies the host writes one as soon as its own last use is over, and in a new layout that memory can belong to inputs the card still reads. With `GGML_SCHED_LAYOUT_NO_WAIT=0` three copies answer right and are slower than one (5299 t/s with two). Two copies gave right texts in every run here, but nothing guaranteed it. The scheduler now waits when there are several; nothing in the fork sets them any more.
+
+**What took their place** existed as an option (`GGML_ROCM_ASYNC_CROSS_DEVICE_STAGE`): the first card copies its hidden rows into pinned memory, the second one fetches them, and both commands stand in the queues of the cards. The host does not wait, so the first card starts the next part while the second still computes. The queues keep the order, whatever the layout. It was judged neutral in D104, before R177, when every new layout stopped both cards anyway. It is on by default now, for copies of up to 64 MiB and about 128 MiB of pinned memory. NemoChonk with its batches of 32768 tokens took 1.9 GB for it and was not faster (7274 and 7159 t/s), so such copies stay with the host.
+
+**It broke NemoChonk first.** `lab ext repeat readme-nemochonk-mtp`: 9 of 14 parked prompts differed, most with a NaN, then the server fell; the gate had passed. `synchronize` waits for a small kernel at the end of the queue (R200), and HIP orders commands only if they touch the same allocation: the mark overtook the copy. The host took the card for idle and gave the buffers of the prompt to the experts while the hidden rows were still being copied from there. A queue with such a copy is now waited for through HIP (`async_host_stage_open`). After that 0 of 73 differ with NemoChonk and with Qwen4.
+
+Final build, neighbouring runs, one each:
+
+| Qwen4 Q4 with MTP, two cards | before | now | |
+| --- | ---: | ---: | ---: |
+| 118,877 tokens, 128K of context | 7680 t/s | 8905 | +16% |
+| 385,071 tokens, 384K of context | 6752 | 7667 | +14% |
+| 385,071 tokens, 475K of context (before the repair above) | 6664 | 7429 | +11% |
+
+| New tokens in a request | 500 | 1000 | 2000 | 3000 | 4000 | 6000 | 8000 | 12000 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| before, ms | 106 | 162 | 411 | 480 | 592 | 819 | 1057 | 1562 |
+| now, ms | 102 | 160 | 390 | 373 | 465 | 634 | 830 | 1275 |
+| now with `-ub 2048`, ms | 101 | 164 | 288 | 351 | 515 | 690 | 889 | 1346 |
+
+Qwen4 Q6 without MTP, 128K: 5238 -> 5625 t/s (+7%). Qwen3.8 without `LLAMA_TP`: 2800 with two copies, 2990 now. With `LLAMA_TP=1` (Qwen3.8, Muse) nothing changes. The texts of Qwen4 and Qwen3.8 are the same to the last character in every pair. Muse wrote another text, but so did two runs of the old build: same numbers for the first token, apart from character 1006 on.
+
+**Batches stay at 1024.** 2048 reads 5-7% faster above 30K tokens and 6-11% slower between 4K and 12K, the size of a turn of an agent, and takes 130-170 MiB more per card at 475K.
+
+`lab gate rocm`: 12 of 12, golden hashes unchanged.
+
+**475K on two cards, open.** At 11:45 this plan ran at 7429 t/s. From 12:27 on it ran at 4400, also with the build of the morning: right after loading, the KV of the second card (2320 MiB) lies in shared memory. Plan, other programs on the card (384 MiB) and the budget Windows reports (15,450 MiB) are unchanged, and at 384K of context the same card holds more without trouble. Something in the placement by Windows; the server that fell at 12:15 may have left it behind. Look again after a restart of the PC.
+
+## 6. Looked at, and right as it is
 
 - **Experts before attention** (R240, R244): only NemoChonk. The experts of Qwen4 read what attention has just written (`qwen4exp.cpp`, `build_hc_combine`, then `build_hc_mix`).
 - **Half of every layer on each card** (R191, R192): Muse and Qwen3.8. Closed for Qwen4 by the user in R205: writing +20%, long prompts 20% slower, no room at 475K.
@@ -102,13 +141,13 @@ Q4 with MTP, 475K of context, one prompt of 385,071 tokens per arm, same build (
 - **The draft length rule and the KV step of 1024** (R184, R187): tried on Qwen in R188, slower.
 - **Shorter drafts after a missed one** (R204): rejected for Qwen4 and Qwen3.8.
 - **Missing experts of Qwen4 on the CPU** is known, item 2 of [DEFERRED.md](../../../DEFERRED.md), and so is **one cache for all layers of NemoChonk**, 2-3% ([R237](R237_nemochonk_far_into_the_context.md) section 4).
-- **Slices of attention in place** (R243): Qwen4 still joins them, but it has 8 per batch. Worth a look only together with item 3.
+- **Slices of attention in place** (R243): Qwen4 still joins them, but it has 8 per batch.
 - **Shared by all models they fit:** the f16 kernels for prompts, the delta net kernel, output halves, async checkpoints, kept tokens of the last answer, shared draws, the small draft context, parked graphs, parallel loading, the early transfer of experts.
 
 ## Next
 
 1. Done: the template of NemoChonk (section 3).
 2. Done: the search kernel for Qwen4 (section 4).
-3. Qwen4 Q4 on two cards with `-ub 2048` and `4096`, then with two pipeline copies: switches only, a few minutes.
+3. Done: two cards at the same time (section 5).
 4. `ngram-v2` with short limits for NemoChonk without MTP, and short drafts for Qwen4 Q6: switches only, edits and new text, Russian included.
 5. The rest of section 2 by gain.

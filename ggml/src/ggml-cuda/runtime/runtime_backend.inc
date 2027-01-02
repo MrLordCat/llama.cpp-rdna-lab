@@ -723,8 +723,13 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 #else
             if (!ggml_cuda_peer_copy_enabled()) {
 #if defined(GGML_USE_HIP) && defined(_WIN32)
+                // R250: on by default. The copy waits in the queues of both cards, not on the host, so the first card starts
+                // the next part of a prompt while the second one still computes: Qwen4 7680 -> 8927 t/s at -ub 1024. Both
+                // queues keep the order, so a new layout of the compute buffer is safe, which it is not with two copies of
+                // the split inputs (GGML_SCHED_PIPELINE_COPIES). GGML_ROCM_ASYNC_CROSS_DEVICE_STAGE=0 turns it off.
                 static const bool async_host_stage = [] {
-                    const bool enabled = ggml_cuda_env_opt_in_enabled("GGML_ROCM_ASYNC_CROSS_DEVICE_STAGE");
+                    const char * env = getenv("GGML_ROCM_ASYNC_CROSS_DEVICE_STAGE");
+                    const bool enabled = env == nullptr || atoi(env) != 0;
                     if (enabled) {
                         GGML_LOG_INFO("ROCm async cross-device host staging enabled\n");
                     }
@@ -739,9 +744,16 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                     return false;
                 }
 
+                // pinned memory: a batch of 32768 tokens (NemoChonk) took 1.9 GB and was not faster; below the limit about 128 MiB
+                constexpr size_t ASYNC_STAGE_MAX   = 64*1024*1024;
+                constexpr size_t ASYNC_STAGE_TOTAL = 128*1024*1024;
                 const size_t nbytes = ggml_nbytes(dst);
-                auto & slot = cuda_ctx_src->async_host_stage_slots[
-                    cuda_ctx_src->async_host_stage_cursor++ % ggml_backend_cuda_context::ASYNC_HOST_STAGE_SLOTS];
+                if (nbytes == 0 || nbytes > ASYNC_STAGE_MAX) {
+                    return false;
+                }
+                const size_t n_slots = std::min(ggml_backend_cuda_context::ASYNC_HOST_STAGE_SLOTS, std::max<size_t>(2, ASYNC_STAGE_TOTAL / nbytes));
+                const size_t i_slot  = cuda_ctx_src->async_host_stage_cursor++ % n_slots;
+                auto & slot = cuda_ctx_src->async_host_stage_slots[i_slot];
 
                 if (slot.pending) {
                     ggml_cuda_set_device(slot.destination_device);
@@ -819,6 +831,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                 if (slot.source_ready == nullptr) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&slot.source_ready, cudaEventDisableTiming));
                 }
+                cuda_ctx_src->async_host_stage_open = true;
+                cuda_ctx_dst->async_host_stage_open = true;
                 CUDA_CHECK(cudaMemcpyAsync(slot.host, src->data, nbytes, cudaMemcpyDeviceToHost, cuda_ctx_src->stream()));
                 CUDA_CHECK(cudaEventRecord(slot.source_ready, cuda_ctx_src->stream()));
                 if (use_wait_value) {
@@ -860,8 +874,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                 if (trace_async_host_stage) {
                     GGML_LOG_INFO(
                         "GGML_TRACE_ROCM_ASYNC_CROSS_DEVICE_STAGE: src=%d dst=%d tensor=%s bytes=%zu slot=%zu\n",
-                        cuda_ctx_src->device, cuda_ctx_dst->device, src->name, nbytes,
-                        (cuda_ctx_src->async_host_stage_cursor - 1) % ggml_backend_cuda_context::ASYNC_HOST_STAGE_SLOTS);
+                        cuda_ctx_src->device, cuda_ctx_dst->device, src->name, nbytes, i_slot);
                 }
                 return true;
 #else

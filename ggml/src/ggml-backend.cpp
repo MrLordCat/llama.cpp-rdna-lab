@@ -2063,10 +2063,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
         }
     }
 
-    // GGML_SCHED_LAYOUT_NO_WAIT=0: always wait for the devices before a new layout
+    // GGML_SCHED_LAYOUT_NO_WAIT=0: always wait for the devices before a new layout. R250: with several copies of the split inputs
+    // the wait is needed: the host writes a copy as soon as its own last use is over, and in a new layout that memory can belong
+    // to inputs the device is still reading (Qwen4 answered 0 of 8 questions behind 119K tokens with three copies)
     {
         const char * env = getenv("GGML_SCHED_LAYOUT_NO_WAIT");
-        sched->layout_no_wait = !sched->async_split_copy && !(env != NULL && atoi(env) == 0);
+        sched->layout_no_wait = !sched->async_split_copy && sched->n_copies == 1 && !(env != NULL && atoi(env) == 0);
         for (int i = 0; i < n_backends && sched->layout_no_wait; ++i) {
             const ggml_backend_dev_t dev = ggml_backend_get_device(backends[i]);
             sched->layout_no_wait = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||

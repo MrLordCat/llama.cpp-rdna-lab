@@ -161,6 +161,13 @@ static bool ggml_backend_cuda_idle(ggml_backend_t backend) {
     if (ctx.gated || !ggml_cuda_memory_sync_enabled() || !ggml_cuda_d2h_ring(ctx)) {
         return false;
     }
+    if (ctx.async_host_stage_open) {
+        if (cudaStreamQuery(s) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        ctx.async_host_stage_open = false;
+    }
     if (ctx.mark_uses != ctx.n_uses) {
         ggml_cuda_mark_end(ctx, s);  // the next wait uses it too
         ctx.unflushed = true;
@@ -177,7 +184,13 @@ static bool ggml_cuda_wait_end(ggml_backend_cuda_context & ctx) {
     }
     if (!ggml_cuda_memory_sync_enabled() || !ggml_cuda_d2h_ring(ctx)) {
         CUDA_CHECK(cudaStreamSynchronize(s));
+        ctx.async_host_stage_open = false;
         return true;
+    }
+    if (ctx.async_host_stage_open && !ctx.gated) {
+        // without it the buffers of a prompt went to the experts of NemoChonk while the hidden rows were still being copied from there
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        ctx.async_host_stage_open = false;
     }
     if (ctx.mark_uses != ctx.n_uses) {
         ggml_cuda_mark_end(ctx, s);

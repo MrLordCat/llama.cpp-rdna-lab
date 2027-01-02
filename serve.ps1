@@ -662,8 +662,6 @@ if ($Model -eq 'nemochonk') {
         $env_.LLAMA_TP = '0'
         $cardLines += "$($gpus[0].dev): layers 0-$($best.a - 1), $([int]$best.need[0]) MiB"
         $cardLines += "$($gpus[1].dev): layers $($best.a)-$($p.L - 1) and the output, $([int]$best.need[1]) MiB"
-        # a second copy of the split inputs lets the cards work on two prompt parts at once: +6-8% (16K and 98K cells)
-        $env_.GGML_SCHED_PIPELINE_COPIES = '2'
     }
     if ($kvTypeK -ne 'f16') { $notes += 'f8 keys: f16 keys do not fit at this context (the default 256K keeps them)' }
     $env_.LLAMA_TG_DROP_PP_SCHED = '0'
@@ -754,8 +752,6 @@ if ($Model -eq 'nemochonk') {
         }
     }
     if ($n -ge 2 -and $gpus[0].dev -like 'ROCm*') { $env_.LLAMA_TP = "$([int]$tp)" }
-    # R190: two copies of the split inputs overlap the cards on a prompt (98K cells: 1018 -> 1071 t/s)
-    if ($gpus[0].dev -like 'ROCm*' -and $n -ge 2 -and -not $Mtp -and -not $tp) { $env_.GGML_SCHED_PIPELINE_COPIES = '2' }
     $needF8 = $ctxK * $p.kv
     $needQ4 = $ctxK * $p.kvq4
     if ($Mtp -and -not $tp -and -not $mtpRam -and $budget -lt $needQ4 + 300) {

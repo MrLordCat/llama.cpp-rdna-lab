@@ -30,7 +30,7 @@ Qwen4 Q4 and Qwen3.8 Q4_K_M, two cards, `-c 512 -b 2048 -ub 512`, 40 chunks of w
    `llama_set_logits_sink` gives a program the logits of every ubatch on their device.
 3. **A host path** for backends without that kernel: AVX2, 2-3 times as fast as the old code (`tools/perplexity/score-rows.cpp`).
 4. **Batches in flight** (`tools/perplexity/score-queue.*`). The first card starts the next ubatch while the second still computes; files are read and written by threads of their own. At most three batches or 4 GiB.
-   `GGML_SCHED_PIPELINE_COPIES` is 2 for perplexity on ROCm unless it is set.
+   `GGML_SCHED_PIPELINE_COPIES` was 2 for perplexity on ROCm; since [R250](R250_what_one_model_has_and_another_lacks.md) one copy is as fast.
 
 ## 3. Speed
 
