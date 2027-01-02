@@ -4744,6 +4744,61 @@ static void test_reasoning_effort() {
     assert_equals(true, refused);
 }
 
+// R250: common_chat_templates_init() ends a loop of the NemoChonk template early. The text has to be that of the template as it is in the file
+static void test_nemochonk_template_loop() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string source = read_file("models/templates/NemoChonk-Nano-95B-A7B.jinja");
+    std::string       kept   = source;
+    const std::string flag   = "{%- set run.open = false -%}";
+    const size_t      at     = kept.find(flag);
+    assert_equals(true, at != std::string::npos);
+    kept.replace(at, flag.size(), "{%- set run.open = false  -%}"); // a second space: not the text that is replaced
+
+    const auto tmpls  = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, source, "<s>", "</s>"));
+    const auto before = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, kept, "<s>", "</s>"));
+    assert_equals(true, common_chat_templates_source(tmpls.get()).find("{%- break -%}") != std::string::npos);
+    assert_equals(true, common_chat_templates_source(before.get()).find("{%- break -%}") == std::string::npos);
+
+    const auto msg = [](const std::string & role, const std::string & content, const std::string & reasoning = "") {
+        common_chat_msg m;
+        m.role              = role;
+        m.content           = content;
+        m.reasoning_content = reasoning;
+        return m;
+    };
+    const auto call = [&](const std::string & id, const std::string & content) {
+        common_chat_msg m = msg("assistant", content);
+        m.tool_calls.push_back({ "special_function", "{\"arg1\": 1}", id });
+        return m;
+    };
+    const auto result = [&](const std::string & id, const std::string & content) {
+        common_chat_msg m = msg("tool", content);
+        m.tool_call_id = id;
+        return m;
+    };
+    const std::string image = "<__media_1__>";
+    const std::vector<std::vector<common_chat_msg>> chats = {
+        { msg("user", "one") },
+        { msg("system", "be brief"), msg("user", "one"), msg("user", "two  "), msg("assistant", "three  "), msg("assistant", "four  "), msg("user", "five") },
+        { msg("user", "what is this? " + image), msg("assistant", "a cat  ", "I look"), msg("user", "and this?"), msg("user", image), msg("assistant", "a dog  ") , msg("user", "thanks") },
+        { msg("user", image + image + "both?"), msg("assistant", ""), msg("user", "well?") },
+        { msg("user", "read"), call("aaaaaaaaa", ""), result("aaaaaaaaa", "text 1"), call("bbbbbbbbb", "next  "), call("ccccccccc", ""), result("ccccccccc", "text 3"),
+          result("bbbbbbbbb", "text 2"), msg("assistant", "done  "), msg("user", "again"), call("ddddddddd", "  "), result("ddddddddd", ""), msg("user", "stop") },
+    };
+    for (const auto & chat : chats) {
+        for (const bool tools : { false, true }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages              = chat;
+            inputs.add_generation_prompt = true;
+            if (tools) {
+                inputs.tools = { special_function_tool };
+            }
+            assert_equals(common_chat_templates_apply(before.get(), inputs).prompt, common_chat_templates_apply(tmpls.get(), inputs).prompt);
+        }
+    }
+}
+
 static void test_msg_diffs_compute() {
     LOG_DBG("%s\n", __func__);
     {
@@ -4896,6 +4951,7 @@ int main(int argc, char ** argv) {
     {
         test_msg_diffs_compute();
         test_reasoning_effort();
+        test_nemochonk_template_loop();
         test_msgs_oaicompat_json_conversion();
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();

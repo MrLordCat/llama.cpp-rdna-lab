@@ -4,10 +4,10 @@
 
 | | |
 | --- | --- |
-| State | audit done, nothing transferred yet |
-| Best result | two findings with numbers: the chat template of NemoChonk takes 0.9 s per answer (19.6 s with 1,000 tool calls) and 0.14 s (1.0 s) with one `break`, same text; the prompt search kernel of NemoChonk, 8 times as fast, is closed to Qwen4, where the search is 15-18% of a prompt of 390K tokens (calculated) |
+| State | audit done; item 1 is in, the others follow in the order of "Next" |
+| Best result | two findings with numbers: the pause of NemoChonk before every answer is gone: 0.92 -> 0.13 s behind 409K tokens, 19.6 -> 0.65 s in a chat with 1,000 tool calls, same text; the prompt search kernel of NemoChonk, 8 times as fast, is closed to Qwen4, where the search is 15-18% of a prompt of 390K tokens (calculated) |
 | Open question | what larger batches and a second pipeline copy give Qwen4 Q4 on two cards: never measured |
-| Next step | "Next", item 1 |
+| Next step | "Next", item 2 |
 
 Harness: `build_logs/audit-0102/` (git-ignored): `pause2.cpp` (template, tokenizer and sampler without a GPU), `body.py`, `nemo-break.jinja`. Related: [R243](R243_nemochonk_indexer_in_prompts.md), [R247](R247_nemochonk_batch_in_parts.md), [R236](R236_muse_reads_less.md), [R222](R222_prompt_attention.md), [R249](R249_nemochonk_matrices_read_f16.md).
 
@@ -44,6 +44,19 @@ Every switch of `ENV_VARS.md` and every plan of `serve.ps1` was compared with th
 
 At the first message of every turn the template goes through `messages[idx:]` up to the end of the chat, although the run it looks for ends at the next role. With `break` in place of the flag `run.open` the text is the same in all 16 compared prompts (4 chats, 4 turns each). The agent bench has few and large tool results, so it shows only the first row.
 
+**Done on 2027-01-02**, in two places:
+
+- `common_chat_templates_init` (`common/chat.cpp`) puts the `break` into the template when it loads it, beside the two older corrections there. So every start of the server has it, not only `serve.ps1`.
+- The `for` of the template engine (`common/jinja/runtime.cpp`) prepared a function with a copy of the variable name for every item before the first step, also in a loop that ends at the second. It sets the variable in the step now.
+
+| Chat, NemoChonk | before | `break` | and the loop |
+| --- | ---: | ---: | ---: |
+| 409K tokens, 406 messages | 919 ms | 144 | **130** |
+| 400 tool calls | 3,307 | 289 | **232** |
+| 1,000 tool calls | 19,619 | 1,017 | **651** |
+
+The other models keep their times within noise. Same text in 48 prompts (4 models, 3 chats, 4 turns). `test-chat` compares the corrected template with the one of the file on 5 chats (runs of messages, images, tool results out of order), and the other five template tests pass.
+
 ## 4. The search of Qwen4
 
 Qwen4 scores groups of 4 cells in 10 layers. 65,344 groups x 128 tokens take 902 us (R176), and NemoChonk's kernel was 8 times as fast at every size. With the sessions of 2027-01-01:
@@ -71,7 +84,7 @@ Calculated. On one card the link may take a part of it. The queries are rounded 
 
 ## Next
 
-1. The template of NemoChonk: `serve.ps1` passes a corrected copy. Closed when the texts of the template tests are equal.
+1. Done: the template of NemoChonk (section 3).
 2. The search kernel for Qwen4: keys through an index. Closed with the kernel alone, a KLD and 390K on one and two cards.
 3. Qwen4 Q4 on two cards with `-ub 2048` and `4096`, then with two pipeline copies: switches only, a few minutes.
 4. `ngram-v2` with short limits for NemoChonk without MTP, and short drafts for Qwen4 Q6: switches only, edits and new text, Russian included.

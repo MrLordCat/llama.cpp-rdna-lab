@@ -621,6 +621,16 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
                            "{%- if false %}");
     }
 
+    // R250, NemoChonk: at every turn the template looks for the end of a run of messages with one role, and goes on through all
+    // messages behind it: 20 s before an answer in a chat with 1,000 tool calls. The same text with the loop left at the end of the run
+    string_replace_all(default_template_src,
+                       "            {%- if m.role != message.role -%}\n"
+                       "                {%- set run.open = false -%}\n"
+                       "            {%- endif -%}\n",
+                       "            {%- if m.role != message.role -%}\n"
+                       "                {%- break -%}\n"
+                       "            {%- endif -%}\n");
+
     std::string token_bos = bos_token_override;
     std::string token_eos = eos_token_override;
     bool        add_bos   = false;

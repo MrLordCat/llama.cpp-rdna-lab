@@ -523,65 +523,53 @@ value for_statement::execute_impl(context & ctx) {
         }
     }
 
-    std::vector<std::function<void(context &)>> scope_update_fns;
+    const identifier    * loop_id    = is_stmt<identifier>(loopvar)    ? cast_stmt<identifier>(loopvar)    : nullptr;
+    const tuple_literal * loop_tuple = is_stmt<tuple_literal>(loopvar) ? cast_stmt<tuple_literal>(loopvar) : nullptr;
+    const bool            over_keys  = loop_id && is_val<value_object>(iterable_val); // {% for key in dict %}
+
+    // sets the loop variable(s) to an item. Nothing is prepared per item: a loop that ends early over a long list costs only its steps
+    const auto set_loopvar = [&](context & ctx, const value & item) {
+        if (loop_id) {
+            // case example: {% for item in list %}, {% for key in dict %}
+            ctx.set_val(loop_id->val, item);
+            return;
+        }
+        // case example: {% for key, value in dict %}
+        const auto & c_arr = item->as_array();
+        for (size_t j = 0; j < loop_tuple->val.size(); ++j) {
+            if (!is_stmt<identifier>(loop_tuple->val[j])) {
+                throw std::runtime_error("Cannot unpack non-identifier type: " + loop_tuple->val[j]->type());
+            }
+            ctx.set_val(cast_stmt<identifier>(loop_tuple->val[j])->val, c_arr[j]);
+        }
+    };
 
     std::vector<value> filtered_items;
-    for (size_t i = 0; i < items.size(); ++i) {
-        value current = items[i];
+    filtered_items.reserve(items.size());
+    for (const value & item : items) {
+        const value current = over_keys ? item->as_array()[0] : item;
 
-        std::function<void(context&)> scope_update_fn = [](context &) { /* no-op */};
-        if (is_stmt<identifier>(loopvar)) {
-            auto id = cast_stmt<identifier>(loopvar)->val;
-
-            if (is_val<value_object>(iterable_val)) {
-                // case example: {% for key in dict %}
-                current = items[i]->as_array()[0];
-                scope_update_fn = [id, &items, i](context & ctx) {
-                    ctx.set_val(id, items[i]->as_array()[0]);
-                };
-            } else {
-                // case example: {% for item in list %}
-                scope_update_fn = [id, &items, i](context & ctx) {
-                    ctx.set_val(id, items[i]);
-                };
-            }
-
-        } else if (is_stmt<tuple_literal>(loopvar)) {
-            // case example: {% for key, value in dict %}
-            auto tuple = cast_stmt<tuple_literal>(loopvar);
+        if (loop_tuple) {
             if (!is_val<value_array>(current)) {
                 throw std::runtime_error("Cannot unpack non-iterable type: " + current->type());
             }
-            auto & c_arr = current->as_array();
-            if (tuple->val.size() != c_arr.size()) {
-                throw std::runtime_error(std::string("Too ") + (tuple->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
+            const auto & c_arr = current->as_array();
+            if (loop_tuple->val.size() != c_arr.size()) {
+                throw std::runtime_error(std::string("Too ") + (loop_tuple->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
             }
-            scope_update_fn = [tuple, &items, i](context & ctx) {
-                auto & c_arr = items[i]->as_array();
-                for (size_t j = 0; j < tuple->val.size(); ++j) {
-                    if (!is_stmt<identifier>(tuple->val[j])) {
-                        throw std::runtime_error("Cannot unpack non-identifier type: " + tuple->val[j]->type());
-                    }
-                    auto id = cast_stmt<identifier>(tuple->val[j])->val;
-                    ctx.set_val(id, c_arr[j]);
-                }
-            };
-
-        } else {
+        } else if (!loop_id) {
             throw std::runtime_error("Invalid loop variable(s): " + loopvar->type());
         }
 
         if (select_expr && test_expr) {
             context loop_scope(scope);
-            scope_update_fn(loop_scope);
+            set_loopvar(loop_scope, current);
             value test_val = test_expr->execute(loop_scope);
             if (!test_val->as_bool()) {
                 continue;
             }
         }
-        JJ_DEBUG("For loop: adding item type %s at index %zu", current->type().c_str(), i);
         filtered_items.push_back(current);
-        scope_update_fns.push_back(scope_update_fn);
     }
     JJ_DEBUG("For loop: %zu items after filtering", filtered_items.size());
 
@@ -602,7 +590,7 @@ value for_statement::execute_impl(context & ctx) {
         loop_obj->insert("previtem", i > 0 ? filtered_items[i - 1] : mk_val<value_undefined>("previtem"));
         loop_obj->insert("nextitem", i < filtered_items.size() - 1 ? filtered_items[i + 1] : mk_val<value_undefined>("nextitem"));
         scope.set_val("loop", loop_obj);
-        scope_update_fns[i](scope);
+        set_loopvar(scope, filtered_items[i]);
         try {
             for (auto & stmt : body) {
                 value val = stmt->execute(scope);
