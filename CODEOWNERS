@@ -23,7 +23,6 @@
 /common/jinja/                          @CISC
 /common/ngram-map.*                     @srogmann
 /examples/deprecation-warning/          @ggerganov
-/examples/llama.vim                     @ggerganov
 /examples/parallel/                     @ggerganov
 /examples/passkey/                      @ggerganov
 /examples/speculative-simple/           @ggerganov

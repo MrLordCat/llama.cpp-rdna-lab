@@ -2,7 +2,6 @@
 -r ../tools/server/bench/requirements.txt
 -r ../tools/server/tests/requirements.txt
 
--r ./requirements-pydantic.txt
 -r ./requirements-test-tokenizer-random.txt
 
 -r ./requirements-gguf_editor_gui.txt

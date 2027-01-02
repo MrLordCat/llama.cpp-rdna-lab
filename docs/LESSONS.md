@@ -388,3 +388,6 @@ Kept for the day the work goes on; see AGENTS.md, "Current focus".
 - RPC: client and server must come from the same build. The size of a quantized tensor is asked from the server
   (q3_K and q6_K are padded there). A NULL mask means full attention. Status and levers: `docs/research/rpc-vulkan/`.
 - The disk prompt cache and the state of the QSA indexer in saved sequences: D160.
+- `git gc` deletes commits without a ref once they are two weeks old. Put a ref on them first, check that it is there, and run `gc`
+  as a separate command: `;` runs it even after a failed step. On Windows `git ... --stdin` needs LF: Python's `text=True` and
+  PowerShell pipes send CRLF (2027-01-02, `docs/local/CLEANUP_2027-01-02.md`).
